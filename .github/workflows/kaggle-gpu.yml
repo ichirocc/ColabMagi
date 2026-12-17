@@ -30,6 +30,10 @@ jobs:
       - run: pip install -q -U kaggle six  # kaggle 2.2.5 は six を依存に書き忘れている
       - name: Kaggle ノートブックを起動（magi-store を添付、コードはこのコミット）
         run: |
+          for i in $(seq 1 30); do  # 直前に保存した magi-store の新バージョンが使えるようになるまで待つ
+            S=$(kaggle datasets status "$KAGGLE_USERNAME/magi-store" 2>&1 || true); echo "magi-store: $S"
+            echo "$S" | grep -qi ready && break; sleep 20
+          done
           python runner/kaggle_gpu.py kernel --stages "${{ inputs.stages }}" --sha "${{ github.sha }}"
           kaggle kernels push -p /tmp/kaggle/kernel
       - name: 終了を待つ（最大約5.5時間）

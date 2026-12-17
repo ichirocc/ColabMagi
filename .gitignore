@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+# データ・モデルは Hugging Face Hub に置く（ここには入れない）
+*.gguf
+*.safetensors
+*.jsonl
+*.zip
+adapter_*/
+*.whl

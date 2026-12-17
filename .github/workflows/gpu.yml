@@ -1,0 +1,58 @@
+# セル3〜5（学習 / Smart Loop / 統計ゲート）: GPU が要るので Hugging Face Jobs に投げる
+# Actions は「起動・待機・ログ表示」だけ。6時間を超えても HF 側のジョブは止まらない。
+name: GPUステージ（HF Jobs）
+on:
+  workflow_dispatch:
+    inputs:
+      stages:
+        description: 実行するステージ
+        type: choice
+        default: train,loop,gate
+        options: ["train,loop,gate", "train", "loop", "gate", "loop,gate"]
+      flavor:
+        description: GPU（l4x1=$0.80/h, a10g-large=$1.50/h, a100-large=$2.50/h）
+        type: choice
+        default: l4x1
+        options: [l4x1, a10g-large, l40sx1, a100-large]
+      timeout:
+        description: HF ジョブの上限時間（超えたら自動停止・課金も停止）
+        default: 6h
+      allow_promote:
+        description: ゲート合格時に本番 personal_lora.gguf まで即反映する（OFF なら承認待ちに置く）
+        type: boolean
+        default: false
+concurrency: magi-pipeline
+jobs:
+  gpu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -q -U huggingface_hub
+      - name: このコミットのコードを HF の code/ へ（ジョブはそれを実行）
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_REPO: ${{ vars.HF_REPO }}
+        run: python runner/hfsync.py push-code "code ${{ github.sha }} (gpu run)"
+      - name: HF Jobs を起動して終了まで待つ
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_REPO: ${{ vars.HF_REPO }}
+          STAGES: ${{ inputs.stages }}
+          PROMOTE: ${{ inputs.allow_promote && '--allow-promote' || '' }}
+        run: |
+          JOB_ID=$(hf jobs run -dq --flavor "${{ inputs.flavor }}" --timeout "${{ inputs.timeout }}" \
+            --secrets HF_TOKEN -e HF_REPO="$HF_REPO" -e STAGES="$STAGES" -e PROMOTE="$PROMOTE" \
+            pytorch/pytorch:2.6.0-cuda12.4-cudnn9-devel bash -c '
+              set -e
+              apt-get update -qq && apt-get install -y -qq git >/dev/null
+              pip install -q -U "transformers>=4.56" peft datasets accelerate sentencepiece gguf safetensors huggingface_hub
+              hf download "$HF_REPO" --include "code/*" --local-dir /tmp/dl
+              python /tmp/dl/code/runner/run_stage.py --code-dir /tmp/dl/code/pipeline --stage "$STAGES" $PROMOTE
+            ')
+          echo "HF Job ID: $JOB_ID（状態は hf jobs inspect $JOB_ID）" | tee -a "$GITHUB_STEP_SUMMARY"
+          hf jobs logs -f "$JOB_ID" || true
+          hf jobs wait "$JOB_ID"

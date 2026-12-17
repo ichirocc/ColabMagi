@@ -1,0 +1,22 @@
+# 机上検証: push / PR のたびに CPU だけで動く確認（無料枠・GPU不要）
+name: 机上検証
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+jobs:
+  desk-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -q pytest
+      - name: 構文チェック
+        run: python -m py_compile pipeline/*.py runner/*.py
+      - name: rules.json の読込
+        run: python -c "import json; json.load(open('pipeline/reboot_v1_rules.json', encoding='utf-8'))"
+      - name: テスト（統計関数・ルール正規表現・同期対象の漏れ・本番保護）
+        run: pytest -q tests

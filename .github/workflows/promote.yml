@@ -1,0 +1,20 @@
+# ゲート合格で承認待ち（pending_promotion/）になった本番ファイルを反映する
+# Settings → Environments → production に「Required reviewers = 自分」を付けると、実行前に承認ボタンが出る
+name: 本番反映（承認）
+on:
+  workflow_dispatch:
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -q huggingface_hub
+      - env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_REPO: ${{ vars.HF_REPO }}
+        run: python runner/hfsync.py promote "promote personal_lora.gguf"

@@ -1,0 +1,20 @@
+# セル2（データ準備・33,333件）: GPU不要なので GitHub の標準ランナーで実行
+name: データ準備（CPU）
+on:
+  workflow_dispatch:
+concurrency: magi-pipeline
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -q huggingface_hub
+      - name: prepare（HFから取得 → 33,333件構築 → build/ をHFへ書き戻し）
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_REPO: ${{ vars.HF_REPO }}
+        run: python runner/run_stage.py --stage prepare

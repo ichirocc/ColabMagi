@@ -19,6 +19,13 @@ Google Drive も Hugging Face も使わずに、GitHub Actions（＋Kaggle の�
 | 本番反映 | ゲート合格分の personal_lora.gguf を反映 | Actions「本番反映（承認）」 |
 | 手動 | セル1〜5 | `notebooks/reboot_v1_colab.ipynb`（Colab） |
 
+### Kaggle（T4・1回12時間）での自動運転
+
+- **12時間上限**: 起動から11時間で学習を安全に止め、チェックポイントを magi-store の `resume/` に保存。次の実行はそこから続きを学習し、最後まで終わった Phase は学習を省略してベストの重みを復元する（`runner/kaggle_patches.py`。パイプライン本体は無改変）。
+- **fp16**: T4 は bf16 非対応のため fp16 混合精度で学習・評価・生成。loss が inf/NaN になったら `magi_flags/NO_FP16` を残して一時停止し、次回から fp32 で続きを再開。
+- **自動続行**（`auto_next`、既定 ON）: 一時停止 → 続きから / train 完了 → loop / loop 完了 → gate。Actions の待機上限を超えたら自分を `attach` で起動し直して待ち続ける。失敗したら止まる。12回で打ち止め。**本番昇格は自動ではしない**。
+- 実行中のノートブックがあるときは新しく起動しない（途中で止めない）。同じ実行の結果を二重に保存しない。
+
 ローカル: `KAGGLE_API_TOKEN=... KAGGLE_USERNAME=... python runner/run_stage.py --stage prepare`
 
 ## 設定（1回だけ）

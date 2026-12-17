@@ -1,6 +1,8 @@
 # セル3〜5（学習 / Smart Loop / 統計ゲート）を Kaggle の無料 GPU（T4、週約30時間・1回最大12時間）で実行
 # 流れ: Kaggle ノートブックを起動（private データセット magi-store を添付）→ 待機 → 結果を magi-store の新バージョンとして保存
-# Actions の上限(6時間)までに終わらなければ、終わった後に「Kaggle 結果の回収」を手動で実行する
+# Actions の待機上限(約5.5時間)を超えたら、自分自身を「attach（実行中を待つ）」で起動し直して待ち続ける
+# 自動続行(auto_next): 12時間上限の手前で一時停止 → 続きから / train 完了 → loop / loop 完了 → gate。失敗したら止まる
+# 本番昇格は自動では絶対にしない（自動続行は常に allow_promote=false）
 name: GPUステージ（Kaggle 無料GPU）
 on:
   workflow_dispatch:
@@ -9,15 +11,28 @@ on:
         description: 実行するステージ（T4 は遅いので1つずつを推奨。1回12時間まで）
         type: choice
         default: train
-        options: ["train", "loop", "gate", "loop,gate", "train,loop,gate"]
+        options: ["train", "loop", "gate", "loop,gate", "train,loop,gate", "attach"]
       allow_promote:
         description: ゲート合格時に本番 personal_lora.gguf まで即反映する（OFF なら承認待ちに置く）
         type: boolean
         default: false
+      auto_next:
+        description: 一時停止・完了したら次の実行を自動で始める（train→loop→gate。失敗時は止まる）
+        type: boolean
+        default: true
+      hop:
+        description: 自動続行の回数（暴走防止。12回で止まる。手動実行では 0 のまま）
+        type: string
+        default: "0"
 concurrency: magi-pipeline
+permissions:
+  contents: read
+  actions: write  # 自分自身を workflow_dispatch で起動し直すため
 env:
   KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
   KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+  GH_TOKEN: ${{ github.token }}
+  K: ${{ vars.KAGGLE_USERNAME }}/magi-reboot-v1-gpu
 jobs:
   kaggle:
     runs-on: ubuntu-latest
@@ -28,28 +43,46 @@ jobs:
         with:
           python-version: '3.11'
       - run: pip install -q -U kaggle six  # kaggle 2.2.5 は six を依存に書き忘れている
-      - name: Kaggle ノートブックを起動（magi-store を添付、コードはこのコミット）
+      - name: Kaggle ノートブックを起動（実行中なら起動せずにそれを待つ）
         run: |
+          S=$(kaggle kernels status "$K" 2>&1 || true); echo "今の状態: $S"
+          if echo "$S" | grep -qiE 'running|queued'; then
+            echo "▶️ 実行中のノートブックがあるので、新しく起動せずにそれを待ちます（途中で止めない）" | tee -a "$GITHUB_STEP_SUMMARY"; exit 0
+          fi
+          if [ "${{ inputs.stages }}" = "attach" ]; then echo "attach: 新しくは起動しません"; exit 0; fi
           for i in $(seq 1 30); do  # 直前に保存した magi-store の新バージョンが使えるようになるまで待つ
-            S=$(kaggle datasets status "$KAGGLE_USERNAME/magi-store" 2>&1 || true); echo "magi-store: $S"
-            echo "$S" | grep -qi ready && break; sleep 20
+            D=$(kaggle datasets status "$KAGGLE_USERNAME/magi-store" 2>&1 || true); echo "magi-store: $D"
+            echo "$D" | grep -qi ready && break; sleep 20
           done
-          python runner/kaggle_gpu.py kernel --stages "${{ inputs.stages }}" --sha "${{ github.sha }}"
+          python runner/kaggle_gpu.py kernel --stages "${{ inputs.stages }}" --sha "${{ github.sha }}" --nonce "${{ github.run_id }}"
           kaggle kernels push -p /tmp/kaggle/kernel
-      - name: 終了を待つ（最大約5.5時間）
+          echo "🚀 起動: ${{ inputs.stages }}（自動続行 ${{ inputs.hop }} 回目）" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: 終了を待つ（最大約5.3時間）
         id: wait
         run: |
-          K="$KAGGLE_USERNAME/magi-reboot-v1-gpu"
           for i in $(seq 1 160); do
             sleep 120
             S=$(kaggle kernels status "$K" 2>&1 || true); echo "$(date -u +%H:%M) $S"
             if echo "$S" | grep -qiE 'complete|error|cancel'; then echo "state=done" >> "$GITHUB_OUTPUT"; exit 0; fi
           done
           echo "state=running" >> "$GITHUB_OUTPUT"
-          echo "⏳ まだ実行中です。Kaggle 側は最大12時間続きます。終わったら「Kaggle 結果の回収」を実行してください。" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "⏳ まだ実行中です（Kaggle 側は最大12時間）。" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: まだ実行中なら、待ち続ける実行を予約
+        if: steps.wait.outputs.state == 'running' && inputs.auto_next && fromJSON(inputs.hop) < 12
+        run: |
+          gh workflow run kaggle-gpu.yml --ref "${{ github.ref_name }}" -f stages=attach -f allow_promote=${{ inputs.allow_promote }} \
+            -f auto_next=true -f hop=$(( ${{ inputs.hop }} + 1 ))
+          echo "🔁 引き続き待つ実行を予約しました" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: 結果を回収して magi-store に保存
+        id: collect
         if: steps.wait.outputs.state == 'done'
         run: |
-          kaggle kernels output "$KAGGLE_USERNAME/magi-reboot-v1-gpu" -p /tmp/kaggle/output -o
+          kaggle kernels output "$K" -p /tmp/kaggle/output -o
           tail -n 60 /tmp/kaggle/output/*.log 2>/dev/null || true
           python runner/kaggle_gpu.py collect ${{ inputs.allow_promote && '--allow-promote' || '' }}
+      - name: 次の段を自動で始める（本番昇格はしない）
+        if: steps.collect.outputs.next != '' && inputs.auto_next && fromJSON(inputs.hop) < 12
+        run: |
+          gh workflow run kaggle-gpu.yml --ref "${{ github.ref_name }}" -f stages="${{ steps.collect.outputs.next }}" -f allow_promote=false \
+            -f auto_next=true -f hop=$(( ${{ inputs.hop }} + 1 ))
+          echo "⏭️ 次を予約: ${{ steps.collect.outputs.next }}" | tee -a "$GITHUB_STEP_SUMMARY"

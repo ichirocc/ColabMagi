@@ -43,6 +43,8 @@ PULL_PATTERNS = [
     'personal_lora_reboot_v1.gguf',
     'personal_lora_pre_reboot_v1_backup.gguf',
     'build/*',                       # prepare(CPU)→train(GPU) の受け渡し用
+    'resume/*',                      # Kaggle の時間上限で一時停止した学習のチェックポイント（次回再開用）
+    'magi_flags/*',                  # fp16 が不安定だった印（NO_FP16）など
 ]
 
 # パイプラインが work_dir に書くもの
@@ -57,6 +59,8 @@ PUSH_PATTERNS = [
     'stat_eval_2000_reboot_v1.json',
     'stat_eval_2000_reboot_v1.md',
     'build/*',
+    'resume/*',
+    'magi_flags/*',
 ]
 
 # 本番に効くファイル。allow_promote=False のときは前のバージョンのまま
@@ -138,7 +142,8 @@ def pull(work: str) -> None:
     print(f'⬇️ {_dataset()} → {work}')
 
 
-def _build_pack(work: str, prev_pack: str | None, out_pack: str, allow_promote: bool, pending: bool) -> list[str]:
+def _build_pack(work: str, prev_pack: str | None, out_pack: str, allow_promote: bool, pending: bool,
+                drop_prefixes=()) -> list[str]:
     """前のバージョンと work を合わせて新しい store.pack を作る。"""
     prev = tarfile.open(prev_pack) if prev_pack and os.path.isfile(prev_pack) else None
     prev_names = {m.name: m for m in prev.getmembers() if m.isfile()} if prev else {}
@@ -147,6 +152,8 @@ def _build_pack(work: str, prev_pack: str | None, out_pack: str, allow_promote: 
     with tarfile.open(out_pack, 'w') as out:
         names = sorted(set(prev_names) | {r for r in work_files if _match(r, KEEP_PATTERNS)})
         for rel in names:
+            if any(rel.startswith(p) for p in drop_prefixes):
+                continue
             use_prev = rel not in work_files or (_match(rel, PROMOTION_PATTERNS) and not allow_promote)
             if use_prev:
                 if rel in prev_names:
@@ -164,13 +171,13 @@ def _build_pack(work: str, prev_pack: str | None, out_pack: str, allow_promote: 
     return added
 
 
-def push(work: str, message: str, allow_promote: bool = False, pending: bool = False) -> None:
+def push(work: str, message: str, allow_promote: bool = False, pending: bool = False, drop_prefixes=()) -> None:
     """work → magi-store の新しいバージョン。"""
     side = _side(work)
     dist = os.path.join(side, 'dist')
     shutil.rmtree(dist, ignore_errors=True)
     os.makedirs(dist)
-    _build_pack(work, os.path.join(side, PACK), os.path.join(dist, PACK), allow_promote, pending)
+    _build_pack(work, os.path.join(side, PACK), os.path.join(dist, PACK), allow_promote, pending, drop_prefixes)
     with open(os.path.join(dist, 'dataset-metadata.json'), 'w', encoding='utf-8') as f:
         json.dump({'title': SLUG, 'id': _dataset(), 'licenses': [{'name': 'other'}]}, f)
     _kaggle('datasets', 'version', '-p', dist, '-m', message[:200], '-q')

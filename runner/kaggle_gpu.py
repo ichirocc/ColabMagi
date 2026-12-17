@@ -60,10 +60,13 @@ try:
         t.extractall(f'{W}/work', filter='fully_trusted')  # 自分のデータ。mtime も復元
     _retry(['git', 'clone', '-q', __REPO__, f'{W}/code'])
     subprocess.check_call(['git', '-C', f'{W}/code', 'checkout', '-q', SHA])
-    # 学習の中核（transformers/peft/accelerate）だけ最新に揃え、それ以外は足りないときだけ入れる
-    # （-U で全部上げると Kaggle 既存のパッケージと依存の衝突警告が大量に出るため）
-    _retry([sys.executable, '-m', 'pip', 'install', '-q', '-U', 'transformers>=4.56', 'peft', 'accelerate'])
-    _retry([sys.executable, '-m', 'pip', 'install', '-q', 'datasets', 'sentencepiece', 'gguf', 'safetensors'])
+    # 1回の pip でまとめて最新に揃える（分けると後の pip が huggingface-hub を古い版に戻し、transformers が
+    # 起動できなくなった: 2026-12-17）。学習に使わない Kaggle 既存パッケージとの依存衝突の警告は無害
+    _retry([sys.executable, '-m', 'pip', 'install', '-q', '-U',
+            'transformers>=4.56', 'peft', 'accelerate', 'datasets', 'huggingface-hub', 'sentencepiece', 'gguf', 'safetensors'])
+    # 入れたものがそろって読み込めるかを、GPU を使い始める前に確かめる（ダメならここで止まり、原因がログに出る）
+    subprocess.check_call([sys.executable, '-c', 'import transformers, peft, accelerate, datasets; '
+                           'print("versions:", transformers.__version__, peft.__version__, accelerate.__version__, datasets.__version__)'])
     sys.path.insert(0, f'{W}/code/runner')
     import store, watchdog
     # 時間: 学習は BUDGET_H で保存して止める（Trainer）。それ以外も含めて BUDGET_H+0.6 で番犬が打ち切る（12時間より前）

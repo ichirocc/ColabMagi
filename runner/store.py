@@ -232,6 +232,45 @@ def create_from_folder(src: str, message: str = 'Drive から移行') -> None:
     print(f'✅ 作成: https://www.kaggle.com/datasets/{_dataset()}')
 
 
+SOURCE_PATTERNS = ['care_*.jsonl', 'eval_benchmark_159.json', 'eval_benchmark_2000.json', '*.zip']
+
+
+def _sha(p: str) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    with open(p, 'rb') as f:
+        for b in iter(lambda: f.read(1 << 20), b''):
+            h.update(b)
+    return h.hexdigest()
+
+
+def sync_from_folder(src: str, apply: bool = False, work: str = '/tmp/magi_sync/work') -> dict:
+    """Drive の元データ（care_*.jsonl・ベンチマーク・zip）を magi-store と比べ、違いがあれば取り込む。
+    apply=False なら違いを表示するだけ。取り込むときは学習データ（build/）と再開データ（resume/）も消す
+    （元データが変わったので prepare からやり直す必要があるため）。Drive は読むだけ。"""
+    pull(work)
+    have = {r: p for r, p in _walk(work) if _match(r, SOURCE_PATTERNS)}
+    drive = {r: p for r, p in _walk(src) if _match(r, SOURCE_PATTERNS) and '/' not in r}
+    diff = {'changed': sorted(r for r in drive if r in have and _sha(drive[r]) != _sha(have[r])),
+            'added': sorted(r for r in drive if r not in have),
+            'removed': sorted(r for r in have if r not in drive)}
+    for k, v in diff.items():
+        print(f'{k}: {len(v)}', *[f'\n  {x}' for x in v])
+    if not apply or not any(diff.values()):
+        print('（取り込みなし）' if apply else '（確認のみ。取り込むには apply=True）')
+        return diff
+    for r in diff['changed'] + diff['added']:
+        shutil.copy2(drive[r], os.path.join(work, r))  # mtime も Drive のまま
+    for r in diff['removed']:
+        os.remove(have[r])
+    for d in ('build', 'resume'):
+        shutil.rmtree(os.path.join(work, d), ignore_errors=True)
+    n = len(diff['changed']) + len(diff['added']) + len(diff['removed'])
+    push(work, f'Drive の元データを取り込み（{n} ファイル）。prepare からやり直し',
+         drop_prefixes=tuple(diff['removed']) + ('build/', 'resume/'))
+    return diff
+
+
 if __name__ == '__main__':  # Actions から: python runner/store.py promote "msg"
     import sys
     cmd = sys.argv[1]

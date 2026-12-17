@@ -214,3 +214,36 @@ def test_kaggle_collect_resume_and_stall(tmp_path, monkeypatch):
     m = _members(remote / store.PACK)
     assert not any(k.startswith('resume/') for k in m) and 'magi_flags/stall_streak' in m
     assert kaggle_gpu.next_stages(r4, 0) == 'loop'
+
+
+def test_sync_from_drive(tmp_path, monkeypatch):
+    """Drive の元データの変更を magi-store に取り込む（確認のみ → 取り込み）。build/ と resume/ は消える。"""
+    remote, versions = _fake_kaggle(tmp_path, monkeypatch)
+    src = tmp_path / 'drive'
+    (src / 'build').mkdir(parents=True)
+    (src / 'care_a.jsonl').write_text('old')
+    (src / 'care_gone.jsonl').write_text('x')
+    (src / 'eval_benchmark_159.json').write_text('[]')
+    store.create_from_folder(str(src))
+    # 既に build/ と resume/ がある状態を作る
+    w0 = tmp_path / 'w0'
+    store.pull(str(w0))
+    (w0 / 'build').mkdir(exist_ok=True)
+    (w0 / 'build' / 'phase1.jsonl').write_text('b')
+    (w0 / 'resume').mkdir()
+    (w0 / 'resume' / 'DATA_ID').write_text('z')
+    store.push(str(w0), 'setup')
+    # Drive 側で変更
+    (src / 'care_a.jsonl').write_text('new')
+    (src / 'care_gone.jsonl').unlink()
+    (src / 'care_b.jsonl').write_text('b')
+    (src / 'OLD_DELETE_care_a.jsonl').write_text('old')
+    n = len(versions)
+    d = store.sync_from_folder(str(src), apply=False, work=str(tmp_path / 's1'))
+    assert d == {'changed': ['care_a.jsonl'], 'added': ['care_b.jsonl'], 'removed': ['care_gone.jsonl']}
+    assert len(versions) == n  # 確認のみでは何も変えない
+    store.sync_from_folder(str(src), apply=True, work=str(tmp_path / 's2'))
+    m = _members(remote / store.PACK)
+    assert m['care_a.jsonl'] == b'new' and m['care_b.jsonl'] == b'b' and 'care_gone.jsonl' not in m
+    assert not any(k.startswith(('build/', 'resume/', 'OLD_DELETE')) for k in m)
+    assert m['eval_benchmark_159.json'] == b'[]'

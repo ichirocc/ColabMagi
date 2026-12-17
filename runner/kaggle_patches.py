@@ -71,13 +71,30 @@ def apply(pipeline_module=None) -> dict:
     deadline = float(os.environ.get('MAGI_DEADLINE') or 0)
     resume_dir = os.environ.get('MAGI_RESUME_DIR') or ''
     want_fp16 = os.environ.get('MAGI_FP16') == '1'
-    info = {'deadline': deadline, 'resume_dir': resume_dir, 'fp16': False}
-    if not (deadline or resume_dir or want_fp16):
+    model_rev = os.environ.get('MAGI_MODEL_REVISION') or ''  # 'モデルID@コミット'
+    info = {'deadline': deadline, 'resume_dir': resume_dir, 'fp16': False, 'model_revision': model_rev}
+    if not (deadline or resume_dir or want_fp16 or model_rev):
         return info
 
     import torch
     import transformers
     from transformers import TrainerCallback
+
+    # --- ベースモデルの版を固定: from_pretrained(モデルID) に revision を足す（remote code も同じ版になる） ---
+    if '@' in model_rev:
+        mid, rev = model_rev.split('@', 1)
+        for cls_name in ('AutoTokenizer', 'AutoConfig', 'AutoModelForCausalLM', 'AutoModel'):
+            cls = getattr(transformers, cls_name, None)
+            if cls is None or getattr(cls.from_pretrained, '_magi_patched', False):
+                continue
+            orig = cls.from_pretrained.__func__
+
+            def _fp(klass, name, *a, _orig=orig, **kw):
+                if name == mid and not kw.get('revision'):
+                    kw['revision'] = rev
+                return _orig(klass, name, *a, **kw)
+            _fp._magi_patched = True
+            cls.from_pretrained = classmethod(_fp)
 
     has_cuda = torch.cuda.is_available()
     bf16_ok = has_cuda and torch.cuda.get_device_capability(0)[0] >= 8 and torch.cuda.is_bf16_supported()
@@ -211,6 +228,6 @@ def apply(pipeline_module=None) -> dict:
         _translate_fp16._magi_patched = True
         pipeline_module._translate_batched_safe = _translate_fp16
 
-    print(f"🔧 [MAGI] Kaggle 補助: fp16={use_fp16} / 時間上限={'あり' if deadline else 'なし'}"
+    print(f"🔧 [MAGI] Kaggle 補助: fp16={use_fp16} / モデル版={model_rev.split('@')[-1][:7] or '最新'} / 時間上限={'あり' if deadline else 'なし'}"
           f"（残り {max(0, deadline - time.time()) / 3600:.1f} 時間） / 再開={'あり' if resume_dir else 'なし'}", flush=True)
     return info

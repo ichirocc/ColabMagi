@@ -25,6 +25,8 @@ import store  # noqa: E402
 
 KERNEL_SLUG = 'magi-reboot-v1-gpu'
 REPO_URL = 'https://github.com/ichirocc/ColabMagi.git'
+# pfnet/plamo-3-translate-0.8b の固定版（2026-12-09 時点の main）。更新するときはここを書き換える
+MODEL_REVISION = 'pfnet/plamo-3-translate-0.8b@81cf269eda669a128657aae7337fe6518eda772a'
 
 ENTRY = r'''# 自動生成（runner/kaggle_gpu.py）。Kaggle 上で実行される。
 # 止まる・固まる前提: 学習は番犬つきの子プロセスで動かし、何があっても（例外・固まり・時間切れ）最後に
@@ -55,11 +57,13 @@ try:
     pack = glob.glob('/kaggle/input/**/store.pack', recursive=True)
     assert pack, 'store.pack が見つかりません（magi-store が添付されていない）'
     with tarfile.open(pack[0]) as t:
-        t.extractall(f'{W}/work')  # mtime も復元
+        t.extractall(f'{W}/work', filter='fully_trusted')  # 自分のデータ。mtime も復元
     _retry(['git', 'clone', '-q', __REPO__, f'{W}/code'])
     subprocess.check_call(['git', '-C', f'{W}/code', 'checkout', '-q', SHA])
-    _retry([sys.executable, '-m', 'pip', 'install', '-q', '-U',
-            'transformers>=4.56', 'peft', 'accelerate', 'datasets', 'sentencepiece', 'gguf', 'safetensors'])
+    # 学習の中核（transformers/peft/accelerate）だけ最新に揃え、それ以外は足りないときだけ入れる
+    # （-U で全部上げると Kaggle 既存のパッケージと依存の衝突警告が大量に出るため）
+    _retry([sys.executable, '-m', 'pip', 'install', '-q', '-U', 'transformers>=4.56', 'peft', 'accelerate'])
+    _retry([sys.executable, '-m', 'pip', 'install', '-q', 'datasets', 'sentencepiece', 'gguf', 'safetensors'])
     sys.path.insert(0, f'{W}/code/runner')
     import store, watchdog
     # 時間: 学習は BUDGET_H で保存して止める（Trainer）。それ以外も含めて BUDGET_H+0.6 で番犬が打ち切る（12時間より前）
@@ -70,6 +74,11 @@ try:
     os.environ['MAGI_FP16'] = '0' if os.path.exists(f'{W}/work/magi_flags/NO_FP16') else '1'
     os.environ['MAGI_HEARTBEAT'] = f'{W}/heartbeat'
     os.environ['PYTHONUNBUFFERED'] = '1'  # loss などの print をすぐログに出す
+    # GPU は1枚だけ使う。T4x2 だと Trainer が nn.DataParallel になり、毎ステップ 0.9B のモデルを複製して遅く、
+    # 実効バッチも2倍になって Colab（1枚）で調整した設定と変わるため
+    os.environ.setdefault('CUDA_VISIBLE_DEVICES', '0')
+    # ベースモデル（とその remote code）の版を固定。Hugging Face 側の更新で突然動かなくなるのを防ぐ
+    os.environ['MAGI_MODEL_REVISION'] = __MODEL_REV__
     print('fp16:', os.environ['MAGI_FP16'])
     if 'train' in STAGES.split(','):
         os.environ['MAGI_RESUME_DIR'] = RESUME  # チェックポイントを保存のたびにここへ写す（異常終了でも持ち帰る）
@@ -131,7 +140,8 @@ def kernel(kdir: str, stages: str, sha: str, nonce: str = '', budget_h: float = 
     os.makedirs(kdir, exist_ok=True)
     with open(os.path.join(kdir, 'entry.py'), 'w', encoding='utf-8') as f:
         f.write(ENTRY.replace('__STAGES__', repr(stages)).replace('__SHA__', repr(sha)).replace('__REPO__', repr(REPO_URL))
-                .replace('__NONCE__', repr(nonce)).replace('__BUDGET_H__', repr(float(budget_h))))
+                .replace('__NONCE__', repr(nonce)).replace('__BUDGET_H__', repr(float(budget_h)))
+                .replace('__MODEL_REV__', repr(MODEL_REVISION)))
     user = store._dataset().split('/')[0]
     meta = {
         'id': f'{user}/{KERNEL_SLUG}', 'title': KERNEL_SLUG, 'code_file': 'entry.py',

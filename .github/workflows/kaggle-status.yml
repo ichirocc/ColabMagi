@@ -8,7 +8,7 @@ env:
 jobs:
   status:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/setup-python@v5
         with:
@@ -17,6 +17,10 @@ jobs:
       - run: |
           K="$KAGGLE_USERNAME/magi-reboot-v1-gpu"
           kaggle kernels status "$K" || true
-          timeout 90 kaggle kernels logs -f "$K" > /tmp/log.txt 2>&1 || true
+          timeout 240 kaggle kernels logs -f "$K" > /tmp/log.txt 2>&1 || true
           echo "--- log: $(wc -l < /tmp/log.txt) lines ---"
-          tail -n 120 /tmp/log.txt
+          # 進捗バー(\r)を行に分けて、学習ステップと最新の出力だけを表示
+          tr '\r' '\n' < /tmp/log.txt | grep -v '^\s*$' > /tmp/log2.txt
+          echo "--- 学習ステップ（最新） ---"; grep -E '[0-9]+/[0-9]+ \[[0-9:]+<' /tmp/log2.txt | grep -v 'examples/s' | tail -n 5
+          echo "--- loss など ---"; grep -E "loss|Phase|⏱|✅|❌|Error|error" /tmp/log2.txt | tail -n 30
+          echo "--- 末尾 ---"; tail -n 15 /tmp/log2.txt

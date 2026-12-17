@@ -164,3 +164,53 @@ def test_kaggle_entry_and_collect(tmp_path, monkeypatch):
     assert m['adapter_reboot_v1/adapter_model.safetensors'] == b'w'
     assert m['personal_lora.gguf'] == b'prod'                 # 本番は直接書き換えない
     assert m['pending_promotion/personal_lora.gguf'] == b'new'  # 承認待ちに置く
+
+
+def test_kaggle_collect_resume_and_stall(tmp_path, monkeypatch):
+    """止まる前提の回収: 失敗でも途中のチェックポイントは保存 / 同じ所での打ち切りが2回続いたら自動続行を止める /
+    学習が終わったら再開データを消す / 二重回収しない。"""
+    import tarfile
+    import kaggle_gpu
+    remote, versions = _fake_kaggle(tmp_path, monkeypatch)
+    src = tmp_path / 'drive'
+    src.mkdir()
+    (src / 'progress.json').write_text('{}')
+    store.create_from_folder(str(src))
+
+    def result(n, res, resume=True, ck=None):
+        out = tmp_path / f'out{n}'
+        ck = ck or n
+        (out / 'r' / 'resume' / 'ckpt_reboot_v1_p1' / f'checkpoint-{ck}').mkdir(parents=True, exist_ok=True)
+        (out / 'r' / 'resume' / 'ckpt_reboot_v1_p1' / f'checkpoint-{ck}' / 'trainer_state.json').write_text('{}')
+        with tarfile.open(out / 'result.tar', 'w') as t:
+            if resume:
+                t.add(out / 'r' / 'resume', arcname='resume')
+        res.setdefault('nonce', f'run{n}')
+        (out / 'result.json').write_text(json.dumps(res))
+        return str(out), str(tmp_path / f'w{n}' / 'work')
+
+    # 1) 例外で失敗。でもチェックポイントは保存される
+    r1 = {'stages': 'train', 'done': [], 'returncode': 1, 'reason': 'ok'}
+    assert kaggle_gpu.collect(*result(1, r1), False) == 5  # 1回目の異常終了は自動でやり直す
+    assert kaggle_gpu.next_stages(r1, 5) == 'train'
+    m = _members(remote / store.PACK)
+    assert 'resume/ckpt_reboot_v1_p1/checkpoint-1/trainer_state.json' in m
+    # 2) 固まって打ち切り → 一時停止。古いチェックポイントは置き換え
+    r2 = {'stages': 'train', 'done': [], 'paused': 'train', 'reason': 'freeze', 'returncode': -15}
+    assert kaggle_gpu.collect(*result(2, r2), False) == 3
+    m = _members(remote / store.PACK)
+    assert 'resume/ckpt_reboot_v1_p1/checkpoint-2/trainer_state.json' in m
+    assert not any(k.startswith('resume/ckpt_reboot_v1_p1/checkpoint-1') for k in m)
+    assert kaggle_gpu.next_stages(r2, 3) == 'train'
+    # 同じ実行をもう一度回収しても何も変えない
+    n = len(versions)
+    assert kaggle_gpu.collect(*result(2, dict(r2)), False) == 3 and len(versions) == n
+    # 3) 前進なし（同じ checkpoint）で固まりが2回続いたら自動続行しない(4)。前進していれば続ける
+    assert kaggle_gpu.collect(*result(3, dict(r2, nonce='run3'), ck=2), False) == 3
+    assert kaggle_gpu.collect(*result(5, dict(r2, nonce='run5'), ck=2), False) == 4
+    # 4) 学習が最後まで終わった → 再開データは消える、次は loop
+    r4 = {'stages': 'train', 'done': ['train'], 'returncode': 0, 'reason': 'ok'}
+    assert kaggle_gpu.collect(*result(4, r4, resume=False), False) == 0
+    m = _members(remote / store.PACK)
+    assert not any(k.startswith('resume/') for k in m) and 'magi_flags/stall_streak' in m
+    assert kaggle_gpu.next_stages(r4, 0) == 'loop'

@@ -143,8 +143,9 @@ def pull(work: str) -> None:
 
 
 def _build_pack(work: str, prev_pack: str | None, out_pack: str, allow_promote: bool, pending: bool,
-                drop_prefixes=()) -> list[str]:
-    """前のバージョンと work を合わせて新しい store.pack を作る。"""
+                drop_prefixes=(), replace_prefixes=()) -> list[str]:
+    """前のバージョンと work を合わせて新しい store.pack を作る。
+    drop_prefixes: 新しい版から消す / replace_prefixes: 前の版の中身は使わず work の中身だけにする（古い再開データを残さない）"""
     prev = tarfile.open(prev_pack) if prev_pack and os.path.isfile(prev_pack) else None
     prev_names = {m.name: m for m in prev.getmembers() if m.isfile()} if prev else {}
     work_files = dict(_walk(work))
@@ -153,6 +154,8 @@ def _build_pack(work: str, prev_pack: str | None, out_pack: str, allow_promote: 
         names = sorted(set(prev_names) | {r for r in work_files if _match(r, KEEP_PATTERNS)})
         for rel in names:
             if any(rel.startswith(p) for p in drop_prefixes):
+                continue
+            if rel not in work_files and any(rel.startswith(p) for p in replace_prefixes):
                 continue
             use_prev = rel not in work_files or (_match(rel, PROMOTION_PATTERNS) and not allow_promote)
             if use_prev:
@@ -171,13 +174,15 @@ def _build_pack(work: str, prev_pack: str | None, out_pack: str, allow_promote: 
     return added
 
 
-def push(work: str, message: str, allow_promote: bool = False, pending: bool = False, drop_prefixes=()) -> None:
+def push(work: str, message: str, allow_promote: bool = False, pending: bool = False, drop_prefixes=(),
+         replace_prefixes=()) -> None:
     """work → magi-store の新しいバージョン。"""
     side = _side(work)
     dist = os.path.join(side, 'dist')
     shutil.rmtree(dist, ignore_errors=True)
     os.makedirs(dist)
-    _build_pack(work, os.path.join(side, PACK), os.path.join(dist, PACK), allow_promote, pending, drop_prefixes)
+    _build_pack(work, os.path.join(side, PACK), os.path.join(dist, PACK), allow_promote, pending, drop_prefixes,
+                replace_prefixes)
     with open(os.path.join(dist, 'dataset-metadata.json'), 'w', encoding='utf-8') as f:
         json.dump({'title': SLUG, 'id': _dataset(), 'licenses': [{'name': 'other'}]}, f)
     _kaggle('datasets', 'version', '-p', dist, '-m', message[:200], '-q')

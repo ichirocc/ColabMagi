@@ -38,6 +38,35 @@ def _latest_ckpt(d: str):
     return max(cks, key=lambda c: int(c.rsplit('-', 1)[1])) if cks else None
 
 
+def _sync_ckpts(src: str, dst: str) -> None:
+    """src の checkpoint-* を dst に写す（新しいものだけ・一時名から rename で原子的に）。src に無いものは dst から消す。
+    途中で強制終了されても dst に壊れた checkpoint が残らない。"""
+    if not os.path.isdir(src):
+        return
+    os.makedirs(dst, exist_ok=True)
+    want = {os.path.basename(c) for c in glob.glob(os.path.join(src, 'checkpoint-*'))
+            if os.path.isfile(os.path.join(c, 'trainer_state.json'))}
+    for name in sorted(want):
+        if not os.path.isdir(os.path.join(dst, name)):
+            tmp = os.path.join(dst, f'.tmp-{name}')
+            shutil.rmtree(tmp, ignore_errors=True)
+            shutil.copytree(os.path.join(src, name), tmp)
+            os.rename(tmp, os.path.join(dst, name))
+    for c in glob.glob(os.path.join(dst, 'checkpoint-*')) + glob.glob(os.path.join(dst, '.tmp-*')):
+        if os.path.basename(c) not in want:
+            shutil.rmtree(c, ignore_errors=True)
+
+
+def _beat() -> None:
+    hb = os.environ.get('MAGI_HEARTBEAT')
+    if hb:
+        try:
+            with open(hb, 'a'):
+                os.utime(hb, None)
+        except OSError:
+            pass
+
+
 def apply(pipeline_module=None) -> dict:
     deadline = float(os.environ.get('MAGI_DEADLINE') or 0)
     resume_dir = os.environ.get('MAGI_RESUME_DIR') or ''
@@ -95,7 +124,18 @@ def apply(pipeline_module=None) -> dict:
                     raise Fp16Unstable(f'fp16 unstable at step {state.global_step}')
                 return control
 
+            def on_save(self, args, state, control, **kw):
+                # 保存のたびに再開用の置き場へ写す → 固まって打ち切られても、最後に保存した所から再開できる
+                if resume_dir:
+                    _sync_ckpts(args.output_dir, os.path.join(resume_dir, os.path.basename(os.path.normpath(args.output_dir))))
+                return control
+
+            def on_prediction_step(self, args, state, control, **kw):
+                _beat()  # 評価中も「動いている」と番犬に知らせる
+                return control
+
             def on_step_end(self, args, state, control, **kw):
+                _beat()
                 if deadline and time.time() >= deadline:
                     self.hit = True
                     control.should_save = True           # このステップで必ずチェックポイントを保存
@@ -122,7 +162,7 @@ def apply(pipeline_module=None) -> dict:
                 if saved and 'resume_from_checkpoint' not in kw and _latest_ckpt(saved):
                     if os.path.isdir(self.args.output_dir):
                         shutil.rmtree(self.args.output_dir)
-                    shutil.copytree(saved, self.args.output_dir)
+                    _sync_ckpts(saved, self.args.output_dir)
                     kw['resume_from_checkpoint'] = _latest_ckpt(self.args.output_dir)
                     print(f"⏯️ [MAGI] 前回の続きから学習を再開: {kw['resume_from_checkpoint']}", flush=True)
                 try:
@@ -138,9 +178,7 @@ def apply(pipeline_module=None) -> dict:
 
             def _magi_keep(self, saved, completed):
                 if saved and _latest_ckpt(self.args.output_dir):
-                    if os.path.isdir(saved):
-                        shutil.rmtree(saved)
-                    shutil.copytree(self.args.output_dir, saved)
+                    _sync_ckpts(self.args.output_dir, saved)
                     if completed:
                         with open(os.path.join(saved, 'COMPLETED'), 'w') as f:
                             json.dump({'best': self.state.best_model_checkpoint, 'step': self.state.global_step}, f)

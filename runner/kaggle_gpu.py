@@ -27,59 +27,103 @@ KERNEL_SLUG = 'magi-reboot-v1-gpu'
 REPO_URL = 'https://github.com/ichirocc/ColabMagi.git'
 
 ENTRY = r'''# 自動生成（runner/kaggle_gpu.py）。Kaggle 上で実行される。
+# 止まる・固まる前提: 学習は番犬つきの子プロセスで動かし、何があっても（例外・固まり・時間切れ）最後に
+# result.json と result.tar（終わった成果物＋再開用チェックポイント）を必ず書いてから、12時間より前に自分で終わる。
 import glob, json, os, shutil, subprocess, sys, tarfile, time
 T_START = time.time()
 STAGES = __STAGES__
 SHA = __SHA__
 NONCE = __NONCE__
+BUDGET_H = __BUDGET_H__
 W = '/tmp/magi'
-os.makedirs(f'{W}/work', exist_ok=True)
-pack = glob.glob('/kaggle/input/**/store.pack', recursive=True)
-assert pack, 'store.pack が見つかりません（magi-store が添付されていない）'
-with tarfile.open(pack[0]) as t:
-    t.extractall(f'{W}/work')  # mtime も復元
-subprocess.check_call(['git', 'clone', '-q', __REPO__, f'{W}/code'])
-subprocess.check_call(['git', '-C', f'{W}/code', 'checkout', '-q', SHA])
-subprocess.check_call([sys.executable, '-m', 'pip', 'install', '-q', '-U',
-                       'transformers>=4.56', 'peft', 'accelerate', 'datasets', 'sentencepiece', 'gguf', 'safetensors'])
-sys.path.insert(0, f'{W}/code/runner')
-import store
 res_json = '/kaggle/working/result.json'
 RESUME = f'{W}/out/_resume'
-# Kaggle は1回12時間で強制終了。11時間で学習を安全に止めて保存し、次回そこから再開する
-os.environ['MAGI_DEADLINE'] = str(T_START + __BUDGET_H__ * 3600)
-# T4 は bf16 非対応 → fp16 混合精度で高速化（bf16 が使える GPU では無効）。
-# 以前 fp16 で loss が inf/NaN になった印（magi_flags/NO_FP16）があれば fp32 のまま
-os.environ['MAGI_FLAG_DIR'] = f'{W}/work/magi_flags'
-os.environ['MAGI_FP16'] = '0' if os.path.exists(f'{W}/work/magi_flags/NO_FP16') else '1'
-print('fp16:', os.environ['MAGI_FP16'])
-if 'train' in STAGES.split(','):
-    os.environ['MAGI_RESUME_DIR'] = RESUME
-    if os.path.isdir(f'{W}/work/resume'):
-        shutil.copytree(f'{W}/work/resume', RESUME, dirs_exist_ok=True)
-        print('⏯️ 前回のチェックポイントあり:', sorted(os.listdir(RESUME)))
-rc = 1
+r = {'stages': STAGES, 'done': [], 'promoted': False}
+rc, reason = 1, 'setup'
+
+
+def _retry(cmd, n=3):
+    for i in range(n):
+        if subprocess.call(cmd) == 0:
+            return
+        time.sleep(30 * (i + 1))
+    raise RuntimeError(f'失敗: {cmd}')
+
+
 try:
-    os.environ['PYTHONUNBUFFERED'] = '1'  # loss などの print をすぐログに出す（無いと数時間何も出ない）
-    rc = subprocess.call([sys.executable, '-u', f'{W}/code/runner/run_stage.py', '--no-sync', '--stage', STAGES,
-                          '--code-dir', f'{W}/code/pipeline', '--work-dir', f'{W}/work',
-                          '--out-dir', f'{W}/out', '--extract-dir', f'{W}/data', '--result-json', res_json])
+    os.makedirs(f'{W}/work', exist_ok=True)
+    pack = glob.glob('/kaggle/input/**/store.pack', recursive=True)
+    assert pack, 'store.pack が見つかりません（magi-store が添付されていない）'
+    with tarfile.open(pack[0]) as t:
+        t.extractall(f'{W}/work')  # mtime も復元
+    _retry(['git', 'clone', '-q', __REPO__, f'{W}/code'])
+    subprocess.check_call(['git', '-C', f'{W}/code', 'checkout', '-q', SHA])
+    _retry([sys.executable, '-m', 'pip', 'install', '-q', '-U',
+            'transformers>=4.56', 'peft', 'accelerate', 'datasets', 'sentencepiece', 'gguf', 'safetensors'])
+    sys.path.insert(0, f'{W}/code/runner')
+    import store, watchdog
+    # 時間: 学習は BUDGET_H で保存して止める（Trainer）。それ以外も含めて BUDGET_H+0.6 で番犬が打ち切る（12時間より前）
+    os.environ['MAGI_DEADLINE'] = str(T_START + BUDGET_H * 3600)
+    wall = T_START + (BUDGET_H + 0.6) * 3600
+    # T4 は bf16 非対応 → fp16 混合精度。以前 fp16 で inf/NaN になった印（magi_flags/NO_FP16）があれば fp32
+    os.environ['MAGI_FLAG_DIR'] = f'{W}/work/magi_flags'
+    os.environ['MAGI_FP16'] = '0' if os.path.exists(f'{W}/work/magi_flags/NO_FP16') else '1'
+    os.environ['MAGI_HEARTBEAT'] = f'{W}/heartbeat'
+    os.environ['PYTHONUNBUFFERED'] = '1'  # loss などの print をすぐログに出す
+    print('fp16:', os.environ['MAGI_FP16'])
+    if 'train' in STAGES.split(','):
+        os.environ['MAGI_RESUME_DIR'] = RESUME  # チェックポイントを保存のたびにここへ写す（異常終了でも持ち帰る）
+        # 学習データ（build/）の指紋。前回のチェックポイントが別のデータのものなら使わない（取り違え防止）
+        import hashlib
+        h = hashlib.sha256()
+        for fp in sorted(glob.glob(f'{W}/work/build/*')):
+            h.update(os.path.basename(fp).encode()); h.update(str(os.path.getsize(fp)).encode())
+            with open(fp, 'rb') as f:
+                h.update(f.read(1 << 20))
+        data_id = h.hexdigest()[:16]
+        old = f'{W}/work/resume'
+        old_id = open(f'{old}/DATA_ID').read().strip() if os.path.isfile(f'{old}/DATA_ID') else ''
+        if os.path.isdir(old) and old_id == data_id:
+            shutil.copytree(old, RESUME, dirs_exist_ok=True)
+            print('⏯️ 前回のチェックポイントあり:', sorted(os.listdir(RESUME)))
+        elif os.path.isdir(old):
+            print('ℹ️ 前回のチェックポイントは別の学習データのものなので使いません')
+        os.makedirs(RESUME, exist_ok=True)
+        open(f'{RESUME}/DATA_ID', 'w').write(data_id)
+    rc, reason = watchdog.run(
+        [sys.executable, '-u', f'{W}/code/runner/run_stage.py', '--no-sync', '--stage', STAGES,
+         '--code-dir', f'{W}/code/pipeline', '--work-dir', f'{W}/work',
+         '--out-dir', f'{W}/out', '--extract-dir', f'{W}/data', '--result-json', res_json],
+        wall_ts=wall, idle_s=1800, heartbeat=os.environ['MAGI_HEARTBEAT'])
+except BaseException as e:  # noqa: BLE001  準備段階の失敗も結果に残す
+    print('❌ 起動スクリプトで失敗:', repr(e), flush=True)
+    r['error'] = repr(e)[:500]
 finally:
-    # 途中で失敗しても、終わったステージの成果物は持ち帰る
-    r = json.load(open(res_json)) if os.path.exists(res_json) else {'stages': STAGES, 'done': [], 'promoted': False}
+    if os.path.exists(res_json):
+        try:
+            r.update(json.load(open(res_json)))
+        except ValueError:
+            pass
+    todo = [x for x in STAGES.split(',') if x not in r.get('done', [])]
+    if todo and not r.get('paused') and reason in ('wall', 'freeze'):
+        r['paused'] = todo[0]  # 番犬が打ち切った → 一時停止扱い（次回、保存済みチェックポイントから続ける）
+    r['reason'] = reason
     with tarfile.open('/kaggle/working/result.tar', 'w') as t:
-        for rel, p in store._walk(f'{W}/work'):
-            if store._match(rel, store.PUSH_PATTERNS + store.PROMOTION_PATTERNS) and not rel.startswith('resume/'):
-                t.add(p, arcname=rel)
-        if r.get('paused') and os.path.isdir(RESUME):  # 一時停止したときだけ、再開用チェックポイントを持ち帰る
-            t.add(RESUME, arcname='resume')
+        if 'store' in sys.modules:
+            for rel, p in store._walk(f'{W}/work'):
+                if store._match(rel, store.PUSH_PATTERNS + store.PROMOTION_PATTERNS) and not rel.startswith('resume/'):
+                    t.add(p, arcname=rel)
+        if 'train' in todo and os.path.isdir(RESUME) and len(os.listdir(RESUME)) > 1:
+            t.add(RESUME, arcname='resume')  # 終わっていない学習があれば、途中のチェックポイントを必ず持ち帰る
+            r['resume_saved'] = True
     r['returncode'] = rc
     r['sha'] = SHA
     r['nonce'] = NONCE
     r['elapsed_h'] = round((time.time() - T_START) / 3600, 2)
     json.dump(r, open(res_json, 'w'), ensure_ascii=False)
-    print('RESULT', json.dumps(r, ensure_ascii=False))
-sys.exit(0 if rc == 3 else rc)  # 一時停止(3)は正常終了扱い（Kaggle 上で「エラー」と表示させない）
+    print('RESULT', json.dumps(r, ensure_ascii=False), flush=True)
+# 一時停止は正常終了扱い（Kaggle 上で「エラー」にしない。出力の回収を確実にするため、失敗でも 0 で終える）
+sys.exit(0)
 '''
 
 
@@ -108,41 +152,76 @@ def read_result(outdir: str) -> dict:
 
 
 def collect(outdir: str, work: str, allow_promote: bool) -> int:
-    """戻り値: 0=完了 / 3=一時停止（続きあり） / 1=失敗"""
+    """戻り値: 0=完了 / 3=一時停止（続きあり） / 5=異常終了・1回だけやり直す / 1=失敗 / 4=同じところで止まり続けている
+
+    失敗しても、持ち帰った途中のチェックポイント（resume/）と終わったステージの成果物は必ず保存する。
+    """
     res = read_result(outdir)
     print('Kaggle の結果:', res)
     if res.get('missing'):
-        print('❌ result.json がありません（起動直後の失敗、または12時間の強制終了）。ログを確認してください')
+        print('❌ result.json がありません（Kaggle 側の強制終了など）。ログを確認してください')
         return 1
     done = res.get('done', [])
     paused = res.get('paused')
-    if not done and not paused:
-        print('❌ 完了・一時停止したステージがありません。magi-store は変更しません')
+    tar_path = os.path.join(outdir, 'result.tar')
+    names = []
+    if os.path.isfile(tar_path):
+        with tarfile.open(tar_path) as t:
+            names = t.getnames()
+    has_resume = any(n == 'resume' or n.startswith('resume/') for n in names)
+    if not done and not paused and not has_resume:
+        print('❌ 完了・一時停止したステージも途中のチェックポイントもありません。magi-store は変更しません')
         return 1
     store.pull(work)
+    flags = os.path.join(work, 'magi_flags')
+    os.makedirs(flags, exist_ok=True)
     nonce = str(res.get('nonce') or '')
-    mark = os.path.join(work, 'magi_flags', 'last_collected')
+    mark = os.path.join(flags, 'last_collected')
+    rc_ok = res.get('returncode', 0) in (0, 3)
     if nonce and os.path.isfile(mark) and open(mark).read().strip() == nonce:
         print(f'ℹ️ この実行（{nonce}）は回収済みです。magi-store は変更しません')
-        return 3 if paused else (0 if res.get('returncode', 0) == 0 else 1)
-    if os.path.isdir(os.path.join(work, 'resume')) and paused:
+        return 3 if paused else (0 if rc_ok else 1)
+    if has_resume and os.path.isdir(os.path.join(work, 'resume')):
         shutil.rmtree(os.path.join(work, 'resume'))  # 古い再開データは今回のもので置き換える
-    with tarfile.open(os.path.join(outdir, 'result.tar')) as t:
-        t.extractall(work)  # mtime を保持（GGUF鮮度判定に必要）
+    if names:
+        with tarfile.open(tar_path) as t:
+            t.extractall(work)  # mtime を保持（GGUF鮮度判定に必要）
     if nonce:
-        os.makedirs(os.path.dirname(mark), exist_ok=True)
         with open(mark, 'w') as f:
             f.write(nonce)
+    # 番犬の打ち切り（固まり・非常ブレーキ）が、新しく終わったステージなしで続いた回数。2回続いたら自動続行しない
+    streak_p = os.path.join(flags, 'stall_streak')
+    streak = int(open(streak_p).read() or 0) if os.path.isfile(streak_p) else 0
+    crashed = not paused and not rc_ok
+    # 前進したか: 新しく終わったステージがある、または再開用チェックポイントの step が前回より進んだ
+    steps = [int(n.rsplit('checkpoint-', 1)[1].split('/')[0]) for n in names
+             if 'checkpoint-' in n and n.rsplit('checkpoint-', 1)[1].split('/')[0].isdigit()]
+    ck_p = os.path.join(flags, 'last_ckpt_step')
+    ck_old = int(open(ck_p).read() or 0) if os.path.isfile(ck_p) else 0
+    ck_new = max(steps) if steps else 0
+    with open(ck_p, 'w') as f:
+        f.write(str(ck_new))
+    progressed = bool(done) or ck_new > ck_old
+    stopped = (paused and res.get('reason') in ('wall', 'freeze')) or crashed
+    streak = 0 if (progressed or not stopped) else streak + 1
+    with open(streak_p, 'w') as f:
+        f.write(str(streak))
     promoted = bool(res.get('promoted'))
-    msg = f"kaggle {','.join(done) or '-'}" + (f' / {paused} 一時停止' if paused else '') + \
+    msg = f"kaggle {','.join(done) or '-'}" + (f' / {paused} 一時停止({res.get("reason", "")})' if paused else '') + \
+        (' / 失敗・途中経過を保存' if not paused and not rc_ok else '') + \
         f" @{str(res.get('sha', ''))[:7]}" + (' / gate合格' if promoted else '')
-    drop = ('resume/',) if 'train' in done else ()
-    if paused:
-        drop = ()
-    store.push(work, msg, allow_promote=allow_promote, pending=promoted and not allow_promote, drop_prefixes=drop)
+    drop = ('resume/',) if 'train' in done else ()  # 学習が終わったら再開データは消す
+    store.push(work, msg, allow_promote=allow_promote, pending=promoted and not allow_promote, drop_prefixes=drop,
+               replace_prefixes=('resume/',) if has_resume else ())
+    if stopped and streak >= 2:
+        print(f'⚠️ 同じところで{streak}回続けて打ち切られています。自動続行を止めます（原因の調査が必要）')
+        return 4
     if paused:
         return 3
-    return 0 if res.get('returncode', 0) == 0 else 1
+    if crashed and streak <= 1:
+        print('🔁 異常終了。一時的な失敗（通信など）かもしれないので、保存済みの途中経過から1回だけ自動でやり直します')
+        return 5
+    return 0 if rc_ok else 1
 
 
 CHAIN = ['train', 'loop', 'gate']
@@ -154,6 +233,9 @@ def next_stages(res: dict, rc: int) -> str:
     st = [x for x in (st.split(',') if isinstance(st, str) else st) if x]
     if rc == 3 and res.get('paused') in st:
         return ','.join(st[st.index(res['paused']):])
+    if rc == 5:  # 異常終了の1回だけのやり直し: まだ終わっていないステージから
+        todo = [x for x in st if x not in (res.get('done') or [])]
+        return ','.join(todo)
     if rc != 0 or not st or st[-1] not in CHAIN:
         return ''
     i = CHAIN.index(st[-1])
@@ -176,12 +258,12 @@ def main() -> int:
         kernel(a.kdir, a.stages, a.sha, a.nonce, a.budget_h)
         return 0
     rc = collect(a.outdir, a.work, a.allow_promote)
-    nxt = next_stages(read_result(a.outdir), rc)
+    nxt = next_stages(read_result(a.outdir), rc) if rc != 4 else ''
     print('次に自動で続けるステージ:', nxt or '（なし）')
     if os.environ.get('GITHUB_OUTPUT'):
         with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
             f.write(f'next={nxt}\n')
-    return 0 if rc == 3 else rc
+    return 0 if rc in (3, 5) else rc  # 4（止まり続け）・1（失敗）は失敗として通知
 
 
 if __name__ == '__main__':

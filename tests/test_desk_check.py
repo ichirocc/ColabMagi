@@ -302,3 +302,32 @@ def test_sync_from_drive(tmp_path, monkeypatch):
     assert m['adapter_production_current/adapter_config.json'] == b'{}'
     assert m['reboot_v2_care_core.jsonl'] == b'v2' and m['reboot_v2_legacy_cleaned.jsonl.gz'] == b'gz'
     assert 'personal_lora.gguf' not in m and not any(k.startswith('adapter_other') for k in m)
+
+
+def test_wait_sync(tmp_path, monkeypatch):
+    """Drive 取り込み待ち: --since より後の更新で、必要なファイルが入った版が来たら終わる。"""
+    import wait_sync
+    remote, versions = _fake_kaggle(tmp_path, monkeypatch)
+    src = tmp_path / 'drive'
+    src.mkdir()
+    (src / 'eval_benchmark_159.json').write_text('[]')
+    store.create_from_folder(str(src))
+    times = iter(['2026-12-17 21:00:00', '2026-12-17 21:50:00.123', '2026-12-17 21:50:00.123', '2026-12-17 22:05:00'])
+    added = {'n': 0}
+    orig = store._kaggle
+
+    def fake(*args):
+        if args[:2] == ('datasets', 'list'):
+            t = next(times)
+            if t.startswith('2026-12-17 22:05'):  # 2回目の更新で v2 データが入る
+                (src / 'reboot_v2_care_core.jsonl').write_text('v2')
+                store.sync_from_folder(str(src), apply=True, work=str(tmp_path / f"s{added['n']}"))
+                added['n'] += 1
+            return f'ref,title,size,lastUpdated\nme/magi-store,magi-store,1,{t}\n'
+        return orig(*args)
+    monkeypatch.setattr(store, '_kaggle', fake)
+    monkeypatch.setattr(wait_sync.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(sys, 'argv', ['w', '--since', '2026-12-17T21:40:00Z', '--need', 'reboot_v2_care_core.jsonl',
+                                      '--max-min', '1'])
+    assert wait_sync.main() == 0
+    assert added['n'] == 1

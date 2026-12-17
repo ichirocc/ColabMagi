@@ -1,20 +1,52 @@
-# セル2（データ準備・33,333件）: GPU不要なので GitHub の標準ランナーで実行
+# セル2（データ準備）: GPU不要なので GitHub の標準ランナーで実行
+# wait_since を入れると、その時刻より後に Drive の元データが magi-store に取り込まれるのを待ってから始める
+# then_train が ON なら、終わったあと GPU ステージ（train→loop→gate の自動続行）を起動する（本番昇格はしない）
 name: データ準備（CPU）
 on:
   workflow_dispatch:
+    inputs:
+      wait_since:
+        description: この時刻(UTC, 例 2026-12-17T21:40:00Z)より後の Drive 取り込みを待ってから始める（空なら待たない）
+        type: string
+        default: ""
+      need:
+        description: 取り込み後に入っているはずのファイル（空白区切り）
+        type: string
+        default: "reboot_v2_care_core.jsonl reboot_v2_cpo_pairs.jsonl reboot_v2_legacy_cleaned.jsonl.gz"
+      then_train:
+        description: 終わったら GPU ステージ（train から自動続行）を起動する
+        type: boolean
+        default: false
 concurrency: magi-pipeline
+permissions:
+  contents: read
+  actions: write  # then_train で GPU ステージを起動するため
 jobs:
   prepare:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 355
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+      KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
       - run: pip install -q -U kaggle six  # kaggle 2.2.5 は six を依存に書き忘れている
-      - name: prepare（magi-store から取得 → 33,333件構築 → build/ を magi-store へ保存）
-        env:
-          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
-          KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+      - name: Drive の元データの取り込みを待つ（最大約4時間）
+        if: inputs.wait_since != ''
+        run: |
+          args=""; for f in ${{ inputs.need }}; do args="$args --need $f"; done
+          python runner/wait_sync.py --since "${{ inputs.wait_since }}" $args --max-min 240
+      - name: prepare（magi-store から取得 → 学習データ構築 → build/ を magi-store へ保存）
+        timeout-minutes: 100
         run: python runner/run_stage.py --stage prepare
+      - name: GPU ステージを起動（train → loop → gate を自動続行。本番昇格はしない）
+        if: inputs.then_train
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -X POST "repos/${{ github.repository }}/actions/workflows/kaggle-gpu.yml/dispatches" \
+            -f ref="${{ github.ref_name }}" -f 'inputs[stages]=train' -f 'inputs[auto_next]=true' -f 'inputs[allow_promote]=false' -f 'inputs[hop]=0'
+          echo "🚀 GPU ステージ（train）を起動しました" | tee -a "$GITHUB_STEP_SUMMARY"

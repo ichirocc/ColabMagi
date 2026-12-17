@@ -7,7 +7,7 @@ mtime を保存する理由: パイプラインのセル5は「候補GGUFがア�
 os.path.getmtime で比べる（require_gguf_freshness）。HF からダウンロードしたファイルは
 mtime がダウンロード時刻になるため、そのままだと判定が順不同になる。
 
-トークンは環境変数 HF_TOKEN（Colab Secrets / GitHub Secrets / HF Jobs secrets から渡す）。
+トークンは環境変数 HF_TOKEN（Colab シークレット / GitHub Secrets から渡す。Kaggle には渡さない）。
 """
 from __future__ import annotations
 
@@ -171,7 +171,7 @@ def promote_pending(work_dir: str, message: str) -> None:
 
 
 def push_code(repo_root: str, message: str) -> None:
-    """GitHub の pipeline/ と runner/ を HF の code/ へ（Colab と HF Jobs が HF_TOKEN だけで動くように）。"""
+    """GitHub の pipeline/ と runner/ を HF の code/ へ（Colab が HF_TOKEN だけで動くように）。"""
     from huggingface_hub import HfApi
 
     pats = ['pipeline/*.py', 'pipeline/*.json', 'runner/*.py']

@@ -1,0 +1,32 @@
+# Kaggle の実行が Actions の待機時間を超えたときに、終わった後で結果を HF に書き戻す
+name: Kaggle 結果の回収
+on:
+  workflow_dispatch:
+    inputs:
+      allow_promote:
+        description: ゲート合格時に本番 personal_lora.gguf まで即反映する（OFF なら承認待ちに置く）
+        type: boolean
+        default: false
+concurrency: magi-pipeline
+env:
+  HF_TOKEN: ${{ secrets.HF_TOKEN }}
+  HF_REPO: ${{ vars.HF_REPO }}
+  KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+  KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -q -U huggingface_hub kaggle
+      - run: |
+          K="$KAGGLE_USERNAME/magi-reboot-v1-gpu"
+          S=$(kaggle kernels status "$K" 2>&1); echo "$S"
+          echo "$S" | grep -qiE 'complete|error|cancel' || { echo "まだ実行中です"; exit 1; }
+          kaggle kernels output "$K" -p /tmp/kaggle/output -o
+          tail -n 60 /tmp/kaggle/output/*.log 2>/dev/null || true
+          python runner/kaggle_gpu.py collect ${{ inputs.allow_promote && '--allow-promote' || '' }}

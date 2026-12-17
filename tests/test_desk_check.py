@@ -111,3 +111,49 @@ def test_push_pull_keeps_mtimes(tmp_path, monkeypatch):
     hfsync.pull(str(w2))
     assert os.path.getmtime(w2 / 'personal_lora_reboot_v1.gguf') >= os.path.getmtime(w2 / 'adapter_reboot_v1' / 'adapter_model.safetensors')
     assert int(os.path.getmtime(w2 / 'adapter_reboot_v1' / 'adapter_model.safetensors')) == 1_000_000
+
+
+def test_kaggle_entry_and_collect(tmp_path, monkeypatch):
+    """Kaggle 用ノートブックが生成でき、結果の回収で HF に書き戻せる（HF は偽物）。"""
+    import tarfile
+    import types
+    import kaggle_gpu
+    store = {}
+
+    class FakeApi:
+        def __init__(self, token=None):
+            pass
+
+        def upload_folder(self, repo_id, repo_type, folder_path, allow_patterns, ignore_patterns, commit_message, path_in_repo='', **kw):
+            for rel, p in hfsync._walk(folder_path):
+                if hfsync._match(rel, allow_patterns) and not hfsync._match(rel, ignore_patterns):
+                    store[(path_in_repo + '/' if path_in_repo else '') + rel] = open(p, 'rb').read()
+
+    def fake_snapshot(repo_id, repo_type, local_dir, token, allow_patterns, ignore_patterns=()):
+        os.makedirs(local_dir, exist_ok=True)
+
+    monkeypatch.setitem(sys.modules, 'huggingface_hub', types.SimpleNamespace(HfApi=FakeApi, snapshot_download=fake_snapshot))
+    monkeypatch.setenv('HF_TOKEN', 'x')
+    monkeypatch.setenv('HF_REPO', 'me/repo')
+    monkeypatch.setenv('KAGGLE_USERNAME', 'me')
+
+    kd = tmp_path / 'k'
+    kaggle_gpu.kernel(str(kd), 'train,loop')
+    compile((kd / 'entry.py').read_text(), 'entry.py', 'exec')
+    meta = json.loads((kd / 'kernel-metadata.json').read_text())
+    assert meta['enable_gpu'] and meta['is_private'] and meta['dataset_sources'] == ['me/magi-work']
+
+    out = tmp_path / 'out'
+    out.mkdir()
+    src = tmp_path / 'src'
+    (src / 'adapter_reboot_v1').mkdir(parents=True)
+    (src / 'adapter_reboot_v1' / 'adapter_model.safetensors').write_bytes(b'w')
+    (src / 'personal_lora.gguf').write_bytes(b'prod')
+    with tarfile.open(out / 'result.tar', 'w') as t:
+        for rel, p in hfsync._walk(str(src)):
+            t.add(p, arcname=rel)
+    (out / 'result.json').write_text(json.dumps({'done': ['gate'], 'promoted': True, 'returncode': 0}))
+    assert kaggle_gpu.collect(str(out), str(tmp_path / 'work'), allow_promote=False) == 0
+    assert 'adapter_reboot_v1/adapter_model.safetensors' in store
+    assert 'personal_lora.gguf' not in store                    # 本番は直接書き換えない
+    assert 'pending_promotion/personal_lora.gguf' in store      # 承認待ちに置く

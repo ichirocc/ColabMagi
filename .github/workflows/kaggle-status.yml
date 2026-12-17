@@ -17,6 +17,8 @@ jobs:
       - run: |
           K="$KAGGLE_USERNAME/magi-reboot-v1-gpu"
           kaggle kernels status "$K" || true
+          echo "--- magi-store ---"; kaggle datasets list --mine 2>&1 | grep -i magi-store || true
+          kaggle datasets files "$KAGGLE_USERNAME/magi-store" 2>&1 | tail -3 || true
           timeout 240 kaggle kernels logs -f "$K" > /tmp/log.txt 2>&1 || true
           echo "--- log: $(wc -l < /tmp/log.txt) lines ---"
           # 進捗バー(\r)を行に分けて、学習ステップと最新の出力だけを表示

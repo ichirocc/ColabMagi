@@ -27,7 +27,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: pip install -q -U kaggle
+      - run: pip install -q -U kaggle six  # kaggle 2.2.5 は six を依存に書き忘れている
       - name: Kaggle ノートブックを起動（magi-store を添付、コードはこのコミット）
         run: |
           python runner/kaggle_gpu.py kernel --stages "${{ inputs.stages }}" --sha "${{ github.sha }}"

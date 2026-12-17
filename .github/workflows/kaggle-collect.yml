@@ -20,7 +20,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: pip install -q -U kaggle
+      - run: pip install -q -U kaggle six  # kaggle 2.2.5 は six を依存に書き忘れている
       - run: |
           K="$KAGGLE_USERNAME/magi-reboot-v1-gpu"
           S=$(kaggle kernels status "$K" 2>&1); echo "$S"

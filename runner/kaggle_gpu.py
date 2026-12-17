@@ -44,7 +44,8 @@ import store
 res_json = '/kaggle/working/result.json'
 rc = 1
 try:
-    rc = subprocess.call([sys.executable, f'{W}/code/runner/run_stage.py', '--no-sync', '--stage', STAGES,
+    os.environ['PYTHONUNBUFFERED'] = '1'  # loss などの print をすぐログに出す（無いと数時間何も出ない）
+    rc = subprocess.call([sys.executable, '-u', f'{W}/code/runner/run_stage.py', '--no-sync', '--stage', STAGES,
                           '--code-dir', f'{W}/code/pipeline', '--work-dir', f'{W}/work',
                           '--out-dir', f'{W}/out', '--extract-dir', f'{W}/data', '--result-json', res_json])
 finally:

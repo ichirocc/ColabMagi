@@ -6,8 +6,8 @@
   python runner/run_stage.py --stage gate               # セル1確認+セル5（GPU）
   python runner/run_stage.py --stage train,loop,gate    # 続けて実行
 
-各ステージの前に HF から pull、後に push する。途中で落ちても、終わったステージの成果物は HF に残る。
-必要な環境変数: HF_TOKEN, HF_REPO
+各ステージの前に Kaggle の private データセット(magi-store)から pull、後に push する。
+途中で落ちても、終わったステージの成果物は残る。必要な環境変数: KAGGLE_API_TOKEN, KAGGLE_USERNAME
 """
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-import hfsync  # noqa: E402
+import store  # noqa: E402
 
 GPU_STAGES = {'train', 'loop', 'gate'}
 
@@ -58,7 +58,7 @@ def main() -> int:
     ap.add_argument('--out-dir', default='/tmp/magi/out')      # 旧 /content に相当
     ap.add_argument('--extract-dir', default='/tmp/magi/data')  # 旧 /content/magi_data に相当
     ap.add_argument('--allow-promote', action='store_true', help='ゲート合格時に本番(personal_lora.gguf)まで書き戻す')
-    ap.add_argument('--no-sync', action='store_true', help='HF と同期しない（Kaggle: 入出力は Actions 側が受け渡す）')
+    ap.add_argument('--no-sync', action='store_true', help='保管場所(Kaggle データセット)と同期しない（Kaggle ノートブック内: 入出力は Actions が受け渡す）')
     ap.add_argument('--result-json', default='', help='ステージ結果(ゲート合否など)の書き出し先')
     a = ap.parse_args()
 
@@ -71,7 +71,7 @@ def main() -> int:
     sync = not a.no_sync
     result = {'stages': stages, 'promoted': False}
     if sync:
-        hfsync.pull(a.work_dir)
+        store.pull(a.work_dir)
     _extract_zips(a.work_dir, a.extract_dir)
     if GPU_STAGES & set(stages):
         P.check_environment(work_dir=a.work_dir, extract_dir=a.extract_dir)  # GPU確認込み
@@ -84,7 +84,7 @@ def main() -> int:
             for fn in _train_files(P, a.work_dir):
                 shutil.copy2(os.path.join(a.out_dir, fn), os.path.join(build, fn))
             if sync:
-                hfsync.push(a.work_dir, 'prepare: 学習データ(33,333件)を更新')
+                store.push(a.work_dir, 'prepare: 学習データ(33,333件)を更新')
         elif st == 'train':
             for fn in _train_files(P, a.work_dir):
                 src = os.path.join(build, fn)
@@ -93,7 +93,7 @@ def main() -> int:
                 shutil.copy2(src, os.path.join(a.out_dir, fn))
             P.train_reboot_v1(work_dir=a.work_dir, out_dir=a.out_dir)
             if sync:
-                hfsync.push(a.work_dir, 'train: adapter_reboot_v1 を更新')
+                store.push(a.work_dir, 'train: adapter_reboot_v1 を更新')
         elif st == 'loop':
             for fn in _train_files(P, a.work_dir):  # Smart Loop も phase1/val を読む
                 src = os.path.join(build, fn)
@@ -101,15 +101,14 @@ def main() -> int:
                     shutil.copy2(src, os.path.join(a.out_dir, fn))
             P.run_smart_loop_and_triage(work_dir=a.work_dir, out_dir=a.out_dir)
             if sync:
-                hfsync.push(a.work_dir, 'loop: 候補GGUF・ループ報告を更新')
+                store.push(a.work_dir, 'loop: 候補GGUF・ループ報告を更新')
         elif st == 'gate':
             rep = P.run_blind_statistical_gate_2000(work_dir=a.work_dir, out_dir=a.out_dir)
             promoted = bool(rep and rep.get('promoted'))
             result['promoted'] = promoted
             if sync:
-                hfsync.push(a.work_dir, f"gate: {'合格' if promoted else '見送り'}", allow_promote=a.allow_promote)
-                if promoted and not a.allow_promote:
-                    hfsync.stage_pending_promotion(a.work_dir, 'gate合格: 本番反映は承認待ち')
+                store.push(a.work_dir, f"gate: {'合格' if promoted else '見送り'}", allow_promote=a.allow_promote,
+                           pending=promoted and not a.allow_promote)
         else:
             raise SystemExit(f'不明なステージ: {st}')
         result.setdefault('done', []).append(st)

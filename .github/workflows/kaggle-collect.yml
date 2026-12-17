@@ -1,4 +1,4 @@
-# Kaggle の実行が Actions の待機時間を超えたときに、終わった後で結果を HF に書き戻す
+# Kaggle の実行が Actions の待機時間を超えたときに、終わった後で結果を magi-store に保存
 name: Kaggle 結果の回収
 on:
   workflow_dispatch:
@@ -9,8 +9,6 @@ on:
         default: false
 concurrency: magi-pipeline
 env:
-  HF_TOKEN: ${{ secrets.HF_TOKEN }}
-  HF_REPO: ${{ vars.HF_REPO }}
   KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
   KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
 jobs:
@@ -22,7 +20,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: pip install -q -U huggingface_hub kaggle
+      - run: pip install -q -U kaggle
       - run: |
           K="$KAGGLE_USERNAME/magi-reboot-v1-gpu"
           S=$(kaggle kernels status "$K" 2>&1); echo "$S"

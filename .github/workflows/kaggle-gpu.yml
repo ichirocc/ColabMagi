@@ -1,5 +1,5 @@
 # セル3〜5（学習 / Smart Loop / 統計ゲート）を Kaggle の無料 GPU（T4、週約30時間・1回最大12時間）で実行
-# 流れ: HF から取得 → Kaggle の private データセットに置く → Kaggle ノートブックを起動 → 待機 → 結果を HF に書き戻す
+# 流れ: Kaggle ノートブックを起動（private データセット magi-store を添付）→ 待機 → 結果を magi-store の新バージョンとして保存
 # Actions の上限(6時間)までに終わらなければ、終わった後に「Kaggle 結果の回収」を手動で実行する
 name: GPUステージ（Kaggle 無料GPU）
 on:
@@ -16,8 +16,6 @@ on:
         default: false
 concurrency: magi-pipeline
 env:
-  HF_TOKEN: ${{ secrets.HF_TOKEN }}
-  HF_REPO: ${{ vars.HF_REPO }}
   KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
   KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
 jobs:
@@ -29,21 +27,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: pip install -q -U huggingface_hub kaggle
-      - name: HF から取得してデータセット用にまとめる
-        run: python runner/kaggle_gpu.py bundle
-      - name: Kaggle の private データセットを更新（初回は作成）
+      - run: pip install -q -U kaggle
+      - name: Kaggle ノートブックを起動（magi-store を添付、コードはこのコミット）
         run: |
-          DS="$KAGGLE_USERNAME/magi-work"
-          kaggle datasets version -p /tmp/kaggle/dataset -m "${{ github.sha }}" -q 2>/dev/null \
-            || kaggle datasets create -p /tmp/kaggle/dataset -q
-          for i in $(seq 1 40); do
-            S=$(kaggle datasets status "$DS" 2>&1 || true); echo "dataset: $S"
-            echo "$S" | grep -qi ready && break; sleep 15
-          done
-      - name: Kaggle ノートブックを起動
-        run: |
-          python runner/kaggle_gpu.py kernel --stages "${{ inputs.stages }}"
+          python runner/kaggle_gpu.py kernel --stages "${{ inputs.stages }}" --sha "${{ github.sha }}"
           kaggle kernels push -p /tmp/kaggle/kernel
       - name: 終了を待つ（最大約5.5時間）
         id: wait
@@ -56,7 +43,7 @@ jobs:
           done
           echo "state=running" >> "$GITHUB_OUTPUT"
           echo "⏳ まだ実行中です。Kaggle 側は最大12時間続きます。終わったら「Kaggle 結果の回収」を実行してください。" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: 結果を回収して HF に書き戻す
+      - name: 結果を回収して magi-store に保存
         if: steps.wait.outputs.state == 'done'
         run: |
           kaggle kernels output "$KAGGLE_USERNAME/magi-reboot-v1-gpu" -p /tmp/kaggle/output -o

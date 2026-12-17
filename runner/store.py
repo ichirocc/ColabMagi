@@ -1,0 +1,222 @@
+"""Kaggle の private データセットを作業フォルダの保管場所として使う（Google Drive / HF の代わり）。
+
+保管の形: データセット `<KAGGLE_USERNAME>/magi-store` に `store.pack` を1つだけ置く。
+  - 中身は tar（データ・アダプター・GGUF・progress.json など）。更新時刻(mtime)も tar に入るので、
+    セル5の GGUF 鮮度判定（候補GGUFがアダプターより新しいか）がそのまま成り立つ。
+  - 拡張子を .tar にしないのは、Kaggle がアップロードされたアーカイブを自動展開するのを避けるため。
+  - 更新のたびにデータセットの新しいバージョンになる（古いバージョンはロールバック用に残る）。
+
+  pull(work)                    : magi-store → work（作業フォルダ）
+  push(work, msg, allow_promote): work の成果物を magi-store の新しいバージョンとして保存
+                                  allow_promote=False のとき本番ファイルは前のバージョンのまま。
+                                  pending=True ならゲート合格分を pending_promotion/ に置く（承認待ち）
+  promote(work, msg)            : pending_promotion/ を本番の位置へ移す（承認後に1回だけ）
+
+認証: 環境変数 KAGGLE_API_TOKEN（GitHub Secrets / Colab シークレット）と KAGGLE_USERNAME。
+"""
+from __future__ import annotations
+
+import fnmatch
+import io
+import json
+import os
+import shutil
+import subprocess
+import tarfile
+
+PACK = 'store.pack'
+SLUG = 'magi-store'
+
+# パイプラインが work_dir から読むもの（reboot_v1_rules.json の pipeline / data_prep 節に対応）
+PULL_PATTERNS = [
+    'eval_benchmark_159.json',
+    'eval_benchmark_2000.json',
+    'care_*.jsonl',                  # priority_datasets_ordered + fix_bank_files + cpo_pairs_file + glob(care_*.jsonl)
+    '*.zip',                         # check_environment が展開
+    'adapter_stage11_v5/*',          # baseline_adapter_candidates
+    'adapter_stage10_v7/*',
+    'adapter_reboot_v1/*',           # セル4/5 がセル3の出力を読む
+    'adapter_production_current/*',  # セル5の比較対象（昇格後に作られる）
+    'progress.json',
+    'stage_scoreboard.tsv',
+    'personal_lora.gguf',            # セル5で昇格時にバックアップを作るため
+    'personal_lora_reboot_v1.gguf',
+    'personal_lora_pre_reboot_v1_backup.gguf',
+    'build/*',                       # prepare(CPU)→train(GPU) の受け渡し用
+]
+
+# パイプラインが work_dir に書くもの
+PUSH_PATTERNS = [
+    'adapter_reboot_v1/*',
+    'adapter_production_current/*',
+    'personal_lora*.gguf',
+    'progress.json',
+    'loop_report_reboot_v1.json',
+    'eval_reboot_v1.txt',
+    'stage_scoreboard.tsv',
+    'stat_eval_2000_reboot_v1.json',
+    'stat_eval_2000_reboot_v1.md',
+    'build/*',
+]
+
+# 本番に効くファイル。allow_promote=False のときは前のバージョンのまま
+PROMOTION_PATTERNS = [
+    'personal_lora.gguf',
+    'personal_lora_prev_prod_backup_*.gguf',
+    'personal_lora_pre_reboot_v1_backup.gguf',
+    'adapter_production_current/*',
+]
+
+IGNORE_PATTERNS = ['OLD_DELETE_*', '*/OLD_DELETE_*', '*__pycache__*', '.cache/*', '_store/*']
+KEEP_PATTERNS = PULL_PATTERNS + PUSH_PATTERNS + ['reboot_v1_rules.json', 'pending_promotion/*']
+
+
+def _match(rel: str, patterns) -> bool:
+    return any(fnmatch.fnmatch(rel, p) for p in patterns)
+
+
+def _walk(root: str):
+    for d, _, files in os.walk(root):
+        for fn in files:
+            p = os.path.join(d, fn)
+            rel = os.path.relpath(p, root).replace(os.sep, '/')
+            if not _match(rel, IGNORE_PATTERNS):
+                yield rel, p
+
+
+def _dataset() -> str:
+    user = os.environ.get('KAGGLE_USERNAME')
+    if not user:
+        try:  # Colab
+            from google.colab import userdata  # type: ignore
+            user = userdata.get('KAGGLE_USERNAME')
+        except Exception:
+            user = None
+    if not user:
+        raise RuntimeError('KAGGLE_USERNAME が未設定です')
+    return f'{user}/{SLUG}'
+
+
+def _kaggle(*args: str) -> str:
+    if not os.environ.get('KAGGLE_API_TOKEN'):
+        try:  # Colab: シークレットから読む（画面には出さない）
+            from google.colab import userdata  # type: ignore
+            os.environ['KAGGLE_API_TOKEN'] = userdata.get('KAGGLE_API_TOKEN')
+        except Exception:
+            pass
+    if not os.environ.get('KAGGLE_API_TOKEN') and not os.environ.get('KAGGLE_KEY'):
+        raise RuntimeError('KAGGLE_API_TOKEN がありません（Colab: 🔑シークレットに登録し「ノートブックからのアクセス」をON）')
+    r = subprocess.run(['kaggle', *args], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f'kaggle {args[0]} {args[1] if len(args) > 1 else ""} 失敗: {r.stdout[-800:]} {r.stderr[-800:]}')
+    return r.stdout
+
+
+def _side(work: str) -> str:
+    return os.path.join(os.path.dirname(os.path.abspath(work)), '_store')
+
+
+def pull(work: str) -> None:
+    """magi-store の最新バージョン → work。"""
+    side = _side(work)
+    shutil.rmtree(side, ignore_errors=True)
+    os.makedirs(side, exist_ok=True)
+    _kaggle('datasets', 'download', _dataset(), '-p', side, '--unzip', '-o', '-q')
+    pack = os.path.join(side, PACK)
+    if not os.path.isfile(pack):
+        raise RuntimeError(f'{PACK} がデータセットにありません（移行ノートブックを先に実行）')
+    os.makedirs(work, exist_ok=True)
+    with tarfile.open(pack) as t:
+        t.extractall(work)  # mtime も復元される
+    print(f'⬇️ {_dataset()} → {work}')
+
+
+def _build_pack(work: str, prev_pack: str | None, out_pack: str, allow_promote: bool, pending: bool) -> list[str]:
+    """前のバージョンと work を合わせて新しい store.pack を作る。"""
+    prev = tarfile.open(prev_pack) if prev_pack and os.path.isfile(prev_pack) else None
+    prev_names = {m.name: m for m in prev.getmembers() if m.isfile()} if prev else {}
+    work_files = dict(_walk(work))
+    added = []
+    with tarfile.open(out_pack, 'w') as out:
+        names = sorted(set(prev_names) | {r for r in work_files if _match(r, KEEP_PATTERNS)})
+        for rel in names:
+            use_prev = rel not in work_files or (_match(rel, PROMOTION_PATTERNS) and not allow_promote)
+            if use_prev:
+                if rel in prev_names:
+                    m = prev_names[rel]
+                    out.addfile(m, prev.extractfile(m))
+            else:
+                out.add(work_files[rel], arcname=rel)
+                added.append(rel)
+        if pending:  # ゲート合格・未承認: 本番候補を pending_promotion/ に置く
+            for rel, p in work_files.items():
+                if _match(rel, PROMOTION_PATTERNS):
+                    out.add(p, arcname=f'pending_promotion/{rel}')
+    if prev:
+        prev.close()
+    return added
+
+
+def push(work: str, message: str, allow_promote: bool = False, pending: bool = False) -> None:
+    """work → magi-store の新しいバージョン。"""
+    side = _side(work)
+    dist = os.path.join(side, 'dist')
+    shutil.rmtree(dist, ignore_errors=True)
+    os.makedirs(dist)
+    _build_pack(work, os.path.join(side, PACK), os.path.join(dist, PACK), allow_promote, pending)
+    with open(os.path.join(dist, 'dataset-metadata.json'), 'w', encoding='utf-8') as f:
+        json.dump({'title': SLUG, 'id': _dataset(), 'licenses': [{'name': 'other'}]}, f)
+    _kaggle('datasets', 'version', '-p', dist, '-m', message[:200], '-q')
+    shutil.copy2(os.path.join(dist, PACK), os.path.join(side, PACK))  # 次の push の基準
+    if not allow_promote:
+        print('🛡️ 本番ファイル(personal_lora.gguf 等)は前のバージョンのまま（allow_promote=False）')
+    if pending:
+        print('⏸️ ゲート合格。本番反映は承認待ち（pending_promotion/）')
+    print(f'⬆️ {work} → {_dataset()}: {message}')
+
+
+def promote(work: str, message: str) -> None:
+    """pending_promotion/ の中身を本番の位置へ移す（承認後に1回だけ）。"""
+    pull(work)
+    pend = os.path.join(work, 'pending_promotion')
+    if not os.path.isdir(pend):
+        raise RuntimeError('pending_promotion/ がありません（承認待ちの昇格はありません）')
+    for rel, p in list(_walk(pend)):
+        dst = os.path.join(work, rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copy2(p, dst)
+    shutil.rmtree(pend)
+    # pending を消すため、前のバージョンを基準にせず work 全体から作り直す
+    os.remove(os.path.join(_side(work), PACK))
+    push(work, message, allow_promote=True)
+    print('✅ 本番反映完了: personal_lora.gguf / adapter_production_current')
+
+
+def create_from_folder(src: str, message: str = 'Drive から移行') -> None:
+    """移行用: Drive の MagiTranslator_LoRA から必要なファイルだけで magi-store を新規作成（private）。"""
+    work = os.path.join('/tmp', 'magi_migrate', 'work')
+    side = _side(work)
+    shutil.rmtree(os.path.dirname(work), ignore_errors=True)
+    dist = os.path.join(side, 'dist')
+    os.makedirs(dist)
+    n = 0
+    with tarfile.open(os.path.join(dist, PACK), 'w') as out:
+        for rel, p in sorted(_walk(src)):
+            if _match(rel, PULL_PATTERNS):
+                out.add(p, arcname=rel)
+                n += 1
+    with open(os.path.join(dist, 'dataset-metadata.json'), 'w', encoding='utf-8') as f:
+        json.dump({'title': SLUG, 'id': _dataset(), 'licenses': [{'name': 'other'}]}, f)
+    size = os.path.getsize(os.path.join(dist, PACK)) / 1e6
+    print(f'📦 {n} ファイル / {size:.1f} MB')
+    _kaggle('datasets', 'create', '-p', dist, '-q')  # 既定で private
+    print(f'✅ 作成: https://www.kaggle.com/datasets/{_dataset()}')
+
+
+if __name__ == '__main__':  # Actions から: python runner/store.py promote "msg"
+    import sys
+    cmd = sys.argv[1]
+    if cmd == 'promote':
+        promote('/tmp/magi/work', sys.argv[2] if len(sys.argv) > 2 else 'promote')
+    else:
+        raise SystemExit(f'不明なコマンド: {cmd}')

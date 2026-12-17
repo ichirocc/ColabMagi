@@ -121,8 +121,15 @@ def pull(work: str) -> None:
     side = _side(work)
     shutil.rmtree(side, ignore_errors=True)
     os.makedirs(side, exist_ok=True)
-    _kaggle('datasets', 'download', _dataset(), '-p', side, '--unzip', '-o', '-q')
+    # データセット全体の zip ダウンロードは新しいバージョン直後に 404 になることがあるため、ファイル単位で取る
+    _kaggle('datasets', 'download', _dataset(), '-f', PACK, '-p', side, '-o', '-q')
     pack = os.path.join(side, PACK)
+    if not os.path.isfile(pack):  # 大きいファイルは zip で届くことがある
+        import zipfile
+        for z in [f for f in os.listdir(side) if f.endswith('.zip')]:
+            with zipfile.ZipFile(os.path.join(side, z)) as zf:
+                zf.extractall(side)
+            os.remove(os.path.join(side, z))
     if not os.path.isfile(pack):
         raise RuntimeError(f'{PACK} がデータセットにありません（移行ノートブックを先に実行）')
     os.makedirs(work, exist_ok=True)

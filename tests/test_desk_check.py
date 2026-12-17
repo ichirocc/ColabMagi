@@ -50,7 +50,7 @@ def test_rules_regexes_compile():
 
 
 def test_pipeline_files_are_synced():
-    """rules.json が参照するファイルが HF の pull/push 対象から漏れていないか。"""
+    """rules.json が参照するファイルが 保管場所の pull/push 対象から漏れていないか。"""
     pipe, prep = RULES['pipeline'], RULES['data_prep']
     reads = [pipe['eval_benchmark_file'], pipe['stat_eval_benchmark_file'], pipe['fix_bank_file'],
              pipe['cpo_pairs_file'], pipe['progress_file'], pipe['scoreboard_file'],

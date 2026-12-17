@@ -1,0 +1,2751 @@
+import gzip
+"""PLaMo 3 Translate 0.8B — Clean-Slate Reboot v1 Pipeline v21 (33,333 Corpus + 3-Phase LoRA/CPO SFT-Aligned + Smart Loop + Blind 1,841 Safety Gate)."""
+
+DEFAULT_WORK_DIR = '/content/drive/MyDrive/MagiTranslator_LoRA'
+DEFAULT_EXTRACT_DIR = '/content/magi_data'
+DEFAULT_OUT_DIR = '/content'
+
+
+def _load_rules_cfg(work_dir: str):
+    import json, os
+    rules_path = os.path.join(work_dir, 'reboot_v2_rules.json')
+    assert os.path.exists(rules_path), f'❌ 設定・ルール定義ファイルが見つかりません: {rules_path}'
+    with open(rules_path, encoding='utf-8') as f:
+        return json.load(f)
+
+
+class _PhaseProfiler:
+    def __init__(self, stage_name: str):
+        import time
+        self.stage_name = stage_name
+        self.t_start = time.perf_counter()
+        self.t_last = self.t_start
+        self.records = []
+
+    def mark(self, label: str):
+        import time
+        now = time.perf_counter()
+        dt = now - self.t_last
+        self.t_last = now
+        self.records.append((label, dt))
+        print(f'   ⏱️ [{self.stage_name}] {label}: {dt:.2f}s')
+        return dt
+
+    def summary(self):
+        import time
+        total = max(1e-6, time.perf_counter() - self.t_start)
+        top = sorted(self.records, key=lambda x: x[1], reverse=True)
+        print(f'📊 [{self.stage_name}] 所要時間合計: {total:.2f}s | ボトルネック上位:')
+        for lbl, dt in top[:5]:
+            print(f'      - {lbl}: {dt:.2f}s ({dt * 100.0 / total:.1f}%)')
+        return {'total_sec': round(total, 2), 'phases': {lbl: round(dt, 2) for lbl, dt in self.records}}
+
+
+def _is_holdout_key(sl: str, tl: str, src_txt: str) -> bool:
+    import hashlib
+    key = f"{sl}|{tl}|{src_txt.strip()}"
+    h = int(hashlib.md5(key.encode('utf-8')).hexdigest()[:8], 16)
+    return (h % 20) == 0
+
+
+def _rule_matches(rule: dict, sl: str, tl: str, src_txt: str, gen_txt: str) -> bool:
+    import re
+    if rule.get('sl') and rule['sl'] != sl:
+        return False
+    if rule.get('tl') and rule['tl'] != tl:
+        return False
+    src_any = rule.get('src_any')
+    if src_any and not any(w in src_txt for w in src_any):
+        return False
+    g_low = gen_txt.lower()
+    checks = []
+    if 'gen_none' in rule:
+        checks.append(not any(w in gen_txt for w in rule['gen_none']))
+    if 'gen_none_ci' in rule:
+        checks.append(not any(w in g_low for w in rule['gen_none_ci']))
+    if 'gen_any' in rule:
+        checks.append(any(w in gen_txt for w in rule['gen_any']))
+    if 'gen_any_ci' in rule:
+        checks.append(any(w in g_low for w in rule['gen_any_ci']))
+    if 'gen_regex' in rule:
+        checks.append(bool(re.search(rule['gen_regex'], gen_txt)))
+    if 'gen_regex_ci' in rule:
+        checks.append(bool(re.search(rule['gen_regex_ci'], g_low)))
+    if not checks:
+        return False
+    return any(checks) if rule.get('match_mode') == 'or' else all(checks)
+
+
+def _build_pfml3_prefix(row: dict, drop_glossary: bool = False) -> str:
+    parts = ['<|plamo:tag|>dataset<|plamo:msg|>translation']
+    glossary = row.get('glossary') or []
+    if glossary and not drop_glossary:
+        g_txt = '\n'.join(f'{g[0]} => {g[1]}' for g in glossary if len(g) >= 2)
+        if g_txt:
+            parts.append(f'<|plamo:tag|>glossary<|plamo:msg|>{g_txt}')
+    parts.append(f"<|plamo:tag|>input<|plamo:msg|>{row['source']}")
+    parts.append(f"<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>{row['tgt_lang']}<|plamo:msg|>")
+    return ''.join(parts)
+
+
+def _make_tokenize_fn(tokenizer, max_seq_len: int):
+    import hashlib
+    stop_tok_ids = tokenizer('<|plamo:tag|>', add_special_tokens=False).input_ids
+    def _tok(row, is_train=True, phase_parity: int = 0):
+        # Flip glossary-dropout parity between Phase 1 (0) and Phase 2 (1) so every sentence is learned both with & without glossary
+        drop_g = is_train and ((int(hashlib.md5(row['source'].encode('utf-8')).hexdigest()[:8], 16) % 2) == (phase_parity % 2))
+        prefix = _build_pfml3_prefix(row, drop_glossary=drop_g)
+        target = row['target'] + '<|plamo:tag|>'
+        p_ids = tokenizer(prefix, add_special_tokens=True).input_ids
+        t_ids = tokenizer(target, add_special_tokens=False).input_ids
+        if len(p_ids) + len(t_ids) > max_seq_len and stop_tok_ids:
+            # Preserve stop token at sequence end so the model never learns to omit EOS
+            keep_t = max(len(stop_tok_ids), max_seq_len - len(p_ids))
+            if keep_t > len(stop_tok_ids):
+                t_ids = t_ids[:keep_t - len(stop_tok_ids)] + stop_tok_ids
+            else:
+                p_ids = p_ids[:max(1, max_seq_len - len(stop_tok_ids))]
+                t_ids = stop_tok_ids
+        ids = (p_ids + t_ids)[:max_seq_len]
+        labels = ([-100] * len(p_ids) + t_ids)[:max_seq_len]
+        return {'input_ids': ids, 'attention_mask': [1] * len(ids), 'labels': labels}
+    return _tok
+
+
+def _make_pad_collator(tokenizer):
+    import torch
+    def _collate(features):
+        pad_id = tokenizer.pad_token_id
+        max_len = max(len(f['input_ids']) for f in features)
+        max_len = ((max_len + 7) // 8) * 8
+        input_ids, attn, labels = [], [], []
+        for f in features:
+            pad_n = max_len - len(f['input_ids'])
+            input_ids.append(f['input_ids'] + [pad_id] * pad_n)
+            attn.append(f['attention_mask'] + [0] * pad_n)
+            labels.append(f['labels'] + [-100] * pad_n)
+        return {
+            'input_ids': torch.tensor(input_ids, dtype=torch.long),
+            'attention_mask': torch.tensor(attn, dtype=torch.long),
+            'labels': torch.tensor(labels, dtype=torch.long),
+        }
+    return _collate
+
+
+def _stage_adapter_from_drive(work_dir: str, out_dir: str, adapter_name: str, local_prefix: str = 'staged_', force_sync: bool = False):
+    import os, shutil, time
+    drive_p = os.path.join(work_dir, adapter_name)
+    local_p = os.path.join(out_dir, f'{local_prefix}{adapter_name}')
+    local_w = os.path.join(local_p, 'adapter_model.safetensors')
+    drive_w = os.path.join(drive_p, 'adapter_model.safetensors')
+    need_sync = force_sync or (not os.path.isfile(os.path.join(local_p, 'adapter_config.json')))
+    if not need_sync and os.path.isfile(local_w) and os.path.isfile(drive_w):
+        try:
+            if (os.path.getsize(drive_w) != os.path.getsize(local_w)) or (os.path.getmtime(drive_w) > os.path.getmtime(local_w)):
+                need_sync = True
+        except OSError:
+            need_sync = True
+    if need_sync:
+        for _ in range(5):
+            for _d in (work_dir, drive_p):
+                if os.path.exists(_d):
+                    try:
+                        os.listdir(_d)
+                    except OSError:
+                        pass
+            if os.path.isfile(os.path.join(drive_p, 'adapter_config.json')):
+                break
+            time.sleep(2)
+        assert os.path.isfile(os.path.join(drive_p, 'adapter_config.json')), (
+            f'❌ adapter_config.json が見つかりません: {drive_p}'
+        )
+        if os.path.exists(local_p):
+            shutil.rmtree(local_p)
+        shutil.copytree(drive_p, local_p)
+    return local_p
+
+
+def _configure_runtime_resources(torch_mod):
+    import os, shutil
+    os.environ.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')
+    has_cuda = torch_mod.cuda.is_available()
+    gpu_name = torch_mod.cuda.get_device_name(0) if has_cuda else 'CPU'
+    vram_gb = torch_mod.cuda.get_device_properties(0).total_memory / (1024 ** 3) if has_cuda else 0.0
+    cc_major = torch_mod.cuda.get_device_capability(0)[0] if has_cuda else 0
+    use_bf16 = has_cuda and (cc_major >= 8) and torch_mod.cuda.is_bf16_supported()
+
+    # CPU全コア最大活用
+    _ncpu = os.cpu_count() or 4
+    cpu_workers = min(16, max(2, _ncpu))
+    os.environ['TOKENIZERS_PARALLELISM'] = 'true'
+    os.environ['RAYON_NUM_THREADS'] = str(_ncpu)
+    os.environ['OMP_NUM_THREADS'] = str(max(1, _ncpu // 2))
+    os.environ['MKL_NUM_THREADS'] = str(max(1, _ncpu // 2))
+
+    # システムRAM・高速ローカルNVMe / RAMディスク(/dev/shm) 自動検出
+    try:
+        ram_gb = (os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES')) / (1024 ** 3)
+    except Exception:
+        ram_gb = 12.0
+    shm_free_gb = 0.0
+    if os.path.isdir('/dev/shm'):
+        try:
+            shm_free_gb = shutil.disk_usage('/dev/shm').free / (1024 ** 3)
+        except Exception:
+            shm_free_gb = 0.0
+
+    # 16GB以上RAMならArrowデータセット完全メモリ常駐 (keep_in_memory=True)
+    keep_in_memory = (ram_gb >= 16.0)
+
+    # 高速キャッシュ領域: 大RAM+大/dev/shmならtmpfs RAMディスク、それ以外はローカルNVMe
+    if ram_gb >= 64.0 and shm_free_gb >= 32.0:
+        fast_cache_dir = '/dev/shm/magi_fast_cache'
+    elif os.path.isdir('/content') and os.access('/content', os.W_OK):
+        fast_cache_dir = '/content/magi_fast_cache'
+    else:
+        fast_cache_dir = '/tmp/magi_fast_cache'
+    try:
+        os.makedirs(fast_cache_dir, exist_ok=True)
+        os.environ.setdefault('HF_HOME', os.path.join(fast_cache_dir, 'hf_home'))
+        os.environ.setdefault('HF_DATASETS_CACHE', os.path.join(fast_cache_dir, 'hf_datasets'))
+        import importlib.util as _ilu
+        if _ilu.find_spec('hf_transfer') is not None:
+            os.environ.setdefault('HF_HUB_ENABLE_HF_TRANSFER', '1')
+    except Exception:
+        pass
+
+    # GPU計算スループット最大化 (TF32 + cuDNN autotune + Flash/MemEff SDPA)
+    if has_cuda:
+        torch_mod.set_float32_matmul_precision('high')
+        torch_mod.backends.cudnn.benchmark = True
+        if use_bf16:
+            torch_mod.backends.cuda.matmul.allow_tf32 = True
+            torch_mod.backends.cudnn.allow_tf32 = True
+            try:
+                if hasattr(torch_mod.backends.cuda, 'enable_flash_sdp'):
+                    torch_mod.backends.cuda.enable_flash_sdp(True)
+                    torch_mod.backends.cuda.enable_mem_efficient_sdp(True)
+            except Exception:
+                pass
+
+    # VRAM階層別バッチサイズ最大化 (実効BS=32完全固定 / 推論はOOM時自動半減フォールバック付き)
+    if use_bf16:
+        if vram_gb >= 70:
+            train_bs, grad_accum, eval_bs, inf_bs = 32, 1, 384, 512   # A100 80GB フル活用
+        elif vram_gb >= 35:
+            train_bs, grad_accum, eval_bs, inf_bs = 32, 1, 192, 256   # A100 40GB
+        elif vram_gb >= 20:
+            train_bs, grad_accum, eval_bs, inf_bs = 16, 2, 96, 128    # L4 22.5GB
+        else:
+            train_bs, grad_accum, eval_bs, inf_bs = 8, 4, 32, 48      # 小VRAM bf16
+    else:
+        if vram_gb >= 14:
+            train_bs, grad_accum, eval_bs, inf_bs = 4, 8, 16, 24      # T4 15GB (fp32安全・OOMゼロ)
+        else:
+            train_bs, grad_accum, eval_bs, inf_bs = 2, 16, 8, 12      # 低VRAM fp32
+    return {
+        'has_cuda': has_cuda,
+        'gpu_name': gpu_name,
+        'vram_gb': vram_gb,
+        'ram_gb': ram_gb,
+        'shm_free_gb': shm_free_gb,
+        'keep_in_memory': keep_in_memory,
+        'fast_cache_dir': fast_cache_dir,
+        'use_bf16': use_bf16,
+        'cpu_workers': cpu_workers,
+        'train_bs': train_bs,
+        'grad_accum': grad_accum,
+        'eval_bs': eval_bs,
+        'inf_bs': inf_bs,
+    }
+
+
+def _translate_batched_safe(cur_model, tokenizer, prompts, stop_ids, init_bs: int, max_new_toks: int = 192,
+                            pad_cache: dict = None, label: str = '', log_every: int = 0):
+    import collections, gc, re, time, torch
+    has_cuda = torch.cuda.is_available()
+    cur_model.eval()
+    prev_pad_side = getattr(tokenizer, 'padding_side', 'right')
+    tokenizer.padding_side = 'left'
+
+    if pad_cache is None:
+        pad_cache = {'checked': False, 'zero_pad': False, 'use_cache': False}
+
+    if not pad_cache['checked'] and len(prompts) >= 4 and init_bs > 1:
+        p_ord = sorted(range(min(len(prompts), 40)), key=lambda i: len(prompts[i]))
+        probe = [p_ord[0], p_ord[len(p_ord) // 3], p_ord[(2 * len(p_ord)) // 3], p_ord[-1]]
+        with torch.inference_mode():
+            cur_model.config.use_cache = False
+            s_outs = []
+            for pi in probe:
+                i1 = tokenizer(prompts[pi], return_tensors='pt').to(cur_model.device)
+                o1 = cur_model.generate(
+                    **i1, max_new_tokens=max_new_toks, do_sample=False, use_cache=False,
+                    eos_token_id=stop_ids, pad_token_id=tokenizer.pad_token_id,
+                )
+                s_outs.append(re.split(r'<\|plamo:|\n', tokenizer.decode(o1[0][i1['input_ids'].shape[1]:], skip_special_tokens=True).strip())[0].strip())
+            # Probe KV-cache (use_cache=True) equivalence for 3-6x faster autoregressive decoding
+            kv_ok = False
+            try:
+                cur_model.config.use_cache = True
+                kv_outs = []
+                for pi in probe:
+                    i1 = tokenizer(prompts[pi], return_tensors='pt').to(cur_model.device)
+                    o1 = cur_model.generate(
+                        **i1, max_new_tokens=max_new_toks, do_sample=False, use_cache=True,
+                        eos_token_id=stop_ids, pad_token_id=tokenizer.pad_token_id,
+                    )
+                    kv_outs.append(re.split(r'<\|plamo:|\n', tokenizer.decode(o1[0][i1['input_ids'].shape[1]:], skip_special_tokens=True).strip())[0].strip())
+                kv_ok = (kv_outs == s_outs)
+            except Exception:
+                kv_ok = False
+            cur_model.config.use_cache = kv_ok
+            ib = tokenizer([prompts[pi] for pi in probe], return_tensors='pt', padding=True).to(cur_model.device)
+            ob = cur_model.generate(
+                **ib, max_new_tokens=max_new_toks, do_sample=False, use_cache=kv_ok,
+                eos_token_id=stop_ids, pad_token_id=tokenizer.pad_token_id,
+            )
+            b_outs = [
+                re.split(r'<\|plamo:|\n', tokenizer.decode(ob[bi][ib['input_ids'].shape[1]:], skip_special_tokens=True).strip())[0].strip()
+                for bi in range(len(probe))
+            ]
+        pad_cache['checked'] = True
+        pad_cache['use_cache'] = kv_ok
+        pad_cache['zero_pad'] = (s_outs != b_outs)
+        tag = f'[{label}] ' if label else ''
+        kv_msg = 'KV-Cache有効' if kv_ok else 'KV-Cache無効(安全フォールバック)'
+        if pad_cache['zero_pad']:
+            print(f'   ⚠️ {tag}左パディング差分検知 → ゼロパディング・バッチ推論 (bs={init_bs}, {kv_msg})')
+        else:
+            print(f'   ✅ {tag}左パディング等価性OK → 高速バッチ推論 (bs={init_bs}, {kv_msg})')
+
+    use_kv = bool(pad_cache.get('use_cache', False))
+    cur_model.config.use_cache = use_kv
+
+    outputs = [''] * len(prompts)
+    if pad_cache['zero_pad']:
+        lg = collections.defaultdict(list)
+        for i, pr in enumerate(prompts):
+            lg[len(tokenizer(pr, add_special_tokens=True).input_ids)].append(i)
+        groups = [lg[k] for k in sorted(lg.keys())]
+    else:
+        groups = [sorted(range(len(prompts)), key=lambda i: len(prompts[i]))]
+
+    cur_bs = init_bs
+    done_cnt = 0
+    total_cnt = len(prompts)
+    t0 = time.perf_counter()
+    with torch.inference_mode():
+        for grp in groups:
+            idx = 0
+            while idx < len(grp):
+                bids = grp[idx:idx + cur_bs]
+                bpr = [prompts[i] for i in bids]
+                try:
+                    inp = tokenizer(bpr, return_tensors='pt', padding=(len(bpr) > 1)).to(cur_model.device)
+                    p_len = inp['input_ids'].shape[1]
+                    out = cur_model.generate(
+                        **inp, max_new_tokens=max_new_toks, do_sample=False, use_cache=use_kv,
+                        eos_token_id=stop_ids, pad_token_id=tokenizer.pad_token_id,
+                    )
+                    for bi, oi in enumerate(bids):
+                        gen = tokenizer.decode(out[bi][p_len:], skip_special_tokens=True).strip()
+                        outputs[oi] = re.split(r'<\|plamo:|\n', gen)[0].strip()
+                    idx += len(bids)
+                    done_cnt += len(bids)
+                    if log_every > 0 and (done_cnt % log_every < len(bids) or done_cnt >= total_cnt):
+                        dt = max(1e-6, time.perf_counter() - t0)
+                        print(f'   🚀 [{label}] {done_cnt}/{total_cnt} 完了 ({done_cnt/dt:.1f} 問/秒, bs={cur_bs})')
+                except (torch.cuda.OutOfMemoryError, RuntimeError) as oom_e:
+                    if 'out of memory' not in str(oom_e).lower() or cur_bs <= 1:
+                        raise
+                    cur_bs = max(1, cur_bs // 2)
+                    print(f'   ⚠️ [{label}] 推論OOM → batch_size半減: {cur_bs}')
+                    gc.collect()
+                    if has_cuda:
+                        torch.cuda.empty_cache()
+    tokenizer.padding_side = prev_pad_side
+    return outputs
+
+
+def _wilson_ci(k: int, n: int, z: float = 1.959963984540054):
+    import math
+    if n <= 0:
+        return (0.0, 0.0, 0.0)
+    p = k / n
+    denom = 1.0 + (z * z) / n
+    center = (p + (z * z) / (2.0 * n)) / denom
+    half = (z * math.sqrt((p * (1.0 - p) + (z * z) / (4.0 * n)) / n)) / denom
+    return (p, max(0.0, center - half), min(1.0, center + half))
+
+
+def _mcnemar_exact_test(b: int, c: int):
+    import math
+    n = b + c
+    if n == 0:
+        return {'b_regressed': 0, 'c_improved': 0, 'net_gain': 0, 'chi2_cc': 0.0, 'p_exact': 1.0, 'sig': 'n.s.'}
+    k = min(b, c)
+    log_half = math.log(0.5)
+    log_n_fact = math.lgamma(n + 1)
+    tail = 0.0
+    for i in range(k + 1):
+        log_prob = log_n_fact - math.lgamma(i + 1) - math.lgamma(n - i + 1) + n * log_half
+        tail += math.exp(log_prob)
+    p_exact = min(1.0, 2.0 * tail)
+    chi2_cc = ((abs(b - c) - 1.0) ** 2) / n if abs(b - c) >= 1 else 0.0
+    if p_exact < 0.001:
+        sig = 'p < 0.001 (***)'
+    elif p_exact < 0.01:
+        sig = 'p < 0.01 (**)'
+    elif p_exact < 0.05:
+        sig = 'p < 0.05 (*)'
+    else:
+        sig = 'n.s.'
+    return {
+        'b_regressed': b,
+        'c_improved': c,
+        'net_gain': c - b,
+        'chi2_cc': round(chi2_cc, 4),
+        'p_exact': round(p_exact, 6),
+        'sig': sig,
+    }
+
+
+def check_environment(work_dir: str = DEFAULT_WORK_DIR, extract_dir: str = DEFAULT_EXTRACT_DIR):
+    """セル1：環境・GPU・ベースライン比較対象・ZIP展開確認（ゼロベースReboot v1）。"""
+    import glob, os, shutil, subprocess, zipfile
+    _prof = _PhaseProfiler('Cell1:EnvCheck')
+    os.makedirs(work_dir, exist_ok=True)
+    os.makedirs(extract_dir, exist_ok=True)
+
+    cfg = _load_rules_cfg(work_dir)
+    pipe = cfg['pipeline']
+    for req_f in (pipe['eval_benchmark_file'], pipe['stat_eval_benchmark_file'], pipe['fix_bank_file']):
+        p = os.path.join(work_dir, req_f)
+        assert os.path.exists(p), f'❌ 必須ファイルが見つかりません: {p}'
+    print('✅ 必須設定・評価ベンチマーク確認OK (159問 / 2,000問 / 補習バンク)')
+
+    baseline_found = None
+    for cand in ['adapter_production_current'] + list(pipe['baseline_adapter_candidates']):
+        cp = os.path.join(work_dir, cand)
+        if os.path.isfile(os.path.join(cp, 'adapter_config.json')):
+            baseline_found = cand
+            break
+    print(f'✅ ゼロベース新規学習モード: ベースモデル={pipe["model_id"]} | 比較対象本番={baseline_found or "なし"}')
+    _prof.mark('設定・比較対象確認')
+
+    for zpath in sorted(glob.glob(f'{work_dir}/*.zip') + glob.glob('/content/*.zip')):
+        try:
+            with zipfile.ZipFile(zpath, 'r') as zf:
+                zf.extractall(extract_dir)
+            print('📦 ZIP展開OK:', os.path.basename(zpath))
+        except zipfile.BadZipFile:
+            print('⚠️ 不正ZIPスキップ:', os.path.basename(zpath))
+    _prof.mark('ZIP展開')
+
+    if not shutil.which('nvidia-smi'):
+        raise RuntimeError('⚠️ GPUが割り当てられていません。ランタイムで L4 / A100 / T4 GPU を選択してください。')
+    gpu_check = subprocess.run(
+        ['nvidia-smi', '--query-gpu=name,memory.total,compute_cap', '--format=csv,noheader'],
+        capture_output=True, text=True,
+    )
+    if gpu_check.returncode == 0 and gpu_check.stdout.strip():
+        print(f'✅ GPU確認OK: {gpu_check.stdout.strip()} | CPUコア数: {os.cpu_count()}')
+    else:
+        raise RuntimeError('❌ GPUが無効です。GPUランタイムで再実行してください。')
+    _prof.mark('GPU確認')
+    _prof.summary()
+    return {'baseline': baseline_found, 'target_corpus_size': cfg['data_prep']['target_corpus_size']}
+
+
+def prepare_reboot_v1_data(
+    work_dir: str = DEFAULT_WORK_DIR,
+    extract_dir: str = DEFAULT_EXTRACT_DIR,
+    out_dir: str = DEFAULT_OUT_DIR,
+    enable_opus_download: bool = True,
+):
+    """セル2：全ステージ最新優先統合 ＋ OPUS自然文拡充 ＝ 33,333件均等コーパス＆リーク0保証。"""
+    import collections, glob, hashlib, json, os, random, re, urllib.request, zipfile
+
+    _prof = _PhaseProfiler('Cell2:DataPrep33333')
+    cfg = _load_rules_cfg(work_dir)
+    pipe = cfg['pipeline']
+    prep = cfg['data_prep']
+
+    NG_NE_STRICT = tuple(prep['ng_ne_strict'])
+    PUNCT = tuple(prep['punct'])
+    EXCLUDE_PREFIXES = tuple(prep['exclude_file_prefixes'])
+    EXCLUDE_SUBSTRS = tuple(prep.get('exclude_file_substrings', []))
+    TARGET_PER_DIR = prep['target_per_direction']
+    TARGET_TOTAL = int(prep['target_corpus_size'])
+    OPUS_F = prep['opus_filter']
+    REJECT_JA = tuple(OPUS_F.get('reject_ja_patterns', []))
+    REJECT_ENVI = tuple(w.lower() for w in OPUS_F.get('reject_en_vi_patterns', []))
+    TIER1_JA = tuple(OPUS_F.get('tier1_domain_ja_keywords', []))
+    TIER2_JA = tuple(OPUS_F.get('tier2_polite_ja_markers', []))
+    MAX_OPUS_SCAN = int(OPUS_F.get('max_opus_scan_lines_per_source', 120000))
+    GLOSS_BANK = {d: [list(p) for p in pairs] for d, pairs in prep.get('glossary_bank', {}).items()}
+
+    # 1) Load ALL 2,000 benchmark items as absolute zero-leak exclusion set (NFKC + whitespace normalized)
+    import unicodedata as _ud
+
+    def _norm_leak(txt: str) -> str:
+        return re.sub(r'\s+', ' ', _ud.normalize('NFKC', txt)).strip()
+
+    bench2000_path = os.path.join(work_dir, pipe['stat_eval_benchmark_file'])
+    bench159_path = os.path.join(work_dir, pipe['eval_benchmark_file'])
+    leak_block_set = set()
+    if os.path.exists(bench2000_path):
+        with open(bench2000_path, encoding='utf-8') as f:
+            b2 = json.load(f)
+        for it in b2['items']:
+            leak_block_set.add((it['sl'], it['tl'], _norm_leak(it['src'])))
+    if os.path.exists(bench159_path):
+        with open(bench159_path, encoding='utf-8') as f:
+            b1 = json.load(f)
+        for sl, tl, s in b1['std_tests'] + b1['unseen_tests']:
+            leak_block_set.add((sl, tl, _norm_leak(s)))
+    print(f'🛡️ ベンチマーク完全隔離キー数: {len(leak_block_set)} 件（NFKC+空白正規化・訓練混入 0件を強制）')
+    _prof.mark('ベンチマーク隔離セット構築')
+
+    def is_short_lexical(s: str, t: str) -> bool:
+        return (len(s) <= 12 and not any(p in s for p in PUNCT)) or (len(t) <= 12 and not any(p in t for p in PUNCT))
+
+    def passes_quality_gate(sl: str, tl: str, src: str, tgt: str, strict_opus: bool = False) -> bool:
+        if (sl, tl) not in (('ja', 'ne'), ('ne', 'ja'), ('ja', 'vi'), ('vi', 'ja')):
+            return False
+        if not src or not tgt or '\ufffd' in src or '\ufffd' in tgt:
+            return False
+        if src == tgt:
+            return False
+        if len(tgt) > max(180, len(src) * 6):
+            return False
+        if strict_opus:
+            if len(src) < OPUS_F['min_chars'] or len(src) > OPUS_F['max_chars']:
+                return False
+            if len(tgt) < OPUS_F['min_chars'] or len(tgt) > OPUS_F['max_chars']:
+                return False
+            ratio = len(tgt) / max(1, len(src))
+            if ratio < OPUS_F['min_len_ratio'] or ratio > OPUS_F['max_len_ratio']:
+                return False
+            if re.search(r'https?://|www\.|<[a-zA-Z/]|@|\t|\r|\n', src + ' ' + tgt):
+                return False
+            if OPUS_F.get('require_digit_consistency', False):
+                _deva_map = str.maketrans('०१२३४५६७८९', '0123456789')
+                _sn = sorted(re.findall(r'\d+(?:[.,:/]\d+)?', src.translate(_deva_map)))
+                _tn = sorted(re.findall(r'\d+(?:[.,:/]\d+)?', tgt.translate(_deva_map)))
+                if _sn and _sn != _tn:
+                    return False
+        if tl == 'ne':
+            if any(ng in tgt for ng in NG_NE_STRICT):
+                return False
+            if ('गाढा' in tgt and 'पातलो' in tgt and '薄い' not in src):
+                return False
+            if re.search(r'[ぁ-んァ-ヶ一-龥]', tgt):
+                return False
+            if not re.search(r'[\u0900-\u097F]', tgt):
+                return False
+            if strict_opus:
+                ns = [c for c in tgt if not c.isspace()]
+                deva = sum(1 for c in ns if '\u0900' <= c <= '\u097F')
+                if deva / max(1, len(ns)) < OPUS_F['min_deva_ratio_ne']:
+                    return False
+        if tl == 'vi':
+            if re.search(r'[\u0900-\u097Fぁ-んァ-ヶ一-龥]', tgt):
+                return False
+            if ('スタッフ' in src or '職員' in src) and ('Cụ' in tgt or 'cụ' in tgt) and ('nhân viên' not in tgt.lower()):
+                return False
+            if 'độ ấm cơ thể' in tgt.lower():
+                return False
+            if strict_opus and not re.search(r'[A-Za-zÀ-ỹ]', tgt):
+                return False
+        if tl == 'ja':
+            if re.search(r'[\u0900-\u097F]', tgt):
+                return False
+            if 'ごしたい' in tgt:
+                return False
+            if strict_opus and not re.search(r'[ぁ-んァ-ヶ一-龥]', tgt):
+                return False
+        if sl == 'ja' and strict_opus and not re.search(r'[ぁ-んァ-ヶ一-龥]', src):
+            return False
+        if sl == 'ne' and strict_opus and not re.search(r'[\u0900-\u097F]', src):
+            return False
+        return True
+
+    def enrich_glossary(rec: dict) -> dict:
+        if rec.get('glossary'):
+            return rec
+        d = f"{rec['src_lang']}->{rec['tgt_lang']}"
+        pairs = GLOSS_BANK.get(d)
+        if not pairs:
+            return rec
+        found = []
+        s_txt, t_txt = rec['source'], rec['target']
+        t_low = t_txt.lower()
+        for gs, gt in pairs:
+            if gs in s_txt and (gt in t_txt or gt.lower() in t_low):
+                found.append([gs, gt])
+                if len(found) >= 3:
+                    break
+        if found:
+            rec['glossary'] = found
+        return rec
+
+    # 2) Build ordered file list (Latest-Wins: Stage 12 -> 11 -> 10 -> other Drive/ZIP Stage 1-9)
+    ordered_paths = []
+    seen_basenames = set()
+    for fn in prep['priority_datasets_ordered']:
+        p = os.path.join(work_dir, fn)
+        if os.path.isfile(p):
+            ordered_paths.append((p, fn))
+            seen_basenames.add(fn)
+
+    extra_candidates = sorted(glob.glob(f'{work_dir}/care_*.jsonl')) + sorted(
+        glob.glob(f'{extract_dir}/**/care_*.jsonl', recursive=True)
+    )
+    for p in extra_candidates:
+        bn = os.path.basename(p)
+        if bn in seen_basenames or any(bn.startswith(pref) for pref in EXCLUDE_PREFIXES):
+            continue
+        if any(sub in bn for sub in EXCLUDE_SUBSTRS):
+            continue
+        ordered_paths.append((p, bn))
+        seen_basenames.add(bn)
+
+    domain_by_dir = collections.defaultdict(list)
+    val_by_dir = collections.defaultdict(list)
+    seen_train_keys = set()
+    seen_val_keys = set()
+    phase2_guaranteed = []
+    phase2_core = []
+    phase2_files_set = set(prep['phase2_polish_files'])
+    phase2_guaranteed_set = set(prep.get('phase2_guaranteed_files', []))
+
+    for p, bn in ordered_paths:
+        is_p2 = bn in phase2_files_set
+        is_p2_guar = bn in phase2_guaranteed_set
+        _opener = gzip.open if p.endswith('.gz') else open
+        with _opener(p, 'rt', encoding='utf-8') as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    r = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                sl = (r.get('src_lang') or r.get('sl') or '').strip()
+                tl = (r.get('tgt_lang') or r.get('tl') or '').strip()
+                s = (r.get('src') or r.get('source') or '').strip()
+                t = (r.get('tgt') or r.get('target') or '').strip()
+                if not passes_quality_gate(sl, tl, s, t, strict_opus=False):
+                    continue
+                if is_short_lexical(s, t):
+                    continue
+                k_fwd = (sl, tl, s)
+                if (sl, tl, _norm_leak(s)) in leak_block_set or (tl, sl, _norm_leak(t)) in leak_block_set:
+                    continue
+                rec = enrich_glossary({
+                    'src_lang': sl, 'tgt_lang': tl, 'source': s, 'target': t,
+                    'glossary': r.get('glossary', []), 'domain': r.get('domain', bn.replace('.jsonl', '')),
+                })
+                if _is_holdout_key(sl, tl, s):
+                    if k_fwd not in seen_val_keys and k_fwd not in seen_train_keys:
+                        seen_val_keys.add(k_fwd)
+                        val_by_dir[f'{sl}->{tl}'].append(rec)
+                elif _is_holdout_key(tl, sl, t):
+                    continue
+                else:
+                    if k_fwd not in seen_train_keys and k_fwd not in seen_val_keys:
+                        seen_train_keys.add(k_fwd)
+                        domain_by_dir[f'{sl}->{tl}'].append(rec)
+                        if is_p2_guar:
+                            phase2_guaranteed.append(rec)
+                        elif is_p2:
+                            phase2_core.append(rec)
+
+    dom_counts = {d: len(v) for d, v in domain_by_dir.items()}
+    print(f'📚 Drive/ZIP 既存全ステージ統合（最新優先・自然文100%）: 合計 {sum(dom_counts.values())} 件 | 方向別={dom_counts}')
+    _prof.mark('既存全ステージ統合・クレンジング')
+
+    # 3) Build balanced isolated validation set
+    val_rng = random.Random(prep['val_seed'])
+    val_rows = []
+    for d, cap in prep['val_dir_caps'].items():
+        cand = list(val_by_dir.get(d, []))
+        val_rng.shuffle(cand)
+        val_rows.extend(cand[:cap])
+    val_fwd = {(r['src_lang'], r['tgt_lang'], r['source']) for r in val_rows}
+    val_rev = {(r['tgt_lang'], r['src_lang'], r['target']) for r in val_rows}
+
+    # 3.1) Remove any reverse/cross-file VAL collisions from Step 2 domain pools BEFORE OPUS need calculation
+    def _collides_val(r: dict) -> bool:
+        kf = (r['src_lang'], r['tgt_lang'], r['source'])
+        kr = (r['tgt_lang'], r['src_lang'], r['target'])
+        return (kf in val_fwd) or (kf in val_rev) or (kr in val_fwd)
+
+    val_scrubbed = 0
+    for d_k in list(domain_by_dir.keys()):
+        before_n = len(domain_by_dir[d_k])
+        domain_by_dir[d_k] = [r for r in domain_by_dir[d_k] if not _collides_val(r)]
+        val_scrubbed += before_n - len(domain_by_dir[d_k])
+    phase2_guaranteed = [r for r in phase2_guaranteed if not _collides_val(r)]
+    phase2_core = [r for r in phase2_core if not _collides_val(r)]
+    if val_scrubbed:
+        print(f'🛡️ VAL逆方向・異訳衝突を訓練プールから自動除外: {val_scrubbed} 件（リーク0保証）')
+
+    # 3.5) Auto-harvest additional bidirectional glossary pairs from Drive domain corpus
+    _g_seen = {d: {(a, b) for a, b in pairs} for d, pairs in GLOSS_BANK.items()}
+    for d_k, rlist in domain_by_dir.items():
+        for rec in rlist:
+            for g in (rec.get('glossary') or []):
+                if len(g) >= 2 and len(g[0]) >= 2 and len(g[1]) >= 2:
+                    a, b = str(g[0]).strip(), str(g[1]).strip()
+                    rev_d = f"{rec['tgt_lang']}->{rec['src_lang']}"
+                    if (a, b) not in _g_seen.setdefault(d_k, set()):
+                        _g_seen[d_k].add((a, b))
+                        GLOSS_BANK.setdefault(d_k, []).append([a, b])
+                    if (b, a) not in _g_seen.setdefault(rev_d, set()):
+                        _g_seen[rev_d].add((b, a))
+                        GLOSS_BANK.setdefault(rev_d, []).append([b, a])
+
+    def _opus_register_tier(ja_txt: str, other_txt: str) -> int:
+        # Returns 0 if rejected (news/politics/slang), 1=4-pillar domain match, 2=polite spoken, 3=general clean
+        if any(bad in ja_txt for bad in REJECT_JA):
+            return 0
+        o_low = other_txt.lower()
+        if any(bad in o_low for bad in REJECT_ENVI):
+            return 0
+        if any(kw in ja_txt for kw in TIER1_JA):
+            return 1
+        if any(mk in ja_txt for mk in TIER2_JA):
+            return 2
+        return 3
+
+    def _reservoir_put(res_list: list, seen_cnt: int, cap: int, item: dict, r_rng):
+        if cap <= 0:
+            return
+        if len(res_list) < cap:
+            res_list.append(item)
+        else:
+            j = r_rng.randint(0, seen_cnt - 1)
+            if j < cap:
+                res_list[j] = item
+
+    # 4) Expand each direction up to TARGET_PER_DIR (~8,333 each -> 33,333 total) using 4-pillar tiered OPUS reservoir sampling
+    opus_by_dir = collections.defaultdict(list)
+    opus_tier_stats = collections.Counter()
+    if enable_opus_download:
+        opus_cache_dir = os.path.join(out_dir, 'opus_cache')
+        os.makedirs(opus_cache_dir, exist_ok=True)
+        ua = 'MagiTranslator-DatasetBuilder/1.0 (+https://github.com/ichirocc/magi7ichiro)'
+        res_rng = random.Random(prep['train_seed'] + 77)
+        for pair_key, src_list in prep.get('opus_sources', {}).items():
+            l1, l2 = pair_key.split('-')  # l1='ja', l2='ne'|'vi'
+            d12, d21 = f'{l1}->{l2}', f'{l2}->{l1}'
+            need_12 = max(0, TARGET_PER_DIR.get(d12, 0) - len(domain_by_dir[d12]))
+            need_21 = max(0, TARGET_PER_DIR.get(d21, 0) - len(domain_by_dir[d21]))
+            if need_12 == 0 and need_21 == 0:
+                continue
+            tier_buckets = {
+                d12: {1: [], 2: [], 3: []},
+                d21: {1: [], 2: [], 3: []},
+            }
+            tier_seen = {
+                d12: {1: 0, 2: 0, 3: 0},
+                d21: {1: 0, 2: 0, 3: 0},
+            }
+            cap_map = {d12: need_12, d21: need_21}
+            for src_info in src_list:
+                if len(tier_buckets[d12][1]) >= need_12 and len(tier_buckets[d21][1]) >= need_21:
+                    break
+                z_local = os.path.join(opus_cache_dir, f"{src_info['name']}.zip")
+                if os.path.isfile(z_local) and not zipfile.is_zipfile(z_local):
+                    try:
+                        os.remove(z_local)
+                    except OSError:
+                        pass
+                if not os.path.isfile(z_local):
+                    print(f"🌐 OPUS取得中: {src_info['name']} ({src_info['url']})")
+                    z_part = z_local + '.part'
+                    try:
+                        req = urllib.request.Request(src_info['url'], headers={'User-Agent': ua})
+                        with urllib.request.urlopen(req, timeout=120) as resp, open(z_part, 'wb') as out_f:
+                            while True:
+                                chunk = resp.read(1024 * 256)
+                                if not chunk:
+                                    break
+                                out_f.write(chunk)
+                        if not zipfile.is_zipfile(z_part):
+                            raise zipfile.BadZipFile('downloaded file is not a valid zip')
+                        os.replace(z_part, z_local)
+                    except Exception as dl_e:
+                        if os.path.exists(z_part):
+                            try:
+                                os.remove(z_part)
+                            except OSError:
+                                pass
+                        print(f"⚠️ OPUS取得スキップ ({src_info['name']}): {dl_e}")
+                        continue
+                try:
+                    with zipfile.ZipFile(z_local, 'r') as zf:
+                        names = zf.namelist()
+                        f1_name = next((n for n in names if n.endswith(f'.{l1}')), None)
+                        f2_name = next((n for n in names if n.endswith(f'.{l2}')), None)
+                        if not f1_name or not f2_name:
+                            continue
+                        scanned = 0
+                        with zf.open(f1_name) as f1, zf.open(f2_name) as f2:
+                            for raw1, raw2 in zip(f1, f2):
+                                scanned += 1
+                                if scanned > MAX_OPUS_SCAN:
+                                    break
+                                s1 = raw1.decode('utf-8', errors='ignore').strip()
+                                s2 = raw2.decode('utf-8', errors='ignore').strip()
+                                if not s1 or not s2:
+                                    continue
+                                tier = _opus_register_tier(s1, s2)
+                                if tier == 0:
+                                    continue
+                                parity = int(hashlib.md5(f'{s1}|{s2}'.encode('utf-8')).hexdigest()[:8], 16) % 2
+                                if parity == 0 and cap_map[d12] > 0:
+                                    sl, tl, s, t, d = l1, l2, s1, s2, d12
+                                elif parity == 1 and cap_map[d21] > 0:
+                                    sl, tl, s, t, d = l2, l1, s2, s1, d21
+                                elif cap_map[d12] > 0:
+                                    sl, tl, s, t, d = l1, l2, s1, s2, d12
+                                elif cap_map[d21] > 0:
+                                    sl, tl, s, t, d = l2, l1, s2, s1, d21
+                                else:
+                                    break
+                                if not passes_quality_gate(sl, tl, s, t, strict_opus=True):
+                                    continue
+                                if is_short_lexical(s, t):
+                                    continue
+                                kf, kr = (sl, tl, s), (tl, sl, t)
+                                if (sl, tl, _norm_leak(s)) in leak_block_set or (tl, sl, _norm_leak(t)) in leak_block_set:
+                                    continue
+                                if kf in val_fwd or kf in val_rev or kr in val_fwd:
+                                    continue
+                                if _is_holdout_key(sl, tl, s) or _is_holdout_key(tl, sl, t):
+                                    continue
+                                if kf in seen_train_keys:
+                                    continue
+                                seen_train_keys.add(kf)
+                                rec = enrich_glossary({
+                                    'src_lang': sl, 'tgt_lang': tl, 'source': s, 'target': t,
+                                    'glossary': [], 'domain': f"opus_t{tier}_{src_info['name']}",
+                                })
+                                tier_seen[d][tier] += 1
+                                _reservoir_put(tier_buckets[d][tier], tier_seen[d][tier], cap_map[d], rec, res_rng)
+                except Exception as z_e:
+                    print(f"⚠️ OPUS展開スキップ ({src_info['name']}): {z_e}")
+                    if os.path.isfile(z_local) and not zipfile.is_zipfile(z_local):
+                        try:
+                            os.remove(z_local)
+                        except OSError:
+                            pass
+            # Priority fill: Tier 1 (4-pillar domain) -> Tier 2 (polite spoken) -> Tier 3 (clean daily)
+            for d in (d12, d21):
+                rem = cap_map[d]
+                for t_lvl in (1, 2, 3):
+                    if rem <= 0:
+                        break
+                    take = tier_buckets[d][t_lvl][:rem]
+                    opus_by_dir[d].extend(take)
+                    opus_tier_stats[f'T{t_lvl}'] += len(take)
+                    rem -= len(take)
+        print(f'🎯 OPUS 4本柱リザーバ抽出内訳: {dict(opus_tier_stats)} (T1=介護/ユマニチュード/指導/上伊那関連, T2=丁寧会話, T3=一般自然文)')
+        _prof.mark('OPUS 4本柱リザーバ拡充')
+
+    # 5) Assemble final balanced Phase 1 (33,333 target) & 4-direction balanced Phase 2 (care polish + replay)
+    rng = random.Random(prep['train_seed'])
+    phase1_rows = []
+    for d, cap in TARGET_PER_DIR.items():
+        dom_list = list(domain_by_dir[d])
+        op_list = list(opus_by_dir[d])
+        rng.shuffle(op_list)
+        if len(dom_list) >= cap:
+            selected = dom_list[:cap]
+        else:
+            selected = dom_list + op_list[:(cap - len(dom_list))]
+        phase1_rows.extend(selected)
+    rng.shuffle(phase1_rows)
+
+    p2_guar_by_dir = collections.defaultdict(list)
+    for r in phase2_guaranteed:
+        p2_guar_by_dir[f"{r['src_lang']}->{r['tgt_lang']}"].append(r)
+    p2_by_dir = collections.defaultdict(list)
+    for r in phase2_core:
+        p2_by_dir[f"{r['src_lang']}->{r['tgt_lang']}"].append(r)
+    p2_cap = int(prep.get('phase2_max_per_direction', 900))
+    p2_balanced_core = []
+    for d in ('ja->ne', 'ne->ja', 'ja->vi', 'vi->ja'):
+        g_rows = list(p2_guar_by_dir.get(d, []))
+        d_rows = list(p2_by_dir.get(d, []))
+        rng.shuffle(d_rows)
+        rem_cap = max(0, p2_cap - len(g_rows))
+        p2_balanced_core.extend(g_rows + d_rows[:rem_cap])
+    p2_keys = {(r['src_lang'], r['tgt_lang'], r['source']) for r in p2_balanced_core}
+    p2_replay_pool = [r for r in phase1_rows if (r['src_lang'], r['tgt_lang'], r['source']) not in p2_keys]
+    rng.shuffle(p2_replay_pool)
+    p2_replay_n = min(len(p2_replay_pool), int(len(p2_balanced_core) * float(prep.get('phase2_replay_ratio', 1.0))))
+    phase2_rows = list(p2_balanced_core) + p2_replay_pool[:p2_replay_n]
+    rng.shuffle(phase2_rows)
+
+    # 6) Hard zero-leakage assertions against BOTH VAL_OUT and ALL 2,000 benchmark items
+    for name_tag, rows in (('phase1', phase1_rows), ('phase2', phase2_rows)):
+        l_val = sum(
+            1 for r in rows
+            if (r['src_lang'], r['tgt_lang'], r['source']) in val_fwd
+            or (r['src_lang'], r['tgt_lang'], r['source']) in val_rev
+            or (r['tgt_lang'], r['src_lang'], r['target']) in val_fwd
+        )
+        l_bench = sum(
+            1 for r in rows
+            if (r['src_lang'], r['tgt_lang'], _norm_leak(r['source'])) in leak_block_set
+            or (r['tgt_lang'], r['src_lang'], _norm_leak(r['target'])) in leak_block_set
+        )
+        assert l_val == 0 and l_bench == 0, f'❌ リーク検知 ({name_tag}): val={l_val}, bench2000={l_bench}'
+
+    min_c = prep['min_counts']
+    assert len(val_rows) >= min_c['val_rows'], f'隔離検証データ不足: {len(val_rows)}件'
+    if enable_opus_download:
+        assert len(phase1_rows) >= min_c['phase1_train'], f'Phase1学習データ不足: {len(phase1_rows)}件'
+        if len(phase1_rows) != TARGET_TOTAL:
+            print(f'⚠️ Phase1件数が目標TARGET_TOTALと不一致: {len(phase1_rows)}件 vs 目標{TARGET_TOTAL}件 (差分 {len(phase1_rows) - TARGET_TOTAL:+d})')
+    assert len(phase2_rows) >= min_c['phase2_train'], f'Phase2仕上げデータ不足: {len(phase2_rows)}件'
+
+    p1_out = os.path.join(out_dir, pipe['train_phase1_jsonl'])
+    p2_out = os.path.join(out_dir, pipe['train_phase2_jsonl'])
+    val_out = os.path.join(out_dir, pipe['val_jsonl_name'])
+    for out_p, rows in ((p1_out, phase1_rows), (p2_out, phase2_rows), (val_out, val_rows)):
+        with open(out_p, 'w', encoding='utf-8') as f:
+            for r in rows:
+                f.write(json.dumps(r, ensure_ascii=False) + '\n')
+
+    p1_dir = dict(collections.Counter(f"{r['src_lang']}->{r['tgt_lang']}" for r in phase1_rows))
+    p2_dir = dict(collections.Counter(f"{r['src_lang']}->{r['tgt_lang']}" for r in phase2_rows))
+    val_dir = dict(collections.Counter(f"{r['src_lang']}->{r['tgt_lang']}" for r in val_rows))
+    gloss_n = sum(1 for r in phase1_rows if r.get('glossary'))
+    print(f'✅ Reboot v1 統合コーパス構築完了！ (目標={TARGET_TOTAL}件)')
+    print(f'   - Phase 1（基盤統合）: {len(phase1_rows)} 件 | 方向別={p1_dir} | Glossary付与={gloss_n}件')
+    print(f'   - Phase 2（介護仕上げ）: {len(phase2_rows)} 件 (均等コア{len(p2_balanced_core)}＋リプレイ{p2_replay_n}) | 方向別={p2_dir}')
+    print(f'   - 隔離検証 (VAL): {len(val_rows)} 件 | 方向別={val_dir} | リーク検査=0 (VAL=0, 2000問=0)')
+    _prof.mark('統合JSONL書出・リーク検証')
+    _prof.summary()
+    return {
+        'phase1_count': len(phase1_rows),
+        'phase2_count': len(phase2_rows),
+        'val_count': len(val_rows),
+        'p1_by_dir': p1_dir,
+    }
+
+
+
+def _make_loraplus_trainer_cls(trainer_base, lr_ratio: float = 1.0):
+    """LoRA+ (ICML 2024): assign higher LR (lr * lr_ratio) to lora_B matrices for faster, cleaner convergence with 100% GGUF compatibility."""
+    if lr_ratio <= 1.0:
+        return trainer_base
+
+    class _LoRAPlusTrainer(trainer_base):
+        def create_optimizer(self):
+            if self.optimizer is not None:
+                return self.optimizer
+            import torch
+            base_lr = float(self.args.learning_rate)
+            wd = float(self.args.weight_decay)
+            decay_a, nodecay_a, decay_b, nodecay_b = [], [], [], []
+            for name, p in self.model.named_parameters():
+                if not p.requires_grad:
+                    continue
+                is_b = ('lora_B' in name) or ('lora_b' in name)
+                is_nd = name.endswith('.bias') or ('norm' in name.lower())
+                if is_b:
+                    (nodecay_b if is_nd else decay_b).append(p)
+                else:
+                    (nodecay_a if is_nd else decay_a).append(p)
+            if not (decay_b or nodecay_b):
+                return super().create_optimizer()
+            groups = []
+            if decay_a:
+                groups.append({'params': decay_a, 'lr': base_lr, 'weight_decay': wd})
+            if nodecay_a:
+                groups.append({'params': nodecay_a, 'lr': base_lr, 'weight_decay': 0.0})
+            if decay_b:
+                groups.append({'params': decay_b, 'lr': base_lr * lr_ratio, 'weight_decay': wd})
+            if nodecay_b:
+                groups.append({'params': nodecay_b, 'lr': base_lr * lr_ratio, 'weight_decay': 0.0})
+            use_fused = (str(getattr(self.args, 'optim', '')).endswith('fused') and torch.cuda.is_available())
+            kw = {'betas': (self.args.adam_beta1, self.args.adam_beta2), 'eps': self.args.adam_epsilon}
+            if use_fused:
+                kw['fused'] = True
+            try:
+                self.optimizer = torch.optim.AdamW(groups, **kw)
+            except TypeError:
+                kw.pop('fused', None)
+                self.optimizer = torch.optim.AdamW(groups, **kw)
+            return self.optimizer
+
+    return _LoRAPlusTrainer
+
+
+def _average_top_lora_checkpoints(ckpt_root: str, log_history: list, top_k: int = 3):
+    """Average top-K lowest eval_loss PEFT LoRA checkpoints on CPU (inverse-loss weighted). Returns (state_dict, used_steps) or (None, [])."""
+    import glob, os, re, torch
+    if top_k < 2 or not os.path.isdir(ckpt_root):
+        return None, []
+    step_loss = {}
+    for entry in (log_history or []):
+        if 'eval_loss' in entry and 'step' in entry:
+            step_loss[int(entry['step'])] = float(entry['eval_loss'])
+    cands = []
+    for d in glob.glob(os.path.join(ckpt_root, 'checkpoint-*')):
+        m = re.search(r'checkpoint-(\d+)$', d)
+        if not m:
+            continue
+        st = int(m.group(1))
+        sf = os.path.join(d, 'adapter_model.safetensors')
+        bf = os.path.join(d, 'adapter_model.bin')
+        wf = sf if os.path.isfile(sf) else (bf if os.path.isfile(bf) else None)
+        if wf and st in step_loss:
+            cands.append((step_loss[st], st, wf))
+    if len(cands) < 2:
+        return None, []
+    cands.sort(key=lambda x: x[0])
+    picked = cands[:top_k]
+    inv_w = [1.0 / max(1e-4, loss) for loss, _, _ in picked]
+    w_sum = sum(inv_w)
+    norm_w = [w / w_sum for w in inv_w]
+
+    avg_sd, orig_dtypes = {}, {}
+    for w, (loss, st, wf) in zip(norm_w, picked):
+        if wf.endswith('.safetensors'):
+            from safetensors.torch import load_file
+            sd = load_file(wf, device='cpu')
+        else:
+            sd = torch.load(wf, map_location='cpu')
+        for k, v in sd.items():
+            if k not in avg_sd:
+                orig_dtypes[k] = v.dtype
+                avg_sd[k] = v.float() * w
+            else:
+                avg_sd[k] = avg_sd[k] + v.float() * w
+    for k in list(avg_sd.keys()):
+        avg_sd[k] = avg_sd[k].to(orig_dtypes[k])
+    return avg_sd, [(st, round(loss, 4)) for loss, st, _ in picked]
+
+
+
+def _cpo_seq_avg_logprob(model, input_ids, attention_mask, prompt_lens):
+    """長さ正規化された応答トークン平均対数確率を計算（プロンプト部はマスク）。"""
+    import torch
+    import torch.nn.functional as F
+    out = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
+    logits = out.logits[:, :-1, :].float()
+    targets = input_ids[:, 1:]
+    log_probs = F.log_softmax(logits, dim=-1)
+    tok_lp = torch.gather(log_probs, dim=-1, index=targets.unsqueeze(-1)).squeeze(-1)
+    bsz, seq_len = targets.shape
+    pos = torch.arange(seq_len, device=targets.device).unsqueeze(0).expand(bsz, seq_len)
+    p_lens = torch.tensor(prompt_lens, device=targets.device).unsqueeze(1)
+    # target index i corresponds to original token index i+1; response starts at prompt_len
+    resp_mask = (pos >= (p_lens - 1)) & (attention_mask[:, 1:] > 0)
+    denom = resp_mask.sum(dim=-1).clamp(min=1).float()
+    return (tok_lp * resp_mask.float()).sum(dim=-1) / denom
+
+
+def _load_cpo_pairs(work_dir: str, pipe: dict):
+    """Phase 3 CPO 用選好ペア読込（不正行・chosen==rejected・ベンチ2000/159一致行をNFKC+空白正規化で除外）。"""
+    import json, os, re, unicodedata as _ud
+
+    def _norm(txt: str) -> str:
+        return re.sub(r'\s+', ' ', _ud.normalize('NFKC', txt)).strip()
+
+    info = {'file': pipe.get('cpo_pairs_file'), 'read': 0, 'used': 0, 'bad': 0, 'leak_excluded': 0}
+    fn = pipe.get('cpo_pairs_file')
+    if not fn:
+        info['missing'] = True
+        return [], info
+    path = os.path.join(work_dir, fn)
+    if not os.path.isfile(path):
+        info['missing'] = True
+        return [], info
+
+    leak = set()
+    b2p = os.path.join(work_dir, pipe['stat_eval_benchmark_file'])
+    if os.path.isfile(b2p):
+        with open(b2p, encoding='utf-8') as f:
+            for it in json.load(f)['items']:
+                leak.add((it['sl'], it['tl'], _norm(it['src'])))
+    b1p = os.path.join(work_dir, pipe['eval_benchmark_file'])
+    if os.path.isfile(b1p):
+        with open(b1p, encoding='utf-8') as f:
+            b1 = json.load(f)
+        for sl, tl, s in b1['std_tests'] + b1['unseen_tests']:
+            leak.add((sl, tl, _norm(s)))
+    import glob as _glob
+    for _ext_gz in sorted(_glob.glob(os.path.join(work_dir, 'external_bench_*.jsonl.gz'))):
+        try:
+            with gzip.open(_ext_gz, 'rt', encoding='utf-8') as _ef:
+                for _eln in _ef:
+                    _er = json.loads(_eln)
+                    _ed = (_er.get('direction') or _er.get('dir') or '')
+                    if '->' in _ed:
+                        _esl, _etl = _ed.split('->', 1)
+                        _esrc = _er.get('source') or _er.get('src') or _er.get('input') or ''
+                        _etgt = _er.get('target') or _er.get('ref') or _er.get('output') or ''
+                        if _esrc:
+                            leak.add((_esl, _etl, _norm(_esrc)))
+                        if _etgt:
+                            leak.add((_etl, _esl, _norm(_etgt)))
+        except Exception:
+            pass
+
+    rows = []
+    with open(path, encoding='utf-8') as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            info['read'] += 1
+            try:
+                r = json.loads(line)
+            except json.JSONDecodeError:
+                info['bad'] += 1
+                continue
+            sl = (r.get('src_lang') or '').strip()
+            tl = (r.get('tgt_lang') or '').strip()
+            s = (r.get('source') or '').strip()
+            ch = (r.get('chosen') or '').strip()
+            rj = (r.get('rejected') or '').strip()
+            if (sl, tl) not in (('ja', 'ne'), ('ne', 'ja'), ('ja', 'vi'), ('vi', 'ja')) or not (s and ch and rj) or ch == rj:
+                info['bad'] += 1
+                continue
+            if (sl, tl, _norm(s)) in leak or (tl, sl, _norm(ch)) in leak:
+                info['leak_excluded'] += 1
+                continue
+            rows.append({
+                'src_lang': sl, 'tgt_lang': tl, 'source': s, 'chosen': ch, 'rejected': rj,
+                'glossary': r.get('glossary') or [], 'domain': r.get('domain', ''),
+            })
+    info['used'] = len(rows)
+    return rows, info
+
+
+def _run_phase3_cpo(
+    model,
+    tokenizer,
+    cpo_rows: list,
+    cpo_cfg: dict,
+    max_seq_len: int,
+    eval_fn,
+    post_p2_loss: float,
+    use_bf16: bool,
+    has_cuda: bool,
+    prof=None,
+):
+    """Phase 3: Contrastive Preference Optimization (ALMA-R / CPO, Xu et al. ICML 2024).
+    参照モデル不要（VRAM増0）・長さ正規化・NLLアンカー付き・VAL損失安全ゲート付き。
+    """
+    import copy, gc, math, random, time
+    import torch
+    import torch.nn.functional as F
+    from peft import get_peft_model_state_dict, set_peft_model_state_dict
+
+    if not cpo_cfg.get('enabled', True) or not cpo_rows:
+        return post_p2_loss, 0.0, False
+
+    t0 = time.time()
+    epochs = int(cpo_cfg.get('num_train_epochs', 2))
+    lr = float(cpo_cfg.get('learning_rate', 8e-6))
+    wd = float(cpo_cfg.get('weight_decay', 0.01))
+    warmup_ratio = float(cpo_cfg.get('warmup_ratio', 0.1))
+    max_grad_norm = float(cpo_cfg.get('max_grad_norm', 1.0))
+    beta = float(cpo_cfg.get('beta', 2.0))
+    nll_w = float(cpo_cfg.get('nll_weight', 1.0))
+    bs = max(1, int(cpo_cfg.get('batch_size', 4)))
+    grad_accum = max(1, int(cpo_cfg.get('grad_accum', 4)))
+    if torch.cuda.is_available():
+        _cpo_vram = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+        _eff_bs = bs * grad_accum
+        if use_bf16 and _cpo_vram >= 35 and _eff_bs >= 8:
+            bs = min(_eff_bs, 16)          # A100 40/80GB
+            grad_accum = max(1, _eff_bs // bs)
+        elif use_bf16 and _cpo_vram >= 20 and _eff_bs >= 8:
+            bs = min(_eff_bs, 8)           # L4 22.5GB
+            grad_accum = max(1, _eff_bs // bs)
+        elif not use_bf16:
+            bs = min(bs, 2)                # T4 fp32 安全保護
+            grad_accum = max(1, _eff_bs // bs)
+    max_val_inc = float(cpo_cfg.get('max_val_loss_increase', 0.015))
+    min_pref_acc = float(cpo_cfg.get('min_pref_acc', 0.70))
+    seed = int(cpo_cfg.get('seed', 2026121603))
+
+    eos_id = tokenizer.eos_token_id
+    pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else eos_id
+    # SFT (_make_tokenize_fn) と完全統一: BOS付きプロンプト + '<|plamo:tag|>' 終端トークン
+    stop_tok_ids = tokenizer('<|plamo:tag|>', add_special_tokens=False).input_ids or [eos_id]
+    n_stop = len(stop_tok_ids)
+
+    # Pre-tokenize all (prompt, chosen, rejected) triplets
+    encoded = []
+    for r in cpo_rows:
+        prefix = _build_pfml3_prefix(r, drop_glossary=True)
+        p_ids = tokenizer(prefix, add_special_tokens=True).input_ids
+        c_ids = tokenizer(r['chosen'].strip(), add_special_tokens=False).input_ids + stop_tok_ids
+        r_ids = tokenizer(r['rejected'].strip(), add_special_tokens=False).input_ids + stop_tok_ids
+        if len(p_ids) >= max_seq_len - 4:
+            continue
+        if len(p_ids) + max(len(c_ids), len(r_ids)) > max_seq_len:
+            keep_resp = max(n_stop + 1, max_seq_len - len(p_ids))
+            c_ids = (c_ids[:keep_resp - n_stop] + stop_tok_ids) if len(c_ids) > keep_resp else c_ids
+            r_ids = (r_ids[:keep_resp - n_stop] + stop_tok_ids) if len(r_ids) > keep_resp else r_ids
+        encoded.append((p_ids + c_ids, p_ids + r_ids, len(p_ids)))
+
+    if not encoded:
+        return post_p2_loss, 0.0, False
+
+    def _collate_side(seqs):
+        ml = max(len(s) for s in seqs)
+        ids = torch.full((len(seqs), ml), pad_id, dtype=torch.long)
+        mask = torch.zeros((len(seqs), ml), dtype=torch.long)
+        for i, s in enumerate(seqs):
+            ids[i, :len(s)] = torch.tensor(s, dtype=torch.long)
+            mask[i, :len(s)] = 1
+        return ids, mask
+
+    device = next(model.parameters()).device
+
+    def _eval_pref_acc():
+        model.eval()
+        wins = 0
+        with torch.no_grad():
+            for i in range(0, len(encoded), bs):
+                chunk = encoded[i:i + bs]
+                c_ids, c_mask = _collate_side([x[0] for x in chunk])
+                r_ids, r_mask = _collate_side([x[1] for x in chunk])
+                plens = [x[2] for x in chunk]
+                c_ids, c_mask = c_ids.to(device), c_mask.to(device)
+                r_ids, r_mask = r_ids.to(device), r_mask.to(device)
+                with torch.amp.autocast('cuda', dtype=torch.bfloat16, enabled=(has_cuda and use_bf16)):
+                    c_lp = _cpo_seq_avg_logprob(model, c_ids, c_mask, plens)
+                    r_lp = _cpo_seq_avg_logprob(model, r_ids, r_mask, plens)
+                wins += int((c_lp > r_lp).sum().item())
+        return wins / max(1, len(encoded))
+
+    pre_acc = _eval_pref_acc()
+    backup_sd = {k: v.detach().cpu().clone() for k, v in get_peft_model_state_dict(model).items()}
+    print(f'🎯 [Phase3:CPO] 開始: pairs={len(encoded)}, ep={epochs}, lr={lr}, beta={beta}, nll_w={nll_w} | 学習前pref_acc={pre_acc:.1%}')
+
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(trainable, lr=lr, weight_decay=wd)
+    total_steps = max(1, math.ceil(len(encoded) * epochs / (bs * grad_accum)))
+    warmup_steps = max(1, int(total_steps * warmup_ratio))
+
+    def _lr_lambda(step):
+        if step < warmup_steps:
+            return float(step + 1) / float(warmup_steps)
+        prog = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+        return max(0.1, 0.5 * (1.0 + math.cos(math.pi * prog)))
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, _lr_lambda)
+    rng = random.Random(seed)
+    model.train()
+    optimizer.zero_grad()
+    micro = 0
+    for ep in range(epochs):
+        order = list(range(len(encoded)))
+        rng.shuffle(order)
+        ep_loss = 0.0
+        ep_n = 0
+        for start in range(0, len(order), bs):
+            chunk = [encoded[idx] for idx in order[start:start + bs]]
+            c_ids, c_mask = _collate_side([x[0] for x in chunk])
+            r_ids, r_mask = _collate_side([x[1] for x in chunk])
+            plens = [x[2] for x in chunk]
+            c_ids, c_mask = c_ids.to(device), c_mask.to(device)
+            r_ids, r_mask = r_ids.to(device), r_mask.to(device)
+            with torch.amp.autocast('cuda', dtype=torch.bfloat16, enabled=(has_cuda and use_bf16)):
+                c_lp = _cpo_seq_avg_logprob(model, c_ids, c_mask, plens)
+                r_lp = _cpo_seq_avg_logprob(model, r_ids, r_mask, plens)
+                pref_loss = -F.logsigmoid(beta * (c_lp - r_lp)).mean()
+                nll_loss = (-c_lp).mean()
+                loss = (pref_loss + nll_w * nll_loss) / grad_accum
+            loss.backward()
+            ep_loss += float((pref_loss + nll_w * nll_loss).detach().item()) * len(chunk)
+            ep_n += len(chunk)
+            micro += 1
+            if micro % grad_accum == 0 or (start + bs >= len(order) and ep == epochs - 1):
+                torch.nn.utils.clip_grad_norm_(trainable, max_grad_norm)
+                optimizer.step()
+                scheduler.step()
+                optimizer.zero_grad()
+        print(f'   [Phase3:CPO] epoch {ep + 1}/{epochs} avg_loss={ep_loss / max(1, ep_n):.4f}')
+
+    post_acc = _eval_pref_acc()
+    cpo_val_loss = float(eval_fn())
+    adopted = (cpo_val_loss <= post_p2_loss + max_val_inc) and (post_acc >= min_pref_acc)
+    dt = time.time() - t0
+    if adopted:
+        print(f'✅ [Phase3:CPO] 採用: pref_acc {pre_acc:.1%} → {post_acc:.1%} | eval_loss {post_p2_loss:.4f} → {cpo_val_loss:.4f} ({cpo_val_loss - post_p2_loss:+.4f}) | 所要 {dt:.1f}s')
+        final_loss = cpo_val_loss
+    else:
+        set_peft_model_state_dict(model, backup_sd)
+        print(f'↩️ [Phase3:CPO] 安全ゲートにより見送り (eval_loss={cpo_val_loss:.4f} vs 上限{post_p2_loss + max_val_inc:.4f}, pref_acc={post_acc:.1%}) → Phase 2ベスト維持')
+        final_loss = post_p2_loss
+
+    del backup_sd, optimizer, scheduler
+    gc.collect()
+    if has_cuda:
+        torch.cuda.empty_cache()
+    if prof is not None:
+        prof.mark('Phase3:CPO選好最適化')
+    return final_loss, post_acc, adopted
+
+
+def train_reboot_v1(
+    work_dir: str = DEFAULT_WORK_DIR,
+    out_dir: str = DEFAULT_OUT_DIR,
+):
+    """セル3：ベース PLaMo 3 から真っさらな LoRA (r=32, alpha=64) を3フェーズ（Phase1統合→Phase2介護仕上げ→Phase3 CPO）学習する。"""
+    import gc, inspect, json, os, shutil, time, warnings, torch
+    from datasets import load_dataset
+    from transformers import AutoTokenizer, AutoModelForCausalLM, Trainer, TrainingArguments, EarlyStoppingCallback
+    from peft import LoraConfig, get_peft_model
+
+    warnings.filterwarnings('ignore', message='.*following kwargs may not be supported.*')
+    _prof = _PhaseProfiler('Cell3:RebootTrain')
+    cfg = _load_rules_cfg(work_dir)
+    pipe = cfg['pipeline']
+    lora_cfg = cfg['lora']
+    tr_cfg = cfg['training']
+
+    MODEL_ID = pipe['model_id']
+    P1_JSONL = os.path.join(out_dir, pipe['train_phase1_jsonl'])
+    P2_JSONL = os.path.join(out_dir, pipe['train_phase2_jsonl'])
+    VAL_JSONL = os.path.join(out_dir, pipe['val_jsonl_name'])
+    for req_p in (P1_JSONL, P2_JSONL, VAL_JSONL):
+        assert os.path.exists(req_p), f'❌ 学習データが見つかりません: {req_p}（先にセル2を実行してください）'
+
+    import sys as _sys
+    for _attr in ('last_traceback', 'last_value', 'last_exc'):
+        if hasattr(_sys, _attr):
+            try:
+                setattr(_sys, _attr, None)
+            except Exception:
+                pass
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    rt = _configure_runtime_resources(torch)
+    has_cuda, gpu_name, gpu_vram_gb, use_bf16, cpu_workers = (
+        rt['has_cuda'], rt['gpu_name'], rt['vram_gb'], rt['use_bf16'], rt['cpu_workers']
+    )
+    train_dtype = torch.bfloat16 if use_bf16 else torch.float32
+    per_dev_bs, eval_bs, grad_accum = rt['train_bs'], rt['eval_bs'], rt['grad_accum']
+
+    print(f'🚀 Clean-Slate Reboot v1 学習開始 | Base={MODEL_ID} | LoRA r={lora_cfg["r"]}, alpha={lora_cfg["lora_alpha"]} | GPU={gpu_name} ({gpu_vram_gb:.1f}GB)')
+    tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, trust_remote_code=True)
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+
+    base_model = AutoModelForCausalLM.from_pretrained(
+        MODEL_ID, dtype=train_dtype, device_map=({'': 0} if has_cuda else 'cpu'), trust_remote_code=True,
+    )
+    base_model.config.use_cache = False
+
+    peft_config = LoraConfig(
+        r=int(lora_cfg['r']),
+        lora_alpha=int(lora_cfg['lora_alpha']),
+        lora_dropout=float(lora_cfg['lora_dropout']),
+        bias=lora_cfg['bias'],
+        task_type=lora_cfg['task_type'],
+        target_modules=list(lora_cfg['target_modules']),
+    )
+    model = get_peft_model(base_model, peft_config)
+    model.print_trainable_parameters()
+    _prof.mark('ベースモデル＋新規LoRA初期化')
+
+    tok_fn = _make_tokenize_fn(tokenizer, int(tr_cfg['max_seq_len']))
+    collator = _make_pad_collator(tokenizer)
+
+    map_procs = cpu_workers
+    _kim = bool(rt.get('keep_in_memory', False))
+    print(f"⚡ メモリ/ディスク最適化: RAM={rt.get('ram_gb', 0):.1f}GB | keep_in_memory={_kim} | fast_cache={rt.get('fast_cache_dir')}")
+    raw_p1 = load_dataset('json', data_files=P1_JSONL, split='train', keep_in_memory=_kim)
+    ds_p1 = raw_p1.map(tok_fn, fn_kwargs={'is_train': True, 'phase_parity': 0}, remove_columns=raw_p1.column_names, num_proc=map_procs, keep_in_memory=_kim)
+    raw_p2 = load_dataset('json', data_files=P2_JSONL, split='train', keep_in_memory=_kim)
+    ds_p2 = raw_p2.map(tok_fn, fn_kwargs={'is_train': True, 'phase_parity': 1}, remove_columns=raw_p2.column_names, num_proc=map_procs, keep_in_memory=_kim)
+    raw_val = load_dataset('json', data_files=VAL_JSONL, split='train', keep_in_memory=_kim)
+    ds_val = raw_val.map(tok_fn, fn_kwargs={'is_train': False}, remove_columns=raw_val.column_names, num_proc=min(4, map_procs), keep_in_memory=_kim)
+    _prof.mark('データセット読込・トークナイズ')
+
+    ta_params = set(inspect.signature(TrainingArguments.__init__).parameters.keys())
+
+    def _run_phase(phase_name: str, ds_train, p_cfg: dict, ckpt_subdir: str):
+        ckpt_dir_abs = os.path.join(out_dir, ckpt_subdir)
+        if os.path.exists(ckpt_dir_abs):
+            shutil.rmtree(ckpt_dir_abs)
+        cur_bs, cur_eval_bs, cur_accum = per_dev_bs, eval_bs, grad_accum
+        for _mname, _m in model.named_modules():
+            if isinstance(_m, torch.nn.Dropout) and 'lora_dropout' in _mname:
+                _m.p = float(p_cfg['dropout'])
+
+        def _make_tr(cbs, cebs, cacc):
+            steps_ep = max(1, len(ds_train) // max(1, cbs * cacc))
+            evals_per_ep = max(1, int(p_cfg.get('evals_per_epoch', 3)))
+            eval_iv = max(20, steps_ep // evals_per_ep)
+            nef_alpha = float(p_cfg.get('neftune_noise_alpha', 0.0))
+            ls_factor = float(p_cfg.get('label_smoothing_factor', 0.0))
+            kw = dict(
+                output_dir=os.path.join(out_dir, ckpt_subdir),
+                num_train_epochs=p_cfg['num_train_epochs'],
+                per_device_train_batch_size=cbs,
+                per_device_eval_batch_size=cebs,
+                eval_accumulation_steps=4,
+                prediction_loss_only=True,
+                gradient_accumulation_steps=cacc,
+                learning_rate=p_cfg['learning_rate'],
+                lr_scheduler_type='cosine_with_min_lr' if 'lr_scheduler_kwargs' in ta_params else 'cosine',
+                warmup_ratio=p_cfg['warmup_ratio'],
+                weight_decay=p_cfg['weight_decay'],
+                max_grad_norm=p_cfg['max_grad_norm'],
+                fp16=False,
+                bf16=use_bf16,
+                tf32=use_bf16,
+                optim='adamw_torch_fused' if has_cuda else 'adamw_torch',
+                group_by_length=True,
+                dataloader_num_workers=cpu_workers,
+                dataloader_pin_memory=has_cuda,
+                dataloader_persistent_workers=(cpu_workers > 0),
+                dataloader_prefetch_factor=4,
+                logging_steps=25,
+                eval_strategy='steps',
+                eval_steps=eval_iv,
+                save_strategy='steps',
+                save_steps=eval_iv,
+                save_total_limit=max(2, int(p_cfg.get('checkpoint_avg_top_k', 0))),
+                load_best_model_at_end=True,
+                metric_for_best_model='eval_loss',
+                greater_is_better=False,
+                disable_tqdm=True,
+                report_to='none',
+                remove_unused_columns=False,
+            )
+            if 'lr_scheduler_kwargs' in ta_params:
+                kw['lr_scheduler_kwargs'] = {'min_lr_rate': 0.1}
+            if ls_factor > 0.0:
+                kw['label_smoothing_factor'] = ls_factor
+            if nef_alpha > 0.0:
+                kw['neftune_noise_alpha'] = nef_alpha
+            if 'eval_strategy' not in ta_params and 'evaluation_strategy' in ta_params:
+                kw['evaluation_strategy'] = kw.pop('eval_strategy')
+            kw = {k: v for k, v in kw.items() if k in ta_params}
+            lp_ratio = float(p_cfg.get('loraplus_lr_ratio', 1.0))
+            tr_cls = _make_loraplus_trainer_cls(Trainer, lr_ratio=lp_ratio)
+            return tr_cls(
+                model=model,
+                args=TrainingArguments(**kw),
+                train_dataset=ds_train,
+                eval_dataset=ds_val,
+                data_collator=collator,
+                callbacks=[EarlyStoppingCallback(
+                    early_stopping_patience=p_cfg['early_stopping_patience'],
+                    early_stopping_threshold=p_cfg['early_stopping_threshold'],
+                )],
+            )
+
+        trainer = _make_tr(cur_bs, cur_eval_bs, cur_accum)
+        pre_l = None
+        for ev_try in range(3):
+            try:
+                pre_l = float(trainer.evaluate()['eval_loss'])
+                break
+            except (torch.cuda.OutOfMemoryError, RuntimeError) as oom_e:
+                del trainer
+                gc.collect()
+                if has_cuda:
+                    torch.cuda.empty_cache()
+                if 'out of memory' not in str(oom_e).lower() or ev_try == 2 or cur_eval_bs <= 2:
+                    raise
+                cur_eval_bs = max(2, cur_eval_bs // 2)
+                print(f'⚠️ [{phase_name}] 評価OOM検出 → EvalBS半減: {cur_eval_bs}')
+                trainer = _make_tr(cur_bs, cur_eval_bs, cur_accum)
+        print(f'📊 [{phase_name}] 学習前 eval_loss: {pre_l:.4f} (n={len(ds_train)}, ep={p_cfg["num_train_epochs"]}, lr={p_cfg["learning_rate"]})')
+        assert pre_l < float(tr_cfg['pre_eval_loss_max']), f'❌ 異常な初期eval_loss ({pre_l:.4f})'
+
+        from peft import get_peft_model_state_dict, set_peft_model_state_dict
+        pre_train_sd = {k: v.detach().cpu().clone() for k, v in get_peft_model_state_dict(model).items()}
+        t0 = time.time()
+        for attempt in range(3):
+            try:
+                trainer.train()
+                break
+            except (torch.cuda.OutOfMemoryError, RuntimeError) as oom_e:
+                del trainer
+                gc.collect()
+                if has_cuda:
+                    torch.cuda.empty_cache()
+                if 'out of memory' not in str(oom_e).lower() or attempt == 2 or cur_bs <= 2:
+                    del pre_train_sd
+                    raise
+                set_peft_model_state_dict(model, pre_train_sd)
+                cur_bs = max(2, cur_bs // 2)
+                cur_eval_bs = max(4, cur_eval_bs // 2)
+                cur_accum *= 2
+                if hasattr(model, 'gradient_checkpointing_enable'):
+                    try:
+                        model.gradient_checkpointing_enable()
+                    except Exception:
+                        pass
+                print(f'⚠️ [{phase_name}] OOM検出 → 重み復元＋バッチ調整+GC有効化: TrainBS={cur_bs}x{cur_accum}, EvalBS={cur_eval_bs}')
+                trainer = _make_tr(cur_bs, cur_eval_bs, cur_accum)
+        del pre_train_sd
+
+        post_l = float(trainer.evaluate()['eval_loss'])
+        avg_top_k = int(p_cfg.get('checkpoint_avg_top_k', 0))
+        if avg_top_k >= 2:
+            avg_sd, used_ckpts = _average_top_lora_checkpoints(ckpt_dir_abs, getattr(trainer.state, 'log_history', []), top_k=avg_top_k)
+            if avg_sd is not None:
+                from peft import get_peft_model_state_dict, set_peft_model_state_dict
+                backup_sd = {k: v.detach().cpu().clone() for k, v in get_peft_model_state_dict(model).items()}
+                set_peft_model_state_dict(model, avg_sd)
+                avg_l = float(trainer.evaluate()['eval_loss'])
+                if avg_l <= post_l + 0.001:
+                    print(f'   🧩 [{phase_name}] Top-{len(used_ckpts)} チェックポイント平均採用 {used_ckpts}: eval_loss {post_l:.4f} → {avg_l:.4f}')
+                    post_l = avg_l
+                else:
+                    set_peft_model_state_dict(model, backup_sd)
+                    print(f'   ↩️ [{phase_name}] チェックポイント平均見送り ({avg_l:.4f} > {post_l:.4f}) → 単体ベスト維持')
+                del backup_sd, avg_sd
+        dt = time.time() - t0
+        print(f'✅ [{phase_name}] 完了: eval_loss {pre_l:.4f} → {post_l:.4f} ({post_l - pre_l:+.4f}) | 所要 {dt:.1f}s')
+        del trainer
+        gc.collect()
+        if has_cuda:
+            torch.cuda.empty_cache()
+        _prof.mark(f'{phase_name}学習')
+        return pre_l, post_l
+
+    if has_cuda:
+        torch.cuda.reset_peak_memory_stats()
+
+    pre_p1, post_p1 = _run_phase('Phase1:Unified33333', ds_p1, tr_cfg['phase1'], 'ckpt_reboot_v1_p1')
+    p1_local = os.path.join(out_dir, pipe['phase1_adapter_name'])
+    if os.path.exists(p1_local):
+        shutil.rmtree(p1_local)
+    model.save_pretrained(p1_local)
+    tokenizer.save_pretrained(p1_local)
+
+    pre_p2, post_p2 = _run_phase('Phase2:CarePolish', ds_p2, tr_cfg['phase2'], 'ckpt_reboot_v1_p2')
+
+    # Phase 3: Contrastive Preference Optimization (CPO) with SFT-aligned tokens, apples-to-apples VAL gate & OOM fallback
+    final_loss, cpo_pref_acc, cpo_adopted = post_p2, 0.0, False
+    cpo_cfg = tr_cfg.get('phase3_cpo', {}) or {}
+    cpo_status = 'skipped_disabled'
+    cpo_info = {}
+    if cpo_cfg.get('enabled', False):
+        cpo_rows, cpo_info = _load_cpo_pairs(work_dir, pipe)
+        print(
+            f"📥 [Phase3:CPO] ペア読込: {cpo_info.get('file')} | 読込{cpo_info['read']} / 使用{cpo_info['used']} "
+            f"/ 不正{cpo_info['bad']} / ベンチ一致除外{cpo_info['leak_excluded']}"
+        )
+        if not cpo_rows:
+            cpo_status = 'skipped_no_pairs'
+            print('⚠️ [Phase3:CPO] 有効だが使えるペアが0件 → スキップ（Phase 2 の結果を最終とします）')
+        else:
+            p2_cfg = tr_cfg['phase2']
+
+            def _eval_val_loss_for_cpo():
+                ev_bs_cur = eval_bs
+                for ev_try in range(3):
+                    ev_kw = dict(
+                        output_dir=os.path.join(out_dir, 'ckpt_reboot_v1_p3_eval'),
+                        per_device_eval_batch_size=ev_bs_cur,
+                        eval_accumulation_steps=4,
+                        prediction_loss_only=True,
+                        fp16=False,
+                        bf16=use_bf16,
+                        tf32=use_bf16,
+                        dataloader_num_workers=min(4, cpu_workers),
+                        dataloader_pin_memory=has_cuda,
+                        save_strategy='no',
+                        disable_tqdm=True,
+                        report_to='none',
+                        remove_unused_columns=False,
+                    )
+                    ls_f = float(p2_cfg.get('label_smoothing_factor', 0.0))
+                    if ls_f > 0.0:
+                        ev_kw['label_smoothing_factor'] = ls_f
+                    ev_kw = {k: v for k, v in ev_kw.items() if k in ta_params}
+                    ev_tr = Trainer(model=model, args=TrainingArguments(**ev_kw), eval_dataset=ds_val, data_collator=collator)
+                    try:
+                        return float(ev_tr.evaluate()['eval_loss'])
+                    except (torch.cuda.OutOfMemoryError, RuntimeError) as oom_e:
+                        if 'out of memory' not in str(oom_e).lower() or ev_try == 2 or ev_bs_cur <= 2:
+                            raise
+                        ev_bs_cur = max(2, ev_bs_cur // 2)
+                        print(f'⚠️ [Phase3:CPO] 評価OOM検出 → EvalBS半減: {ev_bs_cur}')
+                    finally:
+                        del ev_tr
+                        gc.collect()
+                        if has_cuda:
+                            torch.cuda.empty_cache()
+
+            p2_ref_loss = _eval_val_loss_for_cpo()
+            print(f'📏 [Phase3:CPO] 基準 eval_loss（Phase 2 後・同条件再測定）: {p2_ref_loss:.4f}（Phase 2 記録値 {post_p2:.4f}）')
+
+            from peft import get_peft_model_state_dict, set_peft_model_state_dict
+            p2_backup_sd = {k: v.detach().cpu().clone() for k, v in get_peft_model_state_dict(model).items()}
+            cpo_err = None
+            try:
+                final_loss, cpo_pref_acc, cpo_adopted = _run_phase3_cpo(
+                    model=model,
+                    tokenizer=tokenizer,
+                    cpo_rows=cpo_rows,
+                    cpo_cfg=cpo_cfg,
+                    max_seq_len=int(tr_cfg['max_seq_len']),
+                    eval_fn=_eval_val_loss_for_cpo,
+                    post_p2_loss=p2_ref_loss,
+                    use_bf16=use_bf16,
+                    has_cuda=has_cuda,
+                    prof=_prof,
+                )
+                cpo_status = 'adopted' if cpo_adopted else 'rejected_by_gate'
+                if not cpo_adopted:
+                    final_loss = post_p2
+            except (torch.cuda.OutOfMemoryError, RuntimeError) as cpo_e:
+                cpo_err = f'{type(cpo_e).__name__}: {str(cpo_e)[:200]}'
+            if cpo_err is not None:
+                set_peft_model_state_dict(model, p2_backup_sd)
+                final_loss, cpo_pref_acc, cpo_adopted = post_p2, 0.0, False
+                cpo_status = 'error'
+                print(f'⚠️ [Phase3:CPO] 実行時エラーのためスキップし Phase 2 の重みに戻しました: {cpo_err}')
+            del p2_backup_sd
+            gc.collect()
+            if has_cuda:
+                torch.cuda.empty_cache()
+            ev_dir = os.path.join(out_dir, 'ckpt_reboot_v1_p3_eval')
+            if os.path.exists(ev_dir):
+                shutil.rmtree(ev_dir, ignore_errors=True)
+    else:
+        print('ℹ️ [Phase3:CPO] 設定で無効 → スキップ（Phase 2 の結果を最終とします）')
+
+    local_adapter = os.path.join(out_dir, pipe['output_adapter_name'])
+    drive_adapter = os.path.join(work_dir, pipe['output_adapter_name'])
+    if os.path.exists(local_adapter):
+        shutil.rmtree(local_adapter)
+    model.save_pretrained(local_adapter)
+    tokenizer.save_pretrained(local_adapter)
+    if os.path.exists(drive_adapter):
+        shutil.rmtree(drive_adapter)
+    shutil.copytree(local_adapter, drive_adapter)
+
+    state_file = os.path.join(work_dir, pipe['progress_file'])
+    state = json.load(open(state_file, encoding='utf-8')) if os.path.exists(state_file) else {}
+    sk = pipe['stage_key']
+    state.setdefault('stage_eval_loss', {})[sk] = round(final_loss, 4)
+    state[f'stage{sk}_pre_eval_loss'] = round(pre_p2, 4)
+    state[f'stage{sk}_phase1_eval_loss'] = round(post_p1, 4)
+    state[f'stage{sk}_phase2_eval_loss'] = round(post_p2, 4)
+    state[f'stage{sk}_phase3_cpo_eval_loss'] = round(final_loss, 4)
+    state[f'stage{sk}_phase3_cpo_pref_acc'] = round(cpo_pref_acc, 4)
+    state[f'stage{sk}_phase3_cpo_adopted'] = bool(cpo_adopted)
+    state[f'stage{sk}_phase3_cpo_status'] = cpo_status
+    state[f'stage{sk}_phase3_cpo_pairs_used'] = int(cpo_info.get('used', 0))
+    state[f'stage{sk}_base_pre_eval_loss'] = round(pre_p1, 4)
+    state[f'stage{sk}_drift'] = round(final_loss - pre_p2, 4)
+    with open(state_file, 'w', encoding='utf-8') as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
+
+    del model, base_model
+    gc.collect()
+    if has_cuda:
+        torch.cuda.empty_cache()
+    _prof.mark('アダプター保存・Drive同期')
+    _prof.summary()
+    print('👉 次にセル4を実行して、Dev 159問 Smart Auto-Loop（3層トリアージ＋候補GGUF生成）を行ってください。')
+    return {'base_pre_loss': pre_p1, 'phase1_loss': post_p1, 'phase2_loss': post_p2, 'phase3_cpo_loss': final_loss, 'phase3_cpo_pref_acc': cpo_pref_acc, 'phase3_cpo_adopted': cpo_adopted}
+
+
+def run_smart_loop_and_triage(
+    work_dir: str = DEFAULT_WORK_DIR,
+    out_dir: str = DEFAULT_OUT_DIR,
+):
+    """セル4：Smart Auto-Loop Engineering（3層トリアージ・LoRA文脈課題のみ限定補習・4倍リプレイ・ローカルGGUF生成）。"""
+    import collections, gc, inspect, json, os, random, re, shutil, subprocess, time, torch
+    from datasets import load_dataset
+    from transformers import AutoTokenizer, AutoModelForCausalLM, Trainer, TrainingArguments, EarlyStoppingCallback
+    from peft import PeftModel
+
+    _prof = _PhaseProfiler('Cell4:SmartLoop')
+    cfg = _load_rules_cfg(work_dir)
+    pipe = cfg['pipeline']
+    tr_cfg = cfg['training']
+    loop_cfg = cfg['autoloop']
+
+    MODEL_ID = pipe['model_id']
+    ADAPTER_NAME = pipe['output_adapter_name']
+    ADAPTER_DIR = os.path.join(work_dir, ADAPTER_NAME)
+    BEST_ADAPTER_DIR = os.path.join(out_dir, f'best_{ADAPTER_NAME}')
+    TRAIN_P1_JSONL = os.path.join(out_dir, pipe['train_phase1_jsonl'])
+    VAL_OUT = os.path.join(out_dir, pipe['val_jsonl_name'])
+    FIX_BANK_NAMES = pipe.get('fix_bank_files') or [pipe['fix_bank_file']]
+    FIX_BANK_PATHS = [os.path.join(work_dir, fn) for fn in FIX_BANK_NAMES if os.path.exists(os.path.join(work_dir, fn))]
+    DOM_BANK_ALIASES = loop_cfg.get('domain_bank_aliases', {})
+    MAX_TGT_PER_DOM = int(loop_cfg.get('max_targeted_per_domain', 80))
+    REG_DIR_BOOST = float(loop_cfg.get('regression_dir_boost', 1.5))
+    OUT_GGUF = os.path.join(out_dir, pipe['stage_gguf_name'])
+    STAGE_GGUF = os.path.join(work_dir, pipe['stage_gguf_name'])
+    STATE_FILE = os.path.join(work_dir, pipe['progress_file'])
+    LOOP_REPORT_FILE = os.path.join(work_dir, pipe['loop_report_file'])
+
+    MAX_AUTO_LOOPS = int(loop_cfg['max_auto_loops'])
+    PATCH_ONLY_LORA_CTX = bool(loop_cfg.get('patch_only_lora_context', True))
+    GLOSS_DOMS = set(loop_cfg['glossary_fixable_domains'])
+    BASE_LOOP_LR = float(loop_cfg['base_lr'])
+    MIN_LOOP_LR = float(loop_cfg['min_lr'])
+    MAX_LOOP_LR = float(loop_cfg['max_lr'])
+    LR_DECAY = float(loop_cfg['lr_decay'])
+    LR_BACKOFF = float(loop_cfg['lr_backoff_factor'])
+    LR_BOOST = float(loop_cfg['lr_boost_factor'])
+    UNDERFIT_DRIFT_TH = float(loop_cfg['underfit_drift_threshold'])
+    MAX_CONSEC_REJECTS = int(loop_cfg['max_consecutive_rejects'])
+    MAX_DOM_WEIGHT = int(loop_cfg['max_domain_weight'])
+    BASE_REPLAY_MULT = float(loop_cfg['base_replay_multiplier'])
+    FORM_ERR_DOM_MAP = loop_cfg['form_error_domain_map']
+    MAX_DRIFT_ALLOWED = float(loop_cfg['max_drift_allowed'])
+    DROPOUT_VAL = float(tr_cfg['phase2']['dropout'])
+    MAX_SEQ_LEN = int(tr_cfg['max_seq_len'])
+
+    rt = _configure_runtime_resources(torch)
+    has_cuda, use_bf16, cpu_workers = rt['has_cuda'], rt['use_bf16'], rt['cpu_workers']
+    eval_dtype = torch.bfloat16 if use_bf16 else torch.float32
+
+    tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, trust_remote_code=True)
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    TAG_ID = tokenizer.convert_tokens_to_ids('<|plamo:tag|>')
+    STOP_IDS = list({tid for tid in [tokenizer.eos_token_id, TAG_ID] if tid is not None and tid >= 0})
+
+    def load_adapter_model(adapter_path: str, trainable: bool = False):
+        gc.collect()
+        if has_cuda:
+            torch.cuda.empty_cache()
+        base = AutoModelForCausalLM.from_pretrained(
+            MODEL_ID, dtype=eval_dtype, device_map=({'': 0} if has_cuda else 'cpu'), trust_remote_code=True,
+        )
+        base.config.use_cache = False
+        m = PeftModel.from_pretrained(base, adapter_path, is_trainable=trainable)
+        if trainable:
+            for mod in m.modules():
+                if isinstance(mod, torch.nn.Dropout):
+                    mod.p = DROPOUT_VAL
+        else:
+            if hasattr(m, 'activation_checkpointing_disable'):
+                m.activation_checkpointing_disable()
+            elif hasattr(m, 'gradient_checkpointing_disable'):
+                m.gradient_checkpointing_disable()
+            m.eval()
+        return m
+
+    init_adapter_dir = _stage_adapter_from_drive(work_dir, out_dir, ADAPTER_NAME, local_prefix='loop_init_', force_sync=True)
+    model = load_adapter_model(init_adapter_dir, trainable=False)
+    _prof.mark('初期モデル・アダプターロード')
+
+    with open(os.path.join(work_dir, pipe['eval_benchmark_file']), encoding='utf-8') as f:
+        eval_cfg = json.load(f)
+    std_tests = [tuple(x) for x in eval_cfg['std_tests']]
+    unseen_tests = [tuple(x) for x in eval_cfg['unseen_tests']]
+    all_tests = std_tests + unseen_tests
+    NG_STRICT = tuple(cfg['data_prep']['ng_ne_strict'])
+    AUDIT_INV = cfg['audit_inversion_rules']
+    SEM_RULES = cfg['semantic_weakness_rules']
+
+    # Build absolute 2,000-item + VAL zero-leak blocklist for patch rounds
+    leak_block = {(sl, tl, s.strip()) for sl, tl, s in all_tests}
+    bench2000_path = os.path.join(work_dir, pipe['stat_eval_benchmark_file'])
+    if os.path.exists(bench2000_path):
+        with open(bench2000_path, encoding='utf-8') as f:
+            for it in json.load(f)['items']:
+                leak_block.add((it['sl'], it['tl'], it['src'].strip()))
+
+    assert os.path.exists(VAL_OUT), f'❌ {VAL_OUT} が見つかりません（先にセル2を実行）'
+    assert os.path.exists(TRAIN_P1_JSONL), f'❌ {TRAIN_P1_JSONL} が見つかりません（先にセル2を実行）'
+    assert len(FIX_BANK_PATHS) > 0, f'❌ 補習バンクが見つかりません: {FIX_BANK_NAMES}'
+
+    val_rows_raw = [json.loads(l) for l in open(VAL_OUT, encoding='utf-8') if l.strip()]
+    val_key_set = (
+        {(r['src_lang'], r['tgt_lang'], r['source'].strip()) for r in val_rows_raw}
+        | {(r['tgt_lang'], r['src_lang'], r['target'].strip()) for r in val_rows_raw}
+    )
+
+    tok_fn = _make_tokenize_fn(tokenizer, MAX_SEQ_LEN)
+    collator = _make_pad_collator(tokenizer)
+    raw_val = load_dataset('json', data_files=VAL_OUT, split='train')
+    ds_val = raw_val.map(lambda r: tok_fn(r, is_train=False), remove_columns=raw_val.column_names)
+    ta_params = set(inspect.signature(TrainingArguments.__init__).parameters.keys())
+    _prof.mark('検証セットトークナイズ')
+
+    pad_cache = {'checked': False, 'zero_pad': False, 'use_cache': False}
+    eval_bs = max(int(loop_cfg['eval_batch_size_bf16'] if use_bf16 else loop_cfg['eval_batch_size_fp32']), rt['inf_bs'])
+
+    def eval_val_loss(cur_model):
+        kw = dict(
+            output_dir=os.path.join(out_dir, 'tmp_reboot_eval'),
+            per_device_eval_batch_size=rt['eval_bs'],
+            eval_accumulation_steps=4,
+            prediction_loss_only=True,
+            dataloader_num_workers=cpu_workers,
+            dataloader_pin_memory=has_cuda,
+            dataloader_persistent_workers=(cpu_workers > 0),
+            dataloader_prefetch_factor=4,
+            bf16=use_bf16, fp16=False, tf32=use_bf16, disable_tqdm=True, report_to='none', remove_unused_columns=False,
+        )
+        kw = {k: v for k, v in kw.items() if k in ta_params}
+        t = Trainer(model=cur_model, args=TrainingArguments(**kw), eval_dataset=ds_val, data_collator=collator)
+        vl = float(t.evaluate()['eval_loss'])
+        del t
+        gc.collect()
+        if has_cuda:
+            torch.cuda.empty_cache()
+        return vl
+
+    def run_full_audit(cur_model, pre_loss: float):
+        if hasattr(cur_model, 'activation_checkpointing_disable'):
+            cur_model.activation_checkpointing_disable()
+        elif hasattr(cur_model, 'gradient_checkpointing_disable'):
+            cur_model.gradient_checkpointing_disable()
+        cur_model.eval()
+        prompts = [
+            f'<|plamo:tag|>dataset<|plamo:msg|>translation<|plamo:tag|>input<|plamo:msg|>{src}<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>{tl}<|plamo:msg|>'
+            for (_, tl, src) in all_tests
+        ]
+        t_inf = time.perf_counter()
+        gens = _translate_batched_safe(cur_model, tokenizer, prompts, STOP_IDS, init_bs=eval_bs, max_new_toks=int(loop_cfg.get('max_new_tokens', 192)), pad_cache=pad_cache, label='Dev159')
+        inf_sec = max(1e-6, time.perf_counter() - t_inf)
+        _prof.mark(f'159問推論 ({len(all_tests)/inf_sec:.1f}問/秒)')
+
+        ng_hits, inv_hits, sem_hits = [], [], []
+        empty_hits = rep_hits = num_miss = special_tok_hits = copy_or_script_hits = len_anom_hits = 0
+        lines = []
+        for i, ((sl, tl, src), gen) in enumerate(zip(all_tests, gens), 1):
+            tag = f'STD-{i:02d}' if i <= len(std_tests) else f'UNSEEN-{i:02d}'
+            lines.append(f'[{tag}] ({sl}->{tl}) {src} => {gen}')
+            if not gen:
+                empty_hits += 1
+            if tl == 'ne':
+                for ng in NG_STRICT:
+                    if ng in gen:
+                        ng_hits.append((i, ng, gen))
+            for ir in AUDIT_INV:
+                if _rule_matches(ir, sl, tl, src, gen):
+                    inv_hits.append((i, ir['reason'], gen))
+            if re.search(r'[0-9]', src) and not re.search(r'[0-9०-९]', gen):
+                num_miss += 1
+            if (
+                re.search(r'(.{4,20})\1{2,}', gen)
+                or re.search(r'(\S{1,12})(?:\s+\1){3,}', gen)
+                or re.search(r'(?<!\S)(\S{2,})(?:\s+\1){2,}(?!\S)', gen)
+            ):
+                rep_hits += 1
+            if '<|plamo:' in gen:
+                special_tok_hits += 1
+            if (
+                gen == src
+                or (tl == 'ne' and re.search(r'[ぁ-んァ-ヶ一-龥]', gen))
+                or (tl == 'vi' and re.search(r'[ぁ-んァ-ヶ一-龥\u0900-\u097F]', gen))
+                or (tl == 'ja' and re.search(r'[\u0900-\u097F]', gen))
+            ):
+                copy_or_script_hits += 1
+            min_ratio = 0.15 if tl == 'ja' else 0.25
+            if gen and (len(gen) < max(2, int(len(src) * min_ratio)) or len(gen) > max(120, int(len(src) * 4.5))):
+                len_anom_hits += 1
+            for sr in SEM_RULES:
+                if _rule_matches(sr, sl, tl, src, gen):
+                    sem_hits.append((i, sr['domain'], sr['reason'], src, gen))
+
+        val_loss = eval_val_loss(cur_model)
+        _prof.mark('隔離検証eval_loss計算')
+        drift = val_loss - pre_loss
+        form_fail = len(ng_hits) + len(inv_hits) + empty_hits + rep_hits + num_miss + special_tok_hits + copy_or_script_hits + max(0, len_anom_hits - 1)
+        lora_ctx_fail = sum(1 for h in sem_hits if h[1] not in GLOSS_DOMS)
+        return {
+            'passed': (form_fail == 0 and drift <= MAX_DRIFT_ALLOWED),
+            'form_fail': form_fail,
+            'sem_fail': len(sem_hits),
+            'lora_ctx_fail': lora_ctx_fail,
+            'val_loss': round(val_loss, 4),
+            'drift': round(drift, 4),
+            'ng_hits': ng_hits,
+            'inv_hits': inv_hits,
+            'empty_hits': empty_hits,
+            'rep_hits': rep_hits,
+            'num_miss': num_miss,
+            'special_tok_hits': special_tok_hits,
+            'copy_or_script_hits': copy_or_script_hits,
+            'len_anom_hits': len_anom_hits,
+            'sem_hits': sem_hits,
+            'lines': lines,
+        }
+
+    def _is_safe_patch_row(r: dict) -> bool:
+        sl, tl, s, t = r['src_lang'], r['tgt_lang'], r['source'].strip(), r['target'].strip()
+        if (sl, tl, s) in leak_block or (tl, sl, t) in leak_block:
+            return False
+        if (sl, tl, s) in val_key_set or (tl, sl, t) in val_key_set:
+            return False
+        if _is_holdout_key(sl, tl, s) or _is_holdout_key(tl, sl, t):
+            return False
+        return True
+
+    cached_fix, cached_base_by_dir = None, None
+    def build_patch_jsonl(dom_weights: dict, r_idx: int, replay_mult: float, regressed_dirs=None):
+        nonlocal cached_fix, cached_base_by_dir
+        if cached_fix is None:
+            cached_fix = []
+            seen_fix = set()
+            for bp in FIX_BANK_PATHS:
+                for l in open(bp, encoding='utf-8'):
+                    if not l.strip():
+                        continue
+                    r = json.loads(l)
+                    fk = (r['src_lang'], r['tgt_lang'], r['source'].strip())
+                    if fk not in seen_fix:
+                        seen_fix.add(fk)
+                        cached_fix.append(r)
+        if cached_base_by_dir is None:
+            cached_base_by_dir = collections.defaultdict(list)
+            for l in open(TRAIN_P1_JSONL, encoding='utf-8'):
+                if not l.strip():
+                    continue
+                r = json.loads(l)
+                if _is_safe_patch_row(r):
+                    cached_base_by_dir[(r['src_lang'], r['tgt_lang'])].append(r)
+
+        rng = random.Random(int(loop_cfg['patch_seed_base']) + r_idx)
+        # Expand weakness domains through configured aliases across all fix banks
+        alias_weight = {}
+        for dom, w in dom_weights.items():
+            for bank_dom in DOM_BANK_ALIASES.get(dom, [dom]):
+                alias_weight[bank_dom] = max(alias_weight.get(bank_dom, 0), int(w))
+
+        by_dom_rows = collections.defaultdict(list)
+        for r in cached_fix:
+            bdom = r.get('domain')
+            if alias_weight.get(bdom, 0) > 0 and _is_safe_patch_row(r):
+                by_dom_rows[bdom].append(r)
+
+        targeted, tgt_keys = [], set()
+        for bdom, rows in by_dom_rows.items():
+            rng.shuffle(rows)
+            w = min(MAX_DOM_WEIGHT, alias_weight[bdom])
+            cap = max(1, MAX_TGT_PER_DOM // max(1, w))
+            for r in rows[:cap]:
+                tgt_keys.add((r['src_lang'], r['tgt_lang'], r['source'].strip()))
+                for _ in range(w):
+                    targeted.append(r)
+        if not targeted:
+            return None, 0, 0
+
+        # Stratified 4-direction replay with regression-direction boost
+        total_avail = sum(len(v) for v in cached_base_by_dir.values())
+        rep_n = min(total_avail, max(200, min(1200, int(len(targeted) * replay_mult))))
+        reg_set = set(regressed_dirs or [])
+        all_dirs = sorted(cached_base_by_dir.keys())
+        dir_weights = {d: (REG_DIR_BOOST if d in reg_set else 1.0) for d in all_dirs}
+        w_sum = sum(dir_weights.values()) or 1.0
+        replay = []
+        for d in all_dirs:
+            quota = max(1, int(round(rep_n * dir_weights[d] / w_sum)))
+            pool = list(cached_base_by_dir[d])
+            rng.shuffle(pool)
+            picked = 0
+            for r in pool:
+                if picked >= quota:
+                    break
+                k = (r['src_lang'], r['tgt_lang'], r['source'].strip())
+                if k not in tgt_keys:
+                    replay.append(r)
+                    picked += 1
+        merged = targeted + replay
+        rng.shuffle(merged)
+        out_p = os.path.join(out_dir, f'reboot_v1_loop_r{r_idx}.jsonl')
+        with open(out_p, 'w', encoding='utf-8') as f:
+            for r in merged:
+                f.write(json.dumps(r, ensure_ascii=False) + '\n')
+        return out_p, len(targeted), len(replay)
+
+    def _collect_patch_domains(audit_obj: dict):
+        doms = collections.Counter()
+        for h in audit_obj['sem_hits']:
+            if PATCH_ONLY_LORA_CTX and h[1] in GLOSS_DOMS:
+                continue
+            doms[h[1]] += 1
+        if audit_obj['ng_hits']:
+            for d in FORM_ERR_DOM_MAP.get('ng_strict', []):
+                doms[d] += len(audit_obj['ng_hits'])
+        for _, reason, _ in audit_obj['inv_hits']:
+            for d in FORM_ERR_DOM_MAP.get(reason, []):
+                doms[d] += 1
+        return doms
+
+    st_now = json.load(open(STATE_FILE, encoding='utf-8')) if os.path.exists(STATE_FILE) else {}
+    sk = pipe['stage_key']
+    base_val_loss = None  # Anchored dynamically to Round 1's actual val_loss for exact drift tracking
+
+    loop_history = []
+    best_score, best_audit, best_round = None, None, 1
+    best_fail_keys = set()
+    prev_doms = collections.Counter()
+    regressed_dirs = set()
+    tried_configs = set()
+    cur_lr, cur_replay_mult, cur_epochs = BASE_LOOP_LR, BASE_REPLAY_MULT, 1
+    consecutive_rejects = 0
+    last_decision = 'init' 
+    soup_alphas = [float(a) for a in loop_cfg.get('model_soup_alphas', [1.0, 0.65, 0.35, 0.20, 0.0])]
+    MIN_PLATEAU_GAIN = float(loop_cfg.get('min_val_loss_gain_plateau', 0.0015))
+    enable_targeted_cpo = bool(loop_cfg.get('enable_targeted_cpo_round', True))
+    used_cpo_rounds = 0
+    seen_fail_signatures = set()
+    all_cpo_pairs, _ = _load_cpo_pairs(work_dir, pipe) if enable_targeted_cpo else ([], {})
+
+    def _lora_l2_norm(cur_model) -> float:
+        from peft import get_peft_model_state_dict as _get_sd
+        sd = _get_sd(cur_model)
+        sq = sum(float(v.detach().float().pow(2).sum().item()) for v in sd.values())
+        return round(sq ** 0.5, 3)
+
+    def _select_best_soup_alpha(cur_model, pre_sd: dict, cand_sd: dict, alphas):
+        """Model Soup (線形重み補間): α=0.0(無変更)を含めて比較し、有害な蒸留更新を即時検知・遮断。"""
+        from peft import set_peft_model_state_dict as _set_sd
+        max_diff = max((float((cand_sd[k].float() - pre_sd[k].float()).abs().max().item()) for k in cand_sd if k in pre_sd), default=0.0)
+        if max_diff < 1e-7:
+            print('   🧪 [Model Soup 探索] 重み差分なし（内部ロールバック済み）→ 探索スキップ')
+            return 0.0, float(best_audit['val_loss'])
+        cur_model.eval()
+        best_a, best_vl, best_sd = 0.0, float('inf'), pre_sd
+        probe_logs = []
+        for a in alphas:
+            if abs(a - 1.0) < 1e-6:
+                interp_sd = cand_sd
+            elif abs(a) < 1e-6:
+                interp_sd = pre_sd
+            else:
+                interp_sd = {k: (pre_sd[k].float() * (1.0 - a) + cand_sd[k].float() * a).to(cand_sd[k].dtype) for k in cand_sd}
+            _set_sd(cur_model, interp_sd)
+            vl = eval_val_loss(cur_model)
+            probe_logs.append(f'α={a:.2f}:{vl:.4f}')
+            if vl < best_vl - 1e-6:
+                best_vl, best_a, best_sd = vl, a, interp_sd
+        _set_sd(cur_model, best_sd)
+        if abs(best_a) < 1e-6:
+            print(f"   🛡️ [Model Soup 蒸留劣化ガード] {' | '.join(probe_logs)} → α=0.00 が最良（更新が汎用分布を劣化させたため即時ロールバック）")
+        else:
+            print(f"   🧪 [Model Soup 探索] {' | '.join(probe_logs)} → 最適 α={best_a:.2f} (val_loss={best_vl:.4f}, LoRA_L2={_lora_l2_norm(cur_model):.2f})")
+        return best_a, best_vl
+
+    print(f'🧠 Smart Loop Engineering v2 開始（最大{MAX_AUTO_LOOPS}ラウンド・補習バンク{len(FIX_BANK_PATHS)}本・層化＆回帰保護リプレイ）')
+    for r_idx in range(1, MAX_AUTO_LOOPS + 1):
+        t_r = time.time()
+        audit = run_full_audit(model, base_val_loss if base_val_loss is not None else 0.0)
+        if base_val_loss is None:
+            base_val_loss = audit['val_loss']
+            audit['drift'] = 0.0
+            audit['passed'] = (audit['form_fail'] == 0)
+        patch_doms = _collect_patch_domains(audit)
+        fail_keys = {(h[0], h[1], h[2]) for h in audit['sem_hits']}
+        # Rank by (form_fail, lora_ctx_fail, sem_fail, val_loss)
+        score = (audit['form_fail'], audit['lora_ctx_fail'], audit['sem_fail'], audit['val_loss'])
+        resolved_n = len(best_fail_keys - fail_keys) if best_score is not None else 0
+        regressed_n = len(fail_keys - best_fail_keys) if best_score is not None else 0
+        prev_best_ctx = best_audit['lora_ctx_fail'] if best_audit is not None else audit['lora_ctx_fail']
+        form_regressed = (best_audit is not None) and (audit['form_fail'] > best_audit['form_fail'])
+        net_regressed = (best_audit is not None) and (regressed_n > resolved_n and audit['lora_ctx_fail'] >= best_audit['lora_ctx_fail'])
+        improved = (best_score is None) or (
+            score < best_score and audit['drift'] <= MAX_DRIFT_ALLOWED and not form_regressed and not net_regressed
+        )
+
+        loop_history.append({
+            'round': r_idx, 'decision_in': last_decision, 'form_fail': audit['form_fail'],
+            'lora_ctx_fail': audit['lora_ctx_fail'], 'sem_fail': audit['sem_fail'],
+            'val_loss': audit['val_loss'], 'drift': audit['drift'], 'patch_domains': dict(patch_doms),
+            'resolved_vs_best': resolved_n, 'regressed_vs_best': regressed_n,
+            'accepted': improved, 'elapsed_sec': round(time.time() - t_r, 1),
+        })
+        print(
+            f"🔁 [Round {r_idx}/{MAX_AUTO_LOOPS} | {last_decision}] form={audit['form_fail']} | lora_ctx={audit['lora_ctx_fail']} "
+            f"| sem_all={audit['sem_fail']} (+{resolved_n}/-{regressed_n}) | val_loss={audit['val_loss']:.4f} (drift {audit['drift']:+.4f})"
+        )
+
+        fail_sig = frozenset(fail_keys)
+        _true_aba = (len(seen_fail_signatures) >= 2 and fail_sig in seen_fail_signatures and fail_sig != frozenset(best_fail_keys))
+        _stuck_after_cpo = (r_idx >= 3 and used_cpo_rounds >= 1 and fail_sig in seen_fail_signatures)
+        oscillated = (not improved) and (_true_aba or _stuck_after_cpo)
+        seen_fail_signatures.add(fail_sig)
+        plateau_hit = False
+        if improved and best_audit is not None:
+            _err_dropped = (
+                audit['form_fail'] < best_audit['form_fail']
+                or audit['lora_ctx_fail'] < best_audit['lora_ctx_fail']
+                or audit['sem_fail'] < best_audit['sem_fail']
+            )
+            _vl_gain = best_audit['val_loss'] - audit['val_loss']
+            if (not _err_dropped) and (_vl_gain < MIN_PLATEAU_GAIN):
+                plateau_hit = True
+
+        if improved:
+            ctx_drop = (prev_best_ctx - audit['lora_ctx_fail']) if best_score is not None else 0
+            best_score, best_audit, best_round, best_fail_keys = score, audit, r_idx, fail_keys
+            consecutive_rejects = 0
+            regressed_dirs = set()
+            if os.path.exists(BEST_ADAPTER_DIR):
+                shutil.rmtree(BEST_ADAPTER_DIR)
+            model.save_pretrained(BEST_ADAPTER_DIR)
+            tokenizer.save_pretrained(BEST_ADAPTER_DIR)
+            print(f'   ✅ ベストモデル更新 (Round {r_idx})')
+            if r_idx >= 2 and ctx_drop <= 1 and audit['drift'] < UNDERFIT_DRIFT_TH:
+                cur_lr = min(MAX_LOOP_LR, cur_lr * LR_BOOST)
+                cur_epochs = 2
+                last_decision = 'boost_underfit'
+            else:
+                if r_idx >= 2:
+                    cur_lr = max(MIN_LOOP_LR, cur_lr * LR_DECAY)
+                cur_epochs = 1
+                last_decision = 'normal_refine'
+            cur_replay_mult = BASE_REPLAY_MULT
+        else:
+            consecutive_rejects += 1
+            # Identify which language directions regressed so retry replay protects them
+            new_fails = fail_keys - best_fail_keys
+            for idx_item, _, _ in new_fails:
+                if 1 <= idx_item <= len(all_tests):
+                    regressed_dirs.add((all_tests[idx_item - 1][0], all_tests[idx_item - 1][1]))
+            if audit['drift'] > MAX_DRIFT_ALLOWED:
+                rej_reason = '過学習ドリフト超過'
+                cur_lr = max(MIN_LOOP_LR, cur_lr * LR_BACKOFF)
+                cur_replay_mult = min(6.0, cur_replay_mult * 1.5)
+                last_decision = 'backoff_overfit_drift'
+            elif form_regressed or regressed_n > 0:
+                rej_reason = f'回帰検知 (form={form_regressed}, -{regressed_n}件, 保護方向={sorted(regressed_dirs)})'
+                cur_lr = max(MIN_LOOP_LR, cur_lr * 0.65)
+                cur_replay_mult = min(6.0, cur_replay_mult * 1.35)
+                last_decision = 'backoff_regression_guard'
+            else:
+                rej_reason = 'スコア未改善'
+                cur_lr = max(MIN_LOOP_LR, cur_lr * LR_BACKOFF)
+                cur_replay_mult = min(6.0, cur_replay_mult * 1.25)
+                last_decision = 'backoff_retry'
+            print(f'   ⏪ Round {r_idx} リジェクト [{rej_reason}] → ベスト (Round {best_round}) へ即ロールバック')
+            del model
+            gc.collect()
+            if has_cuda:
+                torch.cuda.empty_cache()
+            model = load_adapter_model(BEST_ADAPTER_DIR, trainable=False)
+            if consecutive_rejects >= MAX_CONSEC_REJECTS or r_idx == MAX_AUTO_LOOPS:
+                print('   🛑 連続未改善上限または最大ラウンド到達 → 安全終了')
+                break
+            cur_epochs = 1
+
+        if oscillated:
+            print('   🛑 [空回り防止] 過去ラウンドと同一の失敗集合への振動（モグラ叩き）を検知 → 最良モデルで安全終了')
+            break
+        if plateau_hit:
+            print(f'   🛑 [空回り防止] エラー件数変化なし＆val_loss改善<{MIN_PLATEAU_GAIN:.4f}（収束プラトー）→ 過学習防止のため安全終了')
+            break
+        if best_audit['form_fail'] == 0 and best_audit['lora_ctx_fail'] == 0 and best_audit['drift'] <= MAX_DRIFT_ALLOWED:
+            print('   🎯 形式エラー＆LoRA文脈課題ともに 0件達成！ループを正常終了します。')
+            break
+        if r_idx == MAX_AUTO_LOOPS:
+            print('   ⏹️ 最大ループ回数到達 → 最良モデルを採用します。')
+            break
+
+        active_doms = _collect_patch_domains(best_audit)
+        if not active_doms:
+            print('   ℹ️ LoRA補習対象ドメインなし（残余はGlossary層で対応可能）→ ループ終了')
+            break
+        dom_weights = {}
+        for dom, cnt in active_doms.items():
+            w = 1 + (1 if cnt >= 2 else 0) + (1 if prev_doms.get(dom, 0) > 0 and cnt >= prev_doms[dom] else 0)
+            dom_weights[dom] = min(MAX_DOM_WEIGHT, w)
+        prev_doms = active_doms
+
+        next_r = r_idx + 1
+        # --- 深い自己診断と戦略自動切替 (Reflexive Multi-Strategy Planner) ---
+        _fail_idx_set = set()
+        for _h in best_audit.get('sem_hits', []):
+            if isinstance(_h, (list, tuple)) and len(_h) >= 1 and isinstance(_h[0], int):
+                _fail_idx_set.add(_h[0])
+        for _hk in ('ng_hits', 'inv_hits'):
+            for _h in best_audit.get(_hk, []):
+                if isinstance(_h, (list, tuple)) and len(_h) >= 1 and isinstance(_h[0], int):
+                    _fail_idx_set.add(_h[0])
+        fail_dirs = sorted({
+            f"{all_tests[_i - 1][0]}->{all_tests[_i - 1][1]}"
+            for _i in _fail_idx_set if 1 <= _i <= len(all_tests)
+        })
+        if not fail_dirs:
+            fail_dirs = ['ja->ne', 'ja->vi']
+        use_cpo_now = (
+            enable_targeted_cpo
+            and len(all_cpo_pairs) >= 16
+            and used_cpo_rounds < 2
+            and (
+                (not improved)
+                or (r_idx >= 2 and (best_audit['form_fail'] > 0 or best_audit['lora_ctx_fail'] > 0) and used_cpo_rounds == 0)
+            )
+        )
+        strategy_name = 'targeted_cpo' if use_cpo_now else 'adaptive_sft'
+        cfg_sig = (strategy_name, tuple(sorted(dom_weights.items())), round(cur_lr, 8), cur_epochs, round(cur_replay_mult, 2), used_cpo_rounds)
+        if cfg_sig in tried_configs:
+            print('   🛑 同一戦略・補習条件の再実行を検知 → 無駄な再学習を避けて終了')
+            break
+        tried_configs.add(cfg_sig)
+        if use_cpo_now:
+            used_cpo_rounds += 1
+            print(f"   🧠 [思考・診断 Round {next_r}] SFT膠着/誤訳癖残存(form={best_audit['form_fail']}, ctx={best_audit['lora_ctx_fail']}, 対象方向={fail_dirs}) → ゼロリーク Targeted CPO + Model Soup へ戦略切替")
+        else:
+            print(f"   🧠 [思考・診断 Round {next_r}] 失敗ドメイン重点補習(重み={dom_weights}, 退行保護={sorted(regressed_dirs) if regressed_dirs else 'なし'}) → Adaptive SFT + Model Soup を実行")
+
+        del model
+        gc.collect()
+        if has_cuda:
+            torch.cuda.empty_cache()
+        model = load_adapter_model(BEST_ADAPTER_DIR, trainable=True)
+        from peft import get_peft_model_state_dict, set_peft_model_state_dict
+        pre_loop_sd = {k: v.detach().cpu().clone() for k, v in get_peft_model_state_dict(model).items()}
+
+        if strategy_name == 'targeted_cpo':
+            # 失敗方向を2倍重みづけ・全方向保護でゼロリークCPOペアを編成
+            sel_cpo = []
+            for p_it in all_cpo_pairs:
+                d_it = f"{p_it['src_lang']}->{p_it['tgt_lang']}"
+                sel_cpo.append(p_it)
+                if d_it in fail_dirs:
+                    sel_cpo.append(p_it)
+            cpo_r_cfg = dict(tr_cfg.get('phase3_cpo', {}))
+            cpo_r_cfg['num_train_epochs'] = int(loop_cfg.get('targeted_cpo_epochs', 1))
+            cpo_r_cfg['learning_rate'] = float(loop_cfg.get('targeted_cpo_lr', 5e-6)) * (0.7 ** (used_cpo_rounds - 1))
+            cpo_r_cfg['beta'] = float(loop_cfg.get('targeted_cpo_beta', 1.5))
+            cpo_r_cfg['seed'] = int(cpo_r_cfg.get('seed', 2026121803)) + next_r * 17
+            print(f"   🎯 [Targeted-CPO Round {next_r}] ゼロリーク選好ペア={len(sel_cpo)}件 | lr={cpo_r_cfg['learning_rate']:.2e} | beta={cpo_r_cfg['beta']}")
+            _run_phase3_cpo(
+                model=model, tokenizer=tokenizer, cpo_rows=sel_cpo,
+                cpo_cfg=cpo_r_cfg, max_seq_len=int(tr_cfg['max_seq_len']),
+                eval_fn=lambda: eval_val_loss(model), post_p2_loss=float(best_audit['val_loss']),
+                use_bf16=use_bf16, has_cuda=has_cuda, prof=_prof,
+            )
+            _prof.mark(f'Targeted-CPO Round {next_r} 実行')
+        else:
+            patch_jsonl, n_tgt, n_rep = build_patch_jsonl(dom_weights, next_r, cur_replay_mult, regressed_dirs=regressed_dirs)
+            if not patch_jsonl:
+                print('   ℹ️ 補習バンク該当データなし → ループ終了')
+                del pre_loop_sd
+                break
+            print(f'   🛠️ [Smart-Patch Round {next_r} | {last_decision}] 重み={dom_weights} | 補習={n_tgt} + リプレイ={n_rep} | ep={cur_epochs} | lr={cur_lr:.2e}')
+            _kim_p = bool(rt.get('keep_in_memory', False))
+            raw_patch = load_dataset('json', data_files=patch_jsonl, split='train', keep_in_memory=_kim_p)
+            ds_patch = raw_patch.map(tok_fn, fn_kwargs={'is_train': True}, remove_columns=raw_patch.column_names, num_proc=min(4, cpu_workers), keep_in_memory=_kim_p)
+
+            r_ckpt_dir = os.path.join(out_dir, f'ckpt_reboot_v1_r{next_r}')
+            if os.path.exists(r_ckpt_dir):
+                shutil.rmtree(r_ckpt_dir)
+            cur_bs = rt['train_bs']
+            cur_accum = rt['grad_accum']
+            for attempt in range(3):
+                total_steps = max(1, ((len(ds_patch) + cur_bs * cur_accum - 1) // (cur_bs * cur_accum)) * cur_epochs)
+                eval_iv = max(1, min(15, max(1, total_steps // 3)))
+                kw_l = dict(
+                    output_dir=os.path.join(out_dir, f'ckpt_reboot_v1_r{next_r}'),
+                    num_train_epochs=cur_epochs, per_device_train_batch_size=cur_bs,
+                    per_device_eval_batch_size=rt['eval_bs'], eval_accumulation_steps=4, prediction_loss_only=True,
+                    gradient_accumulation_steps=cur_accum, dataloader_num_workers=cpu_workers, dataloader_pin_memory=has_cuda, dataloader_persistent_workers=(cpu_workers > 0), dataloader_prefetch_factor=4,
+                    learning_rate=cur_lr, lr_scheduler_type='cosine', warmup_ratio=0.1,
+                    weight_decay=tr_cfg['phase2']['weight_decay'],
+                    max_grad_norm=tr_cfg['phase2']['max_grad_norm'], fp16=False, bf16=use_bf16, tf32=use_bf16,
+                    optim='adamw_torch_fused' if has_cuda else 'adamw_torch', group_by_length=True,
+                    logging_steps=5, eval_strategy='steps', eval_steps=eval_iv, save_strategy='steps',
+                    save_steps=eval_iv, save_total_limit=1, load_best_model_at_end=True,
+                    metric_for_best_model='eval_loss', greater_is_better=False,
+                    disable_tqdm=True, report_to='none', remove_unused_columns=False,
+                )
+                if 'eval_strategy' not in ta_params and 'evaluation_strategy' in ta_params:
+                    kw_l['evaluation_strategy'] = kw_l.pop('eval_strategy')
+                kw_l = {k: v for k, v in kw_l.items() if k in ta_params}
+                loop_tr = Trainer(
+                    model=model, args=TrainingArguments(**kw_l), train_dataset=ds_patch,
+                    eval_dataset=ds_val, data_collator=collator,
+                    callbacks=[EarlyStoppingCallback(early_stopping_patience=2, early_stopping_threshold=0.0005)],
+                )
+                try:
+                    loop_tr.train()
+                    _prof.mark(f'Smart-Patch Round {next_r} 再学習')
+                    break
+                except (torch.cuda.OutOfMemoryError, RuntimeError) as oom_e:
+                    if 'out of memory' not in str(oom_e).lower() or attempt == 2 or cur_bs <= 2:
+                        del pre_loop_sd
+                        raise
+                    set_peft_model_state_dict(model, pre_loop_sd)
+                    cur_bs = max(2, cur_bs // 2)
+                    cur_accum *= 2
+                finally:
+                    del loop_tr
+                    gc.collect()
+                    if has_cuda:
+                        torch.cuda.empty_cache()
+
+        # --- Model Soup (線形重み補間) で val_loss 最良のスイートスポットを自動探索 ---
+        cand_loop_sd = {k: v.detach().cpu().clone() for k, v in get_peft_model_state_dict(model).items()}
+        _select_best_soup_alpha(model, pre_loop_sd, cand_loop_sd, soup_alphas)
+        del pre_loop_sd, cand_loop_sd
+
+    del model
+    gc.collect()
+    if has_cuda:
+        torch.cuda.empty_cache()
+
+    # Only sync back to DriveFS if weights actually improved in Round > 1 (avoids DriveFS lag!)
+    if best_round > 1:
+        if os.path.exists(ADAPTER_DIR):
+            shutil.rmtree(ADAPTER_DIR)
+        shutil.copytree(BEST_ADAPTER_DIR, ADAPTER_DIR)
+        _prof.mark('ベストアダプターDrive更新')
+        print(f'💾 改善アダプターをDriveへ確定保存 (Round {best_round}): {ADAPTER_DIR}')
+    else:
+        print(f'💾 Round 1 が最良のため既存Driveアダプターを維持（不要なDriveFS書込スキップ）')
+
+    # Convert directly from fast local SSD BEST_ADAPTER_DIR!
+    llama_cpp_dir = os.path.join(out_dir, 'llama.cpp')
+    if not os.path.exists(llama_cpp_dir):
+        subprocess.run(['git', 'clone', '--depth', '1', 'https://github.com/ggml-org/llama.cpp', llama_cpp_dir], check=True)
+    from huggingface_hub import snapshot_download
+    base_cfg_dir = os.path.join(out_dir, 'plamo3_base_cfg')
+    snapshot_download(MODEL_ID, local_dir=base_cfg_dir, allow_patterns=['*.json', '*.txt', '*.model'])
+    gguf_env = os.environ.copy()
+    gguf_env['PYTHONPATH'] = os.path.join(llama_cpp_dir, 'gguf-py') + os.pathsep + gguf_env.get('PYTHONPATH', '')
+    subprocess.run([
+        'python3', os.path.join(llama_cpp_dir, 'convert_lora_to_gguf.py'),
+        BEST_ADAPTER_DIR, '--base', base_cfg_dir, '--outtype', 'f16', '--outfile', OUT_GGUF,
+    ], check=True, env=gguf_env)
+
+    with open(OUT_GGUF, 'rb') as f:
+        magic = f.read(4)
+    size_mb = os.path.getsize(OUT_GGUF) / (1024 * 1024)
+    assert magic == b'GGUF', f'GGUFヘッダー不正: {magic}'
+    assert size_mb < 256, f'サイズ超過: {size_mb:.1f} MB'
+    shutil.copy2(OUT_GGUF, STAGE_GGUF)
+    _prof.mark('ローカルSSD→GGUF変換・Drive保存')
+    print(f'📦 候補GGUF保存完了: {STAGE_GGUF} ({size_mb:.1f} MB)')
+
+    triage = {
+        'glossary_fixable': [h for h in best_audit['sem_hits'] if h[1] in GLOSS_DOMS],
+        'lora_context': [h for h in best_audit['sem_hits'] if h[1] not in GLOSS_DOMS],
+        'form_ng_or_inv': {'ng_hits': best_audit['ng_hits'], 'inv_hits': best_audit['inv_hits']},
+    }
+    print(
+        f"🧭 誤差トリアージ (Dev 159問 / Best Round {best_round}): Glossary対応={len(triage['glossary_fixable'])}件 "
+        f"| LoRA文脈={len(triage['lora_context'])}件 | NG/反転={len(best_audit['ng_hits']) + len(best_audit['inv_hits'])}件"
+    )
+    print('🛡️ 本番 personal_lora.gguf 昇格はセル5（完全ブラインド 1,841問 McNemar検定）で判定します。')
+
+    st_now.setdefault('stage_eval_loss', {})[sk] = best_audit['val_loss']
+    st_now[f'stage{sk}_drift'] = best_audit['drift']
+    st_now[f'stage{sk}_best_round'] = best_round
+    st_now[f'stage{sk}_sem_fail'] = best_audit['sem_fail']
+    st_now[f'stage{sk}_lora_ctx_fail'] = best_audit['lora_ctx_fail']
+    with open(STATE_FILE, 'w', encoding='utf-8') as f:
+        json.dump(st_now, f, ensure_ascii=False, indent=2)
+    with open(LOOP_REPORT_FILE, 'w', encoding='utf-8') as f:
+        json.dump({'best_round': best_round, 'history': loop_history, 'error_triage': triage}, f, ensure_ascii=False, indent=2)
+
+    eval_file = os.path.join(work_dir, pipe['eval_report_file'])
+    with open(eval_file, 'w', encoding='utf-8') as f:
+        f.write('\n'.join(best_audit['lines']) + '\n')
+    sb_path = os.path.join(work_dir, pipe['scoreboard_file'])
+    with open(sb_path, 'a', encoding='utf-8') as f:
+        f.write(f'{sk}_r{best_round}\t{best_audit["val_loss"]}\t{len(best_audit["ng_hits"])}\t{best_audit["num_miss"]}\t{best_audit["rep_hits"]}\n')
+
+    _prof.mark('レポート保存')
+    _prof.summary()
+    return {'best_round': best_round, 'val_loss': best_audit['val_loss'], 'lora_ctx_fail': best_audit['lora_ctx_fail'], 'sem_fail': best_audit['sem_fail']}
+
+
+def run_blind_statistical_gate_2000(
+    work_dir: str = DEFAULT_WORK_DIR,
+    out_dir: str = DEFAULT_OUT_DIR,
+    compare_baseline: bool = True,
+):
+    """セル5：完全ブラインド 1,841問 統計昇格ゲート（Wilson 95%CI・両側McNemar・方向別劣化0・致命エラー0・GGUF鮮度保証）。"""
+    import collections, gc, json, os, re, shutil, time, torch
+    from transformers import AutoTokenizer, AutoModelForCausalLM
+    from peft import PeftModel
+
+    _prof = _PhaseProfiler('Cell5:BlindStatGate')
+    cfg = _load_rules_cfg(work_dir)
+    pipe = cfg['pipeline']
+    stat_cfg = cfg['stat_eval']
+    gate = stat_cfg['blind_promotion_gate']
+
+    MODEL_ID = pipe['model_id']
+    BENCH_PATH = os.path.join(work_dir, pipe['stat_eval_benchmark_file'])
+    assert os.path.exists(BENCH_PATH), f'❌ 2000問ベンチマークが見つかりません: {BENCH_PATH}'
+    with open(BENCH_PATH, encoding='utf-8') as f:
+        bench = json.load(f)
+    items = bench['items']
+    NG_STRICT = tuple(cfg['data_prep']['ng_ne_strict'])
+    AUDIT_INV = cfg['audit_inversion_rules']
+    SEM_RULES = cfg['semantic_weakness_rules']
+    _prof.mark('2000問ベンチマーク読込')
+
+    rt = _configure_runtime_resources(torch)
+    has_cuda, use_bf16 = rt['has_cuda'], rt['use_bf16']
+    eval_dtype = torch.bfloat16 if use_bf16 else torch.float32
+    init_bs = max(int(stat_cfg['batch_size_bf16'] if use_bf16 else stat_cfg['batch_size_fp32']), rt['inf_bs'])
+    print(f'⚡ リソース最適化: GPU={rt["gpu_name"]} ({rt["vram_gb"]:.1f}GB) | 推論BS={init_bs} | bf16={use_bf16}')
+    max_new_toks = int(stat_cfg['max_new_tokens'])
+
+    tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, trust_remote_code=True)
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    TAG_ID = tokenizer.convert_tokens_to_ids('<|plamo:tag|>')
+    STOP_IDS = list({tid for tid in [tokenizer.eos_token_id, TAG_ID] if tid is not None and tid >= 0})
+
+    prompts = [
+        f"<|plamo:tag|>dataset<|plamo:msg|>translation<|plamo:tag|>input<|plamo:msg|>{it['src']}<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>{it['tl']}<|plamo:msg|>"
+        for it in items
+    ]
+
+    def _eval_adapter(adapter_name: str, force_sync: bool = False):
+        local_p = _stage_adapter_from_drive(work_dir, out_dir, adapter_name, local_prefix='stat_stage_', force_sync=force_sync)
+        gc.collect()
+        if has_cuda:
+            torch.cuda.empty_cache()
+        base = AutoModelForCausalLM.from_pretrained(MODEL_ID, dtype=eval_dtype, device_map=({'': 0} if has_cuda else 'cpu'), trust_remote_code=True)
+        base.config.use_cache = False
+        m = PeftModel.from_pretrained(base, local_p, is_trainable=False)
+        if hasattr(m, 'activation_checkpointing_disable'):
+            m.activation_checkpointing_disable()
+        elif hasattr(m, 'gradient_checkpointing_disable'):
+            m.gradient_checkpointing_disable()
+        m.eval()
+        t0 = time.perf_counter()
+        gens = _translate_batched_safe(m, tokenizer, prompts, STOP_IDS, init_bs=init_bs, max_new_toks=max_new_toks, label=adapter_name, log_every=250)
+        dt = max(1e-6, time.perf_counter() - t0)
+        _prof.mark(f'{adapter_name} 2000問推論 ({len(prompts)/dt:.1f}問/秒)')
+        del m, base
+        gc.collect()
+        if has_cuda:
+            torch.cuda.empty_cache()
+        return gens
+
+    def _score_outputs(gens):
+        per_pass, per_crit = [], []
+        err_counts = collections.Counter()
+        sem_dom_counts = collections.Counter()
+        for it, gen in zip(items, gens):
+            sl, tl, src = it['sl'], it['tl'], it['src']
+            form_errs = []
+            if not gen:
+                form_errs.append('empty')
+            if tl == 'ne' and any(ng in gen for ng in NG_STRICT):
+                form_errs.append('ng_strict')
+            for ir in AUDIT_INV:
+                if _rule_matches(ir, sl, tl, src, gen):
+                    form_errs.append(ir['reason'])
+            if re.search(r'[0-9]', src) and not re.search(r'[0-9०-९]', gen):
+                form_errs.append('num_miss')
+            if (
+                re.search(r'(.{4,20})\1{2,}', gen)
+                or re.search(r'(\S{1,12})(?:\s+\1){3,}', gen)
+                or re.search(r'(?<!\S)(\S{2,})(?:\s+\1){2,}(?!\S)', gen)
+            ):
+                form_errs.append('repetition')
+            if '<|plamo:' in gen:
+                form_errs.append('special_tok')
+            if (
+                gen == src
+                or (tl == 'ne' and re.search(r'[ぁ-んァ-ヶ一-龥]', gen))
+                or (tl == 'vi' and re.search(r'[ぁ-んァ-ヶ一-龥\u0900-\u097F]', gen))
+                or (tl == 'ja' and re.search(r'[\u0900-\u097F]', gen))
+            ):
+                form_errs.append('copy_or_script')
+            min_ratio = 0.15 if tl == 'ja' else 0.25
+            if gen and (len(gen) < max(2, int(len(src) * min_ratio)) or len(gen) > max(120, int(len(src) * 4.5))):
+                form_errs.append('len_anom')
+            sem_hits = [sr['domain'] for sr in SEM_RULES if _rule_matches(sr, sl, tl, src, gen)]
+            for e in form_errs:
+                err_counts[e] += 1
+            for d in sem_hits:
+                sem_dom_counts[d] += 1
+            per_pass.append(len(form_errs) == 0 and len(sem_hits) == 0)
+            per_crit.append(('empty' in form_errs) or ('special_tok' in form_errs) or any('prohibition_flip' in x for x in form_errs) or any('prohibition_flip' in x for x in sem_hits))
+        return {
+            'per_pass': per_pass,
+            'per_crit': per_crit,
+            'error_counts': dict(err_counts),
+            'semantic_domain_counts': dict(sem_dom_counts),
+        }
+
+    dev_cats = set(stat_cfg['dev_categories'])
+    blind_indices = [i for i, it in enumerate(items) if it['category'] not in dev_cats]
+    dev_indices = [i for i, it in enumerate(items) if it['category'] in dev_cats]
+    expected_blind_n = int(stat_cfg.get('expected_blind_count', 1841))
+    assert len(blind_indices) == expected_blind_n, (
+        f'❌ ブラインド問題数が想定と不一致: {len(blind_indices)}件 vs 想定{expected_blind_n}件'
+    )
+    bench159_path = os.path.join(work_dir, pipe['eval_benchmark_file'])
+    if os.path.isfile(bench159_path):
+        with open(bench159_path, encoding='utf-8') as f:
+            b159 = json.load(f)
+        dev159_keys = {(sl, tl, s.strip()) for sl, tl, s in b159['std_tests'] + b159['unseen_tests']}
+        bench_dev_keys = {(items[i]['sl'], items[i]['tl'], items[i]['src'].strip()) for i in dev_indices}
+        bench_blind_keys = {(items[i]['sl'], items[i]['tl'], items[i]['src'].strip()) for i in blind_indices}
+        assert bench_dev_keys == dev159_keys, (
+            f'❌ Dev159ファイルと2000問内dev_categoriesが不一致: '
+            f'only_in_2000={len(bench_dev_keys - dev159_keys)}, only_in_159={len(dev159_keys - bench_dev_keys)}'
+        )
+        assert len(bench_blind_keys & dev159_keys) == 0, (
+            f'❌ Dev159問題がブラインド側に混入: {len(bench_blind_keys & dev159_keys)}件'
+        )
+        print(f'🛡️ ブラインド整合性確認OK: Blind={len(blind_indices)}問 / Dev={len(dev_indices)}問（Dev159完全一致・重複0）')
+    DIRS = ('ja->ne', 'ne->ja', 'ja->vi', 'vi->ja')
+
+    def _summarize_subset(scored: dict, idx_list: list):
+        n = len(idx_list)
+        k = sum(1 for i in idx_list if scored['per_pass'][i])
+        crit = sum(1 for i in idx_list if scored['per_crit'][i])
+        p, lo, hi = _wilson_ci(k, n)
+        by_dir = {}
+        for d in DIRS:
+            d_idx = [i for i in idx_list if f"{items[i]['sl']}->{items[i]['tl']}" == d]
+            dk = sum(1 for i in d_idx if scored['per_pass'][i])
+            dp, dlo, dhi = _wilson_ci(dk, len(d_idx))
+            by_dir[d] = {'n': len(d_idx), 'pass': dk, 'pass_rate': round(dp * 100, 2), 'ci95': [round(dlo * 100, 2), round(dhi * 100, 2)]}
+        return {'n': n, 'pass': k, 'pass_rate': round(p * 100, 2), 'ci95': [round(lo * 100, 2), round(hi * 100, 2)], 'critical_errs': crit, 'by_direction': by_dir}
+
+    cand_name = pipe['output_adapter_name']
+    cand_sc = _score_outputs(_eval_adapter(cand_name, force_sync=True))
+    cand_all = _summarize_subset(cand_sc, list(range(len(items))))
+    cand_blind = _summarize_subset(cand_sc, blind_indices)
+    cand_dev = _summarize_subset(cand_sc, dev_indices)
+
+    base_name, base_sc, base_blind, mcnemar_blind = None, None, None, None
+    mcnemar_blind_by_dir = {}
+    promoted = False
+    promo_reason = 'ベースライン比較未実施のため昇格判定スキップ'
+
+    if compare_baseline:
+        base_candidates = ['adapter_production_current'] + list(pipe['baseline_adapter_candidates'])
+        for bn in base_candidates:
+            if bn != cand_name and os.path.isfile(os.path.join(work_dir, bn, 'adapter_config.json')):
+                base_name = bn
+                break
+        if base_name:
+            base_sc = _score_outputs(_eval_adapter(base_name))
+            base_blind = _summarize_subset(base_sc, blind_indices)
+            b_bl = sum(1 for i in blind_indices if base_sc['per_pass'][i] and not cand_sc['per_pass'][i])
+            c_bl = sum(1 for i in blind_indices if not base_sc['per_pass'][i] and cand_sc['per_pass'][i])
+            mcnemar_blind = _mcnemar_exact_test(b_bl, c_bl)
+
+            sig_reg_dirs = []
+            for d in DIRS:
+                b_d = sum(1 for i in blind_indices if f"{items[i]['sl']}->{items[i]['tl']}" == d and base_sc['per_pass'][i] and not cand_sc['per_pass'][i])
+                c_d = sum(1 for i in blind_indices if f"{items[i]['sl']}->{items[i]['tl']}" == d and not base_sc['per_pass'][i] and cand_sc['per_pass'][i])
+                mc_d = _mcnemar_exact_test(b_d, c_d)
+                mcnemar_blind_by_dir[d] = mc_d
+                if mc_d['net_gain'] < 0 and mc_d['p_exact'] < float(gate['require_p_lt']):
+                    sig_reg_dirs.append(d)
+
+            reg_rate = b_bl / max(1, len(blind_indices))
+            stat_ok = (
+                mcnemar_blind['p_exact'] < float(gate['require_p_lt'])
+                and mcnemar_blind['net_gain'] > int(gate['require_net_gain_gt'])
+                and reg_rate <= float(gate['max_regression_rate'])
+            )
+            dir_ok = (not gate.get('forbid_direction_sig_regression', True)) or (len(sig_reg_dirs) == 0)
+            crit_ok = (not gate.get('require_critical_err_le_base', True)) or (cand_blind['critical_errs'] <= base_blind['critical_errs'])
+
+            stage_gguf = os.path.join(work_dir, pipe['stage_gguf_name'])
+            latest_gguf = os.path.join(work_dir, pipe['latest_gguf_name'])
+            backup_gguf = os.path.join(work_dir, pipe['backup_gguf_name'])
+            cand_w = os.path.join(work_dir, cand_name, 'adapter_model.safetensors')
+            fresh_ok = os.path.exists(stage_gguf)
+            if fresh_ok and gate.get('require_gguf_freshness', True) and os.path.exists(cand_w):
+                fresh_ok = (os.path.getmtime(stage_gguf) >= os.path.getmtime(cand_w) - 5.0)
+
+            # --- External FLORES-200 devtest chrF++ Dual-Gate Evaluation ---
+            flores_summary = None
+            flores_guard_ok = True
+            flores_promote_ok = False
+            flores_gz = os.path.join(work_dir, pipe.get('external_flores_gz', 'external_bench_flores200_devtest_4dir.jsonl.gz'))
+            if os.path.isfile(flores_gz):
+                try:
+                    import gzip as _gzip
+                    import sacrebleu as _sacrebleu
+                    _per_dir = int(stat_cfg.get('flores_per_dir', 250))
+                    _f_by_dir = {d: [] for d in DIRS}
+                    with _gzip.open(flores_gz, 'rt', encoding='utf-8') as _gf:
+                        for _ln in _gf:
+                            _rr = json.loads(_ln)
+                            _dd = _rr.get('direction') or _rr.get('dir')
+                            if _dd in _f_by_dir and len(_f_by_dir[_dd]) < _per_dir:
+                                _sl_f, _tl_f = _dd.split('->')
+                                _f_by_dir[_dd].append({
+                                    'sl': _sl_f,
+                                    'tl': _tl_f,
+                                    'src': _rr.get('source') or _rr.get('src') or _rr.get('input'),
+                                    'ref': _rr.get('target') or _rr.get('ref') or _rr.get('output'),
+                                })
+                    _f_items = [x for d in DIRS for x in _f_by_dir[d]]
+                    if _f_items:
+                        _shared_bm = AutoModelForCausalLM.from_pretrained(MODEL_ID, trust_remote_code=True, dtype=eval_dtype, device_map=({'': 0} if has_cuda else 'cpu'))
+                        _f_prompts = [_build_pfml3_prefix({'src_lang': x['sl'], 'tgt_lang': x['tl'], 'source': x['src']}) for x in _f_items]
+                        _f_refs = [x['ref'] for x in _f_items]
+                        def _eval_flores_chrf(adp_name: str):
+                            nonlocal _shared_bm
+                            _t_fl = time.time()
+                            _adp_dir = _stage_adapter_from_drive(work_dir, out_dir, adp_name, local_prefix='stat_stage_', force_sync=False)
+                            _md = PeftModel.from_pretrained(_shared_bm, _adp_dir)
+                            _md.eval()
+                            _f_preds = _translate_batched_safe(_md, tokenizer, _f_prompts, STOP_IDS, init_bs=init_bs, max_new_toks=256, label=f'FLORES:{adp_name}')
+                            _sc = {'overall': round(_sacrebleu.corpus_chrf(_f_preds, [_f_refs], word_order=2).score, 3)}
+                            for d in DIRS:
+                                _dp = [_f_preds[i] for i, x in enumerate(_f_items) if f"{x['sl']}->{x['tl']}" == d]
+                                _dr = [_f_refs[i] for i, x in enumerate(_f_items) if f"{x['sl']}->{x['tl']}" == d]
+                                _sc[d] = round(_sacrebleu.corpus_chrf(_dp, [_dr], word_order=2).score, 3)
+                            _shared_bm = _md.unload()
+                            if hasattr(_shared_bm, 'peft_config'):
+                                try:
+                                    delattr(_shared_bm, 'peft_config')
+                                except Exception:
+                                    pass
+                            del _md
+                            if has_cuda:
+                                torch.cuda.empty_cache()
+                            print(f"🌍 [FLORES-200] {adp_name}: overall chrF++={_sc['overall']:.2f} ({time.time()-_t_fl:.1f}s)")
+                            return _sc
+                        _fc = _eval_flores_chrf(cand_name)
+                        _fb = _eval_flores_chrf(base_name)
+                        del _shared_bm
+                        gc.collect()
+                        if has_cuda:
+                            torch.cuda.empty_cache()
+                        _f_delta = round(_fc['overall'] - _fb['overall'], 3)
+                        flores_summary = {
+                            'n': len(_f_items),
+                            'candidate': _fc,
+                            'baseline': _fb,
+                            'delta_overall': _f_delta,
+                            'delta_by_dir': {d: round(_fc[d] - _fb[d], 3) for d in DIRS},
+                        }
+                        flores_guard_ok = (_f_delta >= float(gate.get('flores_min_delta_guard', -0.10)))
+                        _blind_non_inferior = (mcnemar_blind['net_gain'] >= 0 and reg_rate <= float(gate['max_regression_rate']))
+                        flores_promote_ok = (
+                            _blind_non_inferior and (
+                                _f_delta >= float(gate.get('flores_promote_delta_ge', 0.30))
+                                or (cand_blind['critical_errs'] < base_blind['critical_errs'] and _f_delta > 0.0)
+                            )
+                        )
+                        print(f"🌍 [Dual-Gate FLORES-200] delta={_f_delta:+.2f} (guard_ok={flores_guard_ok}, promote_ok={flores_promote_ok}) | by_dir={flores_summary['delta_by_dir']}")
+                except Exception as _fe:
+                    print(f"⚠️ FLORES-200 Dual-Gate スキップ: {_fe}")
+
+            if (stat_ok or flores_promote_ok) and dir_ok and crit_ok and fresh_ok and flores_guard_ok:
+                if os.path.exists(latest_gguf):
+                    if not os.path.exists(backup_gguf):
+                        shutil.copy2(latest_gguf, backup_gguf)
+                    ts_bak = time.strftime('%Y%m%d_%H%M%S', time.gmtime())
+                    prev_prod_bak = os.path.join(work_dir, f'personal_lora_prev_prod_backup_{ts_bak}.gguf')
+                    shutil.copy2(latest_gguf, prev_prod_bak)
+                    print(f'🛡️ 昇格前の現行本番GGUFを世代バックアップ保存: {prev_prod_bak}')
+                shutil.copy2(stage_gguf, latest_gguf)
+                # Snapshot promoted adapter as adapter_production_current for future apples-to-apples comparisons
+                cand_dir_drv = os.path.join(work_dir, cand_name)
+                prod_cur_dir = os.path.join(work_dir, 'adapter_production_current')
+                if os.path.isdir(cand_dir_drv):
+                    if os.path.exists(prod_cur_dir):
+                        shutil.rmtree(prod_cur_dir)
+                    shutil.copytree(cand_dir_drv, prod_cur_dir)
+                    print(f'💾 次回比較用の現行本番アダプターを更新: {prod_cur_dir}')
+                promoted = True
+                _fl_tag = f", FLORES chrF++ {flores_summary['delta_overall']:+.2f}" if flores_summary else ""
+                _via = "Blind統計有意改善" if stat_ok else "Dual-Gate(Blind非劣化+FLORES改善)"
+                promo_reason = (
+                    f"{_via} (p={mcnemar_blind['p_exact']}, 純増{mcnemar_blind['net_gain']:+d}, "
+                    f"退行率{reg_rate*100:.2f}%, 致命エラー{cand_blind['critical_errs']}<=base{base_blind['critical_errs']}{_fl_tag}) → personal_lora.gguf 本番昇格"
+                )
+            else:
+                fails = []
+                if not (stat_ok or flores_promote_ok):
+                    fails.append(f"統計基準未達(p={mcnemar_blind['p_exact']}, 純増{mcnemar_blind['net_gain']:+d}, 退行率{reg_rate*100:.2f}%)")
+                if not dir_ok:
+                    fails.append(f"方向別有意劣化検知({sig_reg_dirs})")
+                if not crit_ok:
+                    fails.append(f"致命エラー増加({cand_blind['critical_errs']}>{base_blind['critical_errs']})")
+                if not fresh_ok:
+                    fails.append('GGUF未生成またはアダプターより古い（セル4を再実行してください）')
+                if not flores_guard_ok and flores_summary:
+                    fails.append(f"FLORES-200 chrF++ 劣化検知({flores_summary['delta_overall']:+.2f})")
+                promo_reason = '昇格見送り: ' + ' / '.join(fails) + ' → personal_lora.gguf を安全保護'
+
+    report_json = {
+        'benchmark': bench['version'],
+        'total_items': len(items),
+        'blind_items': len(blind_indices),
+        'dev_items': len(dev_indices),
+        'candidate': cand_name,
+        'baseline': base_name,
+        'candidate_overall': cand_all,
+        'candidate_blind': cand_blind,
+        'candidate_dev': cand_dev,
+        'candidate_error_counts': cand_sc['error_counts'],
+        'candidate_semantic_domains': cand_sc['semantic_domain_counts'],
+        'baseline_blind': base_blind,
+        'baseline_error_counts': (base_sc['error_counts'] if base_sc else None),
+        'baseline_semantic_domains': (base_sc['semantic_domain_counts'] if base_sc else None),
+        'mcnemar_blind': mcnemar_blind,
+        'mcnemar_blind_by_direction': mcnemar_blind_by_dir,
+        'promoted': promoted,
+        'promotion_reason': promo_reason,
+        'flores_200_devtest': flores_summary if compare_baseline and base_name else None,
+    }
+    json_out = os.path.join(work_dir, pipe['stat_eval_report_json'])
+    with open(json_out, 'w', encoding='utf-8') as f:
+        json.dump(report_json, f, ensure_ascii=False, indent=2)
+
+    md_lines = [
+        f'# 2,000問 統計学的ベンチマーク検証レポート ({cand_name})',
+        '',
+        f"- **対象ベンチマーク**: `{bench['version']}`（全 {len(items)}問 ＝ 完全ブラインド **{len(blind_indices)}問** ＋ Dev {len(dev_indices)}問）",
+        f"- **新モデル ({cand_name}) 完全ブラインド合格率**: **{cand_blind['pass_rate']}%** (95%CI: {cand_blind['ci95'][0]}% 〜 {cand_blind['ci95'][1]}%, {cand_blind['pass']}/{cand_blind['n']})",
+    ]
+    if base_blind and mcnemar_blind:
+        md_lines.extend([
+            f"- **現行本番 ({base_name}) 完全ブラインド合格率**: **{base_blind['pass_rate']}%** (95%CI: {base_blind['ci95'][0]}% 〜 {base_blind['ci95'][1]}%, {base_blind['pass']}/{base_blind['n']})",
+            f"- **McNemar 正確検定 (完全ブラインド {len(blind_indices)}問)**: 改善 `+{mcnemar_blind['c_improved']}件` / 退行 `-{mcnemar_blind['b_regressed']}件` (純増 `{mcnemar_blind['net_gain']:+d}件`) | `p = {mcnemar_blind['p_exact']}` (**{mcnemar_blind['sig']}**)",
+            f"- **安全・致命エラー比較 (empty/special_tok/禁止文反転, Blind {len(blind_indices)}問)**: 新モデル `{cand_blind['critical_errs']}件` vs 現行 `{base_blind['critical_errs']}件`",
+            f"- **本番昇格ゲート判定**: {promo_reason}",
+        ])
+    md_lines.extend([
+        '',
+        '## 方向別 完全ブラインド成績（全列 Blind 1,841問基準で統一）',
+        '| 方向 | 新モデル Blind (95%CI) | 現行本番 Blind | 改善 / 退行 | McNemar p値 |',
+        '|---|---|---|---|---|',
+    ])
+    for d in DIRS:
+        cd = cand_blind['by_direction'][d]
+        bd = base_blind['by_direction'][d] if base_blind else None
+        mc = mcnemar_blind_by_dir.get(d)
+        b_str = f"{bd['pass_rate']}%" if bd else '-'
+        mc_g = f"+{mc['c_improved']} / -{mc['b_regressed']}" if mc else '-'
+        mc_p = f"{mc['p_exact']} ({mc['sig']})" if mc else '-'
+        md_lines.append(f"| {d} | {cd['pass_rate']}% ({cd['ci95'][0]}–{cd['ci95'][1]}%) | {b_str} | {mc_g} | {mc_p} |")
+
+    md_out = os.path.join(work_dir, pipe['stat_eval_report_md'])
+    with open(md_out, 'w', encoding='utf-8') as f:
+        f.write('\n'.join(md_lines) + '\n')
+    print('\n'.join(md_lines))
+    _prof.mark('統計検定・ブラインド昇格ゲート・レポート保存')
+    _prof.summary()
+    return report_json

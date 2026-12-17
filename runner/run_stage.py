@@ -1,4 +1,4 @@
-"""reboot_v1 パイプラインを1ステージずつ実行する（GitHub Actions / Kaggle / Colab / ローカル共通）。
+"""reboot パイプライン（既定 v2。--pipeline v1 で旧版）を1ステージずつ実行する（GitHub Actions / Kaggle / Colab / ローカル共通）。
 
   python runner/run_stage.py --stage prepare            # セル2（CPUで可）
   python runner/run_stage.py --stage train              # セル1確認+セル3（GPU）
@@ -26,11 +26,10 @@ import store  # noqa: E402
 GPU_STAGES = {'train', 'loop', 'gate'}
 
 
-def _load_pipeline(code_dir: str):
+def _load_pipeline(code_dir: str, ver: str):
     if code_dir not in sys.path:
         sys.path.insert(0, code_dir)
-    import reboot_v1_pipeline
-    return importlib.reload(reboot_v1_pipeline)
+    return importlib.reload(importlib.import_module(f'reboot_{ver}_pipeline'))
 
 
 def _extract_zips(work_dir: str, extract_dir: str) -> None:
@@ -57,6 +56,8 @@ def main() -> int:
     ap.add_argument('--work-dir', default='/tmp/magi/work')    # 旧 Drive の MagiTranslator_LoRA に相当
     ap.add_argument('--out-dir', default='/tmp/magi/out')      # 旧 /content に相当
     ap.add_argument('--extract-dir', default='/tmp/magi/data')  # 旧 /content/magi_data に相当
+    ap.add_argument('--pipeline', default=os.environ.get('MAGI_PIPELINE') or 'v2', choices=['v1', 'v2'],
+                    help='使うパイプラインの版（pipeline/reboot_<版>_pipeline.py と reboot_<版>_rules.json）')
     ap.add_argument('--allow-promote', action='store_true', help='ゲート合格時に本番(personal_lora.gguf)まで書き戻す')
     ap.add_argument('--no-sync', action='store_true', help='保管場所(Kaggle データセット)と同期しない（Kaggle ノートブック内: 入出力は Actions が受け渡す）')
     ap.add_argument('--result-json', default='', help='ステージ結果(ゲート合否など)の書き出し先')
@@ -65,8 +66,10 @@ def main() -> int:
     stages = [s.strip() for s in a.stage.split(',') if s.strip()]
     for d in (a.work_dir, a.out_dir, a.extract_dir):
         os.makedirs(d, exist_ok=True)
-    shutil.copy2(os.path.join(a.code_dir, 'reboot_v1_rules.json'), os.path.join(a.work_dir, 'reboot_v1_rules.json'))
-    P = _load_pipeline(a.code_dir)
+    rules = f'reboot_{a.pipeline}_rules.json'
+    shutil.copy2(os.path.join(a.code_dir, rules), os.path.join(a.work_dir, rules))
+    P = _load_pipeline(a.code_dir, a.pipeline)
+    print(f'🧩 パイプライン: reboot_{a.pipeline}', flush=True)
     import kaggle_patches  # 環境変数が無ければ何もしない（Colab・ローカルは従来どおり）
     kaggle_patches.apply(P)
 
@@ -107,7 +110,7 @@ def _run_one(P, a, st, build, result, sync):
         for fn in _train_files(P, a.work_dir):
             shutil.copy2(os.path.join(a.out_dir, fn), os.path.join(build, fn))
         if sync:
-            store.push(a.work_dir, 'prepare: 学習データ(33,333件)を更新')
+            store.push(a.work_dir, f'prepare({a.pipeline}): 学習データを更新')
     elif st == 'train':
         for fn in _train_files(P, a.work_dir):
             src = os.path.join(build, fn)
@@ -116,7 +119,7 @@ def _run_one(P, a, st, build, result, sync):
             shutil.copy2(src, os.path.join(a.out_dir, fn))
         P.train_reboot_v1(work_dir=a.work_dir, out_dir=a.out_dir)
         if sync:
-            store.push(a.work_dir, 'train: adapter_reboot_v1 を更新')
+            store.push(a.work_dir, f'train({a.pipeline}): アダプターを更新')
     elif st == 'loop':
         for fn in _train_files(P, a.work_dir):  # Smart Loop も phase1/val を読む
             src = os.path.join(build, fn)

@@ -17,6 +17,6 @@ jobs:
       - name: 構文チェック
         run: python -m py_compile pipeline/*.py runner/*.py
       - name: rules.json の読込
-        run: python -c "import json; json.load(open('pipeline/reboot_v1_rules.json', encoding='utf-8'))"
+        run: python -c "import json; [json.load(open(f'pipeline/reboot_{v}_rules.json', encoding='utf-8')) for v in ('v1', 'v2')]"
       - name: テスト（統計関数・ルール正規表現・同期対象の漏れ・本番保護）
         run: pytest -q tests

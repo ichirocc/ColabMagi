@@ -8,13 +8,44 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'pipeline'))
 sys.path.insert(0, os.path.join(ROOT, 'runner'))
+import importlib  # noqa: E402
+
+import pytest  # noqa: E402
+
 import reboot_v1_pipeline as P  # noqa: E402  (トップレベルは定数と関数定義のみ。torch 不要)
 import store  # noqa: E402
 
-RULES = json.load(open(os.path.join(ROOT, 'pipeline', 'reboot_v1_rules.json'), encoding='utf-8'))
+VERSIONS = ['v1', 'v2']
 
 
-def test_mcnemar_exact_matches_binomial():
+def _rules(ver):
+    return json.load(open(os.path.join(ROOT, 'pipeline', f'reboot_{ver}_rules.json'), encoding='utf-8'))
+
+
+RULES = _rules('v1')
+
+
+@pytest.mark.parametrize('ver', VERSIONS)
+def test_pipeline_api_is_what_run_stage_calls(ver):
+    """run_stage.py が呼ぶ関数と引数が、その版のパイプラインにそろっているか。"""
+    import inspect
+    M = importlib.import_module(f'reboot_{ver}_pipeline')
+    need = {'check_environment': {'work_dir', 'extract_dir'},
+            'prepare_reboot_v1_data': {'work_dir', 'extract_dir', 'out_dir'},
+            'train_reboot_v1': {'work_dir', 'out_dir'},
+            'run_smart_loop_and_triage': {'work_dir', 'out_dir'},
+            'run_blind_statistical_gate_2000': {'work_dir', 'out_dir'},
+            '_translate_batched_safe': set(), '_load_rules_cfg': set()}
+    for fn, args in need.items():
+        assert hasattr(M, fn), f'{ver}: {fn} がない'
+        assert args <= set(inspect.signature(getattr(M, fn)).parameters), f'{ver}: {fn} の引数'
+    assert M._load_rules_cfg(os.path.join(ROOT, 'pipeline'))['pipeline']['output_adapter_name'] == \
+        _rules(ver)['pipeline']['output_adapter_name']
+
+
+@pytest.mark.parametrize('ver', VERSIONS)
+def test_mcnemar_exact_matches_binomial(ver):
+    P = importlib.import_module(f'reboot_{ver}_pipeline')
     r = P._mcnemar_exact_test(10, 25)
     n, k = 35, 10
     tail = sum(math.comb(n, i) for i in range(k + 1)) / 2 ** n
@@ -30,7 +61,9 @@ def test_wilson_ci_bounds():
     assert P._wilson_ci(0, 0) == (0.0, 0.0, 0.0)
 
 
-def test_rules_regexes_compile():
+@pytest.mark.parametrize('ver', VERSIONS)
+def test_rules_regexes_compile(ver):
+    RULES = _rules(ver)
     bad = []
 
     def walk(o, path=''):
@@ -49,13 +82,20 @@ def test_rules_regexes_compile():
     assert not bad, bad
 
 
-def test_pipeline_files_are_synced():
+@pytest.mark.parametrize('ver', VERSIONS)
+def test_pipeline_files_are_synced(ver):
     """rules.json が参照するファイルが 保管場所の pull/push 対象から漏れていないか。"""
+    RULES = _rules(ver)
     pipe, prep = RULES['pipeline'], RULES['data_prep']
     reads = [pipe['eval_benchmark_file'], pipe['stat_eval_benchmark_file'], pipe['fix_bank_file'],
              pipe['cpo_pairs_file'], pipe['progress_file'], pipe['scoreboard_file'],
              pipe['latest_gguf_name'], pipe['stage_gguf_name'], pipe['backup_gguf_name']]
     reads += pipe['fix_bank_files'] + prep['priority_datasets_ordered']
+    reads += [pipe[k] for k in ('external_flores_gz',) if k in pipe]
+    if ver != 'v1':
+        reads.append(f'reboot_{ver}_rules.json')
+        assert store._match(reads[-1], store.KEEP_PATTERNS)
+        reads.pop()
     reads += [f'{a}/adapter_config.json' for a in pipe['baseline_adapter_candidates'] + [pipe['output_adapter_name']]]
     missing = [f for f in reads if not store._match(f, store.PULL_PATTERNS)]
     assert not missing, f'pull 対象外: {missing}'
@@ -238,12 +278,27 @@ def test_sync_from_drive(tmp_path, monkeypatch):
     (src / 'care_gone.jsonl').unlink()
     (src / 'care_b.jsonl').write_text('b')
     (src / 'OLD_DELETE_care_a.jsonl').write_text('old')
+    (src / 'OLD_DELETE_reboot_v2_care_core_x.jsonl').write_text('old')
+    (src / 'reboot_v2_care_core.jsonl').write_text('v2')
+    (src / 'reboot_v2_legacy_cleaned.jsonl.gz').write_bytes(b'gz')
+    (src / 'adapter_production_current').mkdir()
+    (src / 'adapter_production_current' / 'adapter_config.json').write_text('{}')
+    (src / 'personal_lora.gguf').write_bytes(b'prod')  # 本番 GGUF は取り込まない
+    (src / 'adapter_other').mkdir()
+    (src / 'adapter_other' / 'x.json').write_text('{}')
     n = len(versions)
     d = store.sync_from_folder(str(src), apply=False, work=str(tmp_path / 's1'))
-    assert d == {'changed': ['care_a.jsonl'], 'added': ['care_b.jsonl'], 'removed': ['care_gone.jsonl']}
+    assert d == {'changed': ['care_a.jsonl'],
+                 'added': ['adapter_production_current/adapter_config.json', 'care_b.jsonl',
+                           'reboot_v2_care_core.jsonl', 'reboot_v2_legacy_cleaned.jsonl.gz'],
+                 'removed': ['care_gone.jsonl']}
     assert len(versions) == n  # 確認のみでは何も変えない
     store.sync_from_folder(str(src), apply=True, work=str(tmp_path / 's2'))
     m = _members(remote / store.PACK)
     assert m['care_a.jsonl'] == b'new' and m['care_b.jsonl'] == b'b' and 'care_gone.jsonl' not in m
     assert not any(k.startswith(('build/', 'resume/', 'OLD_DELETE')) for k in m)
     assert m['eval_benchmark_159.json'] == b'[]'
+    # Drive の現行本番アダプター（ゲートの比較相手）は写すが、本番 GGUF は触らない
+    assert m['adapter_production_current/adapter_config.json'] == b'{}'
+    assert m['reboot_v2_care_core.jsonl'] == b'v2' and m['reboot_v2_legacy_cleaned.jsonl.gz'] == b'gz'
+    assert 'personal_lora.gguf' not in m and not any(k.startswith('adapter_other') for k in m)

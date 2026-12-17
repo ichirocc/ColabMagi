@@ -1,11 +1,11 @@
-# ColabMagi — MAGI 翻訳 LoRA（reboot_v1）パイプライン
+# ColabMagi — MAGI 翻訳 LoRA（reboot v2 / v1）パイプライン
 
 Google Drive も Hugging Face も使わずに、GitHub Actions（＋Kaggle の無料GPU）または Colab から同じパイプラインを動かすためのリポジトリ。費用はかからない。
 
 | 置き場所 | 中身 |
 |---|---|
-| このリポジトリ (GitHub, public) | `pipeline/`（reboot_v1_pipeline.py, reboot_v1_rules.json）, `runner/`（保管場所との同期・ステージ実行）, `notebooks/`, Actions |
-| Kaggle の private データセット `<KAGGLE_USERNAME>/magi-store` | `store.pack` 1ファイル（tar）: ベンチマーク, care_*.jsonl, ZIP, アダプター, GGUF, progress.json, レポート, `build/`（学習データ）。保存のたびに新しいバージョン |
+| このリポジトリ (GitHub, public) | `pipeline/`（既定 reboot_v2_pipeline.py + reboot_v2_rules.json。旧版 reboot_v1_* は `--pipeline v1` / `MAGI_PIPELINE=v1`）, `runner/`（保管場所との同期・ステージ実行）, `notebooks/`, Actions |
+| Kaggle の private データセット `<KAGGLE_USERNAME>/magi-store` | `store.pack` 1ファイル（tar）: ベンチマーク, care_*.jsonl, reboot_v2_*.jsonl, *.jsonl.gz（legacy・外部ベンチ）, ZIP, アダプター, GGUF, progress.json, レポート, `build/`（学習データ）。保存のたびに新しいバージョン |
 
 `store.pack` の拡張子を .tar にしていないのは、Kaggle がアップロードされたアーカイブを自動展開するのを避けるため。
 
@@ -14,15 +14,15 @@ Google Drive も Hugging Face も使わずに、GitHub Actions（＋Kaggle の�
 | ステージ | 内容 | どこで |
 |---|---|---|
 | 机上検証 | 構文・統計関数・rules の正規表現・同期対象の漏れ・本番保護・Kaggle 受け渡し | Actions「机上検証」（push/PR で自動） |
-| prepare（セル2） | 33,333件コーパス構築 | Actions「データ準備（CPU）」 |
-| train / loop / gate（セル3〜5） | 学習・Smart Loop・GGUF・Blind 1,841問ゲート | Actions「GPUステージ（Kaggle 無料GPU）」→ Kaggle T4（週約30時間・1回12時間まで）。待ちきれなかったら「Kaggle 結果の回収」 |
+| prepare（セル2） | 学習コーパス構築（v2: Val 600・厳格 OPUS） | Actions「データ準備（CPU）」 |
+| train / loop / gate（セル3〜5） | 学習・Smart Loop・GGUF・ゲート（v2: Blind 1,841問 McNemar ＋ FLORES-200 chrF++） | Actions「GPUステージ（Kaggle 無料GPU）」→ Kaggle T4（週約30時間・1回12時間まで）。待ちきれなかったら「Kaggle 結果の回収」 |
 | 本番反映 | ゲート合格分の personal_lora.gguf を反映 | Actions「本番反映（承認）」 |
 | 手動 | セル1〜5 | `notebooks/reboot_v1_colab.ipynb`（Colab） |
 
 ### Kaggle（T4・1回12時間）での自動運転
 
 - **12時間上限**: 起動から11時間で学習を安全に止め、チェックポイントを magi-store の `resume/` に保存。次の実行はそこから続きを学習し、最後まで終わった Phase は学習を省略してベストの重みを復元する（`runner/kaggle_patches.py`。パイプライン本体は無改変）。
-- **fp16**: T4 は bf16 非対応のため fp16 混合精度で学習・評価・生成。loss が inf/NaN になったら `magi_flags/NO_FP16` を残して一時停止し、次回から fp32 で続きを再開。
+- **精度**: T4 は bf16 非対応。既定は **fp32**（2026-12-17 の fp16 学習で vi→ja が 100%→96.9% に劣化、Colab bf16 では劣化なし）。`runner/kaggle_gpu.py` の `USE_FP16=True` で fp16 混合精度に戻せる（loss が inf/NaN になったら `magi_flags/NO_FP16` を残して一時停止し、次回 fp32 で続きから）。fp32 は遅いが、11時間で止めて続きから再開するので12時間上限は問題にならない。
 - **自動続行**（`auto_next`、既定 ON）: 一時停止 → 続きから / train 完了 → loop / loop 完了 → gate。Actions の待機上限を超えたら自分を `attach` で起動し直して待ち続ける。失敗したら止まる。12回で打ち止め。**本番昇格は自動ではしない**。
 - **止まる・固まる前提**: 学習は番犬（`runner/watchdog.py`）つきの子プロセスで動かす。出力・heartbeat・CPU・GPU が30分すべて止まったら「固まった」と判断して打ち切り、11.6時間で全段に非常ブレーキ。どんな終わり方（例外・固まり・時間切れ）でも、最後に result.json と result.tar（終わった成果物＋途中のチェックポイント）を必ず書いて12時間より前に自分で終わる。
 - チェックポイントは保存のたびに再開用の置き場へ原子的に写す（壊れた途中コピーを残さない）。学習データの指紋（DATA_ID）が違うチェックポイントは使わない。

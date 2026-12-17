@@ -27,6 +27,7 @@ KERNEL_SLUG = 'magi-reboot-v1-gpu'
 REPO_URL = 'https://github.com/ichirocc/ColabMagi.git'
 # pfnet/plamo-3-translate-0.8b の固定版（2026-12-09 時点の main）。更新するときはここを書き換える
 MODEL_REVISION = 'pfnet/plamo-3-translate-0.8b@81cf269eda669a128657aae7337fe6518eda772a'
+USE_FP16 = False  # T4 で fp16 混合精度を使うか（既定 fp32。理由は ENTRY 内のコメント）
 
 ENTRY = r'''# 自動生成（runner/kaggle_gpu.py）。Kaggle 上で実行される。
 # 止まる・固まる前提: 学習は番犬つきの子プロセスで動かし、何があっても（例外・固まり・時間切れ）最後に
@@ -63,18 +64,21 @@ try:
     # 1回の pip でまとめて最新に揃える（分けると後の pip が huggingface-hub を古い版に戻し、transformers が
     # 起動できなくなった: 2026-12-17）。学習に使わない Kaggle 既存パッケージとの依存衝突の警告は無害
     _retry([sys.executable, '-m', 'pip', 'install', '-q', '-U',
-            'transformers>=4.56', 'peft', 'accelerate', 'datasets', 'huggingface-hub', 'sentencepiece', 'gguf', 'safetensors'])
+            'transformers>=4.56', 'peft', 'accelerate', 'datasets', 'huggingface-hub', 'sentencepiece', 'gguf', 'safetensors',
+            'sacrebleu'])  # sacrebleu: v2 ゲートの FLORES-200 chrF++
     # 入れたものがそろって読み込めるかを、GPU を使い始める前に確かめる（ダメならここで止まり、原因がログに出る）
-    subprocess.check_call([sys.executable, '-c', 'import transformers, peft, accelerate, datasets; '
+    subprocess.check_call([sys.executable, '-c', 'import transformers, peft, accelerate, datasets, sacrebleu; '
                            'print("versions:", transformers.__version__, peft.__version__, accelerate.__version__, datasets.__version__)'])
     sys.path.insert(0, f'{W}/code/runner')
     import store, watchdog
     # 時間: 学習は BUDGET_H で保存して止める（Trainer）。それ以外も含めて BUDGET_H+0.6 で番犬が打ち切る（12時間より前）
     os.environ['MAGI_DEADLINE'] = str(T_START + BUDGET_H * 3600)
     wall = T_START + (BUDGET_H + 0.6) * 3600
-    # T4 は bf16 非対応 → fp16 混合精度。以前 fp16 で inf/NaN になった印（magi_flags/NO_FP16）があれば fp32
+    # T4 は bf16 非対応。既定は fp32（パイプライン本来の T4 設定）。fp16 混合精度は速いが、2026-12-17 の fp16 学習で
+    # vi->ja が 100%->96.9% に劣化した（Colab bf16 では劣化なし）ため使わない。USE_FP16=True で戻せる。
+    # fp16 で inf/NaN になった印（magi_flags/NO_FP16）があれば、USE_FP16 でも fp32
     os.environ['MAGI_FLAG_DIR'] = f'{W}/work/magi_flags'
-    os.environ['MAGI_FP16'] = '0' if os.path.exists(f'{W}/work/magi_flags/NO_FP16') else '1'
+    os.environ['MAGI_FP16'] = '1' if (__USE_FP16__ and not os.path.exists(f'{W}/work/magi_flags/NO_FP16')) else '0'
     os.environ['MAGI_HEARTBEAT'] = f'{W}/heartbeat'
     os.environ['PYTHONUNBUFFERED'] = '1'  # loss などの print をすぐログに出す
     # GPU は1枚だけ使う。T4x2 だと Trainer が nn.DataParallel になり、毎ステップ 0.9B のモデルを複製して遅く、
@@ -144,7 +148,7 @@ def kernel(kdir: str, stages: str, sha: str, nonce: str = '', budget_h: float = 
     with open(os.path.join(kdir, 'entry.py'), 'w', encoding='utf-8') as f:
         f.write(ENTRY.replace('__STAGES__', repr(stages)).replace('__SHA__', repr(sha)).replace('__REPO__', repr(REPO_URL))
                 .replace('__NONCE__', repr(nonce)).replace('__BUDGET_H__', repr(float(budget_h)))
-                .replace('__MODEL_REV__', repr(MODEL_REVISION)))
+                .replace('__MODEL_REV__', repr(MODEL_REVISION)).replace('__USE_FP16__', repr(USE_FP16)))
     user = store._dataset().split('/')[0]
     meta = {
         'id': f'{user}/{KERNEL_SLUG}', 'title': KERNEL_SLUG, 'code_file': 'entry.py',

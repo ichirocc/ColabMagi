@@ -27,20 +27,24 @@ import tarfile
 PACK = 'store.pack'
 SLUG = 'magi-store'
 
-# パイプラインが work_dir から読むもの（reboot_v1_rules.json の pipeline / data_prep 節に対応）
+# パイプラインが work_dir から読むもの（reboot_v1/v2_rules.json の pipeline / data_prep 節に対応）
 PULL_PATTERNS = [
     'eval_benchmark_159.json',
     'eval_benchmark_2000.json',
     'care_*.jsonl',                  # priority_datasets_ordered + fix_bank_files + cpo_pairs_file + glob(care_*.jsonl)
+    'reboot_v2_*.jsonl',             # v2: care_core / cpo_pairs
+    '*.jsonl.gz',                    # v2: legacy_cleaned / external_bench_*（FLORES-200 など。CPO のリーク隔離にも使う）
     '*.zip',                         # check_environment が展開
     'adapter_stage11_v5/*',          # baseline_adapter_candidates
     'adapter_stage10_v7/*',
     'adapter_reboot_v1/*',           # セル4/5 がセル3の出力を読む
+    'adapter_reboot_v2/*',
     'adapter_production_current/*',  # セル5の比較対象（昇格後に作られる）
     'progress.json',
     'stage_scoreboard.tsv',
     'personal_lora.gguf',            # セル5で昇格時にバックアップを作るため
     'personal_lora_reboot_v1.gguf',
+    'personal_lora_reboot_v2.gguf',
     'personal_lora_pre_reboot_v1_backup.gguf',
     'build/*',                       # prepare(CPU)→train(GPU) の受け渡し用
     'resume/*',                      # Kaggle の時間上限で一時停止した学習のチェックポイント（次回再開用）
@@ -50,14 +54,15 @@ PULL_PATTERNS = [
 # パイプラインが work_dir に書くもの
 PUSH_PATTERNS = [
     'adapter_reboot_v1/*',
+    'adapter_reboot_v2/*',
     'adapter_production_current/*',
     'personal_lora*.gguf',
     'progress.json',
-    'loop_report_reboot_v1.json',
-    'eval_reboot_v1.txt',
+    'loop_report_reboot_v*.json',
+    'eval_reboot_v*.txt',
     'stage_scoreboard.tsv',
-    'stat_eval_2000_reboot_v1.json',
-    'stat_eval_2000_reboot_v1.md',
+    'stat_eval_2000_reboot_v*.json',
+    'stat_eval_2000_reboot_v*.md',
     'build/*',
     'resume/*',
     'magi_flags/*',
@@ -72,7 +77,7 @@ PROMOTION_PATTERNS = [
 ]
 
 IGNORE_PATTERNS = ['OLD_DELETE_*', '*/OLD_DELETE_*', '*__pycache__*', '.cache/*', '_store/*']
-KEEP_PATTERNS = PULL_PATTERNS + PUSH_PATTERNS + ['reboot_v1_rules.json', 'pending_promotion/*']
+KEEP_PATTERNS = PULL_PATTERNS + PUSH_PATTERNS + ['reboot_v*_rules.json', 'pending_promotion/*']
 
 
 def _match(rel: str, patterns) -> bool:
@@ -143,9 +148,10 @@ def pull(work: str) -> None:
 
 
 def _build_pack(work: str, prev_pack: str | None, out_pack: str, allow_promote: bool, pending: bool,
-                drop_prefixes=(), replace_prefixes=()) -> list[str]:
+                drop_prefixes=(), replace_prefixes=(), mirror_prefixes=()) -> list[str]:
     """前のバージョンと work を合わせて新しい store.pack を作る。
-    drop_prefixes: 新しい版から消す / replace_prefixes: 前の版の中身は使わず work の中身だけにする（古い再開データを残さない）"""
+    drop_prefixes: 新しい版から消す / replace_prefixes: 前の版の中身は使わず work の中身だけにする（古い再開データを残さない）
+    mirror_prefixes: 本番ファイルでも work の中身を使う（Drive にある現行本番の写しを取り込むときだけ。昇格ではない）"""
     prev = tarfile.open(prev_pack) if prev_pack and os.path.isfile(prev_pack) else None
     prev_names = {m.name: m for m in prev.getmembers() if m.isfile()} if prev else {}
     work_files = dict(_walk(work))
@@ -157,7 +163,8 @@ def _build_pack(work: str, prev_pack: str | None, out_pack: str, allow_promote: 
                 continue
             if rel not in work_files and any(rel.startswith(p) for p in replace_prefixes):
                 continue
-            use_prev = rel not in work_files or (_match(rel, PROMOTION_PATTERNS) and not allow_promote)
+            mirrored = any(rel.startswith(p) for p in mirror_prefixes)
+            use_prev = rel not in work_files or (_match(rel, PROMOTION_PATTERNS) and not allow_promote and not mirrored)
             if use_prev:
                 if rel in prev_names:
                     m = prev_names[rel]
@@ -175,14 +182,14 @@ def _build_pack(work: str, prev_pack: str | None, out_pack: str, allow_promote: 
 
 
 def push(work: str, message: str, allow_promote: bool = False, pending: bool = False, drop_prefixes=(),
-         replace_prefixes=()) -> None:
+         replace_prefixes=(), mirror_prefixes=()) -> None:
     """work → magi-store の新しいバージョン。"""
     side = _side(work)
     dist = os.path.join(side, 'dist')
     shutil.rmtree(dist, ignore_errors=True)
     os.makedirs(dist)
     _build_pack(work, os.path.join(side, PACK), os.path.join(dist, PACK), allow_promote, pending, drop_prefixes,
-                replace_prefixes)
+                replace_prefixes, mirror_prefixes)
     with open(os.path.join(dist, 'dataset-metadata.json'), 'w', encoding='utf-8') as f:
         json.dump({'title': SLUG, 'id': _dataset(), 'licenses': [{'name': 'other'}]}, f)
     _kaggle('datasets', 'version', '-p', dist, '-m', message[:200], '-q')
@@ -232,7 +239,10 @@ def create_from_folder(src: str, message: str = 'Drive から移行') -> None:
     print(f'✅ 作成: https://www.kaggle.com/datasets/{_dataset()}')
 
 
-SOURCE_PATTERNS = ['care_*.jsonl', 'eval_benchmark_159.json', 'eval_benchmark_2000.json', '*.zip']
+SOURCE_PATTERNS = ['care_*.jsonl', 'reboot_v2_*.jsonl', '*.jsonl.gz', 'eval_benchmark_159.json', 'eval_benchmark_2000.json',
+                   '*.zip', 'adapter_production_current/*']
+# Drive の現行本番アダプター。ゲートの比較相手（Colab と同じ条件にする）。本番ファイル扱いだが Drive の写しなのでそのまま取り込む
+MIRROR_PREFIXES = ('adapter_production_current/',)
 
 
 def _sha(p: str) -> str:
@@ -250,7 +260,8 @@ def sync_from_folder(src: str, apply: bool = False, work: str = '/tmp/magi_sync/
     （元データが変わったので prepare からやり直す必要があるため）。Drive は読むだけ。"""
     pull(work)
     have = {r: p for r, p in _walk(work) if _match(r, SOURCE_PATTERNS)}
-    drive = {r: p for r, p in _walk(src) if _match(r, SOURCE_PATTERNS) and '/' not in r}
+    drive = {r: p for r, p in _walk(src) if _match(r, SOURCE_PATTERNS)
+             and ('/' not in r or r.startswith(MIRROR_PREFIXES)) and not _match(r, ['*OLD_DELETE_*'])}
     diff = {'changed': sorted(r for r in drive if r in have and _sha(drive[r]) != _sha(have[r])),
             'added': sorted(r for r in drive if r not in have),
             'removed': sorted(r for r in have if r not in drive)}
@@ -260,6 +271,7 @@ def sync_from_folder(src: str, apply: bool = False, work: str = '/tmp/magi_sync/
         print('（取り込みなし）' if apply else '（確認のみ。取り込むには apply=True）')
         return diff
     for r in diff['changed'] + diff['added']:
+        os.makedirs(os.path.dirname(os.path.join(work, r)), exist_ok=True)
         shutil.copy2(drive[r], os.path.join(work, r))  # mtime も Drive のまま
     for r in diff['removed']:
         os.remove(have[r])
@@ -267,7 +279,7 @@ def sync_from_folder(src: str, apply: bool = False, work: str = '/tmp/magi_sync/
         shutil.rmtree(os.path.join(work, d), ignore_errors=True)
     n = len(diff['changed']) + len(diff['added']) + len(diff['removed'])
     push(work, f'Drive の元データを取り込み（{n} ファイル）。prepare からやり直し',
-         drop_prefixes=tuple(diff['removed']) + ('build/', 'resume/'))
+         drop_prefixes=tuple(diff['removed']) + ('build/', 'resume/'), mirror_prefixes=MIRROR_PREFIXES)
     return diff
 
 

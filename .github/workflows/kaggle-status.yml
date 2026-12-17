@@ -1,0 +1,22 @@
+# Kaggle ノートブックの状態と実行ログ（末尾）を表示する。読み取りのみ
+name: Kaggle の状態確認
+on:
+  workflow_dispatch:
+env:
+  KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+  KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+jobs:
+  status:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -q -U kaggle six
+      - run: |
+          K="$KAGGLE_USERNAME/magi-reboot-v1-gpu"
+          kaggle kernels status "$K" || true
+          timeout 60 kaggle kernels logs "$K" > /tmp/log.txt 2>&1 || true
+          echo "--- log: $(wc -l < /tmp/log.txt) lines ---"
+          tail -n 120 /tmp/log.txt

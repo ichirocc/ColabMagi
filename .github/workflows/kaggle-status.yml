@@ -17,6 +17,6 @@ jobs:
       - run: |
           K="$KAGGLE_USERNAME/magi-reboot-v1-gpu"
           kaggle kernels status "$K" || true
-          timeout 60 kaggle kernels logs "$K" > /tmp/log.txt 2>&1 || true
+          timeout 90 kaggle kernels logs -f "$K" > /tmp/log.txt 2>&1 || true
           echo "--- log: $(wc -l < /tmp/log.txt) lines ---"
           tail -n 120 /tmp/log.txt

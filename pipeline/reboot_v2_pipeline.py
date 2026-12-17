@@ -1791,10 +1791,27 @@ def run_smart_loop_and_triage(
     pad_cache = {'checked': False, 'zero_pad': False, 'use_cache': False}
     eval_bs = max(int(loop_cfg['eval_batch_size_bf16'] if use_bf16 else loop_cfg['eval_batch_size_fp32']), rt['inf_bs'])
 
+    # [ColabMagi fix 2026-12-18] Smart Loop の検証 loss 評価は OOM 時の縮小が無く、A100-40GB で
+    # bs=192 × 384tok × 語彙85k のロジット(fp32 で 23GiB)を確保して落ちた。上限 48 から始め、OOM なら半減して続ける
+    loop_eval_bs = [max(1, min(int(rt['eval_bs']), 48))]
+
     def eval_val_loss(cur_model):
+        while True:
+            try:
+                return _eval_val_loss_once(cur_model, loop_eval_bs[0])
+            except (torch.cuda.OutOfMemoryError, RuntimeError) as oom_e:
+                if 'out of memory' not in str(oom_e).lower() or loop_eval_bs[0] <= 1:
+                    raise
+                gc.collect()
+                if has_cuda:
+                    torch.cuda.empty_cache()
+                loop_eval_bs[0] = max(1, loop_eval_bs[0] // 2)
+                print(f'⚠️ [Loop] 検証 loss 評価で OOM → 評価バッチを {loop_eval_bs[0]} に縮小して再試行')
+
+    def _eval_val_loss_once(cur_model, ev_bs):
         kw = dict(
             output_dir=os.path.join(out_dir, 'tmp_reboot_eval'),
-            per_device_eval_batch_size=rt['eval_bs'],
+            per_device_eval_batch_size=ev_bs,
             eval_accumulation_steps=4,
             prediction_loss_only=True,
             dataloader_num_workers=cpu_workers,
@@ -2259,7 +2276,7 @@ def run_smart_loop_and_triage(
                 kw_l = dict(
                     output_dir=os.path.join(out_dir, f'ckpt_reboot_v1_r{next_r}'),
                     num_train_epochs=cur_epochs, per_device_train_batch_size=cur_bs,
-                    per_device_eval_batch_size=rt['eval_bs'], eval_accumulation_steps=4, prediction_loss_only=True,
+                    per_device_eval_batch_size=loop_eval_bs[0], eval_accumulation_steps=4, prediction_loss_only=True,
                     gradient_accumulation_steps=cur_accum, dataloader_num_workers=cpu_workers, dataloader_pin_memory=has_cuda, dataloader_persistent_workers=(cpu_workers > 0), dataloader_prefetch_factor=4,
                     learning_rate=cur_lr, lr_scheduler_type='cosine', warmup_ratio=0.1,
                     weight_decay=tr_cfg['phase2']['weight_decay'],
@@ -2289,6 +2306,7 @@ def run_smart_loop_and_triage(
                     set_peft_model_state_dict(model, pre_loop_sd)
                     cur_bs = max(2, cur_bs // 2)
                     cur_accum *= 2
+                    loop_eval_bs[0] = max(1, loop_eval_bs[0] // 2)  # [ColabMagi fix] 評価側の OOM もここで縮める
                 finally:
                     del loop_tr
                     gc.collect()

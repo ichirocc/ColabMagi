@@ -1410,6 +1410,8 @@ def _load_cpo_pairs(work_dir: str, pipe: dict):
         try:
             with gzip.open(_ext_gz, 'rt', encoding='utf-8') as _ef:
                 for _eln in _ef:
+                    if not _eln.strip():  # 空行で1ファイル丸ごと読込失敗にしない（Drive v3 準拠）
+                        continue
                     _er = json.loads(_eln)
                     _ed = _ext_bench_direction(_er)  # [ColabMagi] src_lang/tgt_lang・reference 形式にも対応（以前は0件扱いだった）
                     if '->' in _ed:
@@ -1422,6 +1424,7 @@ def _load_cpo_pairs(work_dir: str, pipe: dict):
                             leak.add((_etl, _esl, _norm(_etgt)))
         except Exception as _ee:
             print(f'⚠️ [CPO] 外部ベンチ読込失敗 {os.path.basename(_ext_gz)}: {_ee}')
+    info['ext_leak_rows'] = _n_ext
     if _ext_list:
         print(f'🛡️ [CPO] 外部ベンチ {len(_ext_list)} ファイル・{_n_ext} 行を重複除外の対象に追加')
 

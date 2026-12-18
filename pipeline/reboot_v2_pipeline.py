@@ -2618,8 +2618,29 @@ def run_blind_statistical_gate_2000(
         for it in items
     ]
 
+    # [ColabMagi 2026-12-18] 同じ重み・同じ問題・同じ精度/設定の訳は再利用（貪欲デコードで決定的）。
+    # 本番アダプタは毎回同じなので、2回目以降のゲートは候補ぶんの推論だけで済む。
+    import hashlib as _hl
+    _gen_cache_dir = os.path.join(work_dir, 'gen_cache')
+    _prompts_sig = _hl.sha256('\n'.join(prompts).encode('utf-8')).hexdigest()[:16]
+
+    def _gen_cache_key(adapter_name: str) -> str:
+        sig = _adapter_sig(work_dir, adapter_name)
+        if sig == 'nofile':
+            return ''
+        raw = f'{adapter_name}|{sig}|{_prompts_sig}|{max_new_toks}|{MODEL_ID}|{eval_dtype}'
+        return _hl.sha256(raw.encode('utf-8')).hexdigest()[:20]
+
     def _eval_adapter(adapter_name: str, force_sync: bool = False):
         local_p = _stage_adapter_from_drive(work_dir, out_dir, adapter_name, local_prefix='stat_stage_', force_sync=force_sync)
+        _ck = _gen_cache_key(adapter_name)
+        _cp = os.path.join(_gen_cache_dir, f'{_ck}.json') if _ck else ''
+        if _cp:
+            _cached = _read_json_safe(_cp)
+            if isinstance(_cached, dict) and isinstance(_cached.get('gens'), list) and len(_cached['gens']) == len(prompts):
+                print(f'♻️ {adapter_name}: 同じ重み・同じ問題の訳を再利用（推論を省略, {len(prompts)}問）')
+                _prof.mark(f'{adapter_name} 2000問 訳キャッシュ再利用')
+                return list(_cached['gens'])
         gc.collect()
         if has_cuda:
             torch.cuda.empty_cache()
@@ -2635,6 +2656,16 @@ def run_blind_statistical_gate_2000(
         gens = _translate_batched_safe(m, tokenizer, prompts, STOP_IDS, init_bs=init_bs, max_new_toks=max_new_toks, label=adapter_name, log_every=250)
         dt = max(1e-6, time.perf_counter() - t0)
         _prof.mark(f'{adapter_name} 2000問推論 ({len(prompts)/dt:.1f}問/秒)')
+        if _cp:
+            try:
+                os.makedirs(_gen_cache_dir, exist_ok=True)
+                _write_json_safe(_cp, {'adapter': adapter_name, 'n': len(gens), 'gens': list(gens)})
+                _old = sorted((os.path.join(_gen_cache_dir, f) for f in os.listdir(_gen_cache_dir) if f.endswith('.json')),
+                              key=os.path.getmtime)
+                for f in _old[:-6]:  # 新しい6件だけ残す
+                    os.remove(f)
+            except Exception as e:
+                print(f'⚠️ 訳キャッシュを保存できません（次回は推論し直します）: {e}')
         del m, base
         gc.collect()
         if has_cuda:

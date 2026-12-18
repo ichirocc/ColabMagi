@@ -406,3 +406,10 @@ def test_plamo_kv_cache_fix():
     Other = type('LlamaForCausalLM', (), {'prepare_inputs_for_generation': prep, '__module__': 'transformers.models.llama'})
     P2._fix_plamo_kv_class(Other)
     assert Other.prepare_inputs_for_generation is prep  # PLaMo 以外は触らない
+
+
+def test_gate_generation_cache_wiring():
+    """ゲートの訳キャッシュ: 鍵に重み・問題・設定・精度を含め、magi-store で次回へ引き継ぐ。"""
+    src = open(os.path.join(ROOT, 'pipeline', 'reboot_v2_pipeline.py'), encoding='utf-8').read()
+    assert "f'{adapter_name}|{sig}|{_prompts_sig}|{max_new_toks}|{MODEL_ID}|{eval_dtype}'" in src
+    assert 'gen_cache/*' in store.PULL_PATTERNS and 'gen_cache/*' in store.PUSH_PATTERNS

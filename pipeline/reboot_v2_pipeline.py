@@ -390,11 +390,11 @@ def _configure_runtime_resources(torch_mod):
     # VRAM階層別バッチサイズ最大化 (実効BS=32完全固定 / 推論はOOM時自動半減フォールバック付き)
     if use_bf16:
         if vram_gb >= 70:
-            train_bs, grad_accum, eval_bs, inf_bs = 32, 1, 384, 512   # A100 80GB フル活用
+            train_bs, grad_accum, eval_bs, inf_bs = 32, 1, 128, 512   # A100 80GB（PLaMo 大語彙の cross_entropy OOM 防止: Drive v3 準拠）
         elif vram_gb >= 35:
-            train_bs, grad_accum, eval_bs, inf_bs = 32, 1, 192, 256   # A100 40GB
+            train_bs, grad_accum, eval_bs, inf_bs = 32, 1, 64, 256    # A100 40GB（eval_bs=64: Drive v3 準拠）
         elif vram_gb >= 20:
-            train_bs, grad_accum, eval_bs, inf_bs = 16, 2, 96, 128    # L4 22.5GB
+            train_bs, grad_accum, eval_bs, inf_bs = 16, 2, 48, 128    # L4 22.5GB（Drive v3 準拠）
         else:
             train_bs, grad_accum, eval_bs, inf_bs = 8, 4, 32, 48      # 小VRAM bf16
     else:
@@ -445,6 +445,7 @@ def _translate_batched_safe(cur_model, tokenizer, prompts, stop_ids, init_bs: in
                 s_outs.append(re.split(r'<\|plamo:|\n', tokenizer.decode(o1[0][i1['input_ids'].shape[1]:], skip_special_tokens=True).strip())[0].strip())
             # Probe KV-cache (use_cache=True) equivalence for 3-6x faster autoregressive decoding
             kv_ok = False
+            kv_fail_reason = ''
             try:
                 cur_model.config.use_cache = True
                 kv_outs = []
@@ -456,8 +457,14 @@ def _translate_batched_safe(cur_model, tokenizer, prompts, stop_ids, init_bs: in
                     )
                     kv_outs.append(re.split(r'<\|plamo:|\n', tokenizer.decode(o1[0][i1['input_ids'].shape[1]:], skip_special_tokens=True).strip())[0].strip())
                 kv_ok = (kv_outs == s_outs)
-            except Exception:
+                if not kv_ok:  # [Drive v3 準拠] 不一致の中身を出す（原因を追えるように）
+                    for _idx, (_a, _b) in enumerate(zip(s_outs, kv_outs)):
+                        if _a != _b:
+                            kv_fail_reason = f'出力不一致(probe#{_idx}): off="{_a[:40]}" vs kv="{_b[:40]}"'
+                            break
+            except Exception as _kv_e:
                 kv_ok = False
+                kv_fail_reason = f'{type(_kv_e).__name__}: {str(_kv_e)[:180]}'
             cur_model.config.use_cache = kv_ok
             ib = tokenizer([prompts[pi] for pi in probe], return_tensors='pt', padding=True).to(cur_model.device)
             ob = cur_model.generate(
@@ -470,9 +477,10 @@ def _translate_batched_safe(cur_model, tokenizer, prompts, stop_ids, init_bs: in
             ]
         pad_cache['checked'] = True
         pad_cache['use_cache'] = kv_ok
+        pad_cache['kv_fail_reason'] = kv_fail_reason
         pad_cache['zero_pad'] = (s_outs != b_outs)
         tag = f'[{label}] ' if label else ''
-        kv_msg = 'KV-Cache有効' if kv_ok else 'KV-Cache無効(安全フォールバック)'
+        kv_msg = 'KV-Cache有効' if kv_ok else f"KV-Cache無効(安全フォールバック: {pad_cache.get('kv_fail_reason') or 'unknown'})"
         if pad_cache['zero_pad']:
             print(f'   ⚠️ {tag}左パディング差分検知 → ゼロパディング・バッチ推論 (bs={init_bs}, {kv_msg})')
         else:
@@ -1459,7 +1467,7 @@ def _run_phase3_cpo(
     use_bf16: bool,
     has_cuda: bool,
     prof=None,
-    require_improvement: bool = False,
+    require_improvement: bool = True,
 ):
     """Phase 3: Contrastive Preference Optimization (ALMA-R / CPO, Xu et al. ICML 2024).
     参照モデル不要（VRAM増0）・長さ正規化・NLLアンカー付き・VAL損失安全ゲート付き。
@@ -2664,6 +2672,13 @@ def run_smart_loop_and_triage(
         del pre_loop_sd, cand_loop_sd
         if abs(_soup_a) < 1e-6:
             # [ColabMagi 2026-12-18] α=0.00 ＝ ベストと同じ重みに戻った → 同じ重みを再推論して「振動」と誤判定する前に終了
+            consecutive_rejects += 1
+            loop_history.append({
+                'round': next_r, 'decision_in': strategy_name, 'skipped_eval': True,
+                'form_fail': best_audit['form_fail'], 'lora_ctx_fail': best_audit['lora_ctx_fail'],
+                'sem_fail': best_audit['sem_fail'], 'val_loss': best_audit['val_loss'],
+                'drift': best_audit['drift'], 'accepted': False, 'reason': 'soup_alpha_zero',
+            })
             print('   🛑 Model Soup が α=0.00（更新なし）を選択 → ベストのまま終了（同じ重みの再監査を省略）')
             break
 

@@ -11,7 +11,7 @@ on:
         description: 実行するステージ（T4 は遅いので1つずつを推奨。1回12時間まで）
         type: choice
         default: train
-        options: ["train", "loop", "gate", "loop,gate", "train,loop,gate", "attach"]
+        options: ["train", "loop", "gate", "loop,gate", "train,loop,gate", "flores", "attach"]
       allow_promote:
         description: ゲート合格時に本番 personal_lora.gguf まで即反映する（OFF なら承認待ちに置く）
         type: boolean

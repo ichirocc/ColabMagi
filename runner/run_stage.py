@@ -4,6 +4,7 @@
   python runner/run_stage.py --stage train              # セル1確認+セル3（GPU）
   python runner/run_stage.py --stage loop               # セル1確認+セル4（GPU）
   python runner/run_stage.py --stage gate               # セル1確認+セル5（GPU）
+  python runner/run_stage.py --stage flores             # v2: 外部 FLORES-200 だけ評価（GPU・本番は変えない）
   python runner/run_stage.py --stage train,loop,gate    # 続けて実行
 
 各ステージの前に Kaggle の private データセット(magi-store)から pull、後に push する。
@@ -23,7 +24,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import store  # noqa: E402
 
-GPU_STAGES = {'train', 'loop', 'gate'}
+GPU_STAGES = {'train', 'loop', 'gate', 'flores'}
 
 
 def _load_pipeline(code_dir: str, ver: str):
@@ -135,6 +136,13 @@ def _run_one(P, a, st, build, result, sync):
         if sync:
             store.push(a.work_dir, f"gate: {'合格' if promoted else '見送り'}", allow_promote=a.allow_promote,
                        pending=promoted and not a.allow_promote)
+    elif st == 'flores':  # v2: 外部 FLORES-200 だけを評価（Blind はやり直さない・本番は変えない）
+        if not hasattr(P, 'run_flores_only'):
+            raise SystemExit('このパイプラインには flores ステージがありません（v2 のみ）')
+        rep = P.run_flores_only(work_dir=a.work_dir, out_dir=a.out_dir)
+        result['flores'] = {k: rep[k] for k in ('delta_overall', 'delta_by_dir', 'guard_ok', 'promote_delta_reached', 'n')}
+        if sync:
+            store.push(a.work_dir, f"flores: chrF++ 差分 {rep['delta_overall']:+.2f}")
     else:
         raise SystemExit(f'不明なステージ: {st}')
 

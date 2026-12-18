@@ -68,6 +68,8 @@ PUSH_PATTERNS = [
     'resume/*',
     'magi_flags/*',
     'flores_cache.json',
+    'flores_eval_reboot_v*.json',
+    'flores_eval_reboot_v*.md',
 ]
 
 # 本番に効くファイル。allow_promote=False のときは前のバージョンのまま

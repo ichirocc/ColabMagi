@@ -2941,3 +2941,104 @@ def run_blind_statistical_gate_2000(
     _prof.mark('統計検定・ブラインド昇格ゲート・レポート保存')
     _prof.summary()
     return report_json
+
+
+def run_flores_only(
+    work_dir: str = DEFAULT_WORK_DIR,
+    out_dir: str = DEFAULT_OUT_DIR,
+):
+    """[ColabMagi] 外部 FLORES-200 devtest（chrF++）だけを、候補(adapter_reboot_v2)と現行本番で評価する。
+    Blind 2,000問はやり直さない。本番は一切変えない（レポートを書くだけ）。同じ重みの結果は flores_cache.json から再利用。"""
+    import gc, json, os, time, torch
+    from transformers import AutoTokenizer, AutoModelForCausalLM
+    from peft import PeftModel
+
+    cfg = _load_rules_cfg(work_dir)
+    pipe = cfg['pipeline']
+    stat_cfg = cfg['stat_eval']
+    gate = stat_cfg['blind_promotion_gate']
+    MODEL_ID = pipe['model_id']
+    DIRS = ['ja->ne', 'ne->ja', 'ja->vi', 'vi->ja']
+    cand_name = pipe['output_adapter_name']
+    base_name = next((b for b in ['adapter_production_current'] + list(pipe['baseline_adapter_candidates'])
+                      if os.path.isfile(os.path.join(work_dir, b, 'adapter_config.json'))), None)
+    assert os.path.isfile(os.path.join(work_dir, cand_name, 'adapter_config.json')), f'❌ 候補アダプターがありません: {cand_name}'
+    assert base_name, '❌ 比較相手のアダプターがありません'
+
+    _f_name = pipe.get('external_flores_gz', 'external_bench_flores200_devtest_4dir.jsonl.gz')
+    path, searched = _find_flores_file(work_dir, out_dir, _f_name)
+    assert path, f'❌ {_f_name} が見つかりません（探した場所: {searched}）'
+    per_dir = int(stat_cfg.get('flores_per_dir', 250))
+    f_items, counts, keys = _load_flores_items(path, DIRS, per_dir)
+    print(f'🌍 [FLORES-200] {path} | 方向別={counts}')
+    assert f_items, f'❌ FLORES-200 の使える行が0件（列名={sorted(keys)}）'
+    sacrebleu = _import_sacrebleu()
+
+    rt = _configure_runtime_resources(torch)
+    has_cuda, use_bf16 = rt['has_cuda'], rt['use_bf16']
+    eval_dtype = torch.bfloat16 if use_bf16 else torch.float32
+    init_bs = max(int(stat_cfg['batch_size_bf16'] if use_bf16 else stat_cfg['batch_size_fp32']), rt['inf_bs'])
+    tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, trust_remote_code=True)
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    TAG_ID = tokenizer.convert_tokens_to_ids('<|plamo:tag|>')
+    STOP_IDS = list({tid for tid in [tokenizer.eos_token_id, TAG_ID] if tid is not None and tid >= 0})
+    prompts = [_build_pfml3_prefix({'src_lang': x['sl'], 'tgt_lang': x['tl'], 'source': x['src']}) for x in f_items]
+    refs = [x['ref'] for x in f_items]
+    cache_path = os.path.join(work_dir, 'flores_cache.json')
+    cache = _read_json_safe(cache_path)
+    sig = _flores_items_sig(f_items)
+
+    def _score(adp_name):
+        key = f'{adp_name}|{_adapter_sig(work_dir, adp_name)}|{sig}|{MODEL_ID}'
+        if key in cache:
+            print(f"♻️ [FLORES-200] {adp_name}: 前回の結果を再利用 overall chrF++={cache[key]['overall']:.2f}")
+            return cache[key]
+        t0 = time.time()
+        base = AutoModelForCausalLM.from_pretrained(MODEL_ID, trust_remote_code=True, dtype=eval_dtype,
+                                                    device_map=({'': 0} if has_cuda else 'cpu'))
+        local = _stage_adapter_from_drive(work_dir, out_dir, adp_name, local_prefix='stat_stage_', force_sync=False)
+        md = PeftModel.from_pretrained(base, local)
+        md.eval()
+        preds = _translate_batched_safe(md, tokenizer, prompts, STOP_IDS, init_bs=init_bs, max_new_toks=256,
+                                        label=f'FLORES:{adp_name}', log_every=max(1, len(prompts) // 8))
+        sc = {'overall': round(sacrebleu.corpus_chrf(preds, [refs], word_order=2).score, 3)}
+        for d in DIRS:
+            dp = [preds[i] for i, x in enumerate(f_items) if f"{x['sl']}->{x['tl']}" == d]
+            dr = [refs[i] for i, x in enumerate(f_items) if f"{x['sl']}->{x['tl']}" == d]
+            sc[d] = round(sacrebleu.corpus_chrf(dp, [dr], word_order=2).score, 3) if dp else None
+        del md, base
+        gc.collect()
+        if has_cuda:
+            torch.cuda.empty_cache()
+        print(f"🌍 [FLORES-200] {adp_name}: overall chrF++={sc['overall']:.2f} ({time.time() - t0:.0f}s)", flush=True)
+        cache[key] = sc
+        _write_json_safe(cache_path, cache)
+        return sc
+
+    fc = _score(cand_name)
+    fb = _score(base_name)
+    delta = round(fc['overall'] - fb['overall'], 3)
+    rep = {
+        'candidate_name': cand_name, 'baseline_name': base_name, 'n': len(f_items), 'n_by_dir': counts,
+        'file': os.path.basename(path), 'candidate': fc, 'baseline': fb, 'delta_overall': delta,
+        'delta_by_dir': {d: (round(fc[d] - fb[d], 3) if fc.get(d) is not None and fb.get(d) is not None else None) for d in DIRS},
+        'guard_ok': delta >= float(gate.get('flores_min_delta_guard', -0.10)),
+        'promote_delta_reached': delta >= float(gate.get('flores_promote_delta_ge', 0.30)),
+        'note': 'FLORES のみの評価。昇格判定はしない（Blind ゲートは別）',
+    }
+    tag = cand_name.replace('adapter_', '')
+    with open(os.path.join(work_dir, f'flores_eval_{tag}.json'), 'w', encoding='utf-8') as f:
+        json.dump(rep, f, ensure_ascii=False, indent=2)
+    lines = [f'# FLORES-200 devtest chrF++（{cand_name} 対 {base_name}, {len(f_items)}問）', '',
+             '| 方向 | 新モデル | 比較相手 | 差分 |', '|---|---:|---:|---:|',
+             f"| overall | {fc['overall']:.2f} | {fb['overall']:.2f} | {delta:+.2f} |"]
+    for d in DIRS:
+        dd = rep['delta_by_dir'][d]
+        lines.append(f"| {d} | {fc[d] if fc[d] is None else f'{fc[d]:.2f}'} | {fb[d] if fb[d] is None else f'{fb[d]:.2f}'} | {dd if dd is None else f'{dd:+.2f}'} |")
+    lines.append(f"\n- 劣化ガード(≥{gate.get('flores_min_delta_guard', -0.10)}): {'OK' if rep['guard_ok'] else 'NG'} / "
+                 f"昇格水準(≥+{gate.get('flores_promote_delta_ge', 0.30)}): {'到達' if rep['promote_delta_reached'] else '未達'}（参考。昇格はしない）")
+    with open(os.path.join(work_dir, f'flores_eval_{tag}.md'), 'w', encoding='utf-8') as f:
+        f.write('\n'.join(lines) + '\n')
+    print('\n'.join(lines))
+    return rep

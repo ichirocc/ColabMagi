@@ -371,3 +371,16 @@ def test_flores_find_and_load(tmp_path, monkeypatch):
     M._write_json_safe(str(work / 'c.json'), {'k': {'overall': 1.0}})
     assert M._read_json_safe(str(work / 'c.json')) == {'k': {'overall': 1.0}}
     assert M._read_json_safe(str(work / 'missing.json')) == {}
+
+
+def test_flores_stage_wiring():
+    """flores ステージ: v2 に関数があり、結果ファイルが持ち帰り対象で、自動続行の連鎖には入らない。"""
+    import inspect
+    import kaggle_gpu
+    M = importlib.import_module('reboot_v2_pipeline')
+    assert {'work_dir', 'out_dir'} <= set(inspect.signature(M.run_flores_only).parameters)
+    for f in ('flores_eval_reboot_v2.json', 'flores_eval_reboot_v2.md', 'flores_cache.json'):
+        assert store._match(f, store.PUSH_PATTERNS)
+    assert kaggle_gpu.next_stages({'stages': ['flores'], 'done': ['flores']}, 0) == ''
+    src = open(os.path.join(ROOT, 'runner', 'run_stage.py'), encoding='utf-8').read()
+    assert "'flores'" in src and 'run_flores_only' in src

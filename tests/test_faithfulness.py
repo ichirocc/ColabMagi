@@ -3,6 +3,7 @@ import json
 import os
 import re
 import sys
+import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'pipeline'))
@@ -122,18 +123,41 @@ def test_extra_pairs_ne_imperative_and_words():
                                           'target': '36.8 डिग्री'}) == []
 
 
-def test_ne_number_words_rule():
-    R = json.load(open(os.path.join(os.path.dirname(__file__), '..', 'pipeline', 'reboot_v2_rules.json'), encoding='utf-8'))
-    rule = [x for x in R['semantic_weakness_rules'] if x.get('reason') == 'ne_numword_mismatch'][0]
-    m = lambda s, g: P._rule_matches(rule, 'ne', 'ja', s, g)
-    assert not m('मेरो तौल पैंतीस किलो छ।', '私の体重は35キロです。')
-    assert m('सेवाग्राहीको उमेर पैंतीस वर्ष पुगेको छ।', '利用者さんの年齢は34歳になりました。')
-    assert m('मेरो तौल साठी किलो छ।', '私の体重は6キロです。')
-    assert not m('खाना करिब तीस प्रतिशत खानुभयो।', '3割ほど召し上がりました。')
-    assert not m('एक सय पचास मिलिलिटर पानी', '150ミリリットルの水')   # 百の位と組む数は対象外
-    assert not m('दुई जनाले सार्छौँ।', '二人で移乗します。')            # 2〜10 は対象外
-    assert not m('पचपन्न मिनेट', '５５分')                               # 全角数字も可
+def test_ne_number_words_helper_and_drive_rules():
+    # 学習側で使う数詞の判定（ゲートの判定は Drive の 89 ルール＝src_regex に一本化）
+    miss = P._ne_numword_missing
+    assert not miss('मेरो तौल पैंतीस किलो छ।', '私の体重は35キロです。')
+    assert miss('सेवाग्राहीको उमेर पैंतीस वर्ष पुगेको छ।', '利用者さんの年齢は34歳になりました。') == [35]
+    assert not miss('खाना करिब तीस प्रतिशत खानुभयो।', '3割ほど召し上がりました。')
+    assert not miss('एक सय पचास मिलिलिटर पानी', '150ミリリットルの水')
+    assert not miss('पचपन्न मिनेट', '５５分')
     assert P._src_word_hit('体温', '今日の体温', False)
+    R = json.load(open(os.path.join(os.path.dirname(__file__), '..', 'pipeline', 'reboot_v2_rules.json'), encoding='utf-8'))
+    sem = R['semantic_weakness_rules']
+    assert len(sem) == 89 and not any(x.get('check') for x in sem)
+    hit = lambda s, g: [x['reason'] for x in sem if P._rule_matches(x, 'ne', 'ja', s, g)]
+    assert hit('सेवाग्राहीको उमेर पैंतीस वर्ष पुगेको छ।', '利用者さんの年齢は34歳になりました。')
+    assert not hit('मेरो तौल पैंतीस किलो छ।', '私の体重は35キロです。')
+    assert hit('मेरो तौल साठी किलो छ।', '私の体重は6キロです。')
+
+
+def test_cpo_adoption_dev_prohib_num():
+    pn = lambda p, n: {'n': 40, 'prohib_errs': p, 'num_errs': n, 'total_errs': p + n}
+    A = P._cpo_adoption
+    assert A(0.98, 0.98, None, None, 0.748, 0.756, 0.015, 0.7, True, pn(3, 5), pn(2, 5))[0]       # 禁止エラー減
+    assert not A(0.98, 0.99, 0.6, 0.9, 0.748, 0.740, 0.015, 0.7, True, pn(3, 5), pn(3, 6))[0]    # 数字エラー増
+    assert not A(0.98, 0.99, 0.6, 0.9, 0.748, 0.740, 0.015, 0.7, True, pn(3, 5), pn(4, 4))[0]    # 禁止エラー増
+    assert A(0.98, 0.99, None, None, 0.748, 0.756, 0.015, 0.7, True, pn(3, 5), pn(3, 5))[0]      # 同数＋pref 改善
+    assert not A(0.98, 0.98, None, None, 0.748, 0.756, 0.015, 0.7, True, pn(3, 5), pn(3, 5))[0]  # 同数・改善なし
+    assert not A(0.98, 0.99, 0.8, 0.7, 0.748, 0.740, 0.015, 0.7, True, pn(3, 5), pn(1, 1))[0]    # 取り置き低下
+
+
+def test_drive_onpolicy_error_detector():
+    cfg = json.load(open(os.path.join(os.path.dirname(__file__), '..', 'pipeline', 'reboot_v2_rules.json'), encoding='utf-8'))
+    E = P._is_model_output_erroneous
+    assert E('ja', 'ne', '2人で移乗してはいけません', 'दुई जनाले सार्नु हुँदैन', 'दुई जनाले सार्नुहोस्', cfg)
+    assert not E('ja', 'vi', '体温', 'thân nhiệt', 'thân nhiệt', cfg)
+    assert P._is_prohibition_or_number_row({'source': 'साढे तीन बजे', 'target': ''})
 
 
 def test_cpo_adoption_uses_faith_holdout():
@@ -174,3 +198,33 @@ def test_onpolicy_pairs_use_model_failures(monkeypatch):
     out, info = P._build_onpolicy_cpo_pairs(None, None, rows, cfg, [0], init_bs=4)
     assert info['sources'] == 2 and info['failed'] == 2
     assert {o['rejected'] for o in out} == {'एक्लै नसार्नुहोस्।', 'Làm bằng hai người.'}
+
+
+def test_paired_bootstrap_chrf():
+    sb = pytest.importorskip('sacrebleu')
+    refs = ['利用者さんの体温は36.8度です。', '2人で移乗してください。', '水を150ミリリットル飲みました。'] * 20
+    good = list(refs)
+    bad = ['体温は高いです。', '移乗してください。', '水を飲みました。'] * 20
+    r = P._paired_bootstrap_chrf(sb, good, bad, refs, n_boot=200)
+    assert r['delta'] > 0 and r['ci95'][0] > 0 and r['p_two_sided'] < 0.05 and r['method'] == 'corpus_chrf_resampled'
+    same = P._paired_bootstrap_chrf(sb, bad, bad, refs, n_boot=50)
+    assert same['delta'] == 0 and same['p_two_sided'] == 1.0
+    t = P._bootstrap_by_dir(sb, ['ja->ne', 'ne->ja', 'ja->ne'] * 20, good, bad, refs, ['ja->ne', 'ne->ja', 'ja->vi'], n_boot=50)
+    assert t['ja->vi'] is None and t['ne->ja']['n'] == 20
+
+
+def test_rescore_gate_from_cache(tmp_path):
+    R = json.load(open(os.path.join(os.path.dirname(__file__), '..', 'pipeline', 'reboot_v2_rules.json'), encoding='utf-8'))
+    dev = R['stat_eval']['dev_categories'][0]
+    items = [{'sl': 'ne', 'tl': 'ja', 'src': 'मेरो तौल साठी किलो छ।', 'category': 'b'},
+             {'sl': 'ja', 'tl': 'vi', 'src': '水を2杯', 'category': 'b'},
+             {'sl': 'ja', 'tl': 'vi', 'src': 'こんにちは', 'category': dev}]
+    (tmp_path / 'eval_benchmark_2000.json').write_text(json.dumps({'items': items}, ensure_ascii=False), encoding='utf-8')
+    (tmp_path / 'reboot_v2_rules.json').write_text(json.dumps(R, ensure_ascii=False), encoding='utf-8')
+    (tmp_path / 'gen_cache').mkdir()
+    (tmp_path / 'gen_cache' / 'a.json').write_text(json.dumps({'adapter': 'old', 'gens': ['私の体重は6キロです。', '2 cốc nước', 'xin chào']}, ensure_ascii=False), encoding='utf-8')
+    (tmp_path / 'gen_cache' / 'b.json').write_text(json.dumps({'adapter': 'new', 'gens': ['私の体重は60キロです。', '2 cốc nước', 'xin chào']}, ensure_ascii=False), encoding='utf-8')
+    rep = P.rescore_gate_from_cache(str(tmp_path))
+    rates = sorted(r['blind_rate'] for r in rep['results'])
+    assert rates == [50.0, 100.0] and rep['pairs'][0]['mcnemar'] is not None
+    assert (tmp_path / 'stat_eval_rescore.md').exists()

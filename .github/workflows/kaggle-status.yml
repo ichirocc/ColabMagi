@@ -7,6 +7,11 @@ on:
         description: 'magi-store から中身を表示するファイル名（スペース区切り・部分一致）。空なら表示しない'
         required: false
         default: ''
+      rescore:
+        description: '保存済みの訳（gen_cache）をいまの rules.json で採点し直して表示する（推論なし・store は変えない）'
+        type: boolean
+        required: false
+        default: false
 env:
   KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
   KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
@@ -15,6 +20,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -51,3 +57,13 @@ jobs:
                       print(f'===== {m.name} ({m.size} B) =====')
                       print(t.extractfile(m).read().decode('utf-8', 'replace'))
           PY
+      - name: 保存済みの訳をいまのルールで採点し直す（読み取りのみ）
+        if: ${{ inputs.rescore }}
+        run: |
+          mkdir -p /tmp/rs && cd /tmp/rs
+          [ -f /tmp/st/store.pack ] && cp /tmp/st/store.pack . || kaggle datasets download "$KAGGLE_USERNAME/magi-store" -f store.pack -p . -o -q
+          for z in *.zip; do [ -f "$z" ] && unzip -qo "$z"; done
+          mkdir -p w && tar -xf store.pack -C w --wildcards '*gen_cache/*' '*prod_eval_cache/*' '*eval_benchmark_*.json' 2>/dev/null || tar -xf store.pack -C w
+          W=$(dirname "$(find w -name 'eval_benchmark_2000.json' | head -1)")
+          cp "$GITHUB_WORKSPACE/pipeline/reboot_v2_rules.json" "$W/"
+          cd "$GITHUB_WORKSPACE" && python3 -c "import sys; sys.path.insert(0, 'pipeline'); import reboot_v2_pipeline as P; P.rescore_gate_from_cache('/tmp/rs/$W')"

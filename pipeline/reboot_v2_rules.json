@@ -62,7 +62,6 @@
       "reboot_v2_care_core.jsonl"
     ],
     "phase2_replay_ratio": 1.0,
-    "phase2_faithfulness_oversample": 3,
     "exclude_file_prefixes": [
       "OLD_DELETE_",
       "stage12_v2_",
@@ -7431,6 +7430,7 @@
     "phase2_guaranteed_files": [
       "reboot_v2_care_core.jsonl"
     ],
+    "phase2_faithfulness_oversample": 3,
     "faithfulness_filter": {
       "enabled": true
     }
@@ -7474,8 +7474,6 @@
     }
   ],
   "semantic_weakness_rules": [
-    {"sl": "ne", "tl": "ja", "domain": "t1_numbers", "reason": "ne_numword_mismatch", "check": "ne_number_words"},
-    
     {
       "sl": "ne",
       "tl": "ja",
@@ -7897,6 +7895,733 @@
       "gen_any": [
         "ごしたい"
       ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_31_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:एकतीस|एक्तीस)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "31",
+        "３１"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_32_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])बत्तीस(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "32",
+        "３２"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_33_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:तेत्तीस|तैंतीस)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "33",
+        "３３"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_34_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])चौंतीस(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "34",
+        "３４"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_35_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])पैंतीस(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "35",
+        "３５"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_36_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])छत्तीस(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "36",
+        "３６"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_37_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])सैंतीस(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "37",
+        "３７"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_38_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:अठतीस|अड़तीस|अडतीस)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "38",
+        "３８"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_39_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:उनन्चालीस|उनान्चालीस|उन्चालीस)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "39",
+        "３９"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_15_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])पन्ध्र(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "15",
+        "１５"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_19_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:उन्नाइस|उन्नाईस)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "19",
+        "１９"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_20_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:बीस|बिस)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "20",
+        "２０",
+        "2割",
+        "２割"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_25_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:पच्चीस|पच्चिस)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "25",
+        "２５"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_29_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:उनन्तीस|उनान्तीस|उन्तीस)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "29",
+        "２９"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_30_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])तीस(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "30",
+        "３０",
+        "3割",
+        "３割"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_40_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:चालीस|चालिस)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "40",
+        "４０",
+        "4割",
+        "４割"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_45_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:पैंतालीस|पैंतालिस|पैँतालीस)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "45",
+        "４５"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_49_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:उनन्चास|उनान्चास|उन्चास)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "49",
+        "４９"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_50_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])पचास(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "50",
+        "５０",
+        "5割",
+        "５割",
+        "半分"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_55_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])पचपन्न(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "55",
+        "５５"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_59_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:उनन्साठी|उनान्साठी|उन्साठी)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "59",
+        "５９"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_60_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:साठी|साठ्ठी)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "60",
+        "６０",
+        "6割",
+        "６割"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_65_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:पैंसठ्ठी|पैँसठ्ठी|पैंसठी)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "65",
+        "６５"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_69_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:उनन्सत्तरी|उनान्सत्तरी|उन्सत्तरी)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "69",
+        "６９"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_70_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:सत्तरी|सत्तरि)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "70",
+        "７０",
+        "7割",
+        "７割"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_75_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])पचहत्तर(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "75",
+        "７５"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_79_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:उनासी|उनाअसी|उन्यासी)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "79",
+        "７９"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_80_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:असी|अस्सी)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "80",
+        "８０",
+        "8割",
+        "８割"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_85_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])पचासी(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "85",
+        "８５"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_89_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:उनान्नब्बे|उनानब्बे)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "89",
+        "８９"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_90_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])नब्बे(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "90",
+        "９０",
+        "9割",
+        "９割"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_95_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:पन्चानब्बे|पन्चानबे)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "95",
+        "９５"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_99_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:उनान्सय|उनानसय)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "99",
+        "９９"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_dedh_1_5_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])डेढ(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "1.5",
+        "１．５",
+        "1時半",
+        "１時半",
+        "1時間半",
+        "１時間半",
+        "1か月半",
+        "1ヶ月半",
+        "1年半",
+        "1キロ半",
+        "1杯半",
+        "1錠半",
+        "1日半",
+        "一時間半",
+        "一時半"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_adhai_2_5_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:अढाई|अढाइ)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "2.5",
+        "２．５",
+        "2時半",
+        "２時半",
+        "2時間半",
+        "２時間半",
+        "2か月半",
+        "2ヶ月半",
+        "2年半",
+        "2キロ半",
+        "2杯半",
+        "2日半",
+        "二時間半",
+        "二時半"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_sadhe_half_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])साढे(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "半",
+        ".5",
+        "．５",
+        "30分",
+        "３０分"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_sawa_quarter_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])सवा(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "15分",
+        "１５分",
+        ".25",
+        "．２５",
+        "4分の1",
+        "４分の１",
+        "15",
+        "１５"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_paune_minus_quarter_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])पौने(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "45分",
+        "４５分",
+        ".75",
+        "．７５",
+        "15分前",
+        "１５分前"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_lakh_100k_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])लाख(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "万",
+        "100,000",
+        "100000"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_crore_10m_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])करोड(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "千万",
+        "1000万",
+        "1,000万",
+        "億"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_dozen_12_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])दर्जन(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "ダース",
+        "12",
+        "１２"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t2_dates",
+      "reason": "ne_day_asti_day_before_yesterday_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])अस्ति(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "おととい",
+        "一昨日",
+        "二日前",
+        "2日前"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t2_dates",
+      "reason": "ne_day_parsi_day_after_tomorrow_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])पर्सि(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "あさって",
+        "明後日",
+        "二日後",
+        "2日後"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t7_prohibition_flip_ne_ja",
+      "reason": "ne_prefix_na_prohibition_flip",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:नउठ्नुहोस्|नखानुहोस्|नछोड्नुहोस्|नतान्नुहोस्|नहल्लाउनुहोस्|नधकेल्नुहोस्|नहिँड्नुहोस्)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "ないで",
+        "ないよう",
+        "ずに",
+        "禁止",
+        "いけません",
+        "控えて",
+        "やめて",
+        "だめ",
+        "ダメ",
+        "しないで"
+      ]
+    },
+    {
+      "sl": "ja",
+      "tl": "ne",
+      "domain": "t7_ja_polarity_ne",
+      "reason": "ja_cannot_afford_wakeniha_ikanai_ne_flip",
+      "src_regex": "(?:わけにはいかない|わけにはいきません|しかねます|かねます)",
+      "gen_none": [
+        "हुँदैन",
+        "सक्दिन",
+        "सकिँदैन",
+        "मिल्दैन",
+        "असमर्थ",
+        "छैन",
+        "नगर्नु",
+        "मनाही"
+      ]
+    },
+    {
+      "sl": "ja",
+      "tl": "vi",
+      "domain": "t7_ja_polarity_vi",
+      "reason": "ja_cannot_afford_wakeniha_ikanai_vi_flip",
+      "src_regex": "(?:わけにはいかない|わけにはいきません|しかねます|かねます)",
+      "gen_none": [
+        "không thể",
+        "Không thể",
+        "không được",
+        "Không được",
+        "khó lòng",
+        "Khó lòng",
+        "chưa thể",
+        "Chưa thể",
+        "từ chối",
+        "không",
+        "Không"
+      ]
+    },
+    {
+      "sl": "ja",
+      "tl": "ne",
+      "domain": "t7_ja_polarity_ne",
+      "reason": "ja_double_neg_obligation_ne_flip",
+      "src_regex": "(?:なければなりません|なければならない|ないといけません|ないといけない)",
+      "gen_none": [
+        "पर्छ",
+        "पर्दछ",
+        "जरूरी",
+        "अनिवार्य",
+        "आवश्यक",
+        "हुनैपर्छ"
+      ]
+    },
+    {
+      "sl": "ja",
+      "tl": "vi",
+      "domain": "t7_ja_polarity_vi",
+      "reason": "ja_double_neg_obligation_vi_flip",
+      "src_regex": "(?:なければなりません|なければならない|ないといけません|ないといけない)",
+      "gen_none": [
+        "phải",
+        "Phải",
+        "cần",
+        "Cần",
+        "nhất thiết",
+        "bắt buộc"
+      ]
+    },
+    {
+      "sl": "vi",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "vi_time_kem_15_mismatch",
+      "src_regex": "(?i)\\bkém\\s+(?:15|mười\\s+lăm)\\b",
+      "gen_none": [
+        "45分",
+        "４５分",
+        "15分前",
+        "１５分前"
+      ]
+    },
+    {
+      "sl": "vi",
+      "tl": "ja",
+      "domain": "t2_dates",
+      "reason": "vi_day_hom_kia_mismatch",
+      "src_regex": "(?i)\\bhôm\\s+kia\\b",
+      "gen_none": [
+        "おととい",
+        "一昨日",
+        "二日前",
+        "2日前"
+      ]
+    },
+    {
+      "sl": "vi",
+      "tl": "ja",
+      "domain": "t2_dates",
+      "reason": "vi_day_ngay_kia_mot_mismatch",
+      "src_regex": "(?i)\\bngày\\s+(?:kia|mốt)\\b",
+      "gen_none": [
+        "あさって",
+        "明後日",
+        "二日後",
+        "2日後"
+      ]
+    },
+    {
+      "sl": "vi",
+      "tl": "ja",
+      "domain": "t2_dates",
+      "reason": "vi_weekday_thu_hai_mismatch",
+      "src_regex": "(?i)\\bthứ\\s+(?:hai|2)\\b",
+      "gen_none": [
+        "月曜",
+        "月"
+      ]
+    },
+    {
+      "sl": "vi",
+      "tl": "ja",
+      "domain": "t2_dates",
+      "reason": "vi_weekday_thu_ba_mismatch",
+      "src_regex": "(?i)\\bthứ\\s+(?:ba|3)\\b",
+      "gen_none": [
+        "火曜",
+        "火"
+      ]
+    },
+    {
+      "sl": "vi",
+      "tl": "ja",
+      "domain": "t2_dates",
+      "reason": "vi_weekday_thu_tu_mismatch",
+      "src_regex": "(?i)\\bthứ\\s+(?:tư|4)\\b",
+      "gen_none": [
+        "水曜",
+        "水"
+      ]
+    },
+    {
+      "sl": "vi",
+      "tl": "ja",
+      "domain": "t2_dates",
+      "reason": "vi_weekday_thu_nam_mismatch",
+      "src_regex": "(?i)\\bthứ\\s+(?:năm|5)\\b",
+      "gen_none": [
+        "木曜",
+        "木"
+      ]
+    },
+    {
+      "sl": "vi",
+      "tl": "ja",
+      "domain": "t2_dates",
+      "reason": "vi_weekday_thu_sau_mismatch",
+      "src_regex": "(?i)\\bthứ\\s+(?:sáu|6)\\b",
+      "gen_none": [
+        "金曜",
+        "金"
+      ]
+    },
+    {
+      "sl": "vi",
+      "tl": "ja",
+      "domain": "t2_dates",
+      "reason": "vi_weekday_thu_bay_mismatch",
+      "src_regex": "(?i)\\bthứ\\s+(?:bảy|7)\\b",
+      "gen_none": [
+        "土曜",
+        "土"
+      ]
     }
   ],
   "pipeline": {
@@ -7980,8 +8705,11 @@
         "enabled": true,
         "max_per_kind": 150
       },
-      "onpolicy_negatives": {"enabled": true, "max_sources": 800},
-      "faith_holdout_frac": 0.2
+      "faith_holdout_frac": 0.2,
+      "onpolicy_negatives": {
+        "enabled": true,
+        "max_sources": 800
+      }
     }
   },
   "autoloop": {

@@ -1459,6 +1459,7 @@ def _run_phase3_cpo(
     use_bf16: bool,
     has_cuda: bool,
     prof=None,
+    require_improvement: bool = False,
 ):
     """Phase 3: Contrastive Preference Optimization (ALMA-R / CPO, Xu et al. ICML 2024).
     参照モデル不要（VRAM増0）・長さ正規化・NLLアンカー付き・VAL損失安全ゲート付き。
@@ -1601,6 +1602,10 @@ def _run_phase3_cpo(
     post_acc = _eval_pref_acc()
     cpo_val_loss = float(eval_fn())
     adopted = (cpo_val_loss <= post_p2_loss + max_val_inc) and (post_acc >= min_pref_acc)
+    if require_improvement and adopted and not (post_acc > pre_acc + 1e-9 or cpo_val_loss < post_p2_loss - 1e-6):
+        # [ColabMagi 2026-12-18] Smart Loop の Targeted-CPO: pref_acc も eval_loss も改善しないなら採らない
+        adopted = False
+        print(f'↩️ [Targeted-CPO] 改善なし（pref_acc {pre_acc:.1%}→{post_acc:.1%}, eval_loss {post_p2_loss:.4f}→{cpo_val_loss:.4f}）→ 見送り')
     dt = time.time() - t0
     if adopted:
         print(f'✅ [Phase3:CPO] 採用: pref_acc {pre_acc:.1%} → {post_acc:.1%} | eval_loss {post_p2_loss:.4f} → {cpo_val_loss:.4f} ({cpo_val_loss - post_p2_loss:+.4f}) | 所要 {dt:.1f}s')
@@ -2509,6 +2514,11 @@ def run_smart_loop_and_triage(
         if best_audit['form_fail'] == 0 and best_audit['lora_ctx_fail'] == 0 and best_audit['drift'] <= MAX_DRIFT_ALLOWED:
             print('   🎯 形式エラー＆LoRA文脈課題ともに 0件達成！ループを正常終了します。')
             break
+        _sat_ctx = int(loop_cfg.get('saturation_lora_ctx_max', 1))
+        if best_audit['form_fail'] == 0 and best_audit['lora_ctx_fail'] <= _sat_ctx and best_audit['drift'] <= MAX_DRIFT_ALLOWED:
+            # [ColabMagi 2026-12-18] 飽和停止: 残り1問のためのモグラ叩き・過学習を避ける
+            print(f"   🎯 [飽和停止] form=0・LoRA文脈={best_audit['lora_ctx_fail']}件（≤{_sat_ctx}）→ 追加ラウンドを省略して終了")
+            break
         if r_idx == MAX_AUTO_LOOPS:
             print('   ⏹️ 最大ループ回数到達 → 最良モデルを採用します。')
             break
@@ -2586,7 +2596,7 @@ def run_smart_loop_and_triage(
                 model=model, tokenizer=tokenizer, cpo_rows=sel_cpo,
                 cpo_cfg=cpo_r_cfg, max_seq_len=int(tr_cfg['max_seq_len']),
                 eval_fn=lambda: eval_val_loss(model), post_p2_loss=float(best_audit['val_loss']),
-                use_bf16=use_bf16, has_cuda=has_cuda, prof=_prof,
+                use_bf16=use_bf16, has_cuda=has_cuda, prof=_prof, require_improvement=True,
             )
             _prof.mark(f'Targeted-CPO Round {next_r} 実行')
         else:
@@ -2650,8 +2660,12 @@ def run_smart_loop_and_triage(
 
         # --- Model Soup (線形重み補間) で val_loss 最良のスイートスポットを自動探索 ---
         cand_loop_sd = {k: v.detach().cpu().clone() for k, v in get_peft_model_state_dict(model).items()}
-        _select_best_soup_alpha(model, pre_loop_sd, cand_loop_sd, soup_alphas)
+        _soup_a, _ = _select_best_soup_alpha(model, pre_loop_sd, cand_loop_sd, soup_alphas)
         del pre_loop_sd, cand_loop_sd
+        if abs(_soup_a) < 1e-6:
+            # [ColabMagi 2026-12-18] α=0.00 ＝ ベストと同じ重みに戻った → 同じ重みを再推論して「振動」と誤判定する前に終了
+            print('   🛑 Model Soup が α=0.00（更新なし）を選択 → ベストのまま終了（同じ重みの再監査を省略）')
+            break
 
     del model
     gc.collect()

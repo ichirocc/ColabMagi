@@ -54,7 +54,7 @@ def test_synthetic_pairs_are_gate_fail_vs_pass():
     out, counts = P._build_synthetic_cpo_pairs(rows, INV, max_per_kind=10, seed=1)
     kinds = {r['domain'] for r in out}
     assert kinds == {'synth_prohibition_ne', 'synth_prohibition_vi', 'synth_digits_ja_kanji',
-                     'synth_digits_vi_dropped', 'synth_digits_ne_dropped'}, kinds
+                     'synth_digits_vi_dropped', 'synth_digits_ne_dropped', 'synth_prohibition_ne_imperative'}, kinds
     for r in out:
         assert r['chosen'] != r['rejected']
         if r['domain'].startswith('synth_digits_ja'):
@@ -108,3 +108,15 @@ def test_preflight_and_summaries(tmp_path):
     R._print_gate_summary({'promoted': False, 'candidate_blind': {'pass_rate': 98.6, 'pass': 1815, 'n': 1841, 'by_direction': {}},
                            'baseline_blind': {'pass_rate': 98.5, 'pass': 1814, 'n': 1841, 'by_direction': {}},
                            'candidate_error_counts': {'prohibition_flip_ne': 2}})
+
+
+def test_extra_pairs_ne_imperative_and_words():
+    out = P._synth_contrast_pairs_extra({'src_lang': 'ja', 'tgt_lang': 'ne',
+                                         'source': '一人で移乗してはいけません。必ず2人で',
+                                         'target': 'एक्लै सार्नु हुँदैन। सधैं 2 जना मिलेर।'})
+    kinds = dict(out)
+    assert kinds['prohibition_ne_imperative'] == 'एक्लै नसार्नुहोस्। सधैं 2 जना मिलेर।'
+    assert kinds['digits_ne_words'] == 'एक्लै सार्नु हुँदैन। सधैं दुई जना मिलेर।'
+    # 小数・時刻・11以上は数詞化しない
+    assert P._synth_contrast_pairs_extra({'src_lang': 'ja', 'tgt_lang': 'ne', 'source': '36.8度',
+                                          'target': '36.8 डिग्री'}) == []

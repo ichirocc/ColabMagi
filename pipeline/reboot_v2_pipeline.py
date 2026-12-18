@@ -210,6 +210,30 @@ def _synth_contrast_pair(row: dict, inv_rules):
     return None
 
 
+_NE_NUM_WORDS = {'1': 'एक', '2': 'दुई', '3': 'तीन', '4': 'चार', '5': 'पाँच', '6': 'छ', '7': 'सात',
+                 '8': 'आठ', '9': 'नौ', '10': 'दस'}
+
+
+def _synth_contrast_pairs_extra(row: dict):
+    """ゲート Blind で実際に出た誤り形の対照ペア（2026-12-18 Kaggle v2.2 ゲート分析）。
+    - prohibition_ne_imperative: 「Xनु हुँदैन」→「नXनुहोस्」（意味は禁止だがゲートは不合格。方針でも不正解形）
+    - digits_ne_words: 訳中の 1〜10 の算用数字 → ネパール語の数詞（「2人」→「दुई जना」で num_miss）"""
+    import re
+    sl, tl, s, t = row['src_lang'], row['tgt_lang'], row['source'], row['target']
+    out = []
+    if sl == 'ja' and tl == 'ne' and re.search(_JA_PROHIBIT_RE, s) and 'हुँदैन' in t:
+        rej = re.sub(r'(?<![\u0900-\u097F])([\u0900-\u097F]+?)नु\s*हुँदैन', lambda m: 'न' + m.group(1) + 'नुहोस्', t)
+        if rej != t and 'हुँदैन' not in rej:
+            out.append(('prohibition_ne_imperative', rej))
+    if sl == 'ja' and tl == 'ne' and re.search(r'[0-9]', s):
+        runs = re.findall(r'(?<![0-9.,:/])[0-9]+(?![0-9.,:/])', t)
+        if runs and all(x in _NE_NUM_WORDS for x in runs) and not re.search(r'[०-९]', t):
+            rej = re.sub(r'(?<![0-9.,:/])[0-9]+(?![0-9.,:/])', lambda m: _NE_NUM_WORDS[m.group(0)], t)
+            if rej != t and not re.search(r'[0-9]', rej):
+                out.append(('digits_ne_words', rej))
+    return out
+
+
 def _build_synthetic_cpo_pairs(rows, inv_rules, max_per_kind: int, seed: int, exclude_keys=None):
     """学習データ（リーク除外済み）から対照ペアを種類ごとに最大 max_per_kind 件作る。"""
     import random
@@ -223,15 +247,17 @@ def _build_synthetic_cpo_pairs(rows, inv_rules, max_per_kind: int, seed: int, ex
         if key in seen or key in exclude_keys or not r.get('target'):
             continue
         res = _synth_contrast_pair(r, inv_rules)
-        if not res:
-            continue
-        kind, rej = res
-        if counts.get(kind, 0) >= max_per_kind:
-            continue
-        seen.add(key)
-        counts[kind] = counts.get(kind, 0) + 1
-        out.append({'src_lang': r['src_lang'], 'tgt_lang': r['tgt_lang'], 'source': r['source'],
-                    'chosen': r['target'], 'rejected': rej, 'glossary': [], 'domain': f'synth_{kind}'})
+        cands = ([res] if res else []) + _synth_contrast_pairs_extra(r)
+        used = False
+        for kind, rej in cands:
+            if counts.get(kind, 0) >= max_per_kind:
+                continue
+            counts[kind] = counts.get(kind, 0) + 1
+            used = True
+            out.append({'src_lang': r['src_lang'], 'tgt_lang': r['tgt_lang'], 'source': r['source'],
+                        'chosen': r['target'], 'rejected': rej, 'glossary': [], 'domain': f'synth_{kind}'})
+        if used:
+            seen.add(key)
     return out, counts
 
 

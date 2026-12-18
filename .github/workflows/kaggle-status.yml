@@ -44,6 +44,9 @@ jobs:
           pats = os.environ['SHOW_FILES'].split()
           with tarfile.open('store.pack') as t:
               for m in t.getmembers():
+                  if m.isfile() and any(p in m.name for p in pats) and m.size >= 3_000_000:
+                      import time as _t
+                      print(f'----- {m.name} ({m.size} B, {_t.strftime("%Y-%m-%d %H:%M", _t.gmtime(m.mtime))} UTC) 大きいので一覧のみ -----')
                   if m.isfile() and any(p in m.name for p in pats) and m.size < 3_000_000:
                       print(f'===== {m.name} ({m.size} B) =====')
                       print(t.extractfile(m).read().decode('utf-8', 'replace'))

@@ -1,0 +1,71 @@
+"""v2: 数字・禁止の忠実性（学習データの除外基準と CPO 対照ペア）がゲートと同じ基準で動くか。"""
+import json
+import os
+import re
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, 'pipeline'))
+import reboot_v2_pipeline as P  # noqa: E402
+
+INV = json.load(open(os.path.join(ROOT, 'pipeline', 'reboot_v2_rules.json'), encoding='utf-8'))['audit_inversion_rules']
+
+
+def _gate_fails(sl, tl, src, gen):
+    """ゲート（_score_outputs）の num_miss / prohibition_flip 判定を再現。"""
+    errs = []
+    if re.search(r'[0-9]', src) and not re.search(r'[0-9०-९]', gen):
+        errs.append('num_miss')
+    errs += [ir['reason'] for ir in INV if 'prohibition_flip' in ir['reason'] and P._rule_matches(ir, sl, tl, src, gen)]
+    return errs
+
+
+def test_int_to_kanji():
+    assert [P._int_to_kanji(n) for n in (0, 1, 10, 15, 30, 55, 100, 120, 1000, 2026, 10000, 35000)] == \
+        ['〇', '一', '十', '十五', '三十', '五十五', '百', '百二十', '千', '二千二十六', '一万', '三万五千']
+
+
+def test_issue_matches_gate():
+    cases = [
+        ('ja', 'ne', '3回飲みます。', 'तीन पटक खानुहोस्।'),
+        ('ja', 'ne', '3回飲みます。', '3 पटक खानुहोस्।'),
+        ('ja', 'ne', 'ここで走ってはいけません。', 'यहाँ दौडनुहोस्।'),
+        ('ja', 'ne', 'ここで走ってはいけません。', 'यहाँ नदौडनुहोस्, दौडनु हुँदैन।'),
+        ('ja', 'vi', 'ここで走ってはいけません。', 'Hãy chạy ở đây.'),
+        ('ja', 'vi', 'ここで走ってはいけません。', 'Không được chạy ở đây.'),
+    ]
+    for sl, tl, s, t in cases:
+        assert bool(P._faithfulness_issue(sl, tl, s, t, INV)) == bool(_gate_fails(sl, tl, s, t)), (s, t)
+
+
+def test_norm_digits():
+    assert P._norm_digits('１２時３０分') == '12時30分'
+
+
+def test_synthetic_pairs_are_gate_fail_vs_pass():
+    rows = [
+        {'src_lang': 'ja', 'tgt_lang': 'ne', 'source': 'ベッドから一人で降りてはいけません。', 'target': 'एक्लै ओछ्यानबाट ओर्लनु हुँदैन।'},
+        {'src_lang': 'ja', 'tgt_lang': 'vi', 'source': '一人で歩いてはいけません。', 'target': 'Không được đi bộ một mình.'},
+        {'src_lang': 'ne', 'tgt_lang': 'ja', 'source': 'बिहान ८ बजे औषधि खानुहोस्।', 'target': '朝8時に薬を飲んでください。'},
+        {'src_lang': 'ja', 'tgt_lang': 'vi', 'source': '1日3回飲んでください。', 'target': 'Uống 3 lần một ngày.'},
+        {'src_lang': 'ja', 'tgt_lang': 'ne', 'source': '熱は37.5度です。', 'target': 'ज्वरो 37.5 डिग्री छ।'},
+        {'src_lang': 'ja', 'tgt_lang': 'ne', 'source': 'こんにちは。', 'target': 'नमस्ते।'},
+    ]
+    out, counts = P._build_synthetic_cpo_pairs(rows, INV, max_per_kind=10, seed=1)
+    kinds = {r['domain'] for r in out}
+    assert kinds == {'synth_prohibition_ne', 'synth_prohibition_vi', 'synth_digits_ja_kanji',
+                     'synth_digits_vi_dropped', 'synth_digits_ne_dropped'}, kinds
+    for r in out:
+        assert r['chosen'] != r['rejected']
+        if r['domain'].startswith('synth_digits_ja'):
+            assert re.search(r'[0-9]', r['chosen']) and not re.search(r'[0-9０-９]', r['rejected'])
+            continue
+        gate_src = r['source'] if 'prohibition' not in r['domain'] else 'ここで走ってはいけません。'
+        assert not _gate_fails(r['src_lang'], r['tgt_lang'], gate_src, r['chosen']), r
+        assert _gate_fails(r['src_lang'], r['tgt_lang'], gate_src, r['rejected']), r
+
+
+def test_synthetic_cap_and_exclude():
+    rows = [{'src_lang': 'ne', 'tgt_lang': 'ja', 'source': f's{i}', 'target': f'{i+1}回'} for i in range(20)]
+    out, counts = P._build_synthetic_cpo_pairs(rows, INV, max_per_kind=5, seed=0, exclude_keys={('ne', 'ja', 's0')})
+    assert counts == {'digits_ja_kanji': 5} and all(r['source'] != 's0' for r in out)

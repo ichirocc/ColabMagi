@@ -1,5 +1,8 @@
 import gzip
-"""PLaMo 3 Translate 0.8B — Clean-Slate Reboot v1 Pipeline v21 (33,333 Corpus + 3-Phase LoRA/CPO SFT-Aligned + Smart Loop + Blind 1,841 Safety Gate)."""
+"""PLaMo 3 Translate 0.8B — Clean-Slate Reboot v1 Pipeline v21 (33,333 Corpus + 3-Phase LoRA/CPO SFT-Aligned + Smart Loop + Blind 1,841 Safety Gate).
+
+[ColabMagi 2026-12-18] 数字・禁止の忠実性: 学習データをゲートと同じ基準で除外＋CPO に対照ペアを追加、ゲートは落ちた問題の一覧を保存。
+"""
 
 DEFAULT_WORK_DIR = '/content/drive/MyDrive/MagiTranslator_LoRA'
 DEFAULT_EXTRACT_DIR = '/content/magi_data'
@@ -74,6 +77,118 @@ def _rule_matches(rule: dict, sl: str, tl: str, src_txt: str, gen_txt: str) -> b
     if not checks:
         return False
     return any(checks) if rule.get('match_mode') == 'or' else all(checks)
+
+
+# ---------------------------------------------------------------------------
+# [ColabMagi 2026-12-18] 忠実性（数字・禁止）: ゲートの num_miss / prohibition_flip と同じ基準を学習側にも適用する。
+# v2 の不合格はほぼ「数字落ち(num_miss/t1_numbers)」と「禁止文の反転(prohibition_flip_ne＝致命エラーの全件)」なので、
+#   1) 学習データからゲート基準で落ちる行（数字が消えた訳・禁止が消えた訳）を除き、全角数字を半角にそろえる
+#   2) CPO に「正しい訳 vs 数字を落とした/漢数字にした/禁止を外した訳」の対照ペアを足して、そこを狙って直す
+# ---------------------------------------------------------------------------
+_FW_DIGITS = str.maketrans('０１２３４５６７８９', '0123456789')
+_JA_PROHIBIT_RE = r'てはいけ|ではいけ|てはなりません|ないでください|ないで下さい|禁止|てはだめ|てはダメ|ちゃだめ|ちゃダメ'
+# 禁止表現 → 反転させた表現（CPO の rejected を作るためだけに使う）
+_NEG_SWAPS = {
+    'ne': [('नगर्नुहोस्', 'गर्नुहोस्'), ('हुँदैन', 'हुन्छ'), ('मनाही', 'अनुमति'), ('निषेध', 'अनुमति')],
+    'vi': [('Không được', 'Được'), ('không được', 'được'), ('Đừng', 'Hãy'), ('đừng', 'hãy'),
+           ('Cấm', 'Cho phép'), ('cấm', 'cho phép')],
+}
+
+
+def _norm_digits(txt: str) -> str:
+    return txt.translate(_FW_DIGITS)
+
+
+def _prohibition_markers(inv_rules, tl: str):
+    """ゲートの prohibition_flip ルールが「訳にあるべき」とする語（tl 別）。"""
+    out = []
+    for ir in inv_rules or []:
+        if 'prohibition_flip' in str(ir.get('reason', '')) and ir.get('tl') == tl:
+            out += list(ir.get('gen_none', [])) + list(ir.get('gen_none_ci', []))
+    return out
+
+
+def _faithfulness_issue(sl: str, tl: str, src: str, tgt: str, inv_rules) -> str:
+    """ゲートと同じ基準で落ちる訳なら理由を返す（num_miss / prohibition_flip_*）。問題なければ ''。"""
+    import re
+    if re.search(r'[0-9]', src) and not re.search(r'[0-9०-९]', tgt):
+        return 'num_miss'
+    for ir in inv_rules or []:
+        if 'prohibition_flip' in str(ir.get('reason', '')) and _rule_matches(ir, sl, tl, src, tgt):
+            return ir['reason']
+    return ''
+
+
+def _int_to_kanji(n: int) -> str:
+    digs = '〇一二三四五六七八九'
+    if n == 0:
+        return digs[0]
+    out = ''
+    q, n = divmod(n, 10000)
+    if q:
+        out += _int_to_kanji(q) + '万'
+    for u, ch in ((1000, '千'), (100, '百'), (10, '十')):
+        q, n = divmod(n, u)
+        if q:
+            out += ('' if q == 1 else digs[q]) + ch
+    if n:
+        out += digs[n]
+    return out
+
+
+def _synth_contrast_pair(row: dict, inv_rules):
+    """1行から (kind, rejected) を作る。作れなければ None。chosen は row['target'] のまま。"""
+    import re
+    sl, tl, s, t = row['src_lang'], row['tgt_lang'], row['source'], row['target']
+    # 禁止の反転（ja->ne / ja->vi）
+    if sl == 'ja' and tl in _NEG_SWAPS and re.search(_JA_PROHIBIT_RE, s):
+        marks = _prohibition_markers(inv_rules, tl)
+        t_low = t.lower()
+        if marks and any(m in t or m.lower() in t_low for m in marks):
+            rej = t
+            for a, b in _NEG_SWAPS[tl]:
+                rej = rej.replace(a, b)
+            r_low = rej.lower()
+            if rej != t and not any(m in rej or m.lower() in r_low for m in marks):
+                return (f'prohibition_{tl}', rej)
+    # 数字（訳に算用数字があるもの）
+    if tl == 'ja' and re.search(r'[0-9]', t):
+        runs = re.findall(r'[0-9]+', t)
+        if all(len(x) <= 8 for x in runs):
+            rej = re.sub(r'[0-9]+', lambda m: _int_to_kanji(int(m.group(0))), t)
+            if rej != t and not re.search(r'[0-9０-９]', rej):
+                return ('digits_ja_kanji', rej)
+    if tl in ('ne', 'vi') and re.search(r'[0-9]', s) and re.search(r'[0-9०-९]', t):
+        rej = re.sub(r'[0-9०-९]+(?:[.,:/][0-9०-९]+)*', '', t)
+        rej = re.sub(r'\s{2,}', ' ', rej).strip()
+        if rej and rej != t and len(rej) >= 0.5 * len(t) and not re.search(r'[0-9०-९]', rej):
+            return (f'digits_{tl}_dropped', rej)
+    return None
+
+
+def _build_synthetic_cpo_pairs(rows, inv_rules, max_per_kind: int, seed: int, exclude_keys=None):
+    """学習データ（リーク除外済み）から対照ペアを種類ごとに最大 max_per_kind 件作る。"""
+    import random
+    rng = random.Random(seed)
+    pool = list(rows)
+    rng.shuffle(pool)
+    exclude_keys = exclude_keys or set()
+    out, counts, seen = [], {}, set()
+    for r in pool:
+        key = (r.get('src_lang'), r.get('tgt_lang'), r.get('source'))
+        if key in seen or key in exclude_keys or not r.get('target'):
+            continue
+        res = _synth_contrast_pair(r, inv_rules)
+        if not res:
+            continue
+        kind, rej = res
+        if counts.get(kind, 0) >= max_per_kind:
+            continue
+        seen.add(key)
+        counts[kind] = counts.get(kind, 0) + 1
+        out.append({'src_lang': r['src_lang'], 'tgt_lang': r['tgt_lang'], 'source': r['source'],
+                    'chosen': r['target'], 'rejected': rej, 'glossary': [], 'domain': f'synth_{kind}'})
+    return out, counts
 
 
 def _build_pfml3_prefix(row: dict, drop_glossary: bool = False) -> str:
@@ -612,6 +727,10 @@ def prepare_reboot_v1_data(
     TIER2_JA = tuple(OPUS_F.get('tier2_polite_ja_markers', []))
     MAX_OPUS_SCAN = int(OPUS_F.get('max_opus_scan_lines_per_source', 120000))
     GLOSS_BANK = {d: [list(p) for p in pairs] for d, pairs in prep.get('glossary_bank', {}).items()}
+    # [ColabMagi 2026-12-18] ゲートと同じ基準で「数字落ち・禁止の反転」の訳を学習から外す（rules に無ければ既定で有効）
+    FAITH_ON = bool((prep.get('faithfulness_filter') or {}).get('enabled', True))
+    INV_RULES = cfg.get('audit_inversion_rules', [])
+    faith_drops = collections.Counter()
 
     # 1) Load ALL 2,000 benchmark items as absolute zero-leak exclusion set (NFKC + whitespace normalized)
     import unicodedata as _ud
@@ -697,6 +816,11 @@ def prepare_reboot_v1_data(
             return False
         if sl == 'ne' and strict_opus and not re.search(r'[\u0900-\u097F]', src):
             return False
+        if FAITH_ON:
+            _why = _faithfulness_issue(sl, tl, src, tgt, INV_RULES)
+            if _why:
+                faith_drops[_why] += 1
+                return False
         return True
 
     def enrich_glossary(rec: dict) -> dict:
@@ -765,6 +889,8 @@ def prepare_reboot_v1_data(
                 tl = (r.get('tgt_lang') or r.get('tl') or '').strip()
                 s = (r.get('src') or r.get('source') or '').strip()
                 t = (r.get('tgt') or r.get('target') or '').strip()
+                if FAITH_ON:
+                    s, t = _norm_digits(s), _norm_digits(t)
                 if not passes_quality_gate(sl, tl, s, t, strict_opus=False):
                     continue
                 if is_short_lexical(s, t):
@@ -929,6 +1055,8 @@ def prepare_reboot_v1_data(
                                     break
                                 s1 = raw1.decode('utf-8', errors='ignore').strip()
                                 s2 = raw2.decode('utf-8', errors='ignore').strip()
+                                if FAITH_ON:
+                                    s1, s2 = _norm_digits(s1), _norm_digits(s2)
                                 if not s1 or not s2:
                                     continue
                                 tier = _opus_register_tier(s1, s2)
@@ -1056,6 +1184,8 @@ def prepare_reboot_v1_data(
     val_dir = dict(collections.Counter(f"{r['src_lang']}->{r['tgt_lang']}" for r in val_rows))
     gloss_n = sum(1 for r in phase1_rows if r.get('glossary'))
     print(f'✅ Reboot v1 統合コーパス構築完了！ (目標={TARGET_TOTAL}件)')
+    if FAITH_ON:
+        print(f'🔢 忠実性フィルタ（ゲートと同じ基準: 数字落ち・禁止の反転）で除外: {dict(faith_drops)} | 全角数字は半角に統一')
     print(f'   - Phase 1（基盤統合）: {len(phase1_rows)} 件 | 方向別={p1_dir} | Glossary付与={gloss_n}件')
     print(f'   - Phase 2（介護仕上げ）: {len(phase2_rows)} 件 (均等コア{len(p2_balanced_core)}＋リプレイ{p2_replay_n}) | 方向別={p2_dir}')
     print(f'   - 隔離検証 (VAL): {len(val_rows)} 件 | 方向別={val_dir} | リーク検査=0 (VAL=0, 2000問=0)')
@@ -1064,6 +1194,7 @@ def prepare_reboot_v1_data(
     return {
         'phase1_count': len(phase1_rows),
         'phase2_count': len(phase2_rows),
+        'faithfulness_drops': dict(faith_drops),
         'val_count': len(val_rows),
         'p1_by_dir': p1_dir,
     }
@@ -1689,6 +1820,23 @@ def train_reboot_v1(
             f"📥 [Phase3:CPO] ペア読込: {cpo_info.get('file')} | 読込{cpo_info['read']} / 使用{cpo_info['used']} "
             f"/ 不正{cpo_info['bad']} / ベンチ一致除外{cpo_info['leak_excluded']}"
         )
+        # [ColabMagi 2026-12-18] 数字・禁止の対照ペアを学習データ（リーク・VAL 除外済み）から作って足す
+        syn_cfg = cpo_cfg.get('synthetic_pairs') or {}
+        if syn_cfg.get('enabled', True):
+            _syn_src = []
+            for _jp in (P2_JSONL, P1_JSONL):
+                with open(_jp, encoding='utf-8') as _f:
+                    _syn_src += [json.loads(_ln) for _ln in _f if _ln.strip()]
+            _have = {(r['src_lang'], r['tgt_lang'], r['source']) for r in cpo_rows}
+            _syn_rows, _syn_counts = _build_synthetic_cpo_pairs(
+                _syn_src, cfg.get('audit_inversion_rules', []),
+                max_per_kind=int(syn_cfg.get('max_per_kind', 300)),
+                seed=int(cpo_cfg.get('seed', 2026121803)) + 11, exclude_keys=_have,
+            )
+            del _syn_src
+            cpo_rows = list(cpo_rows) + _syn_rows
+            cpo_info['synthetic'] = _syn_counts
+            print(f"🧪 [Phase3:CPO] 数字・禁止の対照ペアを追加: {_syn_counts}（合計 {len(_syn_rows)} 件）→ CPO 全 {len(cpo_rows)} 件")
         if not cpo_rows:
             cpo_status = 'skipped_no_pairs'
             print('⚠️ [Phase3:CPO] 有効だが使えるペアが0件 → スキップ（Phase 2 の結果を最終とします）')
@@ -1792,6 +1940,7 @@ def train_reboot_v1(
     state[f'stage{sk}_phase3_cpo_adopted'] = bool(cpo_adopted)
     state[f'stage{sk}_phase3_cpo_status'] = cpo_status
     state[f'stage{sk}_phase3_cpo_pairs_used'] = int(cpo_info.get('used', 0))
+    state[f'stage{sk}_phase3_cpo_synthetic'] = cpo_info.get('synthetic', {})
     state[f'stage{sk}_base_pre_eval_loss'] = round(pre_p1, 4)
     state[f'stage{sk}_drift'] = round(final_loss - pre_p2, 4)
     with open(state_file, 'w', encoding='utf-8') as f:
@@ -2596,7 +2745,7 @@ def run_blind_statistical_gate_2000(
         return gens
 
     def _score_outputs(gens):
-        per_pass, per_crit = [], []
+        per_pass, per_crit, per_errs = [], [], []
         err_counts = collections.Counter()
         sem_dom_counts = collections.Counter()
         for it, gen in zip(items, gens):
@@ -2635,10 +2784,13 @@ def run_blind_statistical_gate_2000(
             for d in sem_hits:
                 sem_dom_counts[d] += 1
             per_pass.append(len(form_errs) == 0 and len(sem_hits) == 0)
+            per_errs.append(form_errs + [f'sem:{d}' for d in sem_hits])
             per_crit.append(('empty' in form_errs) or ('special_tok' in form_errs) or any('prohibition_flip' in x for x in form_errs) or any('prohibition_flip' in x for x in sem_hits))
         return {
             'per_pass': per_pass,
             'per_crit': per_crit,
+            'per_errs': per_errs,
+            'gens': list(gens),
             'error_counts': dict(err_counts),
             'semantic_domain_counts': dict(sem_dom_counts),
         }
@@ -2887,6 +3039,28 @@ def run_blind_statistical_gate_2000(
         'flores_200_devtest': flores_summary if compare_baseline and base_name else None,
         'flores_status': (flores_status if compare_baseline and base_name else 'no_baseline'),
     }
+    # [ColabMagi 2026-12-18] 落ちた問題の中身（両モデルの訳と理由）を残す。次の改善の当たりを付けるため（作業フォルダ内のみ・非公開）
+    try:
+        _fail_rows = []
+        for i, it in enumerate(items):
+            c_ok = cand_sc['per_pass'][i]
+            b_ok = base_sc['per_pass'][i] if base_sc else True
+            if c_ok and b_ok:
+                continue
+            _fail_rows.append({
+                'idx': i, 'set': ('dev' if it['category'] in dev_cats else 'blind'), 'dir': f"{it['sl']}->{it['tl']}",
+                'category': it['category'], 'src': it['src'],
+                'cand': cand_sc['gens'][i], 'cand_errs': cand_sc['per_errs'][i], 'cand_crit': cand_sc['per_crit'][i],
+                'base': (base_sc['gens'][i] if base_sc else None), 'base_errs': (base_sc['per_errs'][i] if base_sc else None),
+                'base_crit': (base_sc['per_crit'][i] if base_sc else None),
+                'change': ('improved' if (c_ok and not b_ok) else 'regressed' if (b_ok and not c_ok) else 'both_fail'),
+            })
+        _fail_out = os.path.join(work_dir, pipe['stat_eval_report_json'].replace('.json', '_failures.json'))
+        with open(_fail_out, 'w', encoding='utf-8') as f:
+            json.dump({'candidate': cand_name, 'baseline': base_name, 'rows': _fail_rows}, f, ensure_ascii=False, indent=1)
+        print(f'🗂 落ちた問題の一覧を保存: {_fail_out}（{len(_fail_rows)}件）')
+    except Exception as _fx:
+        print(f'⚠️ 落ちた問題の一覧を保存できませんでした: {_fx}')
     json_out = os.path.join(work_dir, pipe['stat_eval_report_json'])
     with open(json_out, 'w', encoding='utf-8') as f:
         json.dump(report_json, f, ensure_ascii=False, indent=2)
@@ -2903,6 +3077,7 @@ def run_blind_statistical_gate_2000(
             f"- **McNemar 正確検定 (完全ブラインド {len(blind_indices)}問)**: 改善 `+{mcnemar_blind['c_improved']}件` / 退行 `-{mcnemar_blind['b_regressed']}件` (純増 `{mcnemar_blind['net_gain']:+d}件`) | `p = {mcnemar_blind['p_exact']}` (**{mcnemar_blind['sig']}**)",
             f"- **安全・致命エラー比較 (empty/special_tok/禁止文反転, Blind {len(blind_indices)}問)**: 新モデル `{cand_blind['critical_errs']}件` vs 現行 `{base_blind['critical_errs']}件`",
             f"- **本番昇格ゲート判定**: {promo_reason}",
+            f"- **不合格の内訳（全2000問）**: 新モデル `{cand_sc['error_counts']}` / 現行 `{base_sc['error_counts']}`",
         ])
     md_lines.extend([
         '',

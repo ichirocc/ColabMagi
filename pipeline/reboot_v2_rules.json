@@ -7429,7 +7429,10 @@
     "phase2_max_per_direction": 700,
     "phase2_guaranteed_files": [
       "reboot_v2_care_core.jsonl"
-    ]
+    ],
+    "faithfulness_filter": {
+      "enabled": true
+    }
   },
   "audit_inversion_rules": [
     {
@@ -7995,7 +7998,11 @@
       "grad_accum": 4,
       "max_val_loss_increase": 0.015,
       "min_pref_acc": 0.7,
-      "seed": 2026121803
+      "seed": 2026121803,
+      "synthetic_pairs": {
+        "enabled": true,
+        "max_per_kind": 300
+      }
     }
   },
   "autoloop": {

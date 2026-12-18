@@ -9,6 +9,47 @@ DEFAULT_EXTRACT_DIR = '/content/magi_data'
 DEFAULT_OUT_DIR = '/content'
 
 
+def _fix_plamo_kv_class(cls) -> None:
+    """[ColabMagi 2026-12-18] transformers 5.2x の generate はキャッシュを `cache=` で渡すが、PLaMo-3 の remote code
+    (81cf269) は `past_key_values` しか見ない → 2トークン目以降キャッシュ無しで1トークンだけ入力され、出力が壊れる
+    （「彼は彼は彼は…」）。そのため KV キャッシュ検査が毎回失敗し、推論が無キャッシュ(数倍遅い)になっていた。
+    `cache` を `past_key_values` に渡し直す。署名は保つ（generate の引数検査が署名を見るため）。"""
+    import functools
+    orig = getattr(cls, 'prepare_inputs_for_generation', None)
+    if orig is None or getattr(orig, '_magi_kv_fix', False) or 'plamo' not in (cls.__module__ or '').lower():
+        return
+
+    @functools.wraps(orig)
+    def fixed(self, input_ids, past_key_values=None, *args, **kwargs):
+        if past_key_values is None and kwargs.get('cache') is not None:
+            past_key_values = kwargs.pop('cache')
+        return orig(self, input_ids, past_key_values, *args, **kwargs)
+    fixed._magi_kv_fix = True
+    cls.prepare_inputs_for_generation = fixed
+
+
+def _install_plamo_kv_fix() -> None:
+    """AutoModelForCausalLM.from_pretrained が返すモデルのクラスに上の修正を当てる（PEFT で包む前に当たる）。何度呼んでもよい。"""
+    try:
+        import transformers
+    except ImportError:
+        return
+    A = transformers.AutoModelForCausalLM
+    if getattr(A.from_pretrained, '_magi_kv_hook', False):
+        return
+    orig = A.from_pretrained.__func__
+
+    def _fp(klass, *a, **kw):
+        m = orig(klass, *a, **kw)
+        try:
+            _fix_plamo_kv_class(type(m))
+        except Exception as e:  # 失敗しても従来どおり（推論前の検査が無キャッシュに落とす）
+            print(f'⚠️ KVキャッシュ修正を当てられません（無キャッシュで続行）: {e}')
+        return m
+    _fp._magi_kv_hook = True
+    A.from_pretrained = classmethod(_fp)
+
+
 def _load_rules_cfg(work_dir: str):
     import json, os
     rules_path = os.path.join(work_dir, 'reboot_v2_rules.json')
@@ -658,6 +699,7 @@ def _mcnemar_exact_test(b: int, c: int):
 
 def check_environment(work_dir: str = DEFAULT_WORK_DIR, extract_dir: str = DEFAULT_EXTRACT_DIR):
     """セル1：環境・GPU・ベースライン比較対象・ZIP展開確認（ゼロベースReboot v1）。"""
+    _install_plamo_kv_fix()
     import glob, os, shutil, subprocess, zipfile
     _prof = _PhaseProfiler('Cell1:EnvCheck')
     os.makedirs(work_dir, exist_ok=True)
@@ -710,6 +752,7 @@ def prepare_reboot_v1_data(
     enable_opus_download: bool = True,
 ):
     """セル2：全ステージ最新優先統合 ＋ OPUS自然文拡充 ＝ 33,333件均等コーパス＆リーク0保証。"""
+    _install_plamo_kv_fix()
     import collections, glob, hashlib, json, os, random, re, urllib.request, zipfile
 
     _prof = _PhaseProfiler('Cell2:DataPrep33333')
@@ -1581,6 +1624,7 @@ def train_reboot_v1(
     out_dir: str = DEFAULT_OUT_DIR,
 ):
     """セル3：ベース PLaMo 3 から真っさらな LoRA (r=32, alpha=64) を3フェーズ（Phase1統合→Phase2介護仕上げ→Phase3 CPO）学習する。"""
+    _install_plamo_kv_fix()
     import gc, inspect, json, os, shutil, time, warnings, torch
     from datasets import load_dataset
     from transformers import AutoTokenizer, AutoModelForCausalLM, Trainer, TrainingArguments, EarlyStoppingCallback
@@ -1964,6 +2008,7 @@ def run_smart_loop_and_triage(
     out_dir: str = DEFAULT_OUT_DIR,
 ):
     """セル4：Smart Auto-Loop Engineering（3層トリアージ・LoRA文脈課題のみ限定補習・4倍リプレイ・ローカルGGUF生成）。"""
+    _install_plamo_kv_fix()
     import collections, gc, inspect, json, os, random, re, shutil, subprocess, time, torch
     from datasets import load_dataset
     from transformers import AutoTokenizer, AutoModelForCausalLM, Trainer, TrainingArguments, EarlyStoppingCallback
@@ -2685,6 +2730,7 @@ def run_blind_statistical_gate_2000(
     compare_baseline: bool = True,
 ):
     """セル5：完全ブラインド 1,841問 統計昇格ゲート（Wilson 95%CI・両側McNemar・方向別劣化0・致命エラー0・GGUF鮮度保証）。"""
+    _install_plamo_kv_fix()
     import collections, gc, json, os, re, shutil, time, torch
     from transformers import AutoTokenizer, AutoModelForCausalLM
     from peft import PeftModel
@@ -2724,20 +2770,29 @@ def run_blind_statistical_gate_2000(
         for it in items
     ]
 
-    # [ColabMagi 2026-12-18] 同じアダプター・同じ問題・同じ精度なら前回の訳を再利用（現行本番の2000問推論を毎回やり直さない）
-    _gens_cache_path = os.path.join(work_dir, 'stat_gens_cache.json')
-    _items_sig = _flores_items_sig(prompts)
+    # [ColabMagi 2026-12-18] 同じ重み・同じ問題・同じ精度/設定の訳は再利用（貪欲デコードで決定的）。
+    # 本番アダプタは毎回同じなので、2回目以降のゲートは候補ぶんの推論だけで済む。
+    import hashlib as _hl
+    _gen_cache_dir = os.path.join(work_dir, 'gen_cache')
+    _prompts_sig = _hl.sha256('\n'.join(prompts).encode('utf-8')).hexdigest()[:16]
 
-    def _gen_key(adapter_name: str) -> str:
-        return f"{adapter_name}|{_adapter_sig(work_dir, adapter_name)}|{_items_sig}|{MODEL_ID}|{eval_dtype}|{max_new_toks}"
+    def _gen_cache_key(adapter_name: str) -> str:
+        sig = _adapter_sig(work_dir, adapter_name)
+        if sig == 'nofile':
+            return ''
+        raw = f'{adapter_name}|{sig}|{_prompts_sig}|{max_new_toks}|{MODEL_ID}|{eval_dtype}'
+        return _hl.sha256(raw.encode('utf-8')).hexdigest()[:20]
 
     def _eval_adapter(adapter_name: str, force_sync: bool = False):
         local_p = _stage_adapter_from_drive(work_dir, out_dir, adapter_name, local_prefix='stat_stage_', force_sync=force_sync)
-        _cached = _read_json_safe(_gens_cache_path).get(_gen_key(adapter_name))
-        if isinstance(_cached, list) and len(_cached) == len(prompts):
-            print(f'♻️ [{adapter_name}] 前回の2000問の訳を再利用（同じアダプター・同じ問題・同じ精度）')
-            _prof.mark(f'{adapter_name} 2000問推論（再利用）')
-            return _cached
+        _ck = _gen_cache_key(adapter_name)
+        _cp = os.path.join(_gen_cache_dir, f'{_ck}.json') if _ck else ''
+        if _cp:
+            _cached = _read_json_safe(_cp)
+            if isinstance(_cached, dict) and isinstance(_cached.get('gens'), list) and len(_cached['gens']) == len(prompts):
+                print(f'♻️ {adapter_name}: 同じ重み・同じ問題の訳を再利用（推論を省略, {len(prompts)}問）')
+                _prof.mark(f'{adapter_name} 2000問 訳キャッシュ再利用')
+                return list(_cached['gens'])
         gc.collect()
         if has_cuda:
             torch.cuda.empty_cache()
@@ -2753,10 +2808,16 @@ def run_blind_statistical_gate_2000(
         gens = _translate_batched_safe(m, tokenizer, prompts, STOP_IDS, init_bs=init_bs, max_new_toks=max_new_toks, label=adapter_name, log_every=250)
         dt = max(1e-6, time.perf_counter() - t0)
         _prof.mark(f'{adapter_name} 2000問推論 ({len(prompts)/dt:.1f}問/秒)')
-        if len(gens) == len(prompts):
-            _gc = _read_json_safe(_gens_cache_path)
-            _gc[_gen_key(adapter_name)] = gens
-            _write_json_safe(_gens_cache_path, _gc)
+        if _cp:
+            try:
+                os.makedirs(_gen_cache_dir, exist_ok=True)
+                _write_json_safe(_cp, {'adapter': adapter_name, 'n': len(gens), 'gens': list(gens)})
+                _old = sorted((os.path.join(_gen_cache_dir, f) for f in os.listdir(_gen_cache_dir) if f.endswith('.json')),
+                              key=os.path.getmtime)
+                for f in _old[:-6]:  # 新しい6件だけ残す
+                    os.remove(f)
+            except Exception as e:
+                print(f'⚠️ 訳キャッシュを保存できません（次回は推論し直します）: {e}')
         del m, base
         gc.collect()
         if has_cuda:
@@ -3143,6 +3204,7 @@ def run_flores_only(
 ):
     """[ColabMagi] 外部 FLORES-200 devtest（chrF++）だけを、候補(adapter_reboot_v2)と現行本番で評価する。
     Blind 2,000問はやり直さない。本番は一切変えない（レポートを書くだけ）。同じ重みの結果は flores_cache.json から再利用。"""
+    _install_plamo_kv_fix()
     import gc, json, os, time, torch
     from transformers import AutoTokenizer, AutoModelForCausalLM
     from peft import PeftModel

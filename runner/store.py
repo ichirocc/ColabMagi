@@ -50,6 +50,7 @@ PULL_PATTERNS = [
     'resume/*',                      # Kaggle の時間上限で一時停止した学習のチェックポイント（次回再開用）
     'magi_flags/*',                  # fp16 が不安定だった印（NO_FP16）など
     'flores_cache.json',             # v2 ゲート: 同じアダプターの FLORES-200 スコアを再利用
+    'gen_cache/*',                   # v2 ゲート: 同じアダプターの 2000問の訳を再利用（本番ぶんの推論を省く）
 ]
 
 # パイプラインが work_dir に書くもの
@@ -68,6 +69,7 @@ PUSH_PATTERNS = [
     'resume/*',
     'magi_flags/*',
     'flores_cache.json',
+    'gen_cache/*',
     'flores_eval_reboot_v*.json',
     'flores_eval_reboot_v*.md',
 ]

@@ -384,3 +384,32 @@ def test_flores_stage_wiring():
     assert kaggle_gpu.next_stages({'stages': ['flores'], 'done': ['flores']}, 0) == ''
     src = open(os.path.join(ROOT, 'runner', 'run_stage.py'), encoding='utf-8').read()
     assert "'flores'" in src and 'run_flores_only' in src
+
+
+def test_plamo_kv_cache_fix():
+    """transformers 5.2x は KV キャッシュを `cache=` で渡す。PLaMo-3 は past_key_values しか読まないため付け替える。"""
+    P2 = importlib.import_module('reboot_v2_pipeline')
+    seen = {}
+
+    def prep(self, input_ids, past_key_values=None, attention_mask=None, **kw):
+        seen['pkv'] = past_key_values
+        return {}
+    Fake = type('Plamo3ForCausalLM', (), {'prepare_inputs_for_generation': prep, '__module__': 'transformers_modules.plamo3'})
+    P2._fix_plamo_kv_class(Fake)
+    P2._fix_plamo_kv_class(Fake)  # 二重適用しない
+    import inspect
+    assert 'attention_mask' in inspect.signature(Fake.prepare_inputs_for_generation).parameters
+    Fake().prepare_inputs_for_generation([1], cache='C', attention_mask=None)
+    assert seen['pkv'] == 'C'
+    Fake().prepare_inputs_for_generation([1], past_key_values='K')
+    assert seen['pkv'] == 'K'
+    Other = type('LlamaForCausalLM', (), {'prepare_inputs_for_generation': prep, '__module__': 'transformers.models.llama'})
+    P2._fix_plamo_kv_class(Other)
+    assert Other.prepare_inputs_for_generation is prep  # PLaMo 以外は触らない
+
+
+def test_gate_generation_cache_wiring():
+    """ゲートの訳キャッシュ: 鍵に重み・問題・設定・精度を含め、magi-store で次回へ引き継ぐ。"""
+    src = open(os.path.join(ROOT, 'pipeline', 'reboot_v2_pipeline.py'), encoding='utf-8').read()
+    assert "f'{adapter_name}|{sig}|{_prompts_sig}|{max_new_toks}|{MODEL_ID}|{eval_dtype}'" in src
+    assert 'gen_cache/*' in store.PULL_PATTERNS and 'gen_cache/*' in store.PUSH_PATTERNS

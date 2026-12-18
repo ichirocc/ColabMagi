@@ -2,6 +2,11 @@
 name: Kaggle の状態確認
 on:
   workflow_dispatch:
+    inputs:
+      show_files:
+        description: 'magi-store から中身を表示するファイル名（スペース区切り・部分一致）。空なら表示しない'
+        required: false
+        default: ''
 env:
   KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
   KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
@@ -26,3 +31,20 @@ jobs:
           echo "--- 学習ステップ（最新） ---"; grep -E '[0-9]+/[0-9]+ \[[0-9:]+<' /tmp/log2.txt | grep -v 'examples/s' | tail -n 5
           echo "--- loss など ---"; grep -E "loss|Phase|⏱|✅|❌|Error|error|MAGI|番犬|versions|fp16" /tmp/log2.txt | tail -n 30
           echo "--- 末尾 ---"; tail -n 15 /tmp/log2.txt
+      - name: magi-store のファイルを表示（読み取りのみ）
+        if: ${{ inputs.show_files != '' }}
+        env:
+          SHOW_FILES: ${{ inputs.show_files }}
+        run: |
+          mkdir -p /tmp/st && cd /tmp/st
+          kaggle datasets download "$KAGGLE_USERNAME/magi-store" -f store.pack -p . -o -q || true
+          for z in *.zip; do [ -f "$z" ] && unzip -qo "$z"; done
+          python3 - <<'PY'
+          import os, tarfile
+          pats = os.environ['SHOW_FILES'].split()
+          with tarfile.open('store.pack') as t:
+              for m in t.getmembers():
+                  if m.isfile() and any(p in m.name for p in pats) and m.size < 3_000_000:
+                      print(f'===== {m.name} ({m.size} B) =====')
+                      print(t.extractfile(m).read().decode('utf-8', 'replace'))
+          PY

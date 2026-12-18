@@ -409,6 +409,21 @@ def _find_flores_file(work_dir: str, out_dir: str, name: str):
     return None, searched
 
 
+def _ext_bench_direction(r: dict) -> str:
+    """外部ベンチ1行の方向 'ja->ne'。実ファイル(FLORES/NTREX)は src_lang/tgt_lang 形式。"""
+    d = r.get('direction') or r.get('dir') or ''
+    if not d and r.get('src_lang') and r.get('tgt_lang'):
+        d = f"{r['src_lang']}->{r['tgt_lang']}"
+    return d
+
+
+def _ext_bench_texts(r: dict):
+    """外部ベンチ1行の (原文, 参照訳)。実ファイルの参照訳の列名は reference。"""
+    src = r.get('source') or r.get('src') or r.get('input') or ''
+    ref = r.get('reference') or r.get('target') or r.get('ref') or r.get('output') or ''
+    return src, ref
+
+
 def _load_flores_items(path: str, dirs, per_dir: int):
     """方向ごとに per_dir 件まで読む。列名の違い（direction/dir・src_lang+tgt_lang、source/src/input、target/ref/output）を吸収。"""
     import gzip, json
@@ -425,13 +440,10 @@ def _load_flores_items(path: str, dirs, per_dir: int):
             except ValueError:
                 continue
             keys.update(r.keys())
-            d = r.get('direction') or r.get('dir')
-            if not d and r.get('src_lang') and r.get('tgt_lang'):
-                d = f"{r['src_lang']}->{r['tgt_lang']}"
+            d = _ext_bench_direction(r)
             if d not in by_dir or len(by_dir[d]) >= per_dir:
                 continue
-            src = r.get('source') or r.get('src') or r.get('input')
-            ref = r.get('target') or r.get('ref') or r.get('output')
+            src, ref = _ext_bench_texts(r)
             if not src or not ref:
                 continue
             sl, tl = d.split('->')
@@ -1208,22 +1220,25 @@ def _load_cpo_pairs(work_dir: str, pipe: dict):
     if not _ext_list:
         print('⚠️⚠️ [CPO] 外部ベンチ(external_bench_*.jsonl.gz)が見つかりません → FLORES 等との重複除外ができません。'
               'Colab ならランタイム再起動後に Cell 1 から')
+    _n_ext = 0
     for _ext_gz in _ext_list:
         try:
             with gzip.open(_ext_gz, 'rt', encoding='utf-8') as _ef:
                 for _eln in _ef:
                     _er = json.loads(_eln)
-                    _ed = (_er.get('direction') or _er.get('dir') or '')
+                    _ed = _ext_bench_direction(_er)  # [ColabMagi] src_lang/tgt_lang・reference 形式にも対応（以前は0件扱いだった）
                     if '->' in _ed:
                         _esl, _etl = _ed.split('->', 1)
-                        _esrc = _er.get('source') or _er.get('src') or _er.get('input') or ''
-                        _etgt = _er.get('target') or _er.get('ref') or _er.get('output') or ''
+                        _esrc, _etgt = _ext_bench_texts(_er)
+                        _n_ext += 1
                         if _esrc:
                             leak.add((_esl, _etl, _norm(_esrc)))
                         if _etgt:
                             leak.add((_etl, _esl, _norm(_etgt)))
-        except Exception:
-            pass
+        except Exception as _ee:
+            print(f'⚠️ [CPO] 外部ベンチ読込失敗 {os.path.basename(_ext_gz)}: {_ee}')
+    if _ext_list:
+        print(f'🛡️ [CPO] 外部ベンチ {len(_ext_list)} ファイル・{_n_ext} 行を重複除外の対象に追加')
 
     rows = []
     with open(path, encoding='utf-8') as f:

@@ -346,14 +346,18 @@ def test_flores_find_and_load(tmp_path, monkeypatch):
     rows = [{'direction': 'ja->ne', 'source': 'a', 'target': 'b'},
             {'src_lang': 'vi', 'tgt_lang': 'ja', 'src': 'c', 'ref': 'd'},
             {'direction': 'ja->vi', 'source': '', 'target': 'x'},  # 空は捨てる
-            {'direction': 'ja->ne', 'input': 'e', 'output': 'f'}]
+            {'direction': 'ja->ne', 'input': 'e', 'output': 'f'},
+            # 実ファイル（FLORES/NTREX）の形式: src_lang/tgt_lang + reference。旧コードはこれを0件と数えていた
+            {'id': 'x', 'dataset': 'flores200', 'split': 'devtest', 'src_lang': 'ne', 'tgt_lang': 'ja',
+             'source': 'g', 'reference': 'h'}]
     with gzip.open(work / 'sub' / name, 'wt', encoding='utf-8') as f:
         f.write('\n'.join(json.dumps(r, ensure_ascii=False) for r in rows) + '\nnot json\n')
     p, _ = M._find_flores_file(str(work), str(tmp_path / 'out'), name)
     assert p == str(work / 'sub' / name)
     items, counts, keys = M._load_flores_items(p, ['ja->ne', 'ne->ja', 'ja->vi', 'vi->ja'], per_dir=1)
-    assert counts == {'ja->ne': 1, 'ne->ja': 0, 'ja->vi': 0, 'vi->ja': 1}
-    assert items[0] == {'sl': 'ja', 'tl': 'ne', 'src': 'a', 'ref': 'b'} and items[1]['ref'] == 'd'
+    assert counts == {'ja->ne': 1, 'ne->ja': 1, 'ja->vi': 0, 'vi->ja': 1}
+    assert {'sl': 'ne', 'tl': 'ja', 'src': 'g', 'ref': 'h'} in items
+    assert items[0] == {'sl': 'ja', 'tl': 'ne', 'src': 'a', 'ref': 'b'} and items[-1]['ref'] == 'd'
     # 作業フォルダ直下にあればそちらを優先
     import shutil
     shutil.copy2(p, work / name)

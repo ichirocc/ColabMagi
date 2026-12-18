@@ -2721,8 +2721,20 @@ def run_blind_statistical_gate_2000(
         for it in items
     ]
 
+    # [ColabMagi 2026-12-18] 同じアダプター・同じ問題・同じ精度なら前回の訳を再利用（現行本番の2000問推論を毎回やり直さない）
+    _gens_cache_path = os.path.join(work_dir, 'stat_gens_cache.json')
+    _items_sig = _flores_items_sig(prompts)
+
+    def _gen_key(adapter_name: str) -> str:
+        return f"{adapter_name}|{_adapter_sig(work_dir, adapter_name)}|{_items_sig}|{MODEL_ID}|{eval_dtype}|{max_new_toks}"
+
     def _eval_adapter(adapter_name: str, force_sync: bool = False):
         local_p = _stage_adapter_from_drive(work_dir, out_dir, adapter_name, local_prefix='stat_stage_', force_sync=force_sync)
+        _cached = _read_json_safe(_gens_cache_path).get(_gen_key(adapter_name))
+        if isinstance(_cached, list) and len(_cached) == len(prompts):
+            print(f'♻️ [{adapter_name}] 前回の2000問の訳を再利用（同じアダプター・同じ問題・同じ精度）')
+            _prof.mark(f'{adapter_name} 2000問推論（再利用）')
+            return _cached
         gc.collect()
         if has_cuda:
             torch.cuda.empty_cache()
@@ -2738,6 +2750,10 @@ def run_blind_statistical_gate_2000(
         gens = _translate_batched_safe(m, tokenizer, prompts, STOP_IDS, init_bs=init_bs, max_new_toks=max_new_toks, label=adapter_name, log_every=250)
         dt = max(1e-6, time.perf_counter() - t0)
         _prof.mark(f'{adapter_name} 2000問推論 ({len(prompts)/dt:.1f}問/秒)')
+        if len(gens) == len(prompts):
+            _gc = _read_json_safe(_gens_cache_path)
+            _gc[_gen_key(adapter_name)] = gens
+            _write_json_safe(_gens_cache_path, _gc)
         del m, base
         gc.collect()
         if has_cuda:

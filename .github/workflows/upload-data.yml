@@ -1,0 +1,66 @@
+# Drive のファイルを Claude 経由で magi-store に取り込む（ユーザーの手作業なし・同期ノートブックの代わり）
+# 1) この実行の中で鍵の組を作り、公開鍵だけをログに出す（秘密鍵はランナーの外に出さない）
+# 2) Claude が Drive コネクタで読んだファイルを tar にして、公開鍵で暗号化し、ブランチ data-drop に置く（暗号文のみ）
+# 3) ここで復号して magi-store と比べ、違うものだけ取り込む（届けなかったファイルは消さない）→ 暗号文のブランチは削除
+# then_prepare が ON なら、そのあと「データ準備（CPU）」を起動する
+name: Drive のデータを取り込む（暗号化して受け渡し）
+on:
+  workflow_dispatch:
+    inputs:
+      wait_min:
+        description: 暗号文が届くのを待つ時間（分）
+        type: string
+        default: "60"
+      then_prepare:
+        description: 取り込み後にデータ準備（CPU）を起動する
+        type: boolean
+        default: true
+concurrency: magi-pipeline-upload
+permissions:
+  contents: write  # 受け渡し用ブランチ data-drop の削除
+  actions: write   # then_prepare
+env:
+  KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+  KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+  GH_TOKEN: ${{ github.token }}
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -q -U kaggle six cryptography
+      - name: 鍵の組を作り、公開鍵を表示
+        run: |
+          umask 077
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 -out "$RUNNER_TEMP/drop.key" 2>/dev/null
+          openssl pkey -in "$RUNNER_TEMP/drop.key" -pubout -out "$RUNNER_TEMP/drop.pub"
+          echo "MAGI-DROP-PUBKEY-BEGIN run=${{ github.run_id }}"; cat "$RUNNER_TEMP/drop.pub"; echo "MAGI-DROP-PUBKEY-END"
+      - name: 暗号文を待つ（ブランチ data-drop の drop/<実行ID>.bin）
+        run: |
+          F="drop/${{ github.run_id }}.bin"
+          for i in $(seq 1 $(( ${{ inputs.wait_min }} * 2 ))); do
+            if git fetch -q --depth 1 origin data-drop 2>/dev/null && git cat-file -e "FETCH_HEAD:$F" 2>/dev/null; then
+              git show "FETCH_HEAD:$F" > "$RUNNER_TEMP/drop.bin"; echo "届きました: $(stat -c %s "$RUNNER_TEMP/drop.bin") バイト"; exit 0
+            fi
+            sleep 30
+          done
+          echo "❌ 暗号文が届きませんでした"; exit 1
+      - name: 復号して magi-store に取り込む
+        run: |
+          mkdir -p /tmp/drop
+          python tools/drop_decrypt.py "$RUNNER_TEMP/drop.bin" "$RUNNER_TEMP/drop.key" /tmp/drop
+          rm -f "$RUNNER_TEMP/drop.key"
+          ls -la /tmp/drop
+          python -c "import sys; sys.path.insert(0, 'runner'); import store; print(store.sync_from_folder('/tmp/drop', apply=True, work='/tmp/magi_sync/apply', remove_missing=False))" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: 受け渡し用の暗号文ブランチを消す
+        if: always()
+        run: git push -q origin --delete data-drop 2>/dev/null || true
+      - name: データ準備（CPU）を起動
+        if: inputs.then_prepare
+        run: |
+          gh api -X POST "repos/${{ github.repository }}/actions/workflows/prepare.yml/dispatches" -f ref="${{ github.ref_name }}" -f 'inputs[then_train]=false'
+          echo "🚀 データ準備（CPU）を起動しました" | tee -a "$GITHUB_STEP_SUMMARY"

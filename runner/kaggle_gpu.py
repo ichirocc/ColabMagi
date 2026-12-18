@@ -227,7 +227,7 @@ def collect(outdir: str, work: str, allow_promote: bool) -> int:
     msg = f"kaggle {','.join(done) or '-'}" + (f' / {paused} 一時停止({res.get("reason", "")})' if paused else '') + \
         (' / 失敗・途中経過を保存' if not paused and not rc_ok else '') + \
         f" @{str(res.get('sha', ''))[:7]}" + (' / gate合格' if promoted else '')
-    drop = ('resume/',) if 'train' in done else ()  # 学習が終わったら再開データは消す
+    drop = ('resume/',) if ('train' in done or 'cpo' in done) else ()  # 学習が終わったら再開データは消す
     store.push(work, msg, allow_promote=allow_promote, pending=promoted and not allow_promote, drop_prefixes=drop,
                replace_prefixes=('resume/',) if has_resume else ())
     if stopped and streak >= 2:
@@ -253,8 +253,10 @@ def next_stages(res: dict, rc: int) -> str:
     if rc == 5:  # 異常終了の1回だけのやり直し: まだ終わっていないステージから
         todo = [x for x in st if x not in (res.get('done') or [])]
         return ','.join(todo)
-    if rc != 0 or not st or st[-1] not in CHAIN:
+    if rc != 0 or not st or st[-1] not in CHAIN or res.get('round_stop'):
         return ''
+    if st[-1] == 'gate':  # 強化ラウンド: gate→採取で自己蒸留の CPO が十分増えたら、次のラウンドを1回の実行にまとめて始める
+        return 'cpo,loop,gate' if res.get('next_round') and 'gate' in (res.get('done') or []) else ''
     i = CHAIN.index(st[-1])
     return CHAIN[i + 1] if i + 1 < len(CHAIN) else ''
 

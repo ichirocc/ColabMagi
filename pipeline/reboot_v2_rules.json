@@ -7446,8 +7446,12 @@
         "हुँदैन",
         "नगर्नुहोस्",
         "मनाही",
-        "निषेध"
-      ]
+        "निषेध",
+        "मिल्दैन",
+        "पाइँदैन",
+        "पाइदैन"
+      ],
+      "gen_none_regex": "(?<![\\u0900-\\u0963\\u0966-\\u097F])न[\\u0900-\\u0963\\u0966-\\u097F]{1,14}(?:नुहोस्|नुहोला|नूहोस्|नुस्|नुस)(?![\\u0900-\\u0963\\u0966-\\u097F])"
     },
     {
       "tl": "vi",
@@ -8845,17 +8849,11 @@
     "flores_per_dir": 250
   },
   "distill": {
-    "_note": "アクティブ蒸留（最小構成＋自己蒸留＋自信のない文の優先）。Dev159・Blind は使わない。(3) 現行本番と訳が割れる文・サンプルがばらつく文を優先 → (2) 自己蒸留で直せたら CPO（distill_cpo_gemini.jsonl, origin=self_distill）→ 直せなかった文だけ Gemini 無料枠へ",
+    "_note": "アクティブ蒸留（自己蒸留＋自信のない文の優先、外部 API なし）。Dev159・Blind・CareRef は使わない。現行本番と訳が割れる文・サンプルがばらつく文を優先 → 自己蒸留で直せたら CPO（distill_cpo.jsonl, origin=self_distill）",
     "mine_after_gate": true,
     "mine_max_sources": 1000,
     "max_requests": 40,
-    "examples_per_request": 4,
-    "min_interval_s": 7.0,
-    "max_new_sft_per_run": 200,
-    "max_new_cpo_per_run": 100,
     "bench_similarity_max": 0.7,
-    "sft_in_phase2": true,
-    "gemini_model": "",
     "compare_adapter": "adapter_production_current",
     "self_distill": {
       "enabled": true,
@@ -8865,6 +8863,12 @@
       "bt_min_chrf": 30.0,
       "bt_margin": 10.0,
       "max_new_cpo_per_run": 150
+    },
+    "rounds": {
+      "_note": "強化ラウンド: gate→採取の後、自己蒸留 CPO が min_new_cpo 件以上増えたら cpo→loop→gate→採取 を繰り返す（最大 max_rounds 回。CPO が採否チェックで不採用なら止まる）",
+      "enabled": true,
+      "max_rounds": 3,
+      "min_new_cpo": 30
     }
   }
 }

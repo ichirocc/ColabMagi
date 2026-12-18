@@ -55,7 +55,7 @@ def test_synthetic_pairs_are_gate_fail_vs_pass():
     out, counts = P._build_synthetic_cpo_pairs(rows, INV, max_per_kind=10, seed=1)
     kinds = {r['domain'] for r in out}
     assert kinds == {'synth_prohibition_ne', 'synth_prohibition_vi', 'synth_digits_ja_kanji',
-                     'synth_digits_vi_dropped', 'synth_digits_ne_dropped', 'synth_prohibition_ne_imperative'}, kinds
+                     'synth_digits_vi_dropped', 'synth_digits_ne_dropped'}, kinds  # न〜नुहोस् は Drive 12-19 夜から正しい形
     for r in out:
         assert r['chosen'] != r['rejected']
         if r['domain'].startswith('synth_digits_ja'):
@@ -191,13 +191,13 @@ def test_onpolicy_pairs_use_model_failures(monkeypatch):
     def fake(model, tok, prompts, stop, init_bs, max_new_toks, label=''):
         res = []
         for p in prompts:
-            res.append('एक्लै नसार्नुहोस्।' if '移乗' in p else 'Làm bằng hai người.')
+            res.append('एक्लै सार्नुहोस्।' if '移乗' in p else 'Làm bằng hai người.')
         return res
     monkeypatch.setattr(P, '_translate_batched_safe', fake)
     cfg = json.load(open(os.path.join(os.path.dirname(__file__), '..', 'pipeline', 'reboot_v2_rules.json'), encoding='utf-8'))
     out, info = P._build_onpolicy_cpo_pairs(None, None, rows, cfg, [0], init_bs=4)
     assert info['sources'] == 2 and info['failed'] == 2
-    assert {o['rejected'] for o in out} == {'एक्लै नसार्नुहोस्।', 'Làm bằng hai người.'}
+    assert {o['rejected'] for o in out} == {'एक्लै सार्नुहोस्।', 'Làm bằng hai người.'}
 
 
 def test_paired_bootstrap_chrf():
@@ -243,35 +243,35 @@ def _distill_workdir(tmp_path):
     return R
 
 
-def test_run_gemini_distill_validates(tmp_path):
-    _distill_workdir(tmp_path)
-    reply = json.dumps({'examples': [
-        {'source': 'आजको खाना सत्तरी प्रतिशत खानुभयो।', 'target': '今日の食事は70%召し上がりました。', 'wrong': '今日の食事は7%召し上がりました。'},  # ベンチと類似
-        {'source': 'बुबाको उमेर असी वर्ष हो।', 'target': '父の年齢は80歳です。', 'wrong': '父の年齢は8歳です。'},                     # 合格
-        {'source': 'हिजो नब्बे मिनेट सुत्नुभयो।', 'target': '昨日は100分寝ました。', 'wrong': '昨日は9分寝ました。'},                # 教師の数字誤り
-        {'source': 'बुबाको उमेर असी वर्ष हो।', 'target': '父は80歳です。', 'wrong': ''},                                              # 重複
-    ]}, ensure_ascii=False)
-    rep = P.run_gemini_distill(str(tmp_path), generate_fn=lambda prompt: reply, min_interval_s=0)
-    assert rep['new_sft'] == 1 and rep['new_cpo'] == 1
-    assert rep['rejected'].get('bench_similar') == 1 and rep['rejected'].get('duplicate') == 1
-    assert any(k.startswith('target:') for k in rep['rejected'])
-    sft = [json.loads(x) for x in (tmp_path / P.DISTILL_SFT_FILE).read_text(encoding='utf-8').splitlines()]
-    assert sft[0]['origin'] == 'gemini_distill' and sft[0]['target'] == '父の年齢は80歳です。'
-    # CPO 読込は蒸留ファイルも同じ除外を通して読む
-    rows, info = P._load_cpo_pairs(str(tmp_path), {**json.load(open(tmp_path / 'reboot_v2_rules.json', encoding='utf-8'))['pipeline'],
-                                                   'cpo_pairs_file': P.DISTILL_CPO_FILE})
-    assert info['used'] >= 1
+def test_gen_none_regex_and_single_digit_words():
+    rule = {'sl': 'ja', 'tl': 'ne', 'src_any': ['てはいけません'], 'gen_none': ['हुँदैन'],
+            'gen_none_regex': r'न\S*नुहोस्', 'reason': 'prohibition_flip_ne'}
+    assert P._rule_matches(rule, 'ja', 'ne', '走ってはいけません。', 'दौडिनुहोस्।')
+    assert not P._rule_matches(rule, 'ja', 'ne', '走ってはいけません。', 'नदौडिनुहोस्।')
+    assert P._single_digit_words_ok('2人で移乗します。', 'ne', 'दुई जनाले सार्छौं।')
+    assert not P._single_digit_words_ok('25人', 'ne', 'दुई जना')
+    gens = ['दुई जनाले सार्छौं।']
+    rep = P._score_gate_outputs([{'sl': 'ja', 'tl': 'ne', 'src': '2人で移乗します。'}], gens,
+                                json.load(open(os.path.join(ROOT, 'pipeline', 'reboot_v2_rules.json'), encoding='utf-8')))
+    assert 'num_miss' not in json.dumps(rep, ensure_ascii=False)
 
 
-def test_gemini_prompt_and_model_pick():
-    q = {'sl': 'ne', 'tl': 'ja', 'src': 'x', 'ref': 'y', 'model_out': 'z', 'reasons': ['num_miss']}
-    pr = P._distill_prompt(q, 3)
-    assert 'Nepali' in pr and 'Japanese' in pr and '"examples"' in pr
-    ms = [{'name': f'models/{n}', 'supportedGenerationMethods': ['generateContent']}
-          for n in ('gemini-2.0-flash', 'gemini-2.5-flash-lite', 'gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-3.0-flash-preview')]
-    assert P._gemini_pick_model(ms) == 'gemini-3.0-flash-preview'
-    assert P._gemini_pick_model(ms[:4]) == 'gemini-2.5-flash'
-    assert P._distill_parse('```json\n{"examples": [{"source": "a"}]}\n```') == [{'source': 'a'}]
+def test_care_ref_rows_and_rounds(tmp_path):
+    (tmp_path / P.CARE_REF_FILE).write_text(json.dumps({'sl': 'ja', 'tl': 'vi', 'src': 'a', 'ref': 'b'}) + '\n', encoding='utf-8')
+    assert P._care_ref_rows(str(tmp_path))[0]['ref'] == 'b'
+    sys.path.insert(0, os.path.join(ROOT, 'runner'))
+    import run_stage as R
+    import kaggle_gpu as K
+    cfg = {'distill': {'rounds': {'enabled': True, 'max_rounds': 2, 'min_new_cpo': 30}}}
+    assert R._want_next_round(cfg, {'rounds': 0}, {'self_cpo_added': 40}, False)
+    assert not R._want_next_round(cfg, {'rounds': 2}, {'self_cpo_added': 40}, False)
+    assert not R._want_next_round(cfg, {'rounds': 0}, {'self_cpo_added': 5}, False)
+    assert not R._want_next_round(cfg, {'rounds': 0}, {'self_cpo_added': 40}, True)
+    assert K.next_stages({'stages': 'gate', 'done': ['gate'], 'next_round': True}, 0) == 'cpo,loop,gate'
+    assert K.next_stages({'stages': 'gate', 'done': ['gate']}, 0) == ''
+    assert K.next_stages({'stages': 'cpo,loop,gate', 'done': ['cpo'], 'round_stop': 'cpo_rejected'}, 0) == ''
+    assert K.next_stages({'stages': 'cpo,loop,gate', 'done': ['cpo', 'loop'], 'paused': 'gate'}, 3) == 'gate'
+    assert K.next_stages({'stages': 'train', 'done': ['train']}, 0) == 'loop'
 
 
 def test_distill_pick_and_select(tmp_path):

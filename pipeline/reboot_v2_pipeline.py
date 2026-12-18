@@ -135,6 +135,9 @@ def _src_word_hit(word: str, text: str, word_boundary: bool) -> bool:
     return re.search(r'(?<![\u0900-\u097F])' + re.escape(word) + r'(?![\u0900-\u097F])', text) is not None
 
 
+CARE_REF_FILE = 'eval_benchmark_care_ref_200.jsonl'
+
+
 def _rule_matches(rule: dict, sl: str, tl: str, src_txt: str, gen_txt: str) -> bool:
     import re
     if rule.get('sl') and rule['sl'] != sl:
@@ -161,6 +164,8 @@ def _rule_matches(rule: dict, sl: str, tl: str, src_txt: str, gen_txt: str) -> b
         checks.append(any(w in g_low for w in rule['gen_any_ci']))
     if 'gen_regex' in rule:
         checks.append(bool(re.search(rule['gen_regex'], gen_txt)))
+    if 'gen_none_regex' in rule:  # [Drive 12-19 夜 準拠] 例: न〜नुहोस् を禁止表現として認める
+        checks.append(not bool(re.search(rule['gen_none_regex'], gen_txt)))
     if 'gen_regex_ci' in rule:
         checks.append(bool(re.search(rule['gen_regex_ci'], g_low)))
     if not checks:
@@ -448,6 +453,14 @@ def _faithfulness_oversample_rows(rows, factor: int, max_extra: int, seed=0):
     return extra[:max_extra]
 
 
+def _synth_rejected_fails_gate(row: dict, rej: str, inv_rules) -> bool:
+    import re
+    sl, tl, src = row['src_lang'], row['tgt_lang'], row['source']
+    if any(_rule_matches(ir, sl, tl, src, rej) for ir in inv_rules):
+        return True
+    return bool(re.search(r'[0-9]', src) and not re.search(r'[0-9०-९]', rej) and not _single_digit_words_ok(src, tl, rej))
+
+
 def _build_synthetic_cpo_pairs(rows, inv_rules, max_per_kind: int, seed: int, exclude_keys=None):
     """学習データ（リーク除外済み）から対照ペアを種類ごとに最大 max_per_kind 件作る。"""
     import random
@@ -461,7 +474,10 @@ def _build_synthetic_cpo_pairs(rows, inv_rules, max_per_kind: int, seed: int, ex
         if key in seen or key in exclude_keys or not r.get('target'):
             continue
         res = _synth_contrast_pair(r, inv_rules)
-        cands = ([res] if res else []) + _synth_contrast_pairs_extra(r)
+        # [2026-12-19] 追加の型は「いまのゲートでも不合格になる誤り」のときだけ使う。Drive 12-19 夜のルール変更で
+        # न〜नुहोस्（禁止の命令形）と 1〜9 の数詞（दुई जना など）は正しい訳として認められたので、それらは不正解側にしない
+        cands = ([res] if res else []) + [(k, x) for k, x in _synth_contrast_pairs_extra(r)
+                                          if _synth_rejected_fails_gate(r, x, inv_rules)]
         used = False
         for kind, rej in cands:
             if counts.get(kind, 0) >= max_per_kind:
@@ -1110,6 +1126,9 @@ def prepare_reboot_v1_data(
             b1 = json.load(f)
         for sl, tl, s in b1['std_tests'] + b1['unseen_tests']:
             leak_block_set.add((sl, tl, _norm_leak(s)))
+    for _cr in _care_ref_rows(work_dir):  # [Drive 12-19 夜 準拠] CareRef-200 の原文・正解訳も学習から隔離
+        leak_block_set.add((_cr['sl'], _cr['tl'], _norm_leak(_cr['src'])))
+        leak_block_set.add((_cr['tl'], _cr['sl'], _norm_leak(_cr['ref'])))
     print(f'🛡️ ベンチマーク完全隔離キー数: {len(leak_block_set)} 件（NFKC+空白正規化・訓練混入 0件を強制）')
     _prof.mark('ベンチマーク隔離セット構築')
 
@@ -1717,6 +1736,9 @@ def _load_cpo_pairs(work_dir: str, pipe: dict):
             b1 = json.load(f)
         for sl, tl, s in b1['std_tests'] + b1['unseen_tests']:
             leak.add((sl, tl, _norm(s)))
+    for _cr in _care_ref_rows(work_dir):  # [Drive 12-19 夜 準拠] CareRef-200 も CPO から隔離
+        leak.add((_cr['sl'], _cr['tl'], _norm(_cr['src'])))
+        leak.add((_cr['tl'], _cr['sl'], _norm(_cr['ref'])))
     import glob as _glob
     try:
         os.listdir(work_dir)  # [ColabMagi] Drive FUSE のキャッシュを更新してから探す
@@ -2120,8 +2142,11 @@ def _run_phase3_cpo(
 def train_reboot_v1(
     work_dir: str = DEFAULT_WORK_DIR,
     out_dir: str = DEFAULT_OUT_DIR,
+    cpo_only: bool = False,
 ):
-    """セル3：ベース PLaMo 3 から真っさらな LoRA (r=32, alpha=64) を3フェーズ（Phase1統合→Phase2介護仕上げ→Phase3 CPO）学習する。"""
+    """セル3：ベース PLaMo 3 から真っさらな LoRA (r=32, alpha=64) を3フェーズ（Phase1統合→Phase2介護仕上げ→Phase3 CPO）学習する。
+    cpo_only=True（[ColabMagi 2026-12-19] 強化ラウンド）: いまの候補アダプターを読み、Phase 1/2 を飛ばして Phase 3 CPO だけをやり直す
+    （自己蒸留ペア・オンポリシー誤訳を含む。採否チェックに落ちたら重みは元のまま）。"""
     _install_plamo_kv_fix()
     import gc, inspect, json, os, shutil, time, warnings, torch
     from datasets import load_dataset
@@ -2177,7 +2202,14 @@ def train_reboot_v1(
         task_type=lora_cfg['task_type'],
         target_modules=list(lora_cfg['target_modules']),
     )
-    model = get_peft_model(base_model, peft_config)
+    if cpo_only:
+        from peft import PeftModel as _PeftModel
+        _cur_adp = os.path.join(work_dir, pipe['output_adapter_name'])
+        assert os.path.isfile(os.path.join(_cur_adp, 'adapter_config.json')), f'❌ 強化ラウンドの元になるアダプターがありません: {_cur_adp}'
+        model = _PeftModel.from_pretrained(base_model, _cur_adp, is_trainable=True)
+        print(f'🔁 [強化ラウンド] いまの候補アダプターから Phase 3 CPO だけをやり直します: {_cur_adp}')
+    else:
+        model = get_peft_model(base_model, peft_config)
     model.print_trainable_parameters()
     _prof.mark('ベースモデル＋新規LoRA初期化')
 
@@ -2187,10 +2219,12 @@ def train_reboot_v1(
     map_procs = cpu_workers
     _kim = bool(rt.get('keep_in_memory', False))
     print(f"⚡ メモリ/ディスク最適化: RAM={rt.get('ram_gb', 0):.1f}GB | keep_in_memory={_kim} | fast_cache={rt.get('fast_cache_dir')}")
-    raw_p1 = load_dataset('json', data_files=P1_JSONL, split='train', keep_in_memory=_kim)
-    ds_p1 = raw_p1.map(tok_fn, fn_kwargs={'is_train': True, 'phase_parity': 0}, remove_columns=raw_p1.column_names, num_proc=map_procs, keep_in_memory=_kim)
-    raw_p2 = load_dataset('json', data_files=P2_JSONL, split='train', keep_in_memory=_kim)
-    ds_p2 = raw_p2.map(tok_fn, fn_kwargs={'is_train': True, 'phase_parity': 1}, remove_columns=raw_p2.column_names, num_proc=map_procs, keep_in_memory=_kim)
+    ds_p1 = ds_p2 = None
+    if not cpo_only:
+        raw_p1 = load_dataset('json', data_files=P1_JSONL, split='train', keep_in_memory=_kim)
+        ds_p1 = raw_p1.map(tok_fn, fn_kwargs={'is_train': True, 'phase_parity': 0}, remove_columns=raw_p1.column_names, num_proc=map_procs, keep_in_memory=_kim)
+        raw_p2 = load_dataset('json', data_files=P2_JSONL, split='train', keep_in_memory=_kim)
+        ds_p2 = raw_p2.map(tok_fn, fn_kwargs={'is_train': True, 'phase_parity': 1}, remove_columns=raw_p2.column_names, num_proc=map_procs, keep_in_memory=_kim)
     raw_val = load_dataset('json', data_files=VAL_JSONL, split='train', keep_in_memory=_kim)
     ds_val = raw_val.map(tok_fn, fn_kwargs={'is_train': False}, remove_columns=raw_val.column_names, num_proc=min(4, map_procs), keep_in_memory=_kim)
     _prof.mark('データセット読込・トークナイズ')
@@ -2345,14 +2379,17 @@ def train_reboot_v1(
     if has_cuda:
         torch.cuda.reset_peak_memory_stats()
 
-    pre_p1, post_p1 = _run_phase('Phase1:Unified33333', ds_p1, tr_cfg['phase1'], 'ckpt_reboot_v1_p1')
-    p1_local = os.path.join(out_dir, pipe['phase1_adapter_name'])
-    if os.path.exists(p1_local):
-        shutil.rmtree(p1_local)
-    model.save_pretrained(p1_local)
-    tokenizer.save_pretrained(p1_local)
+    if cpo_only:
+        pre_p1 = post_p1 = pre_p2 = post_p2 = float('nan')  # Phase 3 の基準 loss は下で同条件に測り直す
+    else:
+        pre_p1, post_p1 = _run_phase('Phase1:Unified33333', ds_p1, tr_cfg['phase1'], 'ckpt_reboot_v1_p1')
+        p1_local = os.path.join(out_dir, pipe['phase1_adapter_name'])
+        if os.path.exists(p1_local):
+            shutil.rmtree(p1_local)
+        model.save_pretrained(p1_local)
+        tokenizer.save_pretrained(p1_local)
 
-    pre_p2, post_p2 = _run_phase('Phase2:CarePolish', ds_p2, tr_cfg['phase2'], 'ckpt_reboot_v1_p2')
+        pre_p2, post_p2 = _run_phase('Phase2:CarePolish', ds_p2, tr_cfg['phase2'], 'ckpt_reboot_v1_p2')
 
     # Phase 3: Contrastive Preference Optimization (CPO) with SFT-aligned tokens, apples-to-apples VAL gate & OOM fallback
     final_loss, cpo_pref_acc, cpo_adopted = post_p2, 0.0, False
@@ -2462,6 +2499,8 @@ def train_reboot_v1(
                             torch.cuda.empty_cache()
 
             p2_ref_loss = _eval_val_loss_for_cpo()
+            if cpo_only:
+                pre_p2 = post_p2 = p2_ref_loss
             print(f'📏 [Phase3:CPO] 基準 eval_loss（Phase 2 後・同条件再測定）: {p2_ref_loss:.4f}（Phase 2 記録値 {post_p2:.4f}）')
 
             from peft import get_peft_model_state_dict, set_peft_model_state_dict
@@ -2529,16 +2568,19 @@ def train_reboot_v1(
     state = json.load(open(state_file, encoding='utf-8')) if os.path.exists(state_file) else {}
     sk = pipe['stage_key']
     state.setdefault('stage_eval_loss', {})[sk] = round(final_loss, 4)
-    state[f'stage{sk}_pre_eval_loss'] = round(pre_p2, 4)
-    state[f'stage{sk}_phase1_eval_loss'] = round(post_p1, 4)
-    state[f'stage{sk}_phase2_eval_loss'] = round(post_p2, 4)
+    if not cpo_only:  # 強化ラウンドでは Phase 1/2 の記録を残す
+        state[f'stage{sk}_pre_eval_loss'] = round(pre_p2, 4)
+        state[f'stage{sk}_phase1_eval_loss'] = round(post_p1, 4)
+        state[f'stage{sk}_phase2_eval_loss'] = round(post_p2, 4)
+        state[f'stage{sk}_base_pre_eval_loss'] = round(pre_p1, 4)
+    else:
+        state[f'stage{sk}_cpo_round_ref_eval_loss'] = round(post_p2, 4)
     state[f'stage{sk}_phase3_cpo_eval_loss'] = round(final_loss, 4)
     state[f'stage{sk}_phase3_cpo_pref_acc'] = round(cpo_pref_acc, 4)
     state[f'stage{sk}_phase3_cpo_adopted'] = bool(cpo_adopted)
     state[f'stage{sk}_phase3_cpo_status'] = cpo_status
     state[f'stage{sk}_phase3_cpo_pairs_used'] = int(cpo_info.get('used', 0))
     state[f'stage{sk}_phase3_cpo_synthetic'] = cpo_info.get('synthetic', {})
-    state[f'stage{sk}_base_pre_eval_loss'] = round(pre_p1, 4)
     state[f'stage{sk}_drift'] = round(final_loss - pre_p2, 4)
     with open(state_file, 'w', encoding='utf-8') as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
@@ -2550,7 +2592,9 @@ def train_reboot_v1(
     _prof.mark('アダプター保存・Drive同期')
     _prof.summary()
     print('👉 次にセル4を実行して、Dev 159問 Smart Auto-Loop（3層トリアージ＋候補GGUF生成）を行ってください。')
-    return {'base_pre_loss': pre_p1, 'phase1_loss': post_p1, 'phase2_loss': post_p2, 'phase3_cpo_loss': final_loss, 'phase3_cpo_pref_acc': cpo_pref_acc, 'phase3_cpo_adopted': cpo_adopted}
+    return {'base_pre_loss': pre_p1, 'phase1_loss': post_p1, 'phase2_loss': post_p2, 'phase3_cpo_loss': final_loss,
+            'phase3_cpo_pref_acc': cpo_pref_acc, 'phase3_cpo_adopted': cpo_adopted, 'phase3_cpo_status': cpo_status,
+            'cpo_only': bool(cpo_only), 'cpo_pairs': int(cpo_info.get('used', 0))}
 
 
 def run_smart_loop_and_triage(
@@ -3290,6 +3334,32 @@ def run_smart_loop_and_triage(
     return {'best_round': best_round, 'val_loss': best_audit['val_loss'], 'lora_ctx_fail': best_audit['lora_ctx_fail'], 'sem_fail': best_audit['sem_fail']}
 
 
+_SD_WORDS = {
+    'ne': {'1': ('एक',), '2': ('दुई', 'दुइ'), '3': ('तीन',), '4': ('चार',), '5': ('पाँच',), '6': ('छ',), '7': ('सात',), '8': ('आठ',), '9': ('नौ',)},
+    'vi': {'1': ('một',), '2': ('hai',), '3': ('ba',), '4': ('bốn', 'tư'), '5': ('năm',), '6': ('sáu',), '7': ('bảy',), '8': ('tám',), '9': ('chín',)},
+    'ja': {'1': ('一', 'ひと'), '2': ('二', 'ふた'), '3': ('三', 'みっ'), '4': ('四', 'よん', 'よっ'), '5': ('五', 'いつ'), '6': ('六', 'むっ'), '7': ('七', 'なな'), '8': ('八', 'やっ'), '9': ('九', 'ここの')},
+}
+
+
+def _single_digit_words_ok(src: str, tl: str, gen: str) -> bool:
+    """[Drive 12-19 夜 準拠] 原文の数字がすべて 1〜9 の1桁で、訳に対応する数詞（दुई / hai / 二 など）があれば数字落ちとしない。"""
+    import re
+    nums = re.findall(r'[0-9]+', src)
+    words = _SD_WORDS.get(tl, {})
+    g = gen.lower()
+    return bool(nums) and all(n in words and any(w in g for w in words[n]) for n in nums)
+
+
+def _care_ref_rows(work_dir: str) -> list:
+    """介護の正解訳つき難問 CareRef-200（eval_benchmark_care_ref_200.jsonl）。無ければ空。"""
+    import json, os
+    p = os.path.join(work_dir, CARE_REF_FILE)
+    if not os.path.isfile(p):
+        return []
+    with open(p, encoding='utf-8') as f:
+        return [json.loads(ln) for ln in f if ln.strip()]
+
+
 def _score_gate_outputs(items, gens, cfg: dict):
     """ゲート（Cell5）と同じ採点。訳だけあれば GPU なしで採点し直せるよう関数に出した（[ColabMagi 2026-12-19]）。"""
     import collections, re
@@ -3309,7 +3379,7 @@ def _score_gate_outputs(items, gens, cfg: dict):
         for ir in AUDIT_INV:
             if _rule_matches(ir, sl, tl, src, gen):
                 form_errs.append(ir['reason'])
-        if re.search(r'[0-9]', src) and not re.search(r'[0-9०-९]', gen):
+        if re.search(r'[0-9]', src) and not re.search(r'[0-9०-९]', gen) and not _single_digit_words_ok(src, tl, gen):
             form_errs.append('num_miss')
         if (
             re.search(r'(.{4,20})\1{2,}', gen)
@@ -3645,7 +3715,85 @@ def run_blind_statistical_gate_2000(
                 _tb.print_exc()
                 print('!' * 72 + '\n')
 
-            if (stat_ok or flores_promote_ok) and dir_ok and crit_ok and fresh_ok and flores_guard_ok:
+            # --- [Drive 12-19 夜 準拠] Triple-Gate: 介護の正解訳つき難問 CareRef-200（chrF++） ---
+            care_ref_summary = None
+            care_ref_guard_ok = True
+            care_ref_promote_ok = False
+            try:
+                _cr_items = _care_ref_rows(work_dir)
+                if _cr_items:
+                    _sacrebleu = _import_sacrebleu()
+                    _cr_cache_path = os.path.join(work_dir, 'care_ref_cache.json')
+                    _cr_cache = _read_json_safe(_cr_cache_path)
+                    _cr_prompts = [_build_pfml3_prefix({'src_lang': x['sl'], 'tgt_lang': x['tl'], 'source': x['src']}) for x in _cr_items]
+                    _cr_refs = [x['ref'] for x in _cr_items]
+                    _cr_keys = [f"{x['sl']}->{x['tl']}" for x in _cr_items]
+                    _cr_sig = _flores_items_sig([{'sl': x['sl'], 'tl': x['tl'], 'src': x['src'], 'ref': x['ref']} for x in _cr_items])
+                    _cr_holder = {'bm': None}
+
+                    def _eval_care_ref(adp_name: str):
+                        _key = f"{adp_name}|{_adapter_sig(work_dir, adp_name)}|{_cr_sig}|{MODEL_ID}|{eval_dtype}"
+                        if _key in _cr_cache and _cr_cache[_key].get('preds'):
+                            return _cr_cache[_key]['preds']
+                        if _cr_holder['bm'] is None:
+                            _cr_holder['bm'] = AutoModelForCausalLM.from_pretrained(MODEL_ID, trust_remote_code=True, dtype=eval_dtype, device_map=({'': 0} if has_cuda else 'cpu'))
+                        _adp_dir = _stage_adapter_from_drive(work_dir, out_dir, adp_name, local_prefix='stat_stage_', force_sync=False)
+                        _md = PeftModel.from_pretrained(_cr_holder['bm'], _adp_dir)
+                        _md.eval()
+                        _pr = list(_translate_batched_safe(_md, tokenizer, _cr_prompts, STOP_IDS, init_bs=init_bs, max_new_toks=256, label=f'CareRef:{adp_name}'))
+                        _cr_holder['bm'] = _md.unload()
+                        if hasattr(_cr_holder['bm'], 'peft_config'):
+                            try:
+                                delattr(_cr_holder['bm'], 'peft_config')
+                            except Exception:
+                                pass
+                        del _md
+                        if has_cuda:
+                            torch.cuda.empty_cache()
+                        _cr_cache[_key] = {'preds': _pr}
+                        _write_json_safe(_cr_cache_path, _cr_cache)
+                        return _pr
+                    _crc = _eval_care_ref(cand_name)
+                    _crb = _eval_care_ref(base_name)
+                    _cr_holder['bm'] = None
+                    gc.collect()
+                    if has_cuda:
+                        torch.cuda.empty_cache()
+                    _cr_boot = _bootstrap_by_dir(_sacrebleu, _cr_keys, _crc, _crb, _cr_refs, DIRS,
+                                                 n_boot=int(stat_cfg.get('bootstrap_samples', 1000)))
+                    _cr_ob = _cr_boot['overall']
+                    _cr_delta = round(float(_cr_ob['delta']), 3)
+
+                    def _cr_score(preds):
+                        out = {'overall': round(_sacrebleu.corpus_chrf(preds, [_cr_refs], word_order=2).score, 3)}
+                        for d in DIRS:
+                            _dp = [preds[i] for i, k in enumerate(_cr_keys) if k == d]
+                            _dr = [_cr_refs[i] for i, k in enumerate(_cr_keys) if k == d]
+                            out[d] = round(_sacrebleu.corpus_chrf(_dp, [_dr], word_order=2).score, 3) if _dp else None
+                        return out
+                    _crc_s, _crb_s = _cr_score(_crc), _cr_score(_crb)
+                    care_ref_summary = {
+                        'n': len(_cr_items), 'file': CARE_REF_FILE,
+                        'candidate': _crc_s, 'baseline': _crb_s, 'bootstrap': _cr_boot,
+                        'delta_overall': _cr_delta,
+                        'delta_by_dir': {d: (round(_crc_s[d] - _crb_s[d], 3) if _crc_s.get(d) is not None and _crb_s.get(d) is not None else None) for d in DIRS},
+                    }
+                    care_ref_guard_ok = (_cr_delta >= float(gate.get('care_ref_min_delta_guard', -0.20)))
+                    _blind_ni_cr = (mcnemar_blind['net_gain'] >= 0 and reg_rate <= float(gate['max_regression_rate']))
+                    care_ref_promote_ok = _blind_ni_cr and (
+                        _cr_delta >= float(gate.get('care_ref_promote_delta_ge', 0.50))
+                        or (_cr_delta > 0.0 and float(_cr_ob['p_two_sided']) < 0.05)
+                    )
+                    with open(os.path.join(work_dir, f'stat_eval_care_ref_outputs_{cand_name}.json'), 'w', encoding='utf-8') as _fcr:
+                        json.dump({'candidate': cand_name, 'baseline': base_name, 'summary': care_ref_summary,
+                                   'items': [dict(x, cand=_crc[i], base=_crb[i]) for i, x in enumerate(_cr_items)]},
+                                  _fcr, ensure_ascii=False, indent=2)
+                    print(f"🏥 [Triple-Gate CareRef-200] delta={_cr_delta:+.2f} (95%CI {_cr_ob['ci95'][0]:+.2f}〜{_cr_ob['ci95'][1]:+.2f}, "
+                          f"p={_cr_ob['p_two_sided']}, guard_ok={care_ref_guard_ok}, promote_ok={care_ref_promote_ok}) | by_dir={care_ref_summary['delta_by_dir']}")
+            except Exception as _cre:
+                print(f'⚠️ CareRef-200 の評価を省略（ゲートは Blind・FLORES で判定）: {type(_cre).__name__}: {_cre}')
+
+            if (stat_ok or flores_promote_ok or care_ref_promote_ok) and dir_ok and crit_ok and fresh_ok and flores_guard_ok and care_ref_guard_ok:
                 if os.path.exists(latest_gguf):
                     if not os.path.exists(backup_gguf):
                         shutil.copy2(latest_gguf, backup_gguf)
@@ -3664,14 +3812,14 @@ def run_blind_statistical_gate_2000(
                     print(f'💾 次回比較用の現行本番アダプターを更新: {prod_cur_dir}')
                 promoted = True
                 _fl_tag = f", FLORES chrF++ {flores_summary['delta_overall']:+.2f}" if flores_summary else ""
-                _via = "Blind統計有意改善" if stat_ok else "Dual-Gate(Blind非劣化+FLORES改善)"
+                _via = "Blind統計有意改善" if stat_ok else ("Dual-Gate(Blind非劣化+FLORES改善)" if flores_promote_ok else "Triple-Gate(Blind非劣化+CareRef200改善)")
                 promo_reason = (
                     f"{_via} (p={mcnemar_blind['p_exact']}, 純増{mcnemar_blind['net_gain']:+d}, "
                     f"退行率{reg_rate*100:.2f}%, 致命エラー{cand_blind['critical_errs']}<=base{base_blind['critical_errs']}{_fl_tag}) → personal_lora.gguf 本番昇格"
                 )
             else:
                 fails = []
-                if not (stat_ok or flores_promote_ok):
+                if not (stat_ok or flores_promote_ok or care_ref_promote_ok):
                     fails.append(f"統計基準未達(p={mcnemar_blind['p_exact']}, 純増{mcnemar_blind['net_gain']:+d}, 退行率{reg_rate*100:.2f}%)")
                 if not dir_ok:
                     fails.append(f"方向別有意劣化検知({sig_reg_dirs})")
@@ -3681,6 +3829,8 @@ def run_blind_statistical_gate_2000(
                     fails.append('GGUF未生成またはアダプターより古い（セル4を再実行してください）')
                 if not flores_guard_ok and flores_summary:
                     fails.append(f"FLORES-200 chrF++ 劣化検知({flores_summary['delta_overall']:+.2f})")
+                if not care_ref_guard_ok and care_ref_summary:
+                    fails.append(f"CareRef-200 chrF++ 劣化検知({care_ref_summary['delta_overall']:+.2f})")
                 promo_reason = '昇格見送り: ' + ' / '.join(fails) + ' → personal_lora.gguf を安全保護'
 
     # [ColabMagi 2026-12-19] 介護分野の正解訳つき評価: Blind のうち正解訳(ref)がある問題で chrF++ を比べる（判定には使わない）
@@ -3724,6 +3874,7 @@ def run_blind_statistical_gate_2000(
         'promoted': promoted,
         'promotion_reason': promo_reason,
         'flores_200_devtest': flores_summary if compare_baseline and base_name else None,
+        'care_ref_200': care_ref_summary if compare_baseline and base_name else None,
         'flores_status': (flores_status if compare_baseline and base_name else 'no_baseline'),
         'care_ref_chrf': care_ref,
     }
@@ -3783,6 +3934,11 @@ def run_blind_statistical_gate_2000(
         md_lines.append(f"| {d} | {cd['pass_rate']}% ({cd['ci95'][0]}–{cd['ci95'][1]}%) | {b_str} | {mc_g} | {mc_p} |")
 
     _fl = report_json.get('flores_200_devtest')
+    _crs = report_json.get('care_ref_200')
+    if _crs:
+        md_lines.extend(['', f"## 介護の正解訳つき難問 CareRef-200（chrF++, {_crs['n']}問, Triple-Gate）",
+                         f"- 新 {_crs['candidate']['overall']:.2f} / 現行 {_crs['baseline']['overall']:.2f} / 差 {_crs['delta_overall']:+.2f}"]
+                        + _bootstrap_md(_crs['bootstrap'], DIRS))
     md_lines.extend(['', f"## 外部 FLORES-200 devtest（chrF++） — 状態: `{report_json.get('flores_status', 'not_run')}`"])
     if _fl:
         md_lines.extend([
@@ -3878,17 +4034,17 @@ def rescore_gate_from_cache(work_dir: str = DEFAULT_WORK_DIR, out_name: str = 's
 
 
 # ===========================================================================
-# [ColabMagi 2026-12-19] アクティブ蒸留（最小構成）
-#   1) mine_distill_requests : 学習用の原文（Dev/Blind/外部ベンチと重複しないもの）をいまのモデルで訳し、
-#                              ゲートと同じ基準で誤った訳だけを distill_requests.jsonl に書く（GPU）
-#   2) run_gemini_distill    : 誤りごとに Gemini API（無料枠）へ「同じ型の新しい例文と正しい訳・同じ型の誤訳」を頼む（CPU）
-#                              返ってきた例は Colab 側で機械的に検証（ベンチとの類似・89 ルール・数字・文字種・既存データとの重複）し、
-#                              合格分だけを distill_sft_gemini.jsonl / distill_cpo_gemini.jsonl に追記（origin=gemini_distill）
-#   3) prepare（セル2）と CPO 読込がこの 2 ファイルを自動で使う（無ければ何もしない）
-# Dev159・Blind の問題は教師に一切渡さない（物差しを汚さないため）。判定ルールは増やさない。
+# [ColabMagi 2026-12-19] アクティブ蒸留（自己蒸留のみ・外部 API は使わない）
+#   mine_distill_requests : 学習用の原文（Dev/Blind/外部ベンチ/CareRef と重複しないもの）をいまのモデルで訳し、
+#                           ゲートと同じ基準で誤った文を集める。自信のない文（現行本番と訳が割れる・サンプルがばらつく）を優先し、
+#                           モデル自身に k 通り訳させて 89 ルール・数字・逆翻訳で正しい訳を選べたら CPO ペア（distill_cpo.jsonl）に追記。
+#                           直せなかった文は distill_requests.jsonl に残す（記録のみ）。
+#   強化ラウンド（cpo ステージ）: いまの候補アダプターから Phase 3 CPO だけをやり直し（自己蒸留ペア＋オンポリシー誤訳）、
+#                           Smart Loop → ゲート → 採取 を繰り返す。CPO の採否チェックに落ちたら止まる。本番昇格は承認制のまま。
+# Dev159・Blind・CareRef の問題は採取に一切使わない（物差しを汚さないため）。判定ルールは増やさない。
 # ===========================================================================
-DISTILL_SFT_FILE = 'distill_sft_gemini.jsonl'
-DISTILL_CPO_FILE = 'distill_cpo_gemini.jsonl'
+DISTILL_SFT_FILE = 'distill_sft.jsonl'  # 今は作る処理なし（あれば学習に合流）
+DISTILL_CPO_FILE = 'distill_cpo.jsonl'
 DISTILL_REQ_FILE = 'distill_requests.jsonl'
 _DIRS4 = (('ja', 'ne'), ('ne', 'ja'), ('ja', 'vi'), ('vi', 'ja'))
 
@@ -3942,6 +4098,9 @@ def _distill_bench_index(work_dir: str, pipe: dict):
                 _add(it.get('tl') or it.get('tgt_lang'), it.get('ref') or it.get('reference') or it.get('target'))
         except Exception as e:
             print(f'⚠️ [蒸留] 追加ベンチを読めません {os.path.basename(p)}: {e}')
+    for it in _care_ref_rows(work_dir):  # CareRef-200（Triple-Gate）とも似た文は採取・自己蒸留に使わない
+        _add(it.get('sl'), it.get('src'))
+        _add(it.get('tl'), it.get('ref'))
     return {k: sorted(v) for k, v in texts.items()}
 
 
@@ -4183,7 +4342,7 @@ def mine_distill_requests(work_dir: str = DEFAULT_WORK_DIR, out_dir: str = DEFAU
     """[蒸留 1/2] 学習用の原文（Dev/Blind/外部ベンチは使わない）で、いまのモデルの誤訳を集める（GPU 推奨）。
       (3) 自信のない文を優先: 比較用アダプター（現行本番）と訳が割れる文、サンプリングで訳がばらつく文を先に扱う
       (2) 自己蒸留: 誤った文はモデル自身に k 通り訳させ、89 ルール・数字・逆翻訳で正しい訳を選べたら CPO ペアにする
-      それでも直せなかった文だけを Gemini への依頼（distill_requests.jsonl）にする"""
+      それでも直せなかった文は distill_requests.jsonl に記録だけする"""
     _install_plamo_kv_fix()
     import gc, json, os, time, torch
     from transformers import AutoTokenizer, AutoModelForCausalLM
@@ -4300,7 +4459,7 @@ def mine_distill_requests(work_dir: str = DEFAULT_WORK_DIR, out_dir: str = DEFAU
                 have.add(kk)
                 f.write(json.dumps(r, ensure_ascii=False) + '\n')
                 added_self += 1
-    # (3) 直せなかった文を、訳が割れる・ばらつく順に Gemini への依頼にする
+    # (3) 直せなかった文を、訳が割れる・ばらつく順に記録（次の判断材料）
     rest = [q for q in errs if (q['sl'], q['tl'], q['src']) not in fixed]
     out = _distill_order_requests(rest, max_requests)
     path = os.path.join(work_dir, DISTILL_REQ_FILE)
@@ -4312,7 +4471,7 @@ def mine_distill_requests(work_dir: str = DEFAULT_WORK_DIR, out_dir: str = DEFAU
     with open(os.path.join(work_dir, 'distill_mine_report.json'), 'w', encoding='utf-8') as f:
         json.dump(rep, f, ensure_ascii=False, indent=2)
     print(f"⛏️ [蒸留:採取] 誤訳 {len(errs)}/{len(picked)} 件（うち現行本番と訳が割れる {n_dis}）| 自己蒸留で直せた {len(fixed)} 件 → CPO +{added_self} | "
-          f"Gemini への依頼 {len(out)} 件: {path}（{time.time() - t0:.0f}s）")
+          f"直せなかった文 {len(out)} 件: {path}（{time.time() - t0:.0f}s）")
     return rep
 
 
@@ -4343,213 +4502,6 @@ def _distill_existing_cpo_keys(work_dir: str, cfg: dict) -> set:
                         r = json.loads(ln)
                         keys.add((r.get('src_lang'), _distill_norm(r.get('source', ''))))
     return keys
-
-
-_LANG_NAME = {'ja': 'Japanese', 'ne': 'Nepali', 'vi': 'Vietnamese'}
-
-
-def _distill_prompt(q: dict, n: int) -> str:
-    sl, tl = _LANG_NAME[q['sl']], _LANG_NAME[q['tl']]
-    return (
-        'You are an expert translator for elderly-care workplaces in Japan (staff from Nepal and Vietnam).\n'
-        f'A small translation model translated this {sl} sentence into {tl} incorrectly.\n'
-        f'Source ({sl}): {q["src"]}\n'
-        f'Correct translation ({tl}): {q["ref"]}\n'
-        f'Model output (wrong): {q["model_out"]}\n'
-        f'Detected error type: {", ".join(q.get("reasons", []))}\n\n'
-        f'Write {n} NEW, different {sl} sentences from realistic care-work situations (meals, transfer, toileting, bathing, '
-        'vital signs, medication, family contact, daily conversation) that contain the SAME difficulty '
-        '(for example the same kind of number expression, prohibition, negation or symptom word), but with different '
-        'numbers, situations and wording. Do not reuse the source sentence. Keep each sentence short (under 60 characters for Japanese).\n'
-        f'For each, give the correct natural {tl} translation, and one wrong {tl} translation that makes the same kind of '
-        'mistake as the model output (for example a wrong number, a dropped prohibition, a reversed meaning).\n'
-        'Rules: keep every number exactly; write numbers as Arabic digits in Japanese and Vietnamese; '
-        'in Nepali, a prohibition must be written with "...नु हुँदैन"; no explanations, no romanization.\n'
-        'Return ONLY JSON: {"examples": [{"source": "...", "target": "...", "wrong": "..."}]}'
-    )
-
-
-def _gemini_list_models(api_key: str, timeout: int = 30) -> list:
-    import json, urllib.request
-    url = f'https://generativelanguage.googleapis.com/v1beta/models?key={api_key}&pageSize=200'
-    with urllib.request.urlopen(url, timeout=timeout) as r:
-        d = json.loads(r.read().decode('utf-8'))
-    return [m for m in d.get('models', []) if 'generateContent' in (m.get('supportedGenerationMethods') or [])]
-
-
-def _gemini_pick_model(models: list) -> str:
-    """無料枠で使える flash 系のうち、版の数字がいちばん新しいもの（lite・preview・実験版は後回し）。"""
-    import re
-    best, best_key = None, None
-    for m in models:
-        name = m.get('name', '').split('/')[-1]
-        mm = re.match(r'gemini-(\d+(?:\.\d+)?)-flash(.*)$', name)
-        if not mm:
-            continue
-        tail = mm.group(2)
-        key = (float(mm.group(1)), 'lite' not in tail, 'preview' not in tail and 'exp' not in tail, tail == '')
-        if best_key is None or key > best_key:
-            best, best_key = name, key
-    return best
-
-
-def _gemini_generate(api_key: str, model: str, prompt: str, timeout: int = 120, retries: int = 5) -> str:
-    import json, time, urllib.error, urllib.request
-    url = f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent'
-    body = json.dumps({'contents': [{'role': 'user', 'parts': [{'text': prompt}]}],
-                       'generationConfig': {'temperature': 0.8, 'responseMimeType': 'application/json'}}).encode('utf-8')
-    wait = 15
-    for i in range(retries):
-        req = urllib.request.Request(url, data=body, headers={'Content-Type': 'application/json', 'x-goog-api-key': api_key})
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                d = json.loads(r.read().decode('utf-8'))
-            parts = ((d.get('candidates') or [{}])[0].get('content') or {}).get('parts') or []
-            return ''.join(p.get('text', '') for p in parts)
-        except urllib.error.HTTPError as e:
-            if e.code in (429, 500, 503) and i < retries - 1:
-                print(f'   ⏳ Gemini {e.code}（回数制限など）→ {wait}s 待って再試行')
-                time.sleep(wait)
-                wait = min(wait * 2, 120)
-                continue
-            raise
-    return ''
-
-
-def _distill_parse(text: str) -> list:
-    import json, re
-    if not text:
-        return []
-    try:
-        d = json.loads(text)
-    except json.JSONDecodeError:
-        m = re.search(r'\{.*\}', text, re.S)
-        if not m:
-            return []
-        try:
-            d = json.loads(m.group(0))
-        except json.JSONDecodeError:
-            return []
-    ex = d.get('examples') if isinstance(d, dict) else d
-    return [x for x in (ex or []) if isinstance(x, dict)]
-
-
-def _distill_existing_keys(work_dir: str, cfg: dict) -> set:
-    import json, os
-    keys = {(r['src_lang'], _distill_norm(r['source'])) for r in _distill_source_rows(work_dir, cfg)}
-    for fn in (DISTILL_SFT_FILE, cfg['pipeline'].get('cpo_pairs_file') or '', DISTILL_CPO_FILE):
-        p = os.path.join(work_dir, fn) if fn else ''
-        if p and os.path.isfile(p):
-            with open(p, encoding='utf-8') as f:
-                for ln in f:
-                    if ln.strip():
-                        r = json.loads(ln)
-                        keys.add((r.get('src_lang'), _distill_norm(r.get('source', ''))))
-    return keys
-
-
-def run_gemini_distill(work_dir: str = DEFAULT_WORK_DIR, api_key: str = None, model: str = None,
-                       max_requests: int = None, per_request: int = None, min_interval_s: float = None,
-                       generate_fn=None):
-    """[蒸留 2/2] distill_requests.jsonl の誤りごとに Gemini（無料枠）へ新しい例を頼み、機械検証に通った分だけを追記する（CPU）。
-    api_key は引数・環境変数 GEMINI_API_KEY・Colab シークレット GEMINI_API_KEY の順に探す。
-    generate_fn(prompt)->str を渡すと API の代わりに使う（テスト用）。"""
-    import collections, json, os, time
-    cfg = _load_rules_cfg(work_dir)
-    pipe = cfg['pipeline']
-    dcfg = cfg.get('distill') or {}
-    max_requests = int(max_requests or dcfg.get('max_requests', 40))
-    per_request = int(per_request or dcfg.get('examples_per_request', 4))
-    min_interval_s = float(dcfg.get('min_interval_s', 7.0) if min_interval_s is None else min_interval_s)
-    max_sft = int(dcfg.get('max_new_sft_per_run', 200))
-    max_cpo = int(dcfg.get('max_new_cpo_per_run', 100))
-    sim_thr = float(dcfg.get('bench_similarity_max', 0.7))
-    req_path = os.path.join(work_dir, DISTILL_REQ_FILE)
-    assert os.path.isfile(req_path), f'❌ {DISTILL_REQ_FILE} がありません。先に mine_distill_requests() を実行してください'
-    with open(req_path, encoding='utf-8') as f:
-        reqs = [json.loads(ln) for ln in f if ln.strip()][:max_requests]
-    if generate_fn is None:
-        if not api_key:
-            api_key = os.environ.get('GEMINI_API_KEY', '').strip()
-        if not api_key:
-            try:
-                from google.colab import userdata  # type: ignore
-                api_key = (userdata.get('GEMINI_API_KEY') or '').strip()
-            except Exception:
-                api_key = ''
-        assert api_key, '❌ GEMINI_API_KEY がありません（Colab のシークレット、または GitHub Secrets に登録してください）'
-        if not model:
-            model = dcfg.get('gemini_model') or _gemini_pick_model(_gemini_list_models(api_key))
-        assert model, '❌ 使える Gemini のモデルが見つかりません'
-        _key = api_key
-
-        def generate_fn(prompt):
-            return _gemini_generate(_key, model, prompt)
-    model = model or 'custom'
-    bench = _distill_bench_index(work_dir, pipe)
-    have = _distill_existing_keys(work_dir, cfg)
-    stamp = time.strftime('%Y%m%d', time.gmtime())
-    sft_new, cpo_new, rejects = [], [], collections.Counter()
-    leak_examples = []
-    print(f'🧑‍🏫 [蒸留:教師] {model} に {len(reqs)} 件を依頼（1件あたり {per_request} 例）。検証はこちら側で行います')
-    last = 0.0
-    for qi, q in enumerate(reqs):
-        if len(sft_new) >= max_sft:
-            break
-        dt = time.time() - last
-        if dt < min_interval_s:
-            time.sleep(min_interval_s - dt)
-        last = time.time()
-        try:
-            exs = _distill_parse(generate_fn(_distill_prompt(q, per_request)))
-        except Exception as e:
-            rejects['api_error'] += 1
-            print(f'   ⚠️ 依頼 {qi + 1}: {type(e).__name__}: {str(e)[:160]}')
-            continue
-        sl, tl = q['sl'], q['tl']
-        for ex in exs[:per_request]:
-            s = _norm_digits(str(ex.get('source') or '').strip())
-            t = _norm_digits(str(ex.get('target') or '').strip())
-            w = str(ex.get('wrong') or '').strip()
-            k = (sl, _distill_norm(s))
-            if not s or not t:
-                rejects['empty'] += 1
-                continue
-            if k in have:
-                rejects['duplicate'] += 1
-                continue
-            hit = _distill_too_similar(sl, s, bench, sim_thr) or _distill_too_similar(tl, t, bench, sim_thr)
-            if hit:
-                rejects['bench_similar'] += 1
-                if len(leak_examples) < 5:
-                    leak_examples.append([s, hit])
-                continue
-            why = _distill_target_issue(sl, tl, s, t, cfg)
-            if why:
-                rejects['target:' + why.split(':')[0]] += 1
-                continue
-            have.add(k)
-            dom = 'distill_' + (q.get('reasons') or ['x'])[0].split(':')[0]
-            sft_new.append({'src_lang': sl, 'tgt_lang': tl, 'direction': f'{sl}->{tl}', 'source': s, 'target': t,
-                            'domain': dom, 'origin': 'gemini_distill', 'teacher': model, 'date': stamp})
-            if w and w != t and len(cpo_new) < max_cpo and _is_model_output_erroneous(sl, tl, s, t, w, cfg):
-                cpo_new.append({'src_lang': sl, 'tgt_lang': tl, 'direction': f'{sl}->{tl}', 'source': s, 'chosen': t,
-                                'rejected': w, 'tag': dom, 'origin': 'gemini_distill', 'teacher': model, 'date': stamp})
-            elif w:
-                rejects['cpo_wrong_not_detected'] += 1
-    for fn, rows in ((DISTILL_SFT_FILE, sft_new), (DISTILL_CPO_FILE, cpo_new)):
-        if rows:
-            with open(os.path.join(work_dir, fn), 'a', encoding='utf-8') as f:
-                for r in rows:
-                    f.write(json.dumps(r, ensure_ascii=False) + '\n')
-    rep = {'teacher': model, 'requests': len(reqs), 'new_sft': len(sft_new), 'new_cpo': len(cpo_new),
-           'rejected': dict(rejects), 'bench_similar_examples': leak_examples,
-           'by_direction': dict(collections.Counter(r['direction'] for r in sft_new))}
-    with open(os.path.join(work_dir, 'distill_report.json'), 'w', encoding='utf-8') as f:
-        json.dump(rep, f, ensure_ascii=False, indent=2)
-    print(f"🧑‍🏫 [蒸留:教師] 合格 SFT {len(sft_new)} 行 / CPO {len(cpo_new)} 組 → {DISTILL_SFT_FILE}, {DISTILL_CPO_FILE} に追記 | "
-          f"不合格 {dict(rejects)} | 方向別 {rep['by_direction']}")
-    return rep
 
 
 def run_flores_only(

@@ -17,6 +17,7 @@ import glob
 import importlib
 import os
 import shutil
+import time
 import sys
 import zipfile
 
@@ -24,7 +25,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import store  # noqa: E402
 
-GPU_STAGES = {'train', 'loop', 'gate', 'flores', 'mine'}
+GPU_STAGES = {'train', 'cpo', 'loop', 'gate', 'flores', 'mine'}
 # prepare が使った元データ。train/loop/gate の前に「同じ中身か」を確かめる（途中で取り込みが走ると混ざるため）
 INPUT_FILES = ('reboot_v2_care_core.jsonl', 'reboot_v2_cpo_pairs.jsonl', 'reboot_v2_legacy_cleaned.jsonl.gz',
                'eval_benchmark_2000.json', 'eval_benchmark_159.json')
@@ -239,7 +240,47 @@ def main() -> int:
             return 3
         result.setdefault('done', []).append(st)
         _save_result()
+        if st == 'cpo' and not result.get('cpo_adopted'):
+            print('🛑 [強化ラウンド] CPO が採否チェックで不採用（重みは元のまま）→ このラウンドの loop・gate は行わず、自動の強化を止めます')
+            result['round_stop'] = 'cpo_rejected'
+            _save_result()
+            break
     return 0
+
+
+ROUNDS_FILE = 'distill_rounds.json'  # 強化ラウンドの回数と履歴（distill_* なので保管場所に残る）
+
+
+def _read_rounds(work_dir: str) -> dict:
+    import json
+    p = os.path.join(work_dir, ROUNDS_FILE)
+    try:
+        with open(p, encoding='utf-8') as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {'rounds': 0, 'history': []}
+
+
+def _write_rounds(work_dir: str, rd: dict) -> None:
+    import json
+    with open(os.path.join(work_dir, ROUNDS_FILE), 'w', encoding='utf-8') as f:
+        json.dump(rd, f, ensure_ascii=False, indent=2)
+
+
+def _want_next_round(cfg: dict, rd: dict, mine: dict, promoted: bool) -> bool:
+    """gate→採取のあと、次の強化ラウンド（cpo→loop→gate）を自動で始めるか。
+    ゲート合格（承認待ち）なら止める / 上限回数に達したら止める / 自己蒸留の新しい CPO が少なければ止める"""
+    rc = ((cfg.get('distill') or {}).get('rounds') or {})
+    if not rc.get('enabled', False) or promoted or not mine:
+        return False
+    if int(rd.get('rounds', 0)) >= int(rc.get('max_rounds', 3)):
+        print(f"ℹ️ [強化ラウンド] 上限 {rc.get('max_rounds', 3)} 回に達したので止めます")
+        return False
+    if int(mine.get('self_cpo_added', 0)) < int(rc.get('min_new_cpo', 30)):
+        print(f"ℹ️ [強化ラウンド] 自己蒸留の新しい CPO が {mine.get('self_cpo_added', 0)} 件（{rc.get('min_new_cpo', 30)} 件未満）なので止めます")
+        return False
+    print(f"🔁 [強化ラウンド] 自己蒸留の CPO +{mine.get('self_cpo_added', 0)} 件 → 次のラウンド（cpo→loop→gate）を自動で始めます")
+    return True
 
 
 def _run_one(P, a, st, build, result, sync):
@@ -260,8 +301,26 @@ def _run_one(P, a, st, build, result, sync):
                 raise RuntimeError(f'{fn} がありません。先に prepare を実行してください')
             shutil.copy2(src, os.path.join(a.out_dir, fn))
         P.train_reboot_v1(work_dir=a.work_dir, out_dir=a.out_dir)
+        _write_rounds(a.work_dir, {'rounds': 0, 'history': []})  # 一から学習したら強化ラウンドの回数を数え直す
         if sync:
             store.push(a.work_dir, f'train({a.pipeline}): アダプターを更新')
+    elif st == 'cpo':  # 強化ラウンド: いまの候補から Phase 3 CPO だけをやり直す（自己蒸留ペア・オンポリシー誤訳）
+        _check_manifest(a.work_dir, build, 'train')
+        for fn in _train_files(P, a.work_dir):
+            src = os.path.join(build, fn)
+            if not os.path.isfile(src):
+                raise RuntimeError(f'{fn} がありません。先に prepare を実行してください')
+            shutil.copy2(src, os.path.join(a.out_dir, fn))
+        rd = _read_rounds(a.work_dir)
+        rd['rounds'] = int(rd.get('rounds', 0)) + 1
+        rep = P.train_reboot_v1(work_dir=a.work_dir, out_dir=a.out_dir, cpo_only=True) or {}
+        result['cpo_adopted'] = bool(rep.get('phase3_cpo_adopted'))
+        result['cpo_round'] = rd['rounds']
+        rd.setdefault('history', []).append({'round': rd['rounds'], 'cpo_status': rep.get('phase3_cpo_status'),
+                                             'cpo_pairs': rep.get('cpo_pairs'), 'ts': time.strftime('%Y-%m-%dT%H:%MZ', time.gmtime())})
+        _write_rounds(a.work_dir, rd)
+        if sync:
+            store.push(a.work_dir, f"cpo: 強化ラウンド {rd['rounds']}（{rep.get('phase3_cpo_status')}）")
     elif st == 'loop':
         _check_manifest(a.work_dir, build, st)
         for fn in _train_files(P, a.work_dir):  # Smart Loop も phase1/val を読む
@@ -279,10 +338,13 @@ def _run_one(P, a, st, build, result, sync):
         promoted = bool(rep and rep.get('promoted'))
         result['promoted'] = promoted
         if hasattr(P, 'mine_distill_requests') and (P._load_rules_cfg(a.work_dir).get('distill') or {}).get('mine_after_gate', False):
+            rd = _read_rounds(a.work_dir)
             try:  # 蒸留用の誤訳採取（学習用の原文のみ・数分）。失敗してもゲートの結果には影響させない
-                result['distill_mine'] = P.mine_distill_requests(work_dir=a.work_dir, out_dir=a.out_dir)
+                result['distill_mine'] = P.mine_distill_requests(work_dir=a.work_dir, out_dir=a.out_dir,
+                                                                 seed=2026121901 + 7919 * int(rd.get('rounds', 0)))
             except Exception as e:
                 print(f'⚠️ 蒸留用の誤訳採取を省略: {type(e).__name__}: {e}')
+            result['next_round'] = _want_next_round(P._load_rules_cfg(a.work_dir), rd, result.get('distill_mine'), promoted)
         if sync:
             store.push(a.work_dir, f"gate: {'合格' if promoted else '見送り'}", allow_promote=a.allow_promote,
                        pending=promoted and not a.allow_promote)
@@ -297,11 +359,6 @@ def _run_one(P, a, st, build, result, sync):
         result['distill_mine'] = P.mine_distill_requests(work_dir=a.work_dir, out_dir=a.out_dir)
         if sync:
             store.push(a.work_dir, f"mine: 蒸留の依頼 {result['distill_mine']['requests']} 件")
-    elif st == 'distill':  # 蒸留 2/2: Gemini（無料枠）で例を作り、検証に通った分を追記（CPU・GEMINI_API_KEY が要る）
-        rep = P.run_gemini_distill(work_dir=a.work_dir)
-        result['distill'] = {k: rep[k] for k in ('teacher', 'requests', 'new_sft', 'new_cpo', 'rejected')}
-        if sync:
-            store.push(a.work_dir, f"distill: SFT +{rep['new_sft']} / CPO +{rep['new_cpo']}（{rep['teacher']}）")
     else:
         raise SystemExit(f'不明なステージ: {st}')
 

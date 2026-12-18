@@ -75,6 +75,75 @@ def _write_manifest(work_dir: str, build: str) -> None:
     print('📦 元データの指紋を記録:', ', '.join(f"{k} {v['bytes']:,}B {v['sha256']}" for k, v in sigs.items()))
 
 
+def _preflight_audit(work_dir: str) -> None:
+    """[ColabMagi 2026-12-18] ユーザー Colab Cell 2 と同じ学習前の表記監査（ja->ne の訳にデーヴァナーガリー数字・小数点カンマが無いこと）。"""
+    import collections, json, re
+    dev_re = re.compile(r'[०-९]')
+    dec_comma_re = re.compile(r'(?<!\d)(\d{1,3}),(\d{1,2})(?!\d)')
+
+    def _rows(fn):
+        p = os.path.join(work_dir, fn)
+        return [json.loads(x) for x in open(p, encoding='utf-8') if x.strip()] if os.path.isfile(p) else []
+    core, cpo = _rows('reboot_v2_care_core.jsonl'), _rows('reboot_v2_cpo_pairs.jsonl')
+    if not core:
+        print('ℹ️ care_core が無いので表記監査は省略')
+        return
+    bad_dev = sum(1 for r in core if r.get('src_lang') == 'ja' and r.get('tgt_lang') == 'ne' and dev_re.search(r.get('target', '')))
+    bad_dc = sum(1 for r in core if dec_comma_re.search(r.get('target', '')))
+    bad_dp = sum(1 for r in cpo if dec_comma_re.search(r.get('chosen', '')))
+    print('=== 学習前データ品質監査 ===')
+    print('care_core 方向別:', dict(collections.Counter(f"{r.get('src_lang')}->{r.get('tgt_lang')}" for r in core)))
+    print('cpo_pairs 方向別:', dict(collections.Counter(f"{r.get('src_lang')}->{r.get('tgt_lang')}" for r in cpo)))
+    print(f'表記チェック: ja->ne Devanagari訳={bad_dev} | 小数点カンマ core={bad_dc}, cpo={bad_dp}')
+    if bad_dev or bad_dc or bad_dp:
+        raise RuntimeError('❌ 表記不整合が残っています（Drive のデータを直して取り込み直してください）')
+    print('✅ 学習前プリフライト合格')
+
+
+def _print_loop_summary(work_dir: str) -> None:
+    """ユーザー Colab Cell 4 と同じラウンド表。"""
+    import json
+    p = os.path.join(work_dir, 'loop_report_reboot_v2.json')
+    if not os.path.isfile(p):
+        return
+    r = json.load(open(p, encoding='utf-8'))
+    print(f"\n=== ラウンド思考サマリー === 最良ラウンド: Round {r.get('best_round')}")
+    print('| Round | 戦略 | 形式NG | 文脈NG | val_loss | 判定 |')
+    print('|---:|---|---:|---:|---:|---|')
+    for h in r.get('history', []):
+        st = '✅ 採用' if h.get('accepted') else ('⏭ スキップ' if h.get('skipped_eval') else '⏪ 却下')
+        vl = h.get('val_loss')
+        print(f"| {h.get('round')} | {h.get('decision_in')} | {h.get('form_fail')} | {h.get('lora_ctx_fail')} | "
+              f"{vl:.4f} | {st} |" if isinstance(vl, (int, float)) else f"| {h.get('round')} | ... | {st} |")
+    ctx = (r.get('error_triage') or {}).get('lora_context') or []
+    print(f'残余 LoRA 文脈課題: {len(ctx)}件' if ctx else '🎯 Dev 159 の LoRA 文脈課題 0件')
+
+
+def _print_gate_summary(rep: dict) -> None:
+    """ユーザー Colab Cell 5 と同じ方向別表・エラー内訳・次の手の自動診断。"""
+    if not rep:
+        return
+    print('\n=== Dual-Gate 昇格判定 ===')
+    print('promoted:', rep.get('promoted'), '| reason:', rep.get('promotion_reason'))
+    cb, bb = rep.get('candidate_blind') or {}, rep.get('baseline_blind') or {}
+    if cb and bb:
+        print(f"Blind: 候補={cb['pass_rate']:.2f}% ({cb['pass']}/{cb['n']}) vs 現行={bb['pass_rate']:.2f}% ({bb['pass']}/{bb['n']})")
+        md = rep.get('mcnemar_blind_by_direction') or {}
+        print('| 方向 | 候補 | 現行 | 改善/退行 | p値 |')
+        print('|---|---:|---:|---:|---:|')
+        for d in ('ja->ne', 'ne->ja', 'ja->vi', 'vi->ja'):
+            c, b, m = cb.get('by_direction', {}).get(d, {}), bb.get('by_direction', {}).get(d, {}), md.get(d, {})
+            print(f"| {d} | {c.get('pass_rate', 0):.2f}% | {b.get('pass_rate', 0):.2f}% | +{m.get('c_improved', 0)} / -{m.get('b_regressed', 0)} | {m.get('p_exact', 1.0)} |")
+    ce, be = rep.get('candidate_error_counts') or {}, rep.get('baseline_error_counts') or {}
+    print('エラー内訳 (候補):', ce, '| ドメイン:', rep.get('candidate_semantic_domains'))
+    print('エラー内訳 (現行):', be, '| ドメイン:', rep.get('baseline_semantic_domains'))
+    pf, nm = int(ce.get('prohibition_flip_ne', 0)), int(ce.get('num_miss', 0))
+    print('=== 次の最優先アクション（自動診断）===')
+    print(f'1. 【最優先・安全】prohibition_flip_ne={pf}件 → 禁止同義語(मिल्दैन/पाइँदैन等)の検知漏れか実反転かを切り分け'
+          if pf else '1. ✅ prohibition_flip_ne=0件')
+    print(f'2. 【精度】num_miss={nm}件 → 残る単位換算・数詞の傾向を補強' if nm else '2. ✅ num_miss=0件')
+
+
 def _check_manifest(work_dir: str, build: str, stage: str) -> None:
     """prepare 時と元データが違えば、train は止める（混ざった学習を防ぐ）。loop/gate は大きく警告する。"""
     import json
@@ -175,6 +244,7 @@ def main() -> int:
 
 def _run_one(P, a, st, build, result, sync):
     if st == 'prepare':
+        _preflight_audit(a.work_dir)
         P.prepare_reboot_v1_data(work_dir=a.work_dir, extract_dir=a.extract_dir, out_dir=a.out_dir)
         os.makedirs(build, exist_ok=True)
         for fn in _train_files(P, a.work_dir):
@@ -199,11 +269,13 @@ def _run_one(P, a, st, build, result, sync):
             if os.path.isfile(src) and not os.path.isfile(os.path.join(a.out_dir, fn)):
                 shutil.copy2(src, os.path.join(a.out_dir, fn))
         P.run_smart_loop_and_triage(work_dir=a.work_dir, out_dir=a.out_dir)
+        _print_loop_summary(a.work_dir)
         if sync:
             store.push(a.work_dir, 'loop: 候補GGUF・ループ報告を更新')
     elif st == 'gate':
         _check_manifest(a.work_dir, build, st)
         rep = P.run_blind_statistical_gate_2000(work_dir=a.work_dir, out_dir=a.out_dir)
+        _print_gate_summary(rep)
         promoted = bool(rep and rep.get('promoted'))
         result['promoted'] = promoted
         if sync:

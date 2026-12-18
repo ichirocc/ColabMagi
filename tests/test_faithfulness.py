@@ -90,3 +90,21 @@ def test_input_manifest_detects_change(tmp_path):
     R._check_manifest(str(w), str(b), 'loop')  # loop/gate は警告のみ
     with pytest.raises(RuntimeError):
         R._check_manifest(str(w), str(b), 'train')
+
+
+def test_preflight_and_summaries(tmp_path):
+    sys.path.insert(0, os.path.join(ROOT, 'runner'))
+    import run_stage as R
+    import pytest
+    core = tmp_path / 'reboot_v2_care_core.jsonl'
+    core.write_text(json.dumps({'src_lang': 'ja', 'tgt_lang': 'ne', 'source': 'x', 'target': '37.5 डिग्री'}, ensure_ascii=False) + '\n')
+    R._preflight_audit(str(tmp_path))
+    core.write_text(json.dumps({'src_lang': 'ja', 'tgt_lang': 'ne', 'source': 'x', 'target': '३७,५ डिग्री'}, ensure_ascii=False) + '\n')
+    with pytest.raises(RuntimeError):
+        R._preflight_audit(str(tmp_path))
+    (tmp_path / 'loop_report_reboot_v2.json').write_text(json.dumps({'best_round': 1, 'history': [
+        {'round': 1, 'decision_in': 'init', 'form_fail': 0, 'lora_ctx_fail': 1, 'val_loss': 0.75, 'accepted': True}]}))
+    R._print_loop_summary(str(tmp_path))
+    R._print_gate_summary({'promoted': False, 'candidate_blind': {'pass_rate': 98.6, 'pass': 1815, 'n': 1841, 'by_direction': {}},
+                           'baseline_blind': {'pass_rate': 98.5, 'pass': 1814, 'n': 1841, 'by_direction': {}},
+                           'candidate_error_counts': {'prohibition_flip_ne': 2}})

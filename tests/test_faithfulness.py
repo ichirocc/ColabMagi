@@ -69,3 +69,9 @@ def test_synthetic_cap_and_exclude():
     rows = [{'src_lang': 'ne', 'tgt_lang': 'ja', 'source': f's{i}', 'target': f'{i+1}回'} for i in range(20)]
     out, counts = P._build_synthetic_cpo_pairs(rows, INV, max_per_kind=5, seed=0, exclude_keys={('ne', 'ja', 's0')})
     assert counts == {'digits_ja_kanji': 5} and all(r['source'] != 's0' for r in out)
+
+
+def test_ne_prohibition_uses_only_nu_hundaina_as_chosen():
+    """v2.2 の方針: 正解は 〜नु हुँदैन。न〜नुहोस् の訳は正解側に使わない。"""
+    r = {'src_lang': 'ja', 'tgt_lang': 'ne', 'source': '一人で歩いてはいけません。', 'target': 'एक्लै नहिँड्नुहोस्, नगर्नुहोस्।'}
+    assert P._synth_contrast_pair(r, INV) is None

@@ -8001,7 +8001,7 @@
       "seed": 2026121803,
       "synthetic_pairs": {
         "enabled": true,
-        "max_per_kind": 300
+        "max_per_kind": 150
       }
     }
   },

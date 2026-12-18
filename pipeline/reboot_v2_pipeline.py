@@ -89,7 +89,7 @@ _FW_DIGITS = str.maketrans('０１２３４５６７８９', '0123456789')
 _JA_PROHIBIT_RE = r'てはいけ|ではいけ|てはなりません|ないでください|ないで下さい|禁止|てはだめ|てはダメ|ちゃだめ|ちゃダメ'
 # 禁止表現 → 反転させた表現（CPO の rejected を作るためだけに使う）
 _NEG_SWAPS = {
-    'ne': [('नगर्नुहोस्', 'गर्नुहोस्'), ('हुँदैन', 'हुन्छ'), ('मनाही', 'अनुमति'), ('निषेध', 'अनुमति')],
+    'ne': [('हुँदैन', 'हुन्छ'), ('नगर्नुहोस्', 'गर्नुहोस्'), ('मनाही', 'अनुमति'), ('निषेध', 'अनुमति')],
     'vi': [('Không được', 'Được'), ('không được', 'được'), ('Đừng', 'Hãy'), ('đừng', 'hãy'),
            ('Cấm', 'Cho phép'), ('cấm', 'cho phép')],
 }
@@ -144,6 +144,9 @@ def _synth_contrast_pair(row: dict, inv_rules):
     if sl == 'ja' and tl in _NEG_SWAPS and re.search(_JA_PROHIBIT_RE, s):
         marks = _prohibition_markers(inv_rules, tl)
         t_low = t.lower()
+        # ne は「〜नु हुँदैन」に統一（v2.2 データの方針。न〜नुहोस् は CPO で不正解側なので正解には使わない）
+        if tl == 'ne' and 'हुँदैन' not in t:
+            marks = []
         if marks and any(m in t or m.lower() in t_low for m in marks):
             rej = t
             for a, b in _NEG_SWAPS[tl]:
@@ -1830,7 +1833,7 @@ def train_reboot_v1(
             _have = {(r['src_lang'], r['tgt_lang'], r['source']) for r in cpo_rows}
             _syn_rows, _syn_counts = _build_synthetic_cpo_pairs(
                 _syn_src, cfg.get('audit_inversion_rules', []),
-                max_per_kind=int(syn_cfg.get('max_per_kind', 300)),
+                max_per_kind=int(syn_cfg.get('max_per_kind', 150)),
                 seed=int(cpo_cfg.get('seed', 2026121803)) + 11, exclude_keys=_have,
             )
             del _syn_src

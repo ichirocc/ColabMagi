@@ -100,7 +100,12 @@ jobs:
           umask 077
           openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 -out "$RUNNER_TEMP/drop.key" 2>/dev/null
           openssl pkey -in "$RUNNER_TEMP/drop.key" -pubout -out "$RUNNER_TEMP/drop.pub"
-          echo "MAGI-DROP-PUBKEY-BEGIN run=${{ github.run_id }}"; cat "$RUNNER_TEMP/drop.pub"; echo "MAGI-DROP-PUBKEY-END"
+          # 公開鍵だけを受け渡し用ブランチ data-drop に置く（実行中のログは API で読めないため）
+          git config user.name magi-drop; git config user.email magi-drop@users.noreply.github.com
+          git checkout -q --orphan data-drop-tmp && git rm -rqf . && mkdir -p drop
+          cp "$RUNNER_TEMP/drop.pub" "drop/${{ github.run_id }}.pub"
+          git add drop && git commit -qm "公開鍵 ${{ github.run_id }}" && git push -qf origin HEAD:data-drop
+          git checkout -q "${{ github.sha }}"
       - name: 暗号文を待つ（ブランチ data-drop の drop/<実行ID>.bin）
         run: |
           F="drop/${{ github.run_id }}.bin"

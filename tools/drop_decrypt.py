@@ -1,4 +1,4 @@
-"""暗号化して届けた Drive のファイルを Actions の中だけで復号する（upload-data.yml から使う）。
+"""暗号化して届けた Drive のファイルを Actions の中だけで復号する（kaggle-status.yml の upload_drop から使う）。
 鍵の組はその実行の中で作り、秘密鍵はランナーの外に出さない（実行が終われば消える）。公開リポジトリに置くのは暗号文だけ。
 形式: [2バイト: 包んだ鍵の長さ][RSA-OAEP(SHA-256) で包んだ 32 バイト鍵][12 バイト nonce][AES-256-GCM 暗号文(tar)]"""
 import io

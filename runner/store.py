@@ -270,7 +270,7 @@ def sync_from_folder(src: str, apply: bool = False, work: str = '/tmp/magi_sync/
     """Drive の元データ（care_*.jsonl・ベンチマーク・zip）を magi-store と比べ、違いがあれば取り込む。
     apply=False なら違いを表示するだけ。取り込むときは学習データ（build/）と再開データ（resume/）も消す
     （元データが変わったので prepare からやり直す必要があるため）。Drive は読むだけ。
-    remove_missing=False: src に無いファイルは消さない（一部のファイルだけを届けるとき。upload-data.yml）"""
+    remove_missing=False: src に無いファイルは消さない（一部のファイルだけを届けるとき。kaggle-status.yml upload_drop）"""
     pull(work)
     have = {r: p for r, p in _walk(work) if _match(r, SOURCE_PATTERNS)}
     drive = {r: p for r, p in _walk(src) if _match(r, SOURCE_PATTERNS)

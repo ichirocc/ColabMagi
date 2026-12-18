@@ -7474,32 +7474,8 @@
     }
   ],
   "semantic_weakness_rules": [
-    {
-      "sl": "ne",
-      "tl": "ja",
-      "domain": "t1_numbers",
-      "reason": "ne_num_55_mismatch",
-      "src_any": [
-        "पचपन्न"
-      ], "src_word_boundary": true,
-      "gen_none": [
-        "55",
-        "５５"
-      ]
-    },
-    {
-      "sl": "ne",
-      "tl": "ja",
-      "domain": "t1_numbers",
-      "reason": "ne_num_30_mismatch",
-      "src_any": [
-        "तीस"
-      ], "src_word_boundary": true,
-      "gen_none": [
-        "30",
-        "３０"
-      ]
-    },
+    {"sl": "ne", "tl": "ja", "domain": "t1_numbers", "reason": "ne_numword_mismatch", "check": "ne_number_words"},
+    
     {
       "sl": "ne",
       "tl": "ja",

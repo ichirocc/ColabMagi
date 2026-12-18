@@ -92,6 +92,40 @@ def _is_holdout_key(sl: str, tl: str, src_txt: str) -> bool:
     return (h % 20) == 0
 
 
+# [ColabMagi 2026-12-18] ne->ja: 原文のネパール語の数詞（11〜99）が訳に算用数字で入っているかを確かめる（ゲートの t1_numbers）。
+#   2〜10 は日本語で漢数字（二人・三回）や時刻換算（दुई बजे→14時）になるため対象外。सय/हजार と組む数・「बजे」（時刻）の前の数も対象外。
+_NE_NUM_WORDS_11_99 = {2:'दुई',3:'तीन',4:'चार',5:'पाँच',7:'सात',8:'आठ',10:'दस|दश',
+11:'एघार',12:'बाह्र',13:'तेह्र',14:'चौध',15:'पन्ध्र',16:'सोह्र',17:'सत्र',18:'अठार',19:'उन्नाइस|उन्नाईस',20:'बीस',
+21:'एक्काइस|एक्काईस',22:'बाइस|बाईस',23:'तेइस|तेईस',24:'चौबीस',25:'पच्चीस',26:'छब्बीस',27:'सत्ताइस|सत्ताईस',28:'अठ्ठाइस|अठ्ठाईस|अट्ठाइस',29:'उनन्तीस',30:'तीस',
+31:'एकतीस',32:'बत्तीस',33:'तेत्तीस',34:'चौंतीस|चौँतीस',35:'पैंतीस|पैँतीस',36:'छत्तीस',37:'सैंतीस|सैँतीस',38:'अठतीस|अड्तीस',39:'उनन्चालीस',40:'चालीस',
+41:'एकचालीस',42:'बयालीस',43:'त्रिचालीस',44:'चवालीस',45:'पैंतालीस|पैँतालीस',46:'छयालीस',47:'सतचालीस',48:'अठचालीस',49:'उनन्चास',50:'पचास',
+51:'एकाउन्न',52:'बाउन्न',53:'त्रिपन्न',54:'चउन्न',55:'पचपन्न',56:'छपन्न',57:'सन्ताउन्न',58:'अन्ठाउन्न',59:'उनन्साठी',60:'साठी',
+61:'एकसट्ठी',62:'बयसट्ठी',63:'त्रिसट्ठी',64:'चौंसट्ठी|चौँसट्ठी',65:'पैंसट्ठी|पैँसट्ठी',66:'छयसट्ठी',67:'सतसट्ठी',68:'अठसट्ठी',69:'उनन्सत्तरी',70:'सत्तरी',
+71:'एकहत्तर',72:'बहत्तर',73:'त्रिहत्तर',74:'चौहत्तर',75:'पचहत्तर',76:'छयहत्तर',77:'सतहत्तर',78:'अठहत्तर',79:'उनासी',80:'असी',
+81:'एकासी',82:'बयासी',83:'त्रियासी',84:'चौरासी',85:'पचासी',86:'छयासी',87:'सतासी',88:'अठासी',89:'उनान्नब्बे',90:'नब्बे',
+91:'एकान्नब्बे',92:'बयान्नब्बे',93:'त्रियान्नब्बे',94:'चौरान्नब्बे',95:'पन्चानब्बे',96:'छयान्नब्बे',97:'सन्तान्नब्बे',98:'अन्ठान्नब्बे',99:'उनान्सय'}
+
+
+def _ne_numword_missing(src: str, gen: str):
+    """原文にある 11〜99 の数詞のうち、訳に数字で出てこないものを返す（30 は「3割」も可）。"""
+    import re
+    dev = '\\u0900-\\u097F'
+    g = gen.translate(str.maketrans('０１２３４５６７８９', '0123456789'))
+    miss = []
+    for n, w in _NE_NUM_WORDS_11_99.items():
+        if n < 11:
+            continue
+        pat = r'(?<![%s])(?<!सय )(?<!हजार )(?:%s)(?![%s])(?! सय)(?! हजार)(?! लाख)(?! बजे)' % (dev, w, dev)
+        if not re.search(pat, src):
+            continue
+        if re.search(r'(?<![0-9])%d(?![0-9])' % n, g):
+            continue
+        if n % 10 == 0 and re.search(r'(?<![0-9])%d割' % (n // 10), g):
+            continue
+        miss.append(n)
+    return miss
+
+
 def _src_word_hit(word: str, text: str, word_boundary: bool) -> bool:
     """src_any の一致。word_boundary=True なら前後がデーヴァナーガリー文字でないときだけ一致
     （[ColabMagi 2026-12-18] तीस(30) が पैंतीस(35) の中に部分一致して 35 の正訳を落としていた誤判定の修正）。"""
@@ -107,6 +141,8 @@ def _rule_matches(rule: dict, sl: str, tl: str, src_txt: str, gen_txt: str) -> b
         return False
     if rule.get('tl') and rule['tl'] != tl:
         return False
+    if rule.get('check') == 'ne_number_words':
+        return bool(_ne_numword_missing(src_txt, gen_txt))
     src_any = rule.get('src_any')
     if src_any and not any(_src_word_hit(w, src_txt, rule.get('src_word_boundary', False)) for w in src_any):
         return False
@@ -250,6 +286,7 @@ def _faithfulness_oversample_rows(rows, factor: int, max_extra: int, seed=0):
         return []
     picked = [r for r in rows
               if re.search(r'[0-9]', r.get('source', ''))
+              or (r.get('src_lang') == 'ne' and r.get('tgt_lang') == 'ja' and _ne_numword_missing(r.get('source', ''), ''))
               or (r.get('src_lang') == 'ja' and r.get('tgt_lang') in ('ne', 'vi') and re.search(_JA_PROHIBIT_RE, r.get('source', '')))]
     extra = [dict(r) for r in picked for _ in range(factor - 1)]
     random.Random(seed).shuffle(extra)
@@ -1564,6 +1601,9 @@ def _build_onpolicy_cpo_pairs(model, tokenizer, rows, cfg: dict, stop_ids, init_
         if re.search(r'[0-9]', s):
             return True
         if sl == 'ja' and tl in ('ne', 'vi') and re.search(_JA_PROHIBIT_RE, s):
+            return True
+        if sl == 'ne' and tl == 'ja' and any(sr.get('check') == 'ne_number_words' for sr in sem_rules) \
+                and _ne_numword_missing(s, ''):
             return True
         return any(any(_src_word_hit(w, s, sr.get('src_word_boundary', False)) for w in (sr.get('src_any') or []))
                    and sr.get('sl') == sl and sr.get('tl') == tl for sr in sem_rules)

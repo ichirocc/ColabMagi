@@ -122,13 +122,17 @@ def test_extra_pairs_ne_imperative_and_words():
                                           'target': '36.8 डिग्री'}) == []
 
 
-def test_src_word_boundary_numbers():
+def test_ne_number_words_rule():
     R = json.load(open(os.path.join(os.path.dirname(__file__), '..', 'pipeline', 'reboot_v2_rules.json'), encoding='utf-8'))
-    r30 = [x for x in R['semantic_weakness_rules'] if x.get('reason') == 'ne_num_30_mismatch'][0]
-    assert r30.get('src_word_boundary') is True
-    assert not P._rule_matches(r30, 'ne', 'ja', 'मेरो तौल पैंतीस किलो छ।', '私の体重は35キロです。')
-    assert P._rule_matches(r30, 'ne', 'ja', 'तीस मिनेट पर्खनुहोस्।', '三十分待ってください。')
-    assert not P._rule_matches(r30, 'ne', 'ja', 'तीस मिनेट पर्खनुहोस्।', '30分待ってください。')
+    rule = [x for x in R['semantic_weakness_rules'] if x.get('reason') == 'ne_numword_mismatch'][0]
+    m = lambda s, g: P._rule_matches(rule, 'ne', 'ja', s, g)
+    assert not m('मेरो तौल पैंतीस किलो छ।', '私の体重は35キロです。')
+    assert m('सेवाग्राहीको उमेर पैंतीस वर्ष पुगेको छ।', '利用者さんの年齢は34歳になりました。')
+    assert m('मेरो तौल साठी किलो छ।', '私の体重は6キロです。')
+    assert not m('खाना करिब तीस प्रतिशत खानुभयो।', '3割ほど召し上がりました。')
+    assert not m('एक सय पचास मिलिलिटर पानी', '150ミリリットルの水')   # 百の位と組む数は対象外
+    assert not m('दुई जनाले सार्छौँ।', '二人で移乗します。')            # 2〜10 は対象外
+    assert not m('पचपन्न मिनेट', '５５分')                               # 全角数字も可
     assert P._src_word_hit('体温', '今日の体温', False)
 
 

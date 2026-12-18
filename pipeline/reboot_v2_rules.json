@@ -62,6 +62,7 @@
       "reboot_v2_care_core.jsonl"
     ],
     "phase2_replay_ratio": 1.0,
+    "phase2_faithfulness_oversample": 3,
     "exclude_file_prefixes": [
       "OLD_DELETE_",
       "stage12_v2_",
@@ -7480,7 +7481,7 @@
       "reason": "ne_num_55_mismatch",
       "src_any": [
         "पचपन्न"
-      ],
+      ], "src_word_boundary": true,
       "gen_none": [
         "55",
         "５５"
@@ -7493,7 +7494,7 @@
       "reason": "ne_num_30_mismatch",
       "src_any": [
         "तीस"
-      ],
+      ], "src_word_boundary": true,
       "gen_none": [
         "30",
         "３０"
@@ -8002,7 +8003,9 @@
       "synthetic_pairs": {
         "enabled": true,
         "max_per_kind": 150
-      }
+      },
+      "onpolicy_negatives": {"enabled": true, "max_sources": 800},
+      "faith_holdout_frac": 0.2
     }
   },
   "autoloop": {

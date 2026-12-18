@@ -92,6 +92,15 @@ def _is_holdout_key(sl: str, tl: str, src_txt: str) -> bool:
     return (h % 20) == 0
 
 
+def _src_word_hit(word: str, text: str, word_boundary: bool) -> bool:
+    """src_any の一致。word_boundary=True なら前後がデーヴァナーガリー文字でないときだけ一致
+    （[ColabMagi 2026-12-18] तीस(30) が पैंतीस(35) の中に部分一致して 35 の正訳を落としていた誤判定の修正）。"""
+    import re
+    if not word_boundary:
+        return word in text
+    return re.search(r'(?<![\u0900-\u097F])' + re.escape(word) + r'(?![\u0900-\u097F])', text) is not None
+
+
 def _rule_matches(rule: dict, sl: str, tl: str, src_txt: str, gen_txt: str) -> bool:
     import re
     if rule.get('sl') and rule['sl'] != sl:
@@ -99,7 +108,7 @@ def _rule_matches(rule: dict, sl: str, tl: str, src_txt: str, gen_txt: str) -> b
     if rule.get('tl') and rule['tl'] != tl:
         return False
     src_any = rule.get('src_any')
-    if src_any and not any(w in src_txt for w in src_any):
+    if src_any and not any(_src_word_hit(w, src_txt, rule.get('src_word_boundary', False)) for w in src_any):
         return False
     g_low = gen_txt.lower()
     checks = []
@@ -232,6 +241,19 @@ def _synth_contrast_pairs_extra(row: dict):
             if rej != t and not re.search(r'[0-9]', rej):
                 out.append(('digits_ne_words', rej))
     return out
+
+
+def _faithfulness_oversample_rows(rows, factor: int, max_extra: int, seed=0):
+    """禁止（ja->ne/vi の禁止文）と数字（原文に算用数字）の行を factor 倍にするための複製分を返す。"""
+    import random, re
+    if factor <= 1 or max_extra <= 0:
+        return []
+    picked = [r for r in rows
+              if re.search(r'[0-9]', r.get('source', ''))
+              or (r.get('src_lang') == 'ja' and r.get('tgt_lang') in ('ne', 'vi') and re.search(_JA_PROHIBIT_RE, r.get('source', '')))]
+    extra = [dict(r) for r in picked for _ in range(factor - 1)]
+    random.Random(seed).shuffle(extra)
+    return extra[:max_extra]
 
 
 def _build_synthetic_cpo_pairs(rows, inv_rules, max_per_kind: int, seed: int, exclude_keys=None):
@@ -1226,6 +1248,13 @@ def prepare_reboot_v1_data(
     rng.shuffle(p2_replay_pool)
     p2_replay_n = min(len(p2_replay_pool), int(len(p2_balanced_core) * float(prep.get('phase2_replay_ratio', 1.0))))
     phase2_rows = list(p2_balanced_core) + p2_replay_pool[:p2_replay_n]
+    # [ColabMagi 2026-12-18] 仕上げ(Phase 2)で禁止・数字の行を重く学ぶ。致命エラー(禁止の反転)と数字落ちが不合格の大半のため。
+    #   倍率 data_prep.phase2_faithfulness_oversample（既定 3＝元の1回＋複製2回）。複製は Phase 2 全体の 25% まで。
+    _fo = int(prep.get('phase2_faithfulness_oversample', 3))
+    p2_faith_extra = _faithfulness_oversample_rows(p2_balanced_core, _fo, max_extra=int(len(phase2_rows) * 0.25), seed=rng.random())
+    if p2_faith_extra:
+        phase2_rows += p2_faith_extra
+        print(f'⚖️ Phase 2: 禁止・数字の行を {_fo} 倍に（複製 {len(p2_faith_extra)} 行を追加）')
     rng.shuffle(phase2_rows)
 
     # 6) Hard zero-leakage assertions against BOTH VAL_OUT and ALL 2,000 benchmark items
@@ -1479,10 +1508,102 @@ def _load_cpo_pairs(work_dir: str, pipe: dict):
                 continue
             rows.append({
                 'src_lang': sl, 'tgt_lang': tl, 'source': s, 'chosen': ch, 'rejected': rj,
-                'glossary': r.get('glossary') or [], 'domain': r.get('domain', ''),
+                'glossary': r.get('glossary') or [], 'domain': r.get('domain') or r.get('tag') or '',
             })
     info['used'] = len(rows)
     return rows, info
+
+
+_FAITH_DOMAIN_KEYS = ('prohib', 'num', 'digit', 'onpolicy', 't1_', 't3_')
+
+
+def _is_faith_domain(domain: str) -> bool:
+    d = (domain or '').lower()
+    return any(k in d for k in _FAITH_DOMAIN_KEYS)
+
+
+def _cpo_adoption(pre_acc, post_acc, h_pre, h_post, p2_loss, cpo_loss, max_val_inc, min_pref_acc,
+                  require_improvement=True):
+    """CPO を採るか。(採否, 見送り理由)。
+    - eval_loss は悪化の上限（+max_val_inc）としてだけ使う
+    - 取り置きの禁止・数字ペアがあれば、その選好正解率が下がったら採らない。require_improvement なら上がったときだけ採る
+    - 取り置きが無いときは従来どおり（学習ペアの pref_acc か eval_loss のどちらかが改善）"""
+    if cpo_loss > p2_loss + max_val_inc:
+        return False, f'eval_loss 悪化が上限超え（+{cpo_loss - p2_loss:.4f} > +{max_val_inc}）'
+    if post_acc < min_pref_acc:
+        return False, f'pref_acc {post_acc:.1%} < 下限 {min_pref_acc:.0%}'
+    if h_pre is not None and h_post is not None:
+        if h_post < h_pre - 1e-9:
+            return False, f'禁止・数字の検証用正解率が低下（{h_pre:.1%}→{h_post:.1%}）'
+        if require_improvement and not (h_post > h_pre + 1e-9 or cpo_loss < p2_loss - 1e-6):
+            return False, '禁止・数字の検証用正解率も eval_loss も改善なし'
+        return True, ''
+    if require_improvement and not (post_acc > pre_acc + 1e-9 or cpo_loss < p2_loss - 1e-6):
+        return False, '改善なし'
+    return True, ''
+
+
+def _build_onpolicy_cpo_pairs(model, tokenizer, rows, cfg: dict, stop_ids, init_bs: int,
+                              max_sources: int = 800, seed: int = 0, exclude_keys=None, max_new_toks: int = 192):
+    """[ColabMagi 2026-12-18] モデル自身の誤訳を不正解側にした CPO ペアを作る（オンポリシーの不正解例）。
+    学習データ（P2/P1・リーク除外済み）のうち禁止・数字・症状の規則に関わる原文をいまのモデルで訳し、
+    ゲートと同じ基準で落ちた訳を rejected、学習データの正解訳を chosen にする。"""
+    import collections, random, re
+    inv_rules = cfg.get('audit_inversion_rules', [])
+    sem_rules = [r for r in cfg.get('semantic_weakness_rules', []) if str(r.get('domain', '')).startswith(('t1_', 't3_'))]
+    exclude_keys = exclude_keys or set()
+
+    def _sem_issue(sl, tl, s, g):
+        for r in sem_rules:
+            if _rule_matches(r, sl, tl, s, g):
+                return f"{r['domain']}"
+        return ''
+
+    def _relevant(r):
+        sl, tl, s = r['src_lang'], r['tgt_lang'], r['source']
+        if re.search(r'[0-9]', s):
+            return True
+        if sl == 'ja' and tl in ('ne', 'vi') and re.search(_JA_PROHIBIT_RE, s):
+            return True
+        return any(any(_src_word_hit(w, s, sr.get('src_word_boundary', False)) for w in (sr.get('src_any') or []))
+                   and sr.get('sl') == sl and sr.get('tl') == tl for sr in sem_rules)
+
+    seen, cand = set(), []
+    for r in rows:
+        if not r.get('target'):
+            continue
+        k = (r['src_lang'], r['tgt_lang'], r['source'])
+        if k in seen or k in exclude_keys or not _relevant(r):
+            continue
+        if _faithfulness_issue(r['src_lang'], r['tgt_lang'], r['source'], r['target'], inv_rules) or \
+                _sem_issue(r['src_lang'], r['tgt_lang'], r['source'], r['target']):
+            continue  # 正解訳そのものが規則に落ちる行は使わない
+        seen.add(k)
+        cand.append(r)
+    random.Random(seed).shuffle(cand)
+    cand = cand[:max_sources]
+    info = {'sources': len(cand), 'failed': 0, 'kinds': {}}
+    if not cand:
+        return [], info
+    prompts = [_build_pfml3_prefix({'src_lang': r['src_lang'], 'tgt_lang': r['tgt_lang'], 'source': r['source']})
+               for r in cand]
+    gens = _translate_batched_safe(model, tokenizer, prompts, stop_ids, init_bs=init_bs,
+                                   max_new_toks=max_new_toks, label='OnPolicy')
+    out, kinds = [], collections.Counter()
+    for r, g in zip(cand, gens):
+        g = (g or '').strip()
+        if not g or g == r['target'].strip():
+            continue
+        why = _faithfulness_issue(r['src_lang'], r['tgt_lang'], r['source'], g, inv_rules) or \
+            _sem_issue(r['src_lang'], r['tgt_lang'], r['source'], g)
+        if not why:
+            continue
+        kinds[why] += 1
+        out.append({'src_lang': r['src_lang'], 'tgt_lang': r['tgt_lang'], 'source': r['source'],
+                    'chosen': r['target'], 'rejected': g, 'glossary': [], 'domain': f'onpolicy_{why}'})
+    info['failed'] = len(out)
+    info['kinds'] = dict(kinds)
+    return out, info
 
 
 def _run_phase3_cpo(
@@ -1497,6 +1618,7 @@ def _run_phase3_cpo(
     has_cuda: bool,
     prof=None,
     require_improvement: bool = True,
+    faith_holdout_frac: float = None,
 ):
     """Phase 3: Contrastive Preference Optimization (ALMA-R / CPO, Xu et al. ICML 2024).
     参照モデル不要（VRAM増0）・長さ正規化・NLLアンカー付き・VAL損失安全ゲート付き。
@@ -1543,6 +1665,7 @@ def _run_phase3_cpo(
 
     # Pre-tokenize all (prompt, chosen, rejected) triplets
     encoded = []
+    is_faith = []
     for r in cpo_rows:
         prefix = _build_pfml3_prefix(r, drop_glossary=True)
         p_ids = tokenizer(prefix, add_special_tokens=True).input_ids
@@ -1555,9 +1678,23 @@ def _run_phase3_cpo(
             c_ids = (c_ids[:keep_resp - n_stop] + stop_tok_ids) if len(c_ids) > keep_resp else c_ids
             r_ids = (r_ids[:keep_resp - n_stop] + stop_tok_ids) if len(r_ids) > keep_resp else r_ids
         encoded.append((p_ids + c_ids, p_ids + r_ids, len(p_ids)))
+        is_faith.append(_is_faith_domain(r.get('domain', '')))
 
     if not encoded:
         return post_p2_loss, 0.0, False
+
+    # [ColabMagi 2026-12-18] 忠実性（禁止・数字）の対照ペアの一部を学習に使わず取っておき、採否をその選好正解率で決める。
+    # eval_loss は訳の滑らかさで、禁止・数字の正しさを測らないため（v2.2: CPO 後 eval_loss +0.0087 でも致命は減らず）。
+    if faith_holdout_frac is None:
+        faith_holdout_frac = float(cpo_cfg.get('faith_holdout_frac', 0.2))
+    _f_idx = [i for i, f in enumerate(is_faith) if f]
+    holdout = set()
+    if faith_holdout_frac > 0 and len(_f_idx) >= 25:
+        _hr = random.Random(seed + 7)
+        _hr.shuffle(_f_idx)
+        holdout = set(_f_idx[:max(5, min(300, int(len(_f_idx) * faith_holdout_frac)))])
+    train_idx = [i for i in range(len(encoded)) if i not in holdout]
+    hold_idx = sorted(holdout)
 
     def _collate_side(seqs):
         ml = max(len(s) for s in seqs)
@@ -1570,12 +1707,15 @@ def _run_phase3_cpo(
 
     device = next(model.parameters()).device
 
-    def _eval_pref_acc():
+    def _eval_pref_acc(idx=None):
         model.eval()
         wins = 0
+        sub = encoded if idx is None else [encoded[i] for i in idx]
+        if not sub:
+            return 0.0
         with torch.no_grad():
-            for i in range(0, len(encoded), bs):
-                chunk = encoded[i:i + bs]
+            for i in range(0, len(sub), bs):
+                chunk = sub[i:i + bs]
                 c_ids, c_mask = _collate_side([x[0] for x in chunk])
                 r_ids, r_mask = _collate_side([x[1] for x in chunk])
                 plens = [x[2] for x in chunk]
@@ -1585,15 +1725,17 @@ def _run_phase3_cpo(
                     c_lp = _cpo_seq_avg_logprob(model, c_ids, c_mask, plens)
                     r_lp = _cpo_seq_avg_logprob(model, r_ids, r_mask, plens)
                 wins += int((c_lp > r_lp).sum().item())
-        return wins / max(1, len(encoded))
+        return wins / max(1, len(sub))
 
-    pre_acc = _eval_pref_acc()
+    pre_acc = _eval_pref_acc(train_idx)
+    h_pre = _eval_pref_acc(hold_idx) if hold_idx else None
     backup_sd = {k: v.detach().cpu().clone() for k, v in get_peft_model_state_dict(model).items()}
-    print(f'🎯 [Phase3:CPO] 開始: pairs={len(encoded)}, ep={epochs}, lr={lr}, beta={beta}, nll_w={nll_w} | 学習前pref_acc={pre_acc:.1%}')
+    print(f'🎯 [Phase3:CPO] 開始: pairs={len(train_idx)}（忠実性の検証用に {len(hold_idx)} 組を取り置き）, ep={epochs}, lr={lr}, beta={beta}, nll_w={nll_w} | 学習前pref_acc={pre_acc:.1%}'
+          + (f' | 検証用(禁止・数字) {h_pre:.1%}' if h_pre is not None else ''))
 
     trainable = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable, lr=lr, weight_decay=wd)
-    total_steps = max(1, math.ceil(len(encoded) * epochs / (bs * grad_accum)))
+    total_steps = max(1, math.ceil(len(train_idx) * epochs / (bs * grad_accum)))
     warmup_steps = max(1, int(total_steps * warmup_ratio))
 
     def _lr_lambda(step):
@@ -1608,7 +1750,7 @@ def _run_phase3_cpo(
     optimizer.zero_grad()
     micro = 0
     for ep in range(epochs):
-        order = list(range(len(encoded)))
+        order = list(train_idx)
         rng.shuffle(order)
         ep_loss = 0.0
         ep_n = 0
@@ -1636,13 +1778,15 @@ def _run_phase3_cpo(
                 optimizer.zero_grad()
         print(f'   [Phase3:CPO] epoch {ep + 1}/{epochs} avg_loss={ep_loss / max(1, ep_n):.4f}')
 
-    post_acc = _eval_pref_acc()
+    post_acc = _eval_pref_acc(train_idx)
+    h_post = _eval_pref_acc(hold_idx) if hold_idx else None
     cpo_val_loss = float(eval_fn())
-    adopted = (cpo_val_loss <= post_p2_loss + max_val_inc) and (post_acc >= min_pref_acc)
-    if require_improvement and adopted and not (post_acc > pre_acc + 1e-9 or cpo_val_loss < post_p2_loss - 1e-6):
-        # [ColabMagi 2026-12-18] Smart Loop の Targeted-CPO: pref_acc も eval_loss も改善しないなら採らない
-        adopted = False
-        print(f'↩️ [Targeted-CPO] 改善なし（pref_acc {pre_acc:.1%}→{post_acc:.1%}, eval_loss {post_p2_loss:.4f}→{cpo_val_loss:.4f}）→ 見送り')
+    adopted, why = _cpo_adoption(pre_acc, post_acc, h_pre, h_post, post_p2_loss, cpo_val_loss,
+                                 max_val_inc, min_pref_acc, require_improvement)
+    if h_post is not None:
+        print(f'🔎 [Phase3:CPO] 検証用(禁止・数字) 選好正解率 {h_pre:.1%} → {h_post:.1%}（{len(hold_idx)} 組）')
+    if not adopted and why:
+        print(f'↩️ [Phase3:CPO] {why}（pref_acc {pre_acc:.1%}→{post_acc:.1%}, eval_loss {post_p2_loss:.4f}→{cpo_val_loss:.4f}）→ 見送り')
     dt = time.time() - t0
     if adopted:
         print(f'✅ [Phase3:CPO] 採用: pref_acc {pre_acc:.1%} → {post_acc:.1%} | eval_loss {post_p2_loss:.4f} → {cpo_val_loss:.4f} ({cpo_val_loss - post_p2_loss:+.4f}) | 所要 {dt:.1f}s')
@@ -1926,6 +2070,31 @@ def train_reboot_v1(
             cpo_rows = list(cpo_rows) + _syn_rows
             cpo_info['synthetic'] = _syn_counts
             print(f"🧪 [Phase3:CPO] 数字・禁止の対照ペアを追加: {_syn_counts}（合計 {len(_syn_rows)} 件）→ CPO 全 {len(cpo_rows)} 件")
+        op_cfg = cpo_cfg.get('onpolicy_negatives') or {}
+        if op_cfg.get('enabled', True):
+            try:
+                _op_src = []
+                for _jp in (P2_JSONL, P1_JSONL):
+                    with open(_jp, encoding='utf-8') as _f:
+                        _op_src += [json.loads(_ln) for _ln in _f if _ln.strip()]
+                _tag_id = tokenizer.convert_tokens_to_ids('<|plamo:tag|>')
+                _stop = list({t for t in [tokenizer.eos_token_id, _tag_id] if t is not None and t >= 0})
+                _have_op = {(r['src_lang'], r['tgt_lang'], r['source']) for r in cpo_rows}
+                _op_rows, _op_info = _build_onpolicy_cpo_pairs(
+                    model, tokenizer, _op_src, cfg, _stop, init_bs=int(rt.get('inf_bs', 24)),
+                    max_sources=int(op_cfg.get('max_sources', 800)),
+                    seed=int(cpo_cfg.get('seed', 2026121803)) + 23, exclude_keys=_have_op,
+                )
+                del _op_src
+                model.config.use_cache = False
+                cpo_rows = list(cpo_rows) + _op_rows
+                cpo_info['onpolicy'] = _op_info
+                print(f"🎯 [Phase3:CPO] モデル自身の誤訳を不正解側にしたペア: 原文 {_op_info['sources']} 件中 "
+                      f"{_op_info['failed']} 件 {_op_info['kinds']} → CPO 全 {len(cpo_rows)} 件")
+            except (torch.cuda.OutOfMemoryError, RuntimeError) as _op_e:
+                print(f'⚠️ [Phase3:CPO] オンポリシーの不正解例づくりを省略: {type(_op_e).__name__}: {str(_op_e)[:160]}')
+                if has_cuda:
+                    torch.cuda.empty_cache()
         if not cpo_rows:
             cpo_status = 'skipped_no_pairs'
             print('⚠️ [Phase3:CPO] 有効だが使えるペアが0件 → スキップ（Phase 2 の結果を最終とします）')

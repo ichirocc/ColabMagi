@@ -120,3 +120,53 @@ def test_extra_pairs_ne_imperative_and_words():
     # 小数・時刻・11以上は数詞化しない
     assert P._synth_contrast_pairs_extra({'src_lang': 'ja', 'tgt_lang': 'ne', 'source': '36.8度',
                                           'target': '36.8 डिग्री'}) == []
+
+
+def test_src_word_boundary_numbers():
+    R = json.load(open(os.path.join(os.path.dirname(__file__), '..', 'pipeline', 'reboot_v2_rules.json'), encoding='utf-8'))
+    r30 = [x for x in R['semantic_weakness_rules'] if x.get('reason') == 'ne_num_30_mismatch'][0]
+    assert r30.get('src_word_boundary') is True
+    assert not P._rule_matches(r30, 'ne', 'ja', 'मेरो तौल पैंतीस किलो छ।', '私の体重は35キロです。')
+    assert P._rule_matches(r30, 'ne', 'ja', 'तीस मिनेट पर्खनुहोस्।', '三十分待ってください。')
+    assert not P._rule_matches(r30, 'ne', 'ja', 'तीस मिनेट पर्खनुहोस्।', '30分待ってください。')
+    assert P._src_word_hit('体温', '今日の体温', False)
+
+
+def test_cpo_adoption_uses_faith_holdout():
+    # eval_loss がやや悪化しても、取り置きの禁止・数字の正解率が上がれば採用
+    assert P._cpo_adoption(0.98, 0.99, 0.60, 0.80, 0.748, 0.756, 0.015, 0.7)[0]
+    # 取り置きの正解率が下がれば不採用
+    assert not P._cpo_adoption(0.98, 0.99, 0.80, 0.70, 0.748, 0.740, 0.015, 0.7)[0]
+    # eval_loss の上限超えは不採用
+    assert not P._cpo_adoption(0.98, 0.99, 0.60, 0.90, 0.748, 0.770, 0.015, 0.7)[0]
+    # 取り置きなしは従来どおり
+    assert not P._cpo_adoption(0.98, 0.98, None, None, 0.748, 0.756, 0.015, 0.7)[0]
+    assert P._is_faith_domain('onpolicy_num_miss') and P._is_faith_domain('prohibition_flip_ne')
+    assert not P._is_faith_domain('v1_cpo')
+
+
+def test_faithfulness_oversample():
+    rows = [{'src_lang': 'ja', 'tgt_lang': 'ne', 'source': 'ここで走ってはいけません。', 'target': 'x'},
+            {'src_lang': 'ja', 'tgt_lang': 'vi', 'source': '2回飲みます。', 'target': 'y'},
+            {'src_lang': 'ja', 'tgt_lang': 'vi', 'source': 'こんにちは。', 'target': 'z'}]
+    extra = P._faithfulness_oversample_rows(rows, 3, max_extra=100)
+    assert len(extra) == 4 and all(e['source'] != 'こんにちは。' for e in extra)
+    assert len(P._faithfulness_oversample_rows(rows, 3, max_extra=1)) == 1
+
+
+def test_onpolicy_pairs_use_model_failures(monkeypatch):
+    rows = [{'src_lang': 'ja', 'tgt_lang': 'ne', 'source': '一人で移乗してはいけません。', 'target': 'एक्लै सार्नु हुँदैन।'},
+            {'src_lang': 'ja', 'tgt_lang': 'vi', 'source': '2人で行います。', 'target': 'Làm bằng 2 người.'},
+            {'src_lang': 'ja', 'tgt_lang': 'vi', 'source': 'おはよう。', 'target': 'Chào buổi sáng.'}]
+    outs = {'एक्लै सार्नु हुँदैन।': 'एक्लै नसार्नुहोस्।', 'Làm bằng 2 người.': 'Làm bằng 2 người.'}
+
+    def fake(model, tok, prompts, stop, init_bs, max_new_toks, label=''):
+        res = []
+        for p in prompts:
+            res.append('एक्लै नसार्नुहोस्।' if '移乗' in p else 'Làm bằng hai người.')
+        return res
+    monkeypatch.setattr(P, '_translate_batched_safe', fake)
+    cfg = json.load(open(os.path.join(os.path.dirname(__file__), '..', 'pipeline', 'reboot_v2_rules.json'), encoding='utf-8'))
+    out, info = P._build_onpolicy_cpo_pairs(None, None, rows, cfg, [0], init_bs=4)
+    assert info['sources'] == 2 and info['failed'] == 2
+    assert {o['rejected'] for o in out} == {'एक्लै नसार्नुहोस्।', 'Làm bằng hai người.'}

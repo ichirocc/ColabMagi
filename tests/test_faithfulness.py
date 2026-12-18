@@ -75,3 +75,18 @@ def test_ne_prohibition_uses_only_nu_hundaina_as_chosen():
     """v2.2 の方針: 正解は 〜नु हुँदैन。न〜नुहोस् の訳は正解側に使わない。"""
     r = {'src_lang': 'ja', 'tgt_lang': 'ne', 'source': '一人で歩いてはいけません。', 'target': 'एक्लै नहिँड्नुहोस्, नगर्नुहोस्।'}
     assert P._synth_contrast_pair(r, INV) is None
+
+
+def test_input_manifest_detects_change(tmp_path):
+    sys.path.insert(0, os.path.join(ROOT, 'runner'))
+    import run_stage as R
+    import pytest
+    w, b = tmp_path / 'w', tmp_path / 'b'
+    w.mkdir(); b.mkdir()
+    (w / 'reboot_v2_care_core.jsonl').write_text('a\n')
+    R._write_manifest(str(w), str(b))
+    R._check_manifest(str(w), str(b), 'train')  # 同じなら通る
+    (w / 'reboot_v2_care_core.jsonl').write_text('b\n')
+    R._check_manifest(str(w), str(b), 'loop')  # loop/gate は警告のみ
+    with pytest.raises(RuntimeError):
+        R._check_manifest(str(w), str(b), 'train')

@@ -6,6 +6,47 @@ DEFAULT_EXTRACT_DIR = '/content/magi_data'
 DEFAULT_OUT_DIR = '/content'
 
 
+def _fix_plamo_kv_class(cls) -> None:
+    """[ColabMagi 2026-12-18] transformers 5.2x の generate はキャッシュを `cache=` で渡すが、PLaMo-3 の remote code
+    (81cf269) は `past_key_values` しか見ない → 2トークン目以降キャッシュ無しで1トークンだけ入力され、出力が壊れる
+    （「彼は彼は彼は…」）。そのため KV キャッシュ検査が毎回失敗し、推論が無キャッシュ(数倍遅い)になっていた。
+    `cache` を `past_key_values` に渡し直す。署名は保つ（generate の引数検査が署名を見るため）。"""
+    import functools
+    orig = getattr(cls, 'prepare_inputs_for_generation', None)
+    if orig is None or getattr(orig, '_magi_kv_fix', False) or 'plamo' not in (cls.__module__ or '').lower():
+        return
+
+    @functools.wraps(orig)
+    def fixed(self, input_ids, past_key_values=None, *args, **kwargs):
+        if past_key_values is None and kwargs.get('cache') is not None:
+            past_key_values = kwargs.pop('cache')
+        return orig(self, input_ids, past_key_values, *args, **kwargs)
+    fixed._magi_kv_fix = True
+    cls.prepare_inputs_for_generation = fixed
+
+
+def _install_plamo_kv_fix() -> None:
+    """AutoModelForCausalLM.from_pretrained が返すモデルのクラスに上の修正を当てる（PEFT で包む前に当たる）。何度呼んでもよい。"""
+    try:
+        import transformers
+    except ImportError:
+        return
+    A = transformers.AutoModelForCausalLM
+    if getattr(A.from_pretrained, '_magi_kv_hook', False):
+        return
+    orig = A.from_pretrained.__func__
+
+    def _fp(klass, *a, **kw):
+        m = orig(klass, *a, **kw)
+        try:
+            _fix_plamo_kv_class(type(m))
+        except Exception as e:  # 失敗しても従来どおり（推論前の検査が無キャッシュに落とす）
+            print(f'⚠️ KVキャッシュ修正を当てられません（無キャッシュで続行）: {e}')
+        return m
+    _fp._magi_kv_hook = True
+    A.from_pretrained = classmethod(_fp)
+
+
 def _load_rules_cfg(work_dir: str):
     import json, os
     rules_path = os.path.join(work_dir, 'reboot_v2_rules.json')
@@ -540,6 +581,7 @@ def _mcnemar_exact_test(b: int, c: int):
 
 def check_environment(work_dir: str = DEFAULT_WORK_DIR, extract_dir: str = DEFAULT_EXTRACT_DIR):
     """セル1：環境・GPU・ベースライン比較対象・ZIP展開確認（ゼロベースReboot v1）。"""
+    _install_plamo_kv_fix()
     import glob, os, shutil, subprocess, zipfile
     _prof = _PhaseProfiler('Cell1:EnvCheck')
     os.makedirs(work_dir, exist_ok=True)
@@ -592,6 +634,7 @@ def prepare_reboot_v1_data(
     enable_opus_download: bool = True,
 ):
     """セル2：全ステージ最新優先統合 ＋ OPUS自然文拡充 ＝ 33,333件均等コーパス＆リーク0保証。"""
+    _install_plamo_kv_fix()
     import collections, glob, hashlib, json, os, random, re, urllib.request, zipfile
 
     _prof = _PhaseProfiler('Cell2:DataPrep33333')
@@ -1447,6 +1490,7 @@ def train_reboot_v1(
     out_dir: str = DEFAULT_OUT_DIR,
 ):
     """セル3：ベース PLaMo 3 から真っさらな LoRA (r=32, alpha=64) を3フェーズ（Phase1統合→Phase2介護仕上げ→Phase3 CPO）学習する。"""
+    _install_plamo_kv_fix()
     import gc, inspect, json, os, shutil, time, warnings, torch
     from datasets import load_dataset
     from transformers import AutoTokenizer, AutoModelForCausalLM, Trainer, TrainingArguments, EarlyStoppingCallback
@@ -1812,6 +1856,7 @@ def run_smart_loop_and_triage(
     out_dir: str = DEFAULT_OUT_DIR,
 ):
     """セル4：Smart Auto-Loop Engineering（3層トリアージ・LoRA文脈課題のみ限定補習・4倍リプレイ・ローカルGGUF生成）。"""
+    _install_plamo_kv_fix()
     import collections, gc, inspect, json, os, random, re, shutil, subprocess, time, torch
     from datasets import load_dataset
     from transformers import AutoTokenizer, AutoModelForCausalLM, Trainer, TrainingArguments, EarlyStoppingCallback
@@ -2533,6 +2578,7 @@ def run_blind_statistical_gate_2000(
     compare_baseline: bool = True,
 ):
     """セル5：完全ブラインド 1,841問 統計昇格ゲート（Wilson 95%CI・両側McNemar・方向別劣化0・致命エラー0・GGUF鮮度保証）。"""
+    _install_plamo_kv_fix()
     import collections, gc, json, os, re, shutil, time, torch
     from transformers import AutoTokenizer, AutoModelForCausalLM
     from peft import PeftModel
@@ -2949,6 +2995,7 @@ def run_flores_only(
 ):
     """[ColabMagi] 外部 FLORES-200 devtest（chrF++）だけを、候補(adapter_reboot_v2)と現行本番で評価する。
     Blind 2,000問はやり直さない。本番は一切変えない（レポートを書くだけ）。同じ重みの結果は flores_cache.json から再利用。"""
+    _install_plamo_kv_fix()
     import gc, json, os, time, torch
     from transformers import AutoTokenizer, AutoModelForCausalLM
     from peft import PeftModel

@@ -2996,7 +2996,7 @@ def run_blind_statistical_gate_2000(
                         _shared_holder = {'bm': None}
 
                         def _eval_flores_chrf(adp_name: str):
-                            _key = f"{adp_name}|{_adapter_sig(work_dir, adp_name)}|{_f_sig}|{MODEL_ID}"
+                            _key = f"{adp_name}|{_adapter_sig(work_dir, adp_name)}|{_f_sig}|{MODEL_ID}|{eval_dtype}"
                             if _key in _f_cache:
                                 print(f"♻️ [FLORES-200] {adp_name}: 前回の結果を再利用（同じアダプター・同じ問題）overall chrF++={_f_cache[_key]['overall']:.2f}")
                                 return _f_cache[_key]

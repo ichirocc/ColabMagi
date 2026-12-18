@@ -331,3 +331,39 @@ def test_wait_sync(tmp_path, monkeypatch):
                                       '--max-min', '1'])
     assert wait_sync.main() == 0
     assert added['n'] == 1
+
+
+def test_flores_find_and_load(tmp_path, monkeypatch):
+    """FLORES-200: 作業フォルダに無くても下の階層から見つけ、列名の違いを吸収して方向別に読む。"""
+    import gzip
+    M = importlib.import_module('reboot_v2_pipeline')
+    monkeypatch.setattr(M, 'DEFAULT_EXTRACT_DIR', str(tmp_path / 'none'))
+    work = tmp_path / 'work'
+    (work / 'sub').mkdir(parents=True)
+    name = 'external_bench_flores200_devtest_4dir.jsonl.gz'
+    p, searched = M._find_flores_file(str(work), str(tmp_path / 'out'), name)
+    assert p is None and str(work) in searched
+    rows = [{'direction': 'ja->ne', 'source': 'a', 'target': 'b'},
+            {'src_lang': 'vi', 'tgt_lang': 'ja', 'src': 'c', 'ref': 'd'},
+            {'direction': 'ja->vi', 'source': '', 'target': 'x'},  # 空は捨てる
+            {'direction': 'ja->ne', 'input': 'e', 'output': 'f'}]
+    with gzip.open(work / 'sub' / name, 'wt', encoding='utf-8') as f:
+        f.write('\n'.join(json.dumps(r, ensure_ascii=False) for r in rows) + '\nnot json\n')
+    p, _ = M._find_flores_file(str(work), str(tmp_path / 'out'), name)
+    assert p == str(work / 'sub' / name)
+    items, counts, keys = M._load_flores_items(p, ['ja->ne', 'ne->ja', 'ja->vi', 'vi->ja'], per_dir=1)
+    assert counts == {'ja->ne': 1, 'ne->ja': 0, 'ja->vi': 0, 'vi->ja': 1}
+    assert items[0] == {'sl': 'ja', 'tl': 'ne', 'src': 'a', 'ref': 'b'} and items[1]['ref'] == 'd'
+    # 作業フォルダ直下にあればそちらを優先
+    import shutil
+    shutil.copy2(p, work / name)
+    assert M._find_flores_file(str(work), '', name)[0] == str(work / name)
+    # キャッシュの鍵: 重みが変われば変わる
+    (work / 'adp').mkdir()
+    (work / 'adp' / 'adapter_model.safetensors').write_bytes(b'1')
+    s1 = M._adapter_sig(str(work), 'adp')
+    (work / 'adp' / 'adapter_model.safetensors').write_bytes(b'2')
+    assert s1 != M._adapter_sig(str(work), 'adp') and M._adapter_sig(str(work), 'nope') == 'nofile'
+    M._write_json_safe(str(work / 'c.json'), {'k': {'overall': 1.0}})
+    assert M._read_json_safe(str(work / 'c.json')) == {'k': {'overall': 1.0}}
+    assert M._read_json_safe(str(work / 'missing.json')) == {}

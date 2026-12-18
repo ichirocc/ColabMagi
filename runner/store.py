@@ -49,6 +49,7 @@ PULL_PATTERNS = [
     'build/*',                       # prepare(CPU)→train(GPU) の受け渡し用
     'resume/*',                      # Kaggle の時間上限で一時停止した学習のチェックポイント（次回再開用）
     'magi_flags/*',                  # fp16 が不安定だった印（NO_FP16）など
+    'flores_cache.json',             # v2 ゲート: 同じアダプターの FLORES-200 スコアを再利用
 ]
 
 # パイプラインが work_dir に書くもの
@@ -66,6 +67,7 @@ PUSH_PATTERNS = [
     'build/*',
     'resume/*',
     'magi_flags/*',
+    'flores_cache.json',
 ]
 
 # 本番に効くファイル。allow_promote=False のときは前のバージョンのまま

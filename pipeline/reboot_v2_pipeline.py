@@ -379,6 +379,121 @@ def _wilson_ci(k: int, n: int, z: float = 1.959963984540054):
     return (p, max(0.0, center - half), min(1.0, center + half))
 
 
+def _find_flores_file(work_dir: str, out_dir: str, name: str):
+    """FLORES-200 のファイルを探す（作業フォルダ → その下 → 展開先 → 出力先 → /content）。Drive の FUSE が新しいファイルを
+    見せないことがあるので、ディレクトリ一覧を取り直してから確かめる。見つからなければ (None, 探した場所)。"""
+    import glob, os
+    stem = name.split('.jsonl')[0]
+    roots = [work_dir, DEFAULT_EXTRACT_DIR, out_dir, '/content', '/kaggle/input']
+    searched = []
+    for r in roots:
+        if not r or not os.path.isdir(r):
+            continue
+        try:
+            os.listdir(r)  # FUSE のキャッシュを更新
+        except OSError:
+            pass
+        searched.append(r)
+        p = os.path.join(r, name)
+        if os.path.isfile(p) and os.path.getsize(p) > 0:
+            return p, searched
+    for r in searched:
+        if r == '/kaggle/input' or r == '/content':
+            pat = os.path.join(r, '**', name)
+        else:
+            pat = os.path.join(r, '**', stem + '*.jsonl*')
+        hits = sorted(h for h in glob.glob(pat, recursive=True)
+                      if os.path.isfile(h) and 'OLD_DELETE' not in h and os.path.getsize(h) > 0)
+        if hits:
+            return hits[0], searched
+    return None, searched
+
+
+def _load_flores_items(path: str, dirs, per_dir: int):
+    """方向ごとに per_dir 件まで読む。列名の違い（direction/dir・src_lang+tgt_lang、source/src/input、target/ref/output）を吸収。"""
+    import gzip, json
+    by_dir = {d: [] for d in dirs}
+    keys = set()
+    opener = gzip.open if path.endswith('.gz') else open
+    with opener(path, 'rt', encoding='utf-8') as f:
+        for ln in f:
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                r = json.loads(ln)
+            except ValueError:
+                continue
+            keys.update(r.keys())
+            d = r.get('direction') or r.get('dir')
+            if not d and r.get('src_lang') and r.get('tgt_lang'):
+                d = f"{r['src_lang']}->{r['tgt_lang']}"
+            if d not in by_dir or len(by_dir[d]) >= per_dir:
+                continue
+            src = r.get('source') or r.get('src') or r.get('input')
+            ref = r.get('target') or r.get('ref') or r.get('output')
+            if not src or not ref:
+                continue
+            sl, tl = d.split('->')
+            by_dir[d].append({'sl': sl, 'tl': tl, 'src': src, 'ref': ref})
+    items = [x for d in dirs for x in by_dir[d]]
+    return items, {d: len(by_dir[d]) for d in dirs}, keys
+
+
+def _import_sacrebleu():
+    """sacrebleu が無ければその場で入れる（Colab/Kaggle）。"""
+    try:
+        import sacrebleu
+        return sacrebleu
+    except ImportError:
+        import subprocess, sys
+        print('📦 sacrebleu が無いので導入します（FLORES-200 chrF++ 用）')
+        subprocess.check_call([sys.executable, '-m', 'pip', 'install', '-q', 'sacrebleu'])
+        import importlib
+        importlib.invalidate_caches()
+        import sacrebleu
+        return sacrebleu
+
+
+def _adapter_sig(work_dir: str, adapter_name: str) -> str:
+    """アダプターの重みファイルの指紋（同じ重みなら FLORES の結果を再利用するため）。"""
+    import hashlib, os
+    p = os.path.join(work_dir, adapter_name, 'adapter_model.safetensors')
+    if not os.path.isfile(p):
+        return 'nofile'
+    h = hashlib.sha256()
+    with open(p, 'rb') as f:
+        for b in iter(lambda: f.read(1 << 20), b''):
+            h.update(b)
+    return h.hexdigest()[:16]
+
+
+def _flores_items_sig(items) -> str:
+    import hashlib, json
+    return hashlib.sha256(json.dumps(items, ensure_ascii=False, sort_keys=True).encode('utf-8')).hexdigest()[:16]
+
+
+def _read_json_safe(path: str) -> dict:
+    import json, os
+    try:
+        with open(path, encoding='utf-8') as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_json_safe(path: str, data: dict) -> None:
+    import json, os
+    try:
+        tmp = path + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+    except OSError as e:
+        print(f'⚠️ キャッシュ保存に失敗（続行）: {e}')
+
+
 def _mcnemar_exact_test(b: int, c: int):
     import math
     n = b + c
@@ -1085,7 +1200,15 @@ def _load_cpo_pairs(work_dir: str, pipe: dict):
         for sl, tl, s in b1['std_tests'] + b1['unseen_tests']:
             leak.add((sl, tl, _norm(s)))
     import glob as _glob
-    for _ext_gz in sorted(_glob.glob(os.path.join(work_dir, 'external_bench_*.jsonl.gz'))):
+    try:
+        os.listdir(work_dir)  # [ColabMagi] Drive FUSE のキャッシュを更新してから探す
+    except OSError:
+        pass
+    _ext_list = sorted(_glob.glob(os.path.join(work_dir, 'external_bench_*.jsonl.gz')))
+    if not _ext_list:
+        print('⚠️⚠️ [CPO] 外部ベンチ(external_bench_*.jsonl.gz)が見つかりません → FLORES 等との重複除外ができません。'
+              'Colab ならランタイム再起動後に Cell 1 から')
+    for _ext_gz in _ext_list:
         try:
             with gzip.open(_ext_gz, 'rt', encoding='utf-8') as _ef:
                 for _eln in _ef:
@@ -2596,66 +2719,80 @@ def run_blind_statistical_gate_2000(
             flores_summary = None
             flores_guard_ok = True
             flores_promote_ok = False
-            flores_gz = os.path.join(work_dir, pipe.get('external_flores_gz', 'external_bench_flores200_devtest_4dir.jsonl.gz'))
-            if os.path.isfile(flores_gz):
-                try:
-                    import gzip as _gzip
-                    import sacrebleu as _sacrebleu
+            # [ColabMagi 2026-12-18] FLORES-200 を確実に動かす: 複数の場所を探す / 中身を検証 / sacrebleu を自動導入 /
+            # 同じアダプターのスコアは再利用（キャッシュ） / 動かなかったら理由を大きく表示し、レポートにも残す
+            flores_status = 'not_run'
+            try:
+                _f_name = pipe.get('external_flores_gz', 'external_bench_flores200_devtest_4dir.jsonl.gz')
+                flores_gz, _f_searched = _find_flores_file(work_dir, out_dir, _f_name)
+                if not flores_gz:
+                    flores_status = 'missing_file'
+                    print('\n' + '!' * 72)
+                    print(f'⚠️⚠️ FLORES-200 を実行できません: {_f_name} が見つかりません')
+                    print('   探した場所: ' + ' | '.join(_f_searched))
+                    print('   Colab なら: ランタイムを再起動して Cell 1 から（Drive の新しいファイルが見えていないことがあります）')
+                    print('!' * 72 + '\n')
+                else:
                     _per_dir = int(stat_cfg.get('flores_per_dir', 250))
-                    _f_by_dir = {d: [] for d in DIRS}
-                    with _gzip.open(flores_gz, 'rt', encoding='utf-8') as _gf:
-                        for _ln in _gf:
-                            _rr = json.loads(_ln)
-                            _dd = _rr.get('direction') or _rr.get('dir')
-                            if _dd in _f_by_dir and len(_f_by_dir[_dd]) < _per_dir:
-                                _sl_f, _tl_f = _dd.split('->')
-                                _f_by_dir[_dd].append({
-                                    'sl': _sl_f,
-                                    'tl': _tl_f,
-                                    'src': _rr.get('source') or _rr.get('src') or _rr.get('input'),
-                                    'ref': _rr.get('target') or _rr.get('ref') or _rr.get('output'),
-                                })
-                    _f_items = [x for d in DIRS for x in _f_by_dir[d]]
-                    if _f_items:
-                        _shared_bm = AutoModelForCausalLM.from_pretrained(MODEL_ID, trust_remote_code=True, dtype=eval_dtype, device_map=({'': 0} if has_cuda else 'cpu'))
+                    _f_items, _f_counts, _f_keys = _load_flores_items(flores_gz, DIRS, _per_dir)
+                    print(f"🌍 [FLORES-200] {flores_gz} | 方向別={_f_counts} (上限 {_per_dir}/方向)")
+                    if not _f_items:
+                        flores_status = 'no_items'
+                        print(f"⚠️⚠️ FLORES-200: 使える行が0件（列名={sorted(_f_keys)}）→ 実行できません")
+                    else:
+                        _sacrebleu = _import_sacrebleu()
+                        _f_cache_path = os.path.join(work_dir, 'flores_cache.json')
+                        _f_cache = _read_json_safe(_f_cache_path)
+                        _f_sig = _flores_items_sig(_f_items)
                         _f_prompts = [_build_pfml3_prefix({'src_lang': x['sl'], 'tgt_lang': x['tl'], 'source': x['src']}) for x in _f_items]
                         _f_refs = [x['ref'] for x in _f_items]
+                        _shared_holder = {'bm': None}
+
                         def _eval_flores_chrf(adp_name: str):
-                            nonlocal _shared_bm
+                            _key = f"{adp_name}|{_adapter_sig(work_dir, adp_name)}|{_f_sig}|{MODEL_ID}"
+                            if _key in _f_cache:
+                                print(f"♻️ [FLORES-200] {adp_name}: 前回の結果を再利用（同じアダプター・同じ問題）overall chrF++={_f_cache[_key]['overall']:.2f}")
+                                return _f_cache[_key]
                             _t_fl = time.time()
+                            if _shared_holder['bm'] is None:
+                                _shared_holder['bm'] = AutoModelForCausalLM.from_pretrained(MODEL_ID, trust_remote_code=True, dtype=eval_dtype, device_map=({'': 0} if has_cuda else 'cpu'))
                             _adp_dir = _stage_adapter_from_drive(work_dir, out_dir, adp_name, local_prefix='stat_stage_', force_sync=False)
-                            _md = PeftModel.from_pretrained(_shared_bm, _adp_dir)
+                            _md = PeftModel.from_pretrained(_shared_holder['bm'], _adp_dir)
                             _md.eval()
                             _f_preds = _translate_batched_safe(_md, tokenizer, _f_prompts, STOP_IDS, init_bs=init_bs, max_new_toks=256, label=f'FLORES:{adp_name}')
                             _sc = {'overall': round(_sacrebleu.corpus_chrf(_f_preds, [_f_refs], word_order=2).score, 3)}
                             for d in DIRS:
                                 _dp = [_f_preds[i] for i, x in enumerate(_f_items) if f"{x['sl']}->{x['tl']}" == d]
                                 _dr = [_f_refs[i] for i, x in enumerate(_f_items) if f"{x['sl']}->{x['tl']}" == d]
-                                _sc[d] = round(_sacrebleu.corpus_chrf(_dp, [_dr], word_order=2).score, 3)
-                            _shared_bm = _md.unload()
-                            if hasattr(_shared_bm, 'peft_config'):
+                                _sc[d] = round(_sacrebleu.corpus_chrf(_dp, [_dr], word_order=2).score, 3) if _dp else None
+                            _shared_holder['bm'] = _md.unload()
+                            if hasattr(_shared_holder['bm'], 'peft_config'):
                                 try:
-                                    delattr(_shared_bm, 'peft_config')
+                                    delattr(_shared_holder['bm'], 'peft_config')
                                 except Exception:
                                     pass
                             del _md
                             if has_cuda:
                                 torch.cuda.empty_cache()
                             print(f"🌍 [FLORES-200] {adp_name}: overall chrF++={_sc['overall']:.2f} ({time.time()-_t_fl:.1f}s)")
+                            _f_cache[_key] = _sc
+                            _write_json_safe(_f_cache_path, _f_cache)
                             return _sc
                         _fc = _eval_flores_chrf(cand_name)
                         _fb = _eval_flores_chrf(base_name)
-                        del _shared_bm
+                        _shared_holder['bm'] = None
                         gc.collect()
                         if has_cuda:
                             torch.cuda.empty_cache()
                         _f_delta = round(_fc['overall'] - _fb['overall'], 3)
                         flores_summary = {
                             'n': len(_f_items),
+                            'n_by_dir': _f_counts,
+                            'file': os.path.basename(flores_gz),
                             'candidate': _fc,
                             'baseline': _fb,
                             'delta_overall': _f_delta,
-                            'delta_by_dir': {d: round(_fc[d] - _fb[d], 3) for d in DIRS},
+                            'delta_by_dir': {d: (round(_fc[d] - _fb[d], 3) if _fc.get(d) is not None and _fb.get(d) is not None else None) for d in DIRS},
                         }
                         flores_guard_ok = (_f_delta >= float(gate.get('flores_min_delta_guard', -0.10)))
                         _blind_non_inferior = (mcnemar_blind['net_gain'] >= 0 and reg_rate <= float(gate['max_regression_rate']))
@@ -2665,9 +2802,15 @@ def run_blind_statistical_gate_2000(
                                 or (cand_blind['critical_errs'] < base_blind['critical_errs'] and _f_delta > 0.0)
                             )
                         )
+                        flores_status = 'ok'
                         print(f"🌍 [Dual-Gate FLORES-200] delta={_f_delta:+.2f} (guard_ok={flores_guard_ok}, promote_ok={flores_promote_ok}) | by_dir={flores_summary['delta_by_dir']}")
-                except Exception as _fe:
-                    print(f"⚠️ FLORES-200 Dual-Gate スキップ: {_fe}")
+            except Exception as _fe:
+                import traceback as _tb
+                flores_status = f'error: {type(_fe).__name__}: {str(_fe)[:200]}'
+                print('\n' + '!' * 72)
+                print(f"⚠️⚠️ FLORES-200 の評価が失敗しました（ゲートは Blind のみで判定）: {_fe}")
+                _tb.print_exc()
+                print('!' * 72 + '\n')
 
             if (stat_ok or flores_promote_ok) and dir_ok and crit_ok and fresh_ok and flores_guard_ok:
                 if os.path.exists(latest_gguf):
@@ -2727,6 +2870,7 @@ def run_blind_statistical_gate_2000(
         'promoted': promoted,
         'promotion_reason': promo_reason,
         'flores_200_devtest': flores_summary if compare_baseline and base_name else None,
+        'flores_status': (flores_status if compare_baseline and base_name else 'no_baseline'),
     }
     json_out = os.path.join(work_dir, pipe['stat_eval_report_json'])
     with open(json_out, 'w', encoding='utf-8') as f:
@@ -2759,6 +2903,21 @@ def run_blind_statistical_gate_2000(
         mc_g = f"+{mc['c_improved']} / -{mc['b_regressed']}" if mc else '-'
         mc_p = f"{mc['p_exact']} ({mc['sig']})" if mc else '-'
         md_lines.append(f"| {d} | {cd['pass_rate']}% ({cd['ci95'][0]}–{cd['ci95'][1]}%) | {b_str} | {mc_g} | {mc_p} |")
+
+    _fl = report_json.get('flores_200_devtest')
+    md_lines.extend(['', f"## 外部 FLORES-200 devtest（chrF++） — 状態: `{report_json.get('flores_status', 'not_run')}`"])
+    if _fl:
+        md_lines.extend([
+            f"- 問題数: {_fl['n']}（方向別 {_fl.get('n_by_dir')}）",
+            '| 方向 | 新モデル | 現行本番 | 差分 |',
+            '|---|---:|---:|---:|',
+            f"| overall | {_fl['candidate']['overall']:.2f} | {_fl['baseline']['overall']:.2f} | {_fl['delta_overall']:+.2f} |",
+        ])
+        for d in DIRS:
+            _c, _b, _dd = _fl['candidate'].get(d), _fl['baseline'].get(d), _fl['delta_by_dir'].get(d)
+            md_lines.append(f"| {d} | {_c if _c is None else f'{_c:.2f}'} | {_b if _b is None else f'{_b:.2f}'} | {_dd if _dd is None else f'{_dd:+.2f}'} |")
+    else:
+        md_lines.append('- **未実行**（上の状態を参照。ゲートは Blind のみで判定）')
 
     md_out = os.path.join(work_dir, pipe['stat_eval_report_md'])
     with open(md_out, 'w', encoding='utf-8') as f:

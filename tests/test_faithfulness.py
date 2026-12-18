@@ -228,3 +228,96 @@ def test_rescore_gate_from_cache(tmp_path):
     rates = sorted(r['blind_rate'] for r in rep['results'])
     assert rates == [50.0, 100.0] and rep['pairs'][0]['mcnemar'] is not None
     assert (tmp_path / 'stat_eval_rescore.md').exists()
+
+
+def _distill_workdir(tmp_path):
+    R = json.load(open(os.path.join(os.path.dirname(__file__), '..', 'pipeline', 'reboot_v2_rules.json'), encoding='utf-8'))
+    dev = R['stat_eval']['dev_categories'][0]
+    items = [{'sl': 'ne', 'tl': 'ja', 'src': 'आजको खाना करिब सत्तरी प्रतिशत खानुभयो।', 'category': 'b'},
+             {'sl': 'ja', 'tl': 'vi', 'src': 'こんにちは', 'category': dev}]
+    (tmp_path / 'eval_benchmark_2000.json').write_text(json.dumps({'items': items}, ensure_ascii=False), encoding='utf-8')
+    (tmp_path / 'reboot_v2_rules.json').write_text(json.dumps(R, ensure_ascii=False), encoding='utf-8')
+    (tmp_path / P.DISTILL_REQ_FILE).write_text(json.dumps({
+        'sl': 'ne', 'tl': 'ja', 'src': 'मेरो तौल साठी किलो छ।', 'ref': '私の体重は60キロです。',
+        'model_out': '私の体重は6キロです。', 'reasons': ['ne_num_60_mismatch']}, ensure_ascii=False) + '\n', encoding='utf-8')
+    return R
+
+
+def test_run_gemini_distill_validates(tmp_path):
+    _distill_workdir(tmp_path)
+    reply = json.dumps({'examples': [
+        {'source': 'आजको खाना सत्तरी प्रतिशत खानुभयो।', 'target': '今日の食事は70%召し上がりました。', 'wrong': '今日の食事は7%召し上がりました。'},  # ベンチと類似
+        {'source': 'बुबाको उमेर असी वर्ष हो।', 'target': '父の年齢は80歳です。', 'wrong': '父の年齢は8歳です。'},                     # 合格
+        {'source': 'हिजो नब्बे मिनेट सुत्नुभयो।', 'target': '昨日は100分寝ました。', 'wrong': '昨日は9分寝ました。'},                # 教師の数字誤り
+        {'source': 'बुबाको उमेर असी वर्ष हो।', 'target': '父は80歳です。', 'wrong': ''},                                              # 重複
+    ]}, ensure_ascii=False)
+    rep = P.run_gemini_distill(str(tmp_path), generate_fn=lambda prompt: reply, min_interval_s=0)
+    assert rep['new_sft'] == 1 and rep['new_cpo'] == 1
+    assert rep['rejected'].get('bench_similar') == 1 and rep['rejected'].get('duplicate') == 1
+    assert any(k.startswith('target:') for k in rep['rejected'])
+    sft = [json.loads(x) for x in (tmp_path / P.DISTILL_SFT_FILE).read_text(encoding='utf-8').splitlines()]
+    assert sft[0]['origin'] == 'gemini_distill' and sft[0]['target'] == '父の年齢は80歳です。'
+    # CPO 読込は蒸留ファイルも同じ除外を通して読む
+    rows, info = P._load_cpo_pairs(str(tmp_path), {**json.load(open(tmp_path / 'reboot_v2_rules.json', encoding='utf-8'))['pipeline'],
+                                                   'cpo_pairs_file': P.DISTILL_CPO_FILE})
+    assert info['used'] >= 1
+
+
+def test_gemini_prompt_and_model_pick():
+    q = {'sl': 'ne', 'tl': 'ja', 'src': 'x', 'ref': 'y', 'model_out': 'z', 'reasons': ['num_miss']}
+    pr = P._distill_prompt(q, 3)
+    assert 'Nepali' in pr and 'Japanese' in pr and '"examples"' in pr
+    ms = [{'name': f'models/{n}', 'supportedGenerationMethods': ['generateContent']}
+          for n in ('gemini-2.0-flash', 'gemini-2.5-flash-lite', 'gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-3.0-flash-preview')]
+    assert P._gemini_pick_model(ms) == 'gemini-3.0-flash-preview'
+    assert P._gemini_pick_model(ms[:4]) == 'gemini-2.5-flash'
+    assert P._distill_parse('```json\n{"examples": [{"source": "a"}]}\n```') == [{'source': 'a'}]
+
+
+def test_distill_pick_and_select(tmp_path):
+    R = _distill_workdir(tmp_path)
+    rows = [{'src_lang': 'ne', 'tgt_lang': 'ja', 'source': 'मेरो तौल साठी किलो छ।', 'target': '私の体重は60キロです。'},
+            {'src_lang': 'ne', 'tgt_lang': 'ja', 'source': 'आजको खाना करिब सत्तरी प्रतिशत खानुभयो।', 'target': '今日の食事は7割ほど召し上がりました。'},  # ベンチと同じ
+            {'src_lang': 'ja', 'tgt_lang': 'vi', 'source': '水を2杯飲みました。', 'target': 'Đã uống 2 cốc nước.'},
+            {'src_lang': 'ja', 'tgt_lang': 'vi', 'source': 'おはようございます。', 'target': 'Chào buổi sáng.'}]               # 規則に関係なし
+    (tmp_path / 'care_test.jsonl').write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in rows), encoding='utf-8')
+    picked, n_pool, skipped = P._distill_pick_sources(str(tmp_path), R, 10, 1)
+    assert skipped == 1 and n_pool == 2 and {r['source'] for r in picked} == {rows[0]['source'], rows[2]['source']}
+    by = {r['source']: r for r in picked}
+    preds = ['私の体重は6キロです。' if r is by[rows[0]['source']] else 'Đã uống 2 cốc nước.' for r in picked]
+    out, reqs, kinds = P._distill_select_requests(picked, preds, R, 5, 'adp')
+    assert len(out) == 1 and out[0]['src'] == rows[0]['source'] and out[0]['model_out'] == '私の体重は6キロです。'
+
+
+def test_self_distill_choose_and_order():
+    R = json.load(open(os.path.join(os.path.dirname(__file__), '..', 'pipeline', 'reboot_v2_rules.json'), encoding='utf-8'))
+    src, ref, greedy = 'मेरो तौल साठी किलो छ।', '私の体重は60キロです。', '私の体重は6キロです。'
+    samples = [greedy, '私の体重は60キロです。', '体重は60kgです。', '私の体重は16キロです。', '', '体重は60kgです。']
+    c = P._self_distill_candidates('ne', 'ja', src, ref, greedy, samples, R)
+    assert c == ['私の体重は60キロです。', '体重は60kgです。']
+    chrf = lambda h, r: 80.0 if 'साठी' in (h or '') else 10.0
+    back = {'私の体重は60キロです。': 'मेरो तौल साठी किलो हो।', '体重は60kgです。': 'तौल ६० केजी'}
+    best, sc = P._self_distill_pick(src, c, back, 'मेरो तौल साठी किलो छ।', chrf)
+    assert best == '私の体重は60キロです。' and sc == 80.0
+    assert P._self_distill_pick(src, c, {k: 'x' for k in c}, 'मेरो तौल साठी', chrf)[0] is None   # 逆翻訳が遠い
+    # 数字のある原文は逆翻訳に同じ数字が要る
+    assert P._self_distill_pick('水を2杯', ['Hai cốc'], {'Hai cốc': '水を3杯'}, '', lambda h, r: 90.0)[0] is None
+    errs = [{'reasons': ['num_miss'], 'disagree': False, 'diversity': 0.9, 'src': 'a'},
+            {'reasons': ['num_miss'], 'disagree': True, 'diversity': 0.1, 'src': 'b'},
+            {'reasons': ['prohibition_flip_ne'], 'disagree': False, 'diversity': 0.0, 'src': 'c'}]
+    assert [q['src'] for q in P._distill_order_requests(errs, 3)] == ['b', 'c', 'a']
+
+
+def test_sample_translations_tiny_model():
+    torch = pytest.importorskip('torch')
+    tr = pytest.importorskip('transformers')
+    tk_mod = pytest.importorskip('tokenizers')
+    tk = tk_mod.Tokenizer(tk_mod.models.BPE())
+    tk.pre_tokenizer = tk_mod.pre_tokenizers.ByteLevel()
+    tk.decoder = tk_mod.decoders.ByteLevel()
+    tk.train_from_iterator(['hello world translation'] * 5, tk_mod.trainers.BpeTrainer(
+        vocab_size=300, special_tokens=['</s>', '<|plamo:tag|>'], initial_alphabet=tk_mod.pre_tokenizers.ByteLevel.alphabet()))
+    tok = tr.PreTrainedTokenizerFast(tokenizer_object=tk, eos_token='</s>', pad_token='</s>')
+    m = tr.GPT2LMHeadModel(tr.GPT2Config(vocab_size=len(tok), n_layer=1, n_head=2, n_embd=16))
+    out = P._sample_translations(m, tok, ['hello', 'world'], [tok.eos_token_id], k=3, max_new_toks=4)
+    assert len(out) == 2 and all(len(x) == 3 for x in out)

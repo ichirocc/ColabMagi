@@ -24,7 +24,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import store  # noqa: E402
 
-GPU_STAGES = {'train', 'loop', 'gate', 'flores'}
+GPU_STAGES = {'train', 'loop', 'gate', 'flores', 'mine'}
 # prepare が使った元データ。train/loop/gate の前に「同じ中身か」を確かめる（途中で取り込みが走ると混ざるため）
 INPUT_FILES = ('reboot_v2_care_core.jsonl', 'reboot_v2_cpo_pairs.jsonl', 'reboot_v2_legacy_cleaned.jsonl.gz',
                'eval_benchmark_2000.json', 'eval_benchmark_159.json')
@@ -278,6 +278,11 @@ def _run_one(P, a, st, build, result, sync):
         _print_gate_summary(rep)
         promoted = bool(rep and rep.get('promoted'))
         result['promoted'] = promoted
+        if hasattr(P, 'mine_distill_requests') and (P._load_rules_cfg(a.work_dir).get('distill') or {}).get('mine_after_gate', False):
+            try:  # 蒸留用の誤訳採取（学習用の原文のみ・数分）。失敗してもゲートの結果には影響させない
+                result['distill_mine'] = P.mine_distill_requests(work_dir=a.work_dir, out_dir=a.out_dir)
+            except Exception as e:
+                print(f'⚠️ 蒸留用の誤訳採取を省略: {type(e).__name__}: {e}')
         if sync:
             store.push(a.work_dir, f"gate: {'合格' if promoted else '見送り'}", allow_promote=a.allow_promote,
                        pending=promoted and not a.allow_promote)
@@ -288,6 +293,15 @@ def _run_one(P, a, st, build, result, sync):
         result['flores'] = {k: rep[k] for k in ('delta_overall', 'delta_by_dir', 'guard_ok', 'promote_delta_reached', 'n')}
         if sync:
             store.push(a.work_dir, f"flores: chrF++ 差分 {rep['delta_overall']:+.2f}")
+    elif st == 'mine':  # 蒸留 1/2: 学習用の原文からモデルの誤訳を集める（GPU 推奨）
+        result['distill_mine'] = P.mine_distill_requests(work_dir=a.work_dir, out_dir=a.out_dir)
+        if sync:
+            store.push(a.work_dir, f"mine: 蒸留の依頼 {result['distill_mine']['requests']} 件")
+    elif st == 'distill':  # 蒸留 2/2: Gemini（無料枠）で例を作り、検証に通った分を追記（CPU・GEMINI_API_KEY が要る）
+        rep = P.run_gemini_distill(work_dir=a.work_dir)
+        result['distill'] = {k: rep[k] for k in ('teacher', 'requests', 'new_sft', 'new_cpo', 'rejected')}
+        if sync:
+            store.push(a.work_dir, f"distill: SFT +{rep['new_sft']} / CPO +{rep['new_cpo']}（{rep['teacher']}）")
     else:
         raise SystemExit(f'不明なステージ: {st}')
 

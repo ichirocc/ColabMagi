@@ -1210,6 +1210,13 @@ def prepare_reboot_v1_data(
             ordered_paths.append((p, fn))
             seen_basenames.add(fn)
 
+    # [ColabMagi 2026-12-19] アクティブ蒸留の合格分（あれば）。Phase 2 の仕上げにも入れる
+    _dist_p = os.path.join(work_dir, DISTILL_SFT_FILE)
+    if os.path.isfile(_dist_p) and DISTILL_SFT_FILE not in seen_basenames:
+        ordered_paths.append((_dist_p, DISTILL_SFT_FILE))
+        seen_basenames.add(DISTILL_SFT_FILE)
+        print(f'🧑‍🏫 アクティブ蒸留の対訳を学習に合流: {DISTILL_SFT_FILE}')
+
     extra_candidates = sorted(glob.glob(f'{work_dir}/care_*.jsonl')) + sorted(
         glob.glob(f'{extract_dir}/**/care_*.jsonl', recursive=True)
     )
@@ -1229,6 +1236,8 @@ def prepare_reboot_v1_data(
     phase2_guaranteed = []
     phase2_core = []
     phase2_files_set = set(prep['phase2_polish_files'])
+    if (cfg.get('distill') or {}).get('sft_in_phase2', True):
+        phase2_files_set.add(DISTILL_SFT_FILE)
     phase2_guaranteed_set = set(prep.get('phase2_guaranteed_files', []))
 
     for p, bn in ordered_paths:
@@ -1741,32 +1750,38 @@ def _load_cpo_pairs(work_dir: str, pipe: dict):
         print(f'🛡️ [CPO] 外部ベンチ {len(_ext_list)} ファイル・{_n_ext} 行を重複除外の対象に追加')
 
     rows = []
-    with open(path, encoding='utf-8') as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            info['read'] += 1
-            try:
-                r = json.loads(line)
-            except json.JSONDecodeError:
-                info['bad'] += 1
-                continue
-            sl = (r.get('src_lang') or '').strip()
-            tl = (r.get('tgt_lang') or '').strip()
-            s = (r.get('source') or '').strip()
-            ch = (r.get('chosen') or '').strip()
-            rj = (r.get('rejected') or '').strip()
-            if (sl, tl) not in (('ja', 'ne'), ('ne', 'ja'), ('ja', 'vi'), ('vi', 'ja')) or not (s and ch and rj) or ch == rj:
-                info['bad'] += 1
-                continue
-            if (sl, tl, _norm(s)) in leak or (tl, sl, _norm(ch)) in leak:
-                info['leak_excluded'] += 1
-                continue
-            rows.append({
-                'src_lang': sl, 'tgt_lang': tl, 'source': s, 'chosen': ch, 'rejected': rj,
-                'glossary': r.get('glossary') or [], 'domain': r.get('domain') or r.get('tag') or '',
-            })
+    _cpo_paths = [path]
+    _dcp = os.path.join(work_dir, DISTILL_CPO_FILE)
+    if os.path.isfile(_dcp):  # [ColabMagi 2026-12-19] アクティブ蒸留の合格分（同じ除外を通す）
+        _cpo_paths.append(_dcp)
+        info['distill_file'] = DISTILL_CPO_FILE
+    for _cp in _cpo_paths:
+        with open(_cp, encoding='utf-8') as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                info['read'] += 1
+                try:
+                    r = json.loads(line)
+                except json.JSONDecodeError:
+                    info['bad'] += 1
+                    continue
+                sl = (r.get('src_lang') or '').strip()
+                tl = (r.get('tgt_lang') or '').strip()
+                s = (r.get('source') or '').strip()
+                ch = (r.get('chosen') or '').strip()
+                rj = (r.get('rejected') or '').strip()
+                if (sl, tl) not in (('ja', 'ne'), ('ne', 'ja'), ('ja', 'vi'), ('vi', 'ja')) or not (s and ch and rj) or ch == rj:
+                    info['bad'] += 1
+                    continue
+                if (sl, tl, _norm(s)) in leak or (tl, sl, _norm(ch)) in leak:
+                    info['leak_excluded'] += 1
+                    continue
+                rows.append({
+                    'src_lang': sl, 'tgt_lang': tl, 'source': s, 'chosen': ch, 'rejected': rj,
+                    'glossary': r.get('glossary') or [], 'domain': r.get('domain') or r.get('tag') or '',
+                })
     info['used'] = len(rows)
     return rows, info
 
@@ -3859,6 +3874,681 @@ def rescore_gate_from_cache(work_dir: str = DEFAULT_WORK_DIR, out_name: str = 's
     with open(os.path.join(work_dir, out_name + '.md'), 'w', encoding='utf-8') as f:
         f.write('\n'.join(lines) + '\n')
     print('\n'.join(lines))
+    return rep
+
+
+# ===========================================================================
+# [ColabMagi 2026-12-19] アクティブ蒸留（最小構成）
+#   1) mine_distill_requests : 学習用の原文（Dev/Blind/外部ベンチと重複しないもの）をいまのモデルで訳し、
+#                              ゲートと同じ基準で誤った訳だけを distill_requests.jsonl に書く（GPU）
+#   2) run_gemini_distill    : 誤りごとに Gemini API（無料枠）へ「同じ型の新しい例文と正しい訳・同じ型の誤訳」を頼む（CPU）
+#                              返ってきた例は Colab 側で機械的に検証（ベンチとの類似・89 ルール・数字・文字種・既存データとの重複）し、
+#                              合格分だけを distill_sft_gemini.jsonl / distill_cpo_gemini.jsonl に追記（origin=gemini_distill）
+#   3) prepare（セル2）と CPO 読込がこの 2 ファイルを自動で使う（無ければ何もしない）
+# Dev159・Blind の問題は教師に一切渡さない（物差しを汚さないため）。判定ルールは増やさない。
+# ===========================================================================
+DISTILL_SFT_FILE = 'distill_sft_gemini.jsonl'
+DISTILL_CPO_FILE = 'distill_cpo_gemini.jsonl'
+DISTILL_REQ_FILE = 'distill_requests.jsonl'
+_DIRS4 = (('ja', 'ne'), ('ne', 'ja'), ('ja', 'vi'), ('vi', 'ja'))
+
+
+def _distill_norm(txt: str) -> str:
+    import re, unicodedata
+    return re.sub(r'\s+', ' ', unicodedata.normalize('NFKC', txt or '')).strip()
+
+
+def _distill_bench_index(work_dir: str, pipe: dict):
+    """ベンチ（2000問・Dev159・外部ベンチ・正解訳つきの追加ベンチ）の文を方向別に集める。完全一致と類似の両方の判定に使う。"""
+    import collections, glob, gzip, json, os
+    texts = collections.defaultdict(set)   # (lang) -> 正規化文の集合（原文・訳文の両方。どちら向きでも同じ文は使わない）
+
+    def _add(lang, t):
+        if lang and t:
+            texts[lang].add(_distill_norm(t))
+    b2 = os.path.join(work_dir, pipe.get('stat_eval_benchmark_file', 'eval_benchmark_2000.json'))
+    if os.path.isfile(b2):
+        with open(b2, encoding='utf-8') as f:
+            for it in json.load(f)['items']:
+                _add(it['sl'], it['src'])
+                _add(it['tl'], it.get('ref'))
+    b1 = os.path.join(work_dir, pipe.get('eval_benchmark_file', 'eval_benchmark_159.json'))
+    if os.path.isfile(b1):
+        with open(b1, encoding='utf-8') as f:
+            d = json.load(f)
+        for sl, tl, s in d.get('std_tests', []) + d.get('unseen_tests', []):
+            _add(sl, s)
+    for p in sorted(glob.glob(os.path.join(work_dir, 'external_bench_*.jsonl.gz'))):
+        try:
+            with gzip.open(p, 'rt', encoding='utf-8') as f:
+                for ln in f:
+                    if not ln.strip():
+                        continue
+                    r = json.loads(ln)
+                    dd = _ext_bench_direction(r)
+                    if '->' in dd:
+                        sl, tl = dd.split('->', 1)
+                        s, t = _ext_bench_texts(r)
+                        _add(sl, s)
+                        _add(tl, t)
+        except Exception as e:
+            print(f'⚠️ [蒸留] 外部ベンチを読めません {os.path.basename(p)}: {e}')
+    for p in sorted(glob.glob(os.path.join(work_dir, '*careref*.json')) + glob.glob(os.path.join(work_dir, '*CareRef*.json'))):
+        try:
+            with open(p, encoding='utf-8') as f:
+                d = json.load(f)
+            for it in (d.get('items') if isinstance(d, dict) else d) or []:
+                _add(it.get('sl') or it.get('src_lang'), it.get('src') or it.get('source'))
+                _add(it.get('tl') or it.get('tgt_lang'), it.get('ref') or it.get('reference') or it.get('target'))
+        except Exception as e:
+            print(f'⚠️ [蒸留] 追加ベンチを読めません {os.path.basename(p)}: {e}')
+    return {k: sorted(v) for k, v in texts.items()}
+
+
+def _distill_too_similar(lang: str, text: str, bench: dict, thr: float = 0.7):
+    """ベンチの文と完全一致、または文字の類似度が thr 以上なら、その文を返す。"""
+    import difflib
+    t = _distill_norm(text)
+    for b in bench.get(lang, ()):
+        if b == t:
+            return b
+        if abs(len(b) - len(t)) > max(len(b), len(t)) * (1 - thr):
+            continue
+        sm = difflib.SequenceMatcher(None, t, b, autojunk=False)
+        if sm.real_quick_ratio() >= thr and sm.quick_ratio() >= thr and sm.ratio() >= thr:
+            return b
+    return None
+
+
+def _distill_target_issue(sl: str, tl: str, src: str, tgt: str, cfg: dict):
+    """教師の訳そのものの検査。問題が無ければ ''。ゲートと同じ規則＋数字の一致＋文字種。"""
+    import re
+    if not src or not tgt or src.strip() == tgt.strip():
+        return 'empty_or_copy'
+    if '<|plamo:' in tgt:
+        return 'special_tok'
+    if tl == 'ne' and (re.search(r'[ぁ-んァ-ヶ一-龥]', tgt) or not re.search(r'[\u0900-\u097F]', tgt)):
+        return 'script'
+    if tl == 'vi' and (re.search(r'[ぁ-んァ-ヶ一-龥\u0900-\u097F]', tgt) or not re.search(r'[A-Za-zÀ-ỹ]', tgt)):
+        return 'script'
+    if tl == 'ja' and (re.search(r'[\u0900-\u097F]', tgt) or not re.search(r'[ぁ-んァ-ヶ一-龥]', tgt)):
+        return 'script'
+    if sl == 'ja' and not re.search(r'[ぁ-んァ-ヶ一-龥]', src):
+        return 'src_script'
+    if sl == 'ne' and not re.search(r'[\u0900-\u097F]', src):
+        return 'src_script'
+    if len(tgt) > max(180, len(src) * 6) or len(tgt) < max(2, int(len(src) * 0.15)):
+        return 'length'
+    ng = tuple(cfg.get('data_prep', {}).get('ng_ne_strict', []))
+    if tl == 'ne' and any(n in tgt for n in ng):
+        return 'ng_strict'
+    why = _faithfulness_issue(sl, tl, src, tgt, cfg.get('audit_inversion_rules', []))
+    if why:
+        return why
+    for sr in cfg.get('semantic_weakness_rules', []):
+        if _rule_matches(sr, sl, tl, src, tgt):
+            return 'sem:' + str(sr.get('reason') or sr.get('domain'))
+    dmap = str.maketrans('०१२३४५६७८९０１２３４５６７８９', '01234567890123456789')
+    sn = sorted(re.findall(r'\d+(?:[.,:/]\d+)?', src.translate(dmap)))
+    tn = sorted(re.findall(r'\d+(?:[.,:/]\d+)?', tgt.translate(dmap)))
+    if sn and sn != tn:
+        return 'digits_mismatch'
+    if sl == 'ne' and tl == 'ja' and _ne_numword_missing(src, tgt):
+        return 'ne_numword_missing'
+    return ''
+
+
+def _distill_relevant(r: dict, sem_rules: list) -> bool:
+    """禁止・数字・症状などゲートの規則に関わる原文か（On-Policy 採取と同じ考え方）。"""
+    import re
+    sl, tl, s = r['src_lang'], r['tgt_lang'], r['source']
+    if re.search(r'[0-9]', s) or _is_prohibition_or_number_row({'source': s, 'target': ''}):
+        return True
+    if sl == 'ja' and tl in ('ne', 'vi') and re.search(_JA_PROHIBIT_RE, s):
+        return True
+    if sl == 'ne' and tl == 'ja' and _ne_numword_missing(s, ''):
+        return True
+    for sr in sem_rules:
+        if (sr.get('sl') and sr['sl'] != sl) or (sr.get('tl') and sr['tl'] != tl):
+            continue
+        if sr.get('src_any') and any(_src_word_hit(w, s, sr.get('src_word_boundary', False)) for w in sr['src_any']):
+            return True
+        if sr.get('src_regex') and re.search(sr['src_regex'], s):
+            return True
+    return False
+
+
+def _distill_error_reasons(sl, tl, src, pred, cfg, ref=None) -> list:
+    import re
+    out = []
+    why = _faithfulness_issue(sl, tl, src, pred, cfg.get('audit_inversion_rules', []))
+    if why:
+        out.append(why)
+    for sr in cfg.get('semantic_weakness_rules', []):
+        if _rule_matches(sr, sl, tl, src, pred):
+            out.append(str(sr.get('reason') or sr.get('domain')))
+    if re.search(r'[0-9]', src) and not re.search(r'[0-9०-९]', pred):
+        out.append('num_miss')
+    if sl == 'ne' and tl == 'ja':
+        miss = _ne_numword_missing(src, pred)
+        if miss:
+            out.append('ne_numword:' + ','.join(map(str, miss)))
+    if not out and ref is not None:
+        cn, pn = _extract_ascii_nums(ref), _extract_ascii_nums(pred)
+        if cn and cn != pn:
+            out.append('digits_mismatch')
+        elif _PROHIB_PAT_RE.search(ref) and not _PROHIB_PAT_RE.search(pred):
+            out.append('prohibition_dropped')
+    return out or ['differs_from_reference']
+
+
+def _distill_source_rows(work_dir: str, cfg: dict):
+    """学習に使う原文の候補（care_*.jsonl・reboot_v2_care_core・legacy）。ベンチと重複する行は除く。"""
+    import glob, gzip, json, os
+    prep, pipe = cfg['data_prep'], cfg['pipeline']
+    paths = [os.path.join(work_dir, fn) for fn in prep.get('priority_datasets_ordered', [])]
+    paths += sorted(glob.glob(os.path.join(work_dir, 'care_*.jsonl')))
+    rows, seen = [], set()
+    for p in paths:
+        if not os.path.isfile(p) or p in seen:
+            continue
+        seen.add(p)
+        op = gzip.open if p.endswith('.gz') else open
+        with op(p, 'rt', encoding='utf-8') as f:
+            for ln in f:
+                if not ln.strip():
+                    continue
+                try:
+                    r = json.loads(ln)
+                except json.JSONDecodeError:
+                    continue
+                sl = (r.get('src_lang') or r.get('sl') or '').strip()
+                tl = (r.get('tgt_lang') or r.get('tl') or '').strip()
+                s = (r.get('source') or r.get('src') or '').strip()
+                t = (r.get('target') or r.get('tgt') or '').strip()
+                if (sl, tl) in _DIRS4 and s and t:
+                    rows.append({'src_lang': sl, 'tgt_lang': tl, 'source': s, 'target': t})
+    return rows
+
+
+def _distill_pick_sources(work_dir: str, cfg: dict, max_sources: int, seed: int):
+    """誤訳採取に使う学習用の原文を選ぶ（規則に関わる原文・正解訳が規則を満たす・ベンチと重複しない・方向を均等に）。"""
+    import collections, random
+    pipe = cfg['pipeline']
+    bench = _distill_bench_index(work_dir, pipe)
+    bench_sets = {k: set(v) for k, v in bench.items()}
+    sem_rules = cfg.get('semantic_weakness_rules', [])
+    pool, skipped_bench = [], 0
+    for r in _distill_source_rows(work_dir, cfg):
+        if not _distill_relevant(r, sem_rules) or _distill_target_issue(r['src_lang'], r['tgt_lang'], r['source'], r['target'], cfg):
+            continue
+        if _distill_norm(r['source']) in bench_sets.get(r['src_lang'], ()):
+            skipped_bench += 1
+            continue
+        pool.append(r)
+    uniq = {(r['src_lang'], r['tgt_lang'], r['source']): r for r in pool}
+    pool = list(uniq.values())
+    random.Random(seed).shuffle(pool)
+    # 方向がかたよらないよう、方向ごとに均等に取る
+    by_dir = collections.defaultdict(list)
+    for r in pool:
+        by_dir[(r['src_lang'], r['tgt_lang'])].append(r)
+    picked = []
+    while len(picked) < max_sources and any(by_dir.values()):
+        for k in list(by_dir):
+            if by_dir[k] and len(picked) < max_sources:
+                picked.append(by_dir[k].pop())
+    return picked, len(pool), skipped_bench
+
+
+def _distill_select_requests(picked, preds, cfg, max_requests: int, adapter_name: str = ''):
+    """誤った訳だけを依頼にする。種類ごとに順番に取り、同じ種類ばかりにしない。"""
+    import collections
+    reqs, kinds = [], collections.Counter()
+    for r, p in zip(picked, preds):
+        p = (p or '').strip()
+        if not _is_model_output_erroneous(r['src_lang'], r['tgt_lang'], r['source'], r['target'], p, cfg):
+            continue
+        rs = _distill_error_reasons(r['src_lang'], r['tgt_lang'], r['source'], p, cfg, ref=r['target'])
+        kinds[rs[0].split(':')[0]] += 1
+        reqs.append({'sl': r['src_lang'], 'tl': r['tgt_lang'], 'src': r['source'], 'ref': r['target'],
+                     'model_out': p, 'reasons': rs, 'adapter': adapter_name})
+    # 同じ種類ばかりにならないよう、種類ごとに順番に取る
+    by_kind = collections.defaultdict(list)
+    for q in reqs:
+        by_kind[q['reasons'][0].split(':')[0]].append(q)
+    out = []
+    while len(out) < max_requests and any(by_kind.values()):
+        for k in list(by_kind):
+            if by_kind[k] and len(out) < max_requests:
+                out.append(by_kind[k].pop(0))
+    return out, reqs, kinds
+
+
+def _sample_translations(model, tokenizer, prompts, stop_ids, k: int = 8, temperature: float = 0.8,
+                         max_new_toks: int = 192, top_p: float = 0.95):
+    """1 つの原文につき k 通りの訳をサンプリングする（自己蒸留用）。パディングの影響を避けるため 1 文ずつ。"""
+    import re, torch
+    outs = []
+    model.eval()
+    with torch.inference_mode():
+        for pr in prompts:
+            inp = tokenizer(pr, return_tensors='pt').to(model.device)
+            o = model.generate(**inp, max_new_tokens=max_new_toks, do_sample=True, temperature=temperature, top_p=top_p,
+                               num_return_sequences=k, eos_token_id=stop_ids, pad_token_id=tokenizer.pad_token_id,
+                               use_cache=bool(getattr(model.config, 'use_cache', False)))
+            p_len = inp['input_ids'].shape[1]
+            outs.append([re.split(r'<\|plamo:|\n', tokenizer.decode(x[p_len:], skip_special_tokens=True).strip())[0].strip()
+                         for x in o])
+    return outs
+
+
+def _self_distill_candidates(sl, tl, src, ref, greedy, samples, cfg) -> list:
+    """サンプルのうち、規則・数字の検査を通り、正解訳と比べて誤りの無いもの（重複・貪欲訳と同じものは除く）。"""
+    seen, out = set(), []
+    for s in samples:
+        s = (s or '').strip()
+        if not s or s == (greedy or '').strip() or s in seen:
+            continue
+        seen.add(s)
+        if _distill_target_issue(sl, tl, src, s, cfg):
+            continue
+        if _is_model_output_erroneous(sl, tl, src, ref, s, cfg):
+            continue
+        out.append(s)
+    return out
+
+
+def _self_distill_pick(src: str, cands: list, back: dict, ref_back: str, chrf_fn, min_chrf: float = 30.0, margin: float = 10.0):
+    """逆翻訳が原文にいちばん近い候補を選ぶ。原文の数字が逆翻訳に残らないもの、近さが足りないものは採らない。"""
+    import re
+    dmap = str.maketrans('०१२३४५६७८९０１２３４５６７８９', '01234567890123456789')
+    src_nums = sorted(re.findall(r'\d+', src.translate(dmap)))
+    floor = min_chrf
+    if ref_back:
+        floor = max(min_chrf, chrf_fn(ref_back, src) - margin)
+    best, best_sc = None, -1.0
+    for c in cands:
+        bt = back.get(c, '')
+        if src_nums and sorted(re.findall(r'\d+', bt.translate(dmap))) != src_nums:
+            continue
+        sc = chrf_fn(bt, src)
+        if sc >= floor and sc > best_sc:
+            best, best_sc = c, sc
+    return best, best_sc
+
+
+def mine_distill_requests(work_dir: str = DEFAULT_WORK_DIR, out_dir: str = DEFAULT_OUT_DIR, adapter_name: str = None,
+                          max_sources: int = None, max_requests: int = None, seed: int = 2026121901):
+    """[蒸留 1/2] 学習用の原文（Dev/Blind/外部ベンチは使わない）で、いまのモデルの誤訳を集める（GPU 推奨）。
+      (3) 自信のない文を優先: 比較用アダプター（現行本番）と訳が割れる文、サンプリングで訳がばらつく文を先に扱う
+      (2) 自己蒸留: 誤った文はモデル自身に k 通り訳させ、89 ルール・数字・逆翻訳で正しい訳を選べたら CPO ペアにする
+      それでも直せなかった文だけを Gemini への依頼（distill_requests.jsonl）にする"""
+    _install_plamo_kv_fix()
+    import gc, json, os, time, torch
+    from transformers import AutoTokenizer, AutoModelForCausalLM
+    from peft import PeftModel
+    cfg = _load_rules_cfg(work_dir)
+    pipe = cfg['pipeline']
+    dcfg = cfg.get('distill') or {}
+    scfg = dcfg.get('self_distill') or {}
+    max_sources = int(max_sources or dcfg.get('mine_max_sources', 1000))
+    max_requests = int(max_requests or dcfg.get('max_requests', 40))
+    if adapter_name is None:
+        adapter_name = next((a for a in (pipe['output_adapter_name'], 'adapter_production_current')
+                             if os.path.isfile(os.path.join(work_dir, a, 'adapter_config.json'))), None)
+    assert adapter_name, '❌ 誤訳を集めるアダプターがありません'
+    cmp_name = dcfg.get('compare_adapter', 'adapter_production_current')
+    if not cmp_name or cmp_name == adapter_name or not os.path.isfile(os.path.join(work_dir, cmp_name, 'adapter_config.json')):
+        cmp_name = None
+    picked, n_pool, skipped_bench = _distill_pick_sources(work_dir, cfg, max_sources, seed)
+    print(f'⛏️ [蒸留:採取] 候補 {n_pool} 行（ベンチ一致で除外 {skipped_bench}）から {len(picked)} 行を {adapter_name} で訳します'
+          + (f'（{cmp_name} とも比べて、訳が割れる文を優先）' if cmp_name else ''))
+    rt = _configure_runtime_resources(torch)
+    has_cuda, use_bf16 = rt['has_cuda'], rt['use_bf16']
+    bs = int(rt.get('inf_bs', 24))
+    tok = AutoTokenizer.from_pretrained(pipe['model_id'], trust_remote_code=True)
+    if tok.pad_token is None:
+        tok.pad_token = tok.eos_token
+    tag = tok.convert_tokens_to_ids('<|plamo:tag|>')
+    stop = list({t for t in [tok.eos_token_id, tag] if t is not None and t >= 0})
+    base = AutoModelForCausalLM.from_pretrained(pipe['model_id'], trust_remote_code=True,
+                                                dtype=(torch.bfloat16 if use_bf16 else torch.float32),
+                                                device_map=({'': 0} if has_cuda else 'cpu'))
+    t0 = time.time()
+    prompts = [_build_pfml3_prefix({'src_lang': r['src_lang'], 'tgt_lang': r['tgt_lang'], 'source': r['source']}) for r in picked]
+    cmp_preds = None
+    if cmp_name:
+        mc = PeftModel.from_pretrained(base, _stage_adapter_from_drive(work_dir, out_dir, cmp_name, local_prefix='distill_stage_'))
+        mc.eval()
+        cmp_preds = _translate_batched_safe(mc, tok, prompts, stop, init_bs=bs, max_new_toks=192,
+                                            label=f'蒸留:比較({cmp_name})', log_every=max(1, len(prompts) // 4))
+        base = mc.unload()
+        if hasattr(base, 'peft_config'):
+            try:
+                delattr(base, 'peft_config')
+            except Exception:
+                pass
+        del mc
+    md = PeftModel.from_pretrained(base, _stage_adapter_from_drive(work_dir, out_dir, adapter_name, local_prefix='distill_stage_'))
+    md.eval()
+    preds = _translate_batched_safe(md, tok, prompts, stop, init_bs=bs, max_new_toks=192,
+                                    label='蒸留:採取', log_every=max(1, len(prompts) // 4))
+    _, errs, kinds = _distill_select_requests(picked, preds, cfg, 10 ** 9, adapter_name)
+    src_idx = {(r['src_lang'], r['tgt_lang'], r['source']): i for i, r in enumerate(picked)}
+    for q in errs:
+        i = src_idx[(q['sl'], q['tl'], q['src'])]
+        q['disagree'] = bool(cmp_preds is not None and (cmp_preds[i] or '').strip() != (preds[i] or '').strip())
+        q['diversity'] = 0.0
+    n_dis = sum(1 for q in errs if q['disagree'])
+    # (2) 自己蒸留（訳が割れる文から先に）
+    self_pairs, fixed = [], set()
+    if scfg.get('enabled', True) and errs:
+        k = int(scfg.get('samples', 8))
+        todo = sorted(errs, key=lambda q: (not q['disagree']))[:int(scfg.get('max_sources', 200))]
+        s_prompts = [_build_pfml3_prefix({'src_lang': q['sl'], 'tgt_lang': q['tl'], 'source': q['src']}) for q in todo]
+        try:
+            samples = _sample_translations(md, tok, s_prompts, stop, k=k, temperature=float(scfg.get('temperature', 0.8)))
+        except (torch.cuda.OutOfMemoryError, RuntimeError) as e:
+            print(f'⚠️ [蒸留:自己] サンプリングを省略: {type(e).__name__}: {str(e)[:160]}')
+            samples = [[] for _ in todo]
+        cand_by_q = []
+        bt_jobs = []
+        for q, ss in zip(todo, samples):
+            q['diversity'] = round(len(set(s.strip() for s in ss if s.strip())) / max(1, k), 3)
+            cands = _self_distill_candidates(q['sl'], q['tl'], q['src'], q['ref'], q['model_out'], ss, cfg)
+            cand_by_q.append(cands)
+            for c in cands + [q['ref']]:
+                bt_jobs.append((q['tl'], q['sl'], c))
+        bt_jobs = list(dict.fromkeys(bt_jobs))
+        back = {}
+        if bt_jobs:
+            bt_out = _translate_batched_safe(md, tok, [_build_pfml3_prefix({'src_lang': a, 'tgt_lang': b, 'source': c})
+                                                       for a, b, c in bt_jobs], stop, init_bs=bs, max_new_toks=192,
+                                             label='蒸留:逆翻訳', log_every=max(1, len(bt_jobs) // 4))
+            back = {(a, b, c): o for (a, b, c), o in zip(bt_jobs, bt_out)}
+        sb = _import_sacrebleu()
+
+        def _chrf(h, r):
+            return sb.sentence_chrf(h or '', [r], word_order=2).score
+        for q, cands in zip(todo, cand_by_q):
+            if not cands:
+                continue
+            bmap = {c: back.get((q['tl'], q['sl'], c), '') for c in cands}
+            best, sc = _self_distill_pick(q['src'], cands, bmap, back.get((q['tl'], q['sl'], q['ref']), ''), _chrf,
+                                          min_chrf=float(scfg.get('bt_min_chrf', 30.0)), margin=float(scfg.get('bt_margin', 10.0)))
+            if best:
+                fixed.add((q['sl'], q['tl'], q['src']))
+                dom = 'selfdistill_' + q['reasons'][0].split(':')[0]
+                self_pairs.append({'src_lang': q['sl'], 'tgt_lang': q['tl'], 'direction': f"{q['sl']}->{q['tl']}",
+                                   'source': q['src'], 'chosen': best, 'rejected': q['model_out'], 'tag': dom,
+                                   'origin': 'self_distill', 'bt_chrf': round(sc, 1), 'date': time.strftime('%Y%m%d', time.gmtime())})
+    del md, base
+    gc.collect()
+    if has_cuda:
+        torch.cuda.empty_cache()
+    # 自己蒸留の CPO ペアを追記（既存と重複しないもの・ベンチと似ていないもの）
+    added_self = 0
+    if self_pairs:
+        bench = _distill_bench_index(work_dir, pipe)
+        have = _distill_existing_cpo_keys(work_dir, cfg)
+        with open(os.path.join(work_dir, DISTILL_CPO_FILE), 'a', encoding='utf-8') as f:
+            for r in self_pairs[:int(scfg.get('max_new_cpo_per_run', 150))]:
+                kk = (r['src_lang'], _distill_norm(r['source']))
+                if kk in have or _distill_too_similar(r['src_lang'], r['source'], bench) or _distill_too_similar(r['tgt_lang'], r['chosen'], bench):
+                    continue
+                have.add(kk)
+                f.write(json.dumps(r, ensure_ascii=False) + '\n')
+                added_self += 1
+    # (3) 直せなかった文を、訳が割れる・ばらつく順に Gemini への依頼にする
+    rest = [q for q in errs if (q['sl'], q['tl'], q['src']) not in fixed]
+    out = _distill_order_requests(rest, max_requests)
+    path = os.path.join(work_dir, DISTILL_REQ_FILE)
+    with open(path, 'w', encoding='utf-8') as f:
+        for q in out:
+            f.write(json.dumps(q, ensure_ascii=False) + '\n')
+    rep = {'sources': len(picked), 'errors': len(errs), 'disagree': n_dis, 'self_fixed': len(fixed),
+           'self_cpo_added': added_self, 'requests': len(out), 'kinds': dict(kinds), 'compare_adapter': cmp_name, 'file': path}
+    with open(os.path.join(work_dir, 'distill_mine_report.json'), 'w', encoding='utf-8') as f:
+        json.dump(rep, f, ensure_ascii=False, indent=2)
+    print(f"⛏️ [蒸留:採取] 誤訳 {len(errs)}/{len(picked)} 件（うち現行本番と訳が割れる {n_dis}）| 自己蒸留で直せた {len(fixed)} 件 → CPO +{added_self} | "
+          f"Gemini への依頼 {len(out)} 件: {path}（{time.time() - t0:.0f}s）")
+    return rep
+
+
+def _distill_order_requests(errs: list, max_requests: int) -> list:
+    """自信のない順（現行本番と訳が割れる → サンプルがばらつく）に並べ、種類ごとに順番に取る。"""
+    import collections
+    errs = sorted(errs, key=lambda q: (not q.get('disagree', False), -float(q.get('diversity', 0.0))))
+    by_kind = collections.OrderedDict()
+    for q in errs:
+        by_kind.setdefault(q['reasons'][0].split(':')[0], []).append(q)
+    out = []
+    while len(out) < max_requests and any(by_kind.values()):
+        for kk in list(by_kind):
+            if by_kind[kk] and len(out) < max_requests:
+                out.append(by_kind[kk].pop(0))
+    return out
+
+
+def _distill_existing_cpo_keys(work_dir: str, cfg: dict) -> set:
+    import json, os
+    keys = set()
+    for fn in (cfg['pipeline'].get('cpo_pairs_file') or '', DISTILL_CPO_FILE):
+        p = os.path.join(work_dir, fn) if fn else ''
+        if p and os.path.isfile(p):
+            with open(p, encoding='utf-8') as f:
+                for ln in f:
+                    if ln.strip():
+                        r = json.loads(ln)
+                        keys.add((r.get('src_lang'), _distill_norm(r.get('source', ''))))
+    return keys
+
+
+_LANG_NAME = {'ja': 'Japanese', 'ne': 'Nepali', 'vi': 'Vietnamese'}
+
+
+def _distill_prompt(q: dict, n: int) -> str:
+    sl, tl = _LANG_NAME[q['sl']], _LANG_NAME[q['tl']]
+    return (
+        'You are an expert translator for elderly-care workplaces in Japan (staff from Nepal and Vietnam).\n'
+        f'A small translation model translated this {sl} sentence into {tl} incorrectly.\n'
+        f'Source ({sl}): {q["src"]}\n'
+        f'Correct translation ({tl}): {q["ref"]}\n'
+        f'Model output (wrong): {q["model_out"]}\n'
+        f'Detected error type: {", ".join(q.get("reasons", []))}\n\n'
+        f'Write {n} NEW, different {sl} sentences from realistic care-work situations (meals, transfer, toileting, bathing, '
+        'vital signs, medication, family contact, daily conversation) that contain the SAME difficulty '
+        '(for example the same kind of number expression, prohibition, negation or symptom word), but with different '
+        'numbers, situations and wording. Do not reuse the source sentence. Keep each sentence short (under 60 characters for Japanese).\n'
+        f'For each, give the correct natural {tl} translation, and one wrong {tl} translation that makes the same kind of '
+        'mistake as the model output (for example a wrong number, a dropped prohibition, a reversed meaning).\n'
+        'Rules: keep every number exactly; write numbers as Arabic digits in Japanese and Vietnamese; '
+        'in Nepali, a prohibition must be written with "...नु हुँदैन"; no explanations, no romanization.\n'
+        'Return ONLY JSON: {"examples": [{"source": "...", "target": "...", "wrong": "..."}]}'
+    )
+
+
+def _gemini_list_models(api_key: str, timeout: int = 30) -> list:
+    import json, urllib.request
+    url = f'https://generativelanguage.googleapis.com/v1beta/models?key={api_key}&pageSize=200'
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        d = json.loads(r.read().decode('utf-8'))
+    return [m for m in d.get('models', []) if 'generateContent' in (m.get('supportedGenerationMethods') or [])]
+
+
+def _gemini_pick_model(models: list) -> str:
+    """無料枠で使える flash 系のうち、版の数字がいちばん新しいもの（lite・preview・実験版は後回し）。"""
+    import re
+    best, best_key = None, None
+    for m in models:
+        name = m.get('name', '').split('/')[-1]
+        mm = re.match(r'gemini-(\d+(?:\.\d+)?)-flash(.*)$', name)
+        if not mm:
+            continue
+        tail = mm.group(2)
+        key = (float(mm.group(1)), 'lite' not in tail, 'preview' not in tail and 'exp' not in tail, tail == '')
+        if best_key is None or key > best_key:
+            best, best_key = name, key
+    return best
+
+
+def _gemini_generate(api_key: str, model: str, prompt: str, timeout: int = 120, retries: int = 5) -> str:
+    import json, time, urllib.error, urllib.request
+    url = f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent'
+    body = json.dumps({'contents': [{'role': 'user', 'parts': [{'text': prompt}]}],
+                       'generationConfig': {'temperature': 0.8, 'responseMimeType': 'application/json'}}).encode('utf-8')
+    wait = 15
+    for i in range(retries):
+        req = urllib.request.Request(url, data=body, headers={'Content-Type': 'application/json', 'x-goog-api-key': api_key})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                d = json.loads(r.read().decode('utf-8'))
+            parts = ((d.get('candidates') or [{}])[0].get('content') or {}).get('parts') or []
+            return ''.join(p.get('text', '') for p in parts)
+        except urllib.error.HTTPError as e:
+            if e.code in (429, 500, 503) and i < retries - 1:
+                print(f'   ⏳ Gemini {e.code}（回数制限など）→ {wait}s 待って再試行')
+                time.sleep(wait)
+                wait = min(wait * 2, 120)
+                continue
+            raise
+    return ''
+
+
+def _distill_parse(text: str) -> list:
+    import json, re
+    if not text:
+        return []
+    try:
+        d = json.loads(text)
+    except json.JSONDecodeError:
+        m = re.search(r'\{.*\}', text, re.S)
+        if not m:
+            return []
+        try:
+            d = json.loads(m.group(0))
+        except json.JSONDecodeError:
+            return []
+    ex = d.get('examples') if isinstance(d, dict) else d
+    return [x for x in (ex or []) if isinstance(x, dict)]
+
+
+def _distill_existing_keys(work_dir: str, cfg: dict) -> set:
+    import json, os
+    keys = {(r['src_lang'], _distill_norm(r['source'])) for r in _distill_source_rows(work_dir, cfg)}
+    for fn in (DISTILL_SFT_FILE, cfg['pipeline'].get('cpo_pairs_file') or '', DISTILL_CPO_FILE):
+        p = os.path.join(work_dir, fn) if fn else ''
+        if p and os.path.isfile(p):
+            with open(p, encoding='utf-8') as f:
+                for ln in f:
+                    if ln.strip():
+                        r = json.loads(ln)
+                        keys.add((r.get('src_lang'), _distill_norm(r.get('source', ''))))
+    return keys
+
+
+def run_gemini_distill(work_dir: str = DEFAULT_WORK_DIR, api_key: str = None, model: str = None,
+                       max_requests: int = None, per_request: int = None, min_interval_s: float = None,
+                       generate_fn=None):
+    """[蒸留 2/2] distill_requests.jsonl の誤りごとに Gemini（無料枠）へ新しい例を頼み、機械検証に通った分だけを追記する（CPU）。
+    api_key は引数・環境変数 GEMINI_API_KEY・Colab シークレット GEMINI_API_KEY の順に探す。
+    generate_fn(prompt)->str を渡すと API の代わりに使う（テスト用）。"""
+    import collections, json, os, time
+    cfg = _load_rules_cfg(work_dir)
+    pipe = cfg['pipeline']
+    dcfg = cfg.get('distill') or {}
+    max_requests = int(max_requests or dcfg.get('max_requests', 40))
+    per_request = int(per_request or dcfg.get('examples_per_request', 4))
+    min_interval_s = float(dcfg.get('min_interval_s', 7.0) if min_interval_s is None else min_interval_s)
+    max_sft = int(dcfg.get('max_new_sft_per_run', 200))
+    max_cpo = int(dcfg.get('max_new_cpo_per_run', 100))
+    sim_thr = float(dcfg.get('bench_similarity_max', 0.7))
+    req_path = os.path.join(work_dir, DISTILL_REQ_FILE)
+    assert os.path.isfile(req_path), f'❌ {DISTILL_REQ_FILE} がありません。先に mine_distill_requests() を実行してください'
+    with open(req_path, encoding='utf-8') as f:
+        reqs = [json.loads(ln) for ln in f if ln.strip()][:max_requests]
+    if generate_fn is None:
+        if not api_key:
+            api_key = os.environ.get('GEMINI_API_KEY', '').strip()
+        if not api_key:
+            try:
+                from google.colab import userdata  # type: ignore
+                api_key = (userdata.get('GEMINI_API_KEY') or '').strip()
+            except Exception:
+                api_key = ''
+        assert api_key, '❌ GEMINI_API_KEY がありません（Colab のシークレット、または GitHub Secrets に登録してください）'
+        if not model:
+            model = dcfg.get('gemini_model') or _gemini_pick_model(_gemini_list_models(api_key))
+        assert model, '❌ 使える Gemini のモデルが見つかりません'
+        _key = api_key
+
+        def generate_fn(prompt):
+            return _gemini_generate(_key, model, prompt)
+    model = model or 'custom'
+    bench = _distill_bench_index(work_dir, pipe)
+    have = _distill_existing_keys(work_dir, cfg)
+    stamp = time.strftime('%Y%m%d', time.gmtime())
+    sft_new, cpo_new, rejects = [], [], collections.Counter()
+    leak_examples = []
+    print(f'🧑‍🏫 [蒸留:教師] {model} に {len(reqs)} 件を依頼（1件あたり {per_request} 例）。検証はこちら側で行います')
+    last = 0.0
+    for qi, q in enumerate(reqs):
+        if len(sft_new) >= max_sft:
+            break
+        dt = time.time() - last
+        if dt < min_interval_s:
+            time.sleep(min_interval_s - dt)
+        last = time.time()
+        try:
+            exs = _distill_parse(generate_fn(_distill_prompt(q, per_request)))
+        except Exception as e:
+            rejects['api_error'] += 1
+            print(f'   ⚠️ 依頼 {qi + 1}: {type(e).__name__}: {str(e)[:160]}')
+            continue
+        sl, tl = q['sl'], q['tl']
+        for ex in exs[:per_request]:
+            s = _norm_digits(str(ex.get('source') or '').strip())
+            t = _norm_digits(str(ex.get('target') or '').strip())
+            w = str(ex.get('wrong') or '').strip()
+            k = (sl, _distill_norm(s))
+            if not s or not t:
+                rejects['empty'] += 1
+                continue
+            if k in have:
+                rejects['duplicate'] += 1
+                continue
+            hit = _distill_too_similar(sl, s, bench, sim_thr) or _distill_too_similar(tl, t, bench, sim_thr)
+            if hit:
+                rejects['bench_similar'] += 1
+                if len(leak_examples) < 5:
+                    leak_examples.append([s, hit])
+                continue
+            why = _distill_target_issue(sl, tl, s, t, cfg)
+            if why:
+                rejects['target:' + why.split(':')[0]] += 1
+                continue
+            have.add(k)
+            dom = 'distill_' + (q.get('reasons') or ['x'])[0].split(':')[0]
+            sft_new.append({'src_lang': sl, 'tgt_lang': tl, 'direction': f'{sl}->{tl}', 'source': s, 'target': t,
+                            'domain': dom, 'origin': 'gemini_distill', 'teacher': model, 'date': stamp})
+            if w and w != t and len(cpo_new) < max_cpo and _is_model_output_erroneous(sl, tl, s, t, w, cfg):
+                cpo_new.append({'src_lang': sl, 'tgt_lang': tl, 'direction': f'{sl}->{tl}', 'source': s, 'chosen': t,
+                                'rejected': w, 'tag': dom, 'origin': 'gemini_distill', 'teacher': model, 'date': stamp})
+            elif w:
+                rejects['cpo_wrong_not_detected'] += 1
+    for fn, rows in ((DISTILL_SFT_FILE, sft_new), (DISTILL_CPO_FILE, cpo_new)):
+        if rows:
+            with open(os.path.join(work_dir, fn), 'a', encoding='utf-8') as f:
+                for r in rows:
+                    f.write(json.dumps(r, ensure_ascii=False) + '\n')
+    rep = {'teacher': model, 'requests': len(reqs), 'new_sft': len(sft_new), 'new_cpo': len(cpo_new),
+           'rejected': dict(rejects), 'bench_similar_examples': leak_examples,
+           'by_direction': dict(collections.Counter(r['direction'] for r in sft_new))}
+    with open(os.path.join(work_dir, 'distill_report.json'), 'w', encoding='utf-8') as f:
+        json.dump(rep, f, ensure_ascii=False, indent=2)
+    print(f"🧑‍🏫 [蒸留:教師] 合格 SFT {len(sft_new)} 行 / CPO {len(cpo_new)} 組 → {DISTILL_SFT_FILE}, {DISTILL_CPO_FILE} に追記 | "
+          f"不合格 {dict(rejects)} | 方向別 {rep['by_direction']}")
     return rep
 
 

@@ -8843,5 +8843,28 @@
       "flores_promote_delta_ge": 0.3
     },
     "flores_per_dir": 250
+  },
+  "distill": {
+    "_note": "アクティブ蒸留（最小構成＋自己蒸留＋自信のない文の優先）。Dev159・Blind は使わない。(3) 現行本番と訳が割れる文・サンプルがばらつく文を優先 → (2) 自己蒸留で直せたら CPO（distill_cpo_gemini.jsonl, origin=self_distill）→ 直せなかった文だけ Gemini 無料枠へ",
+    "mine_after_gate": true,
+    "mine_max_sources": 1000,
+    "max_requests": 40,
+    "examples_per_request": 4,
+    "min_interval_s": 7.0,
+    "max_new_sft_per_run": 200,
+    "max_new_cpo_per_run": 100,
+    "bench_similarity_max": 0.7,
+    "sft_in_phase2": true,
+    "gemini_model": "",
+    "compare_adapter": "adapter_production_current",
+    "self_distill": {
+      "enabled": true,
+      "samples": 8,
+      "temperature": 0.8,
+      "max_sources": 200,
+      "bt_min_chrf": 30.0,
+      "bt_margin": 10.0,
+      "max_new_cpo_per_run": 150
+    }
   }
 }

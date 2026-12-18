@@ -51,6 +51,7 @@ PULL_PATTERNS = [
     'magi_flags/*',                  # fp16 が不安定だった印（NO_FP16）など
     'flores_cache.json',             # v2 ゲート: 同じアダプターの FLORES-200 スコアを再利用
     'gen_cache/*',                   # v2 ゲート: 同じアダプターの 2000問の訳を再利用（本番ぶんの推論を省く）
+    'distill_*',                     # アクティブ蒸留: 依頼(distill_requests)・合格分(distill_sft/cpo_gemini)・報告。Drive 同期では消さない
 ]
 
 # パイプラインが work_dir に書くもの
@@ -72,6 +73,7 @@ PUSH_PATTERNS = [
     'gen_cache/*',
     'flores_eval_reboot_v*.json',
     'flores_eval_reboot_v*.md',
+    'distill_*',
 ]
 
 # 本番に効くファイル。allow_promote=False のときは前のバージョンのまま

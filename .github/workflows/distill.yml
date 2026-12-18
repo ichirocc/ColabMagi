@@ -1,0 +1,46 @@
+# アクティブ蒸留 2/2（CPU）: magi-store の distill_requests.jsonl（ゲートの後に自動で作られる）を Gemini API（無料枠）に渡し、
+# こちら側の機械検証（ベンチとの類似・89 ルール・数字・文字種・重複）に通った例だけを distill_sft/cpo_gemini.jsonl に追記して保存する。
+# 必要なもの: GitHub Secrets の GEMINI_API_KEY（Google AI Studio で無料発行。課金は有効にしない）
+name: アクティブ蒸留（Gemini 無料枠）
+on:
+  workflow_dispatch:
+    inputs:
+      then_prepare:
+        description: '終わったら学習データを作り直す（prepare）'
+        type: boolean
+        default: true
+      then_train:
+        description: 'prepare の後に GPU 学習（train → loop → gate）も始める'
+        type: boolean
+        default: false
+concurrency: magi-pipeline
+permissions:
+  contents: read
+  actions: write
+jobs:
+  distill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+      KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -q -U kaggle six
+      - name: Gemini で例を作り、検証に通った分を保存
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          if [ -z "$GEMINI_API_KEY" ]; then echo "❌ GitHub Secrets に GEMINI_API_KEY がありません"; exit 1; fi
+          python runner/run_stage.py --stage distill
+          cat /tmp/magi/work/distill_report.json >> "$GITHUB_STEP_SUMMARY" || true
+      - name: 学習データを作り直す（prepare）。必要なら GPU 学習も起動
+        if: inputs.then_prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -X POST "repos/${{ github.repository }}/actions/workflows/prepare.yml/dispatches" \
+            -f ref="${{ github.ref_name }}" -f "inputs[then_train]=${{ inputs.then_train }}"

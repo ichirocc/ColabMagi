@@ -17,7 +17,7 @@ on:
         description: 終わったら GPU ステージ（train から自動続行）を起動する
         type: boolean
         default: false
-concurrency: magi-pipeline
+concurrency: magi-prepare-now  # 一時的: GPU の FLORES 実行中でも CPU の準備を先に始める（起動後すぐ戻す）
 permissions:
   contents: read
   actions: write  # then_train で GPU ステージを起動するため

@@ -4559,7 +4559,10 @@ def gate_round_score(rep: dict) -> list:
     cr = float(((rep or {}).get('care_ref_200') or {}).get('delta_overall') or 0.0)
     fr = (rep or {}).get('field_regression_48') or {}
     frd = int(fr.get('delta_hits') or 0)
-    return [-n_fail, crit, net + frd, round(fl + cr, 3)]
+    sem = (rep or {}).get('semantic') or {}
+    jd = sem.get('judge') or {}
+    cm = sum(float(v.get('delta') or 0.0) for v in (sem.get('comet') or {}).values()) * 100.0  # COMET 0.01 ≒ chrF 1
+    return [-n_fail, crit, net + frd + int(jd.get('wins', 0) or 0) - int(jd.get('losses', 0) or 0), round(fl + cr + cm, 3)]
 
 
 def plan_next_distill_round(work_dir: str = DEFAULT_WORK_DIR, rep: dict = None) -> dict:
@@ -4606,6 +4609,105 @@ def plan_next_distill_round(work_dir: str = DEFAULT_WORK_DIR, rep: dict = None) 
         json.dump(plan, f, ensure_ascii=False, indent=2)
     print('🧭 [強化ラウンドの作戦] ' + (' / '.join(reasons) if reasons else '特に重点なし（自己蒸留のみ）') + f" | 判定の良さ {plan['score']}")
     return plan
+
+
+SEMANTIC_CACHE_FILE = 'semantic_cache.json'
+
+
+def _import_semantic():
+    import importlib, os, sys
+    d = os.path.dirname(os.path.abspath(__file__))
+    if d not in sys.path:
+        sys.path.insert(0, d)
+    return importlib.import_module('semantic_eval')
+
+
+def _semantic_spec(gate: dict, flores=None, care_ref=None, blind=None) -> dict:
+    """COMET・判定役 LLM の入力を組む。flores/care_ref = (items, cand_preds, base_preds)、blind = (items, cand, base, cand_pass, base_pass, idx)。"""
+    sem = gate.get('semantic') or {}
+    sets, judge_items = {}, []
+    for name, part in (('general', flores), ('care_ref', care_ref)):
+        if not part:
+            continue
+        its, c, b = part
+        ix = [i for i, x in enumerate(its) if x.get('ref') and c[i] is not None and b[i] is not None]
+        if ix:
+            sets[name] = {'src': [its[i]['src'] for i in ix], 'ref': [its[i]['ref'] for i in ix],
+                          'cand': [c[i] or '' for i in ix], 'base': [b[i] or '' for i in ix],
+                          'dirs': [f"{its[i]['sl']}->{its[i]['tl']}" for i in ix]}
+    if blind:
+        its, c, b, cp, bp, idx = blind
+        ix = [i for i in idx if its[i].get('ref') and c[i] is not None and b[i] is not None]
+        if ix:
+            sets['blind_ref'] = {'src': [its[i]['src'] for i in ix], 'ref': [its[i]['ref'] for i in ix],
+                                 'cand': [c[i] or '' for i in ix], 'base': [b[i] or '' for i in ix],
+                                 'dirs': [f"{its[i]['sl']}->{its[i]['tl']}" for i in ix]}
+        cand_j = [{'_i': i, 'id': its[i].get('id', i), 'set': 'blind', 'sl': its[i]['sl'], 'tl': its[i]['tl'], 'src': its[i]['src'],
+                   'ref': its[i].get('ref'), 'rule_cand': bool(cp[i]), 'rule_base': bool(bp[i])} for i in idx]
+        judge_items += cand_j
+        jc, jb = {i: c[i] for i in idx}, {i: b[i] for i in idx}
+    else:
+        jc, jb = {}, {}
+    if care_ref:
+        its, c, b = care_ref
+        for k, x in enumerate(its):
+            judge_items.append({'_i': 100000 + k, 'id': x.get('id', k), 'set': 'care_ref', 'sl': x['sl'], 'tl': x['tl'], 'src': x['src'], 'ref': x.get('ref')})
+            jc[100000 + k], jb[100000 + k] = c[k], b[k]
+    _se = _import_semantic()
+    judge_items = _se.judge_pairs(judge_items, [jc[x['_i']] for x in judge_items], [jb[x['_i']] for x in judge_items],
+                                  int(sem.get('judge_max_items', 800)))
+    return {'comet_sets': sets, 'judge_items': judge_items, 'judge_model': sem.get('judge_model', _se.JUDGE_MODEL),
+            'judge_margin': float(sem.get('judge_margin', 0.1)), 'n_boot': int(sem.get('bootstrap_samples', 1000))}
+
+
+def _run_semantic_eval(work_dir: str, spec: dict, timeout_s: int = 3600) -> dict:
+    """子プロセスで COMET・判定役 LLM を動かす（子には GPU を全部見せる）。同じ入力なら前回の結果を再利用。"""
+    import hashlib, json, os, subprocess, sys, tempfile
+    key = hashlib.sha256(json.dumps(spec, ensure_ascii=False, sort_keys=True).encode('utf-8')).hexdigest()[:24]
+    cache_p = os.path.join(work_dir, SEMANTIC_CACHE_FILE)
+    cache = _read_json_safe(cache_p)
+    if isinstance(cache.get(key), dict) and not cache[key].get('errors'):
+        print('♻️ [COMET・判定役] 前回の結果を再利用（同じ訳・同じ設定）')
+        return cache[key]
+    td = tempfile.mkdtemp(prefix='magi_sem_')
+    sp, op = os.path.join(td, 'spec.json'), os.path.join(td, 'out.json')
+    with open(sp, 'w', encoding='utf-8') as f:
+        json.dump(dict(spec, out=op), f, ensure_ascii=False)
+    env = dict(os.environ)
+    devs = (os.environ.get('MAGI_DDP_DEVICES') or '').strip()
+    if devs:
+        env['CUDA_VISIBLE_DEVICES'] = devs
+    env['PYTHONPATH'] = os.path.dirname(os.path.abspath(__file__)) + os.pathsep + env.get('PYTHONPATH', '')
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'semantic_eval.py')
+    try:
+        subprocess.run([sys.executable, '-u', script, sp], env=env, timeout=timeout_s, check=False)
+    except subprocess.TimeoutExpired:
+        return {'comet': None, 'judge': None, 'errors': [f'timeout {timeout_s}s']}
+    res = _read_json_safe(op) or {'comet': None, 'judge': None, 'errors': ['子プロセスが結果を書かずに終了']}
+    if not res.get('errors'):
+        cache[key] = res
+        _write_json_safe(cache_p, cache)
+    return res
+
+
+def _semantic_guards(res: dict, gate: dict) -> dict:
+    """ユーザー 2026-12-20 の選択: COMET が本番より有意に下がる、または判定役で本番が有意に勝つなら昇格しない。測れなかったものは止めない（未測定）。"""
+    _se = _import_semantic()
+    sem = gate.get('semantic') or {}
+    alpha = float(sem.get('alpha', 0.05))
+    fails, notes = [], []
+    comet = (res or {}).get('comet') or {}
+    if not comet:
+        notes.append('COMET 未測定')
+    for name, s in comet.items():
+        if sem.get('comet_guard', True) and not _se.comet_guard(s, alpha, float(sem.get('comet_min_drop', 0.0))):
+            fails.append(f"COMET {name} 有意に低下({s['delta']:+.4f}, p={s['p_two_sided']})")
+    j = (res or {}).get('judge')
+    if not j:
+        notes.append('判定役 LLM 未測定')
+    elif sem.get('judge_guard', True) and not _se.judge_guard(j, alpha):
+        fails.append(f"判定役 LLM で本番が有意に優勢(候補{j['wins']}勝/本番{j['losses']}勝, p={j['p_sign']})")
+    return {'ok': not fails, 'fails': fails, 'notes': notes}
 
 
 def _non_inferiority_check(mc: dict, reg_rate: float, gate: dict, ni: dict, cand_crit: int, base_crit: int,
@@ -5229,6 +5331,34 @@ def run_blind_statistical_gate_2000(
             except Exception as _fre:
                 print(f'⚠️ FieldReg-48 の評価を省略: {type(_fre).__name__}: {_fre}')
 
+            # --- [ColabMagi 2026-12-20 ユーザー選択] 意味の近さ: COMET（参照訳つき）と判定役 LLM（訳が違う問題の一対比較）---
+            # どちらも「本番より有意に悪い」なら昇格しない。動かなかったときは止めずに「未測定」として記録する。
+            semantic_summary = None
+            semantic_ok = True
+            if (gate.get('semantic') or {}).get('enabled', True) and has_cuda:
+                try:
+                    _sem_fl = None
+                    if flores_status == 'ok' and locals().get('_fc') and locals().get('_fb'):
+                        _sem_fl = (_f_items, _fc['preds'], _fb['preds'])
+                    _sem_cr = (_cr_items, _crc, _crb) if care_ref_summary else None
+                    _sem_bl = (items, cand_sc['gens'], base_sc['gens'], cand_sc['per_pass'], base_sc['per_pass'], blind_indices)
+                    _sem_spec = _semantic_spec(gate, _sem_fl, _sem_cr, _sem_bl)
+                    _sem_sets_txt = ', '.join('%s %d問' % (k, len(v['src'])) for k, v in _sem_spec['comet_sets'].items())
+                    print(f"🧠 [COMET・判定役] COMET {_sem_sets_txt} / 判定役 {len(_sem_spec['judge_items'])}問（候補と本番の訳が違う問題）")
+                    _t_sem = time.time()
+                    _sem_res = _run_semantic_eval(work_dir, _sem_spec, int((gate.get('semantic') or {}).get('timeout_s', 3600)))
+                    _sem_g = _semantic_guards(_sem_res, gate)
+                    semantic_ok = _sem_g['ok']
+                    semantic_summary = {'comet': _sem_res.get('comet'), 'judge': {k: v for k, v in (_sem_res.get('judge') or {}).items() if k != 'items'} or None,
+                                        'errors': _sem_res.get('errors'), 'guard': _sem_g, 'sec': round(time.time() - _t_sem, 1)}
+                    with open(os.path.join(work_dir, f'stat_eval_semantic_{cand_name}.json'), 'w', encoding='utf-8') as _fse:
+                        json.dump(dict(semantic_summary, judge_items=(_sem_res.get('judge') or {}).get('items')), _fse, ensure_ascii=False, indent=2)
+                    print(f"🧠 [COMET・判定役] guard_ok={semantic_ok} {' / '.join(_sem_g['fails'] + _sem_g['notes'])} ({semantic_summary['sec']}s)")
+                except Exception as _sme:
+                    import traceback as _tb
+                    _tb.print_exc()
+                    print(f'⚠️ COMET・判定役の評価を省略（未測定・判定は止めない）: {type(_sme).__name__}: {_sme}')
+
             # [ColabMagi 2026-12-20] 非劣性ゲート（rules non_inferiority.enabled）: Blind は両者 99% 台で「有意な改善」が出にくいので、
             # 「どの物差しでも有意に悪くない」＋「どこかで勝つ」でも昇格候補にする。昇格そのものは今までどおり人の承認が要る
             ni_cfg = gate.get('non_inferiority') or {}
@@ -5240,7 +5370,7 @@ def run_blind_statistical_gate_2000(
                 print(f"⚖️ [非劣性ゲート] ok={ni_ok} | {ni_info['why']}")
                 if ni_ok:  # 非劣性では「有意に悪くない」が劣化ガードの代わり
                     flores_guard_ok = care_ref_guard_ok = True
-            if (stat_ok or flores_promote_ok or care_ref_promote_ok or ni_ok) and dir_ok and crit_ok and fresh_ok and flores_guard_ok and care_ref_guard_ok and glossary_guard_ok and field_reg_guard_ok:
+            if (stat_ok or flores_promote_ok or care_ref_promote_ok or ni_ok) and dir_ok and crit_ok and fresh_ok and flores_guard_ok and care_ref_guard_ok and glossary_guard_ok and field_reg_guard_ok and semantic_ok:
                 if os.path.exists(latest_gguf):
                     if not os.path.exists(backup_gguf):
                         shutil.copy2(latest_gguf, backup_gguf)
@@ -5284,6 +5414,8 @@ def run_blind_statistical_gate_2000(
                 if not field_reg_guard_ok and field_regression_summary:
                     _frbt = f" / 現行{field_regression_summary['baseline_hits']}" if field_regression_summary.get('baseline_hits') is not None else ''
                     fails.append(f"FieldReg-48 現場回帰未達({field_regression_summary['hits']}/{field_regression_summary['n']}={field_regression_summary['pass_rate'] * 100:.1f}%{_frbt})")
+                if not semantic_ok and semantic_summary:
+                    fails.extend(semantic_summary['guard']['fails'])
                 promo_reason = '昇格見送り: ' + ' / '.join(fails) + ' → personal_lora.gguf を安全保護'
 
     # [ColabMagi 2026-12-19] 介護分野の正解訳つき評価: Blind のうち正解訳(ref)がある問題で chrF++ を比べる（判定には使わない）
@@ -5330,6 +5462,7 @@ def run_blind_statistical_gate_2000(
         'care_ref_200': care_ref_summary if compare_baseline and base_name else None,
         'glossary_50': locals().get('glossary_summary'),
         'field_regression_48': locals().get('field_regression_summary'),
+        'semantic': locals().get('semantic_summary'),
         'flores_status': (flores_status if compare_baseline and base_name else 'no_baseline'),
         'care_ref_chrf': care_ref,
     }
@@ -5408,6 +5541,22 @@ def run_blind_statistical_gate_2000(
                          + f" / 分類別 {_frs['by_category']} / 方向別 {_frs['by_dir']}"])
         for _ff in _frs.get('failures') or []:
             md_lines.append(f"  - ❌ [{_ff['id']}][{_ff['category']}][{_ff['dir']}] {_ff['src']} → {_ff['pred']} {_ff['reasons']}")
+    _sem = report_json.get('semantic')
+    if _sem:
+        md_lines.extend(['', '## 意味の近さ（COMET・判定役 LLM。本番より有意に悪ければ昇格しない）',
+                         f"- 判定: {'OK' if _sem['guard']['ok'] else '不可'} {' / '.join(_sem['guard']['fails'] + _sem['guard']['notes'])}"])
+        for _k, _v in (_sem.get('comet') or {}).items():
+            md_lines.append(f"- COMET {_k}（{_v['n']}問）: 新 {_v['candidate']:.4f} / 現行 {_v['baseline']:.4f} / 差 {_v['delta']:+.4f}"
+                            f"（95%CI {_v['ci95'][0]:+.4f}〜{_v['ci95'][1]:+.4f}, p={_v['p_two_sided']}）"
+                            + ' / 方向別 ' + ', '.join('%s %+.4f' % (d, x['delta']) for d, x in (_v.get('by_dir') or {}).items()))
+        _jj = _sem.get('judge')
+        if _jj:
+            _ra = _jj.get('rule_agreement') or {}
+            md_lines.append(f"- 判定役 {_jj['model']}（訳が違う {_jj['n']}問）: 新の勝ち {_jj['wins']} / 現行の勝ち {_jj['losses']} / 引き分け {_jj['ties']}"
+                            f"（符号検定 p={_jj['p_sign']}） / ルール判定と一致 {_ra.get('agree')}/{(_ra.get('agree') or 0) + (_ra.get('disagree') or 0)}"
+                            + ' / 方向別 ' + ', '.join('%s +%d/-%d' % (d, x['wins'], x['losses']) for d, x in (_jj.get('by_dir') or {}).items()))
+        if _sem.get('errors'):
+            md_lines.append(f"- 測れなかったもの: {_sem['errors']}")
     md_lines.extend(['', f"## 外部 FLORES-200 devtest（chrF++） — 状態: `{report_json.get('flores_status', 'not_run')}`"])
     if _fl:
         md_lines.extend([

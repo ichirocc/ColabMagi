@@ -39,6 +39,7 @@ PULL_PATTERNS = [
     'glossary50_cache.json',         # Glossary-50 の訳（同じアダプターなら再利用）
     'eval_benchmark_field_regression*.jsonl',  # Drive v4: 現場回帰 FieldReg-48（Penta-Gate・学習から隔離）
     'field_reg_cache.json',
+    'semantic_cache.json',           # COMET・判定役 LLM の結果（同じ訳なら再利用）
     '*.jsonl.gz',                    # v2: legacy_cleaned / external_bench_*（FLORES-200 など。CPO のリーク隔離にも使う）
     '*.zip',                         # check_environment が展開
     'adapter_stage11_v5/*',          # baseline_adapter_candidates
@@ -89,7 +90,9 @@ PUSH_PATTERNS = [
     'care_ref_cache.json',           # CareRef-200 の訳（同じアダプターなら再利用）
     'glossary50_cache.json',
     'field_reg_cache.json',
+    'semantic_cache.json',           # COMET・判定役 LLM の結果（同じ訳なら再利用）
     'stat_eval_care_ref_outputs_*.json',
+    'stat_eval_semantic_*.json',
     'stat_eval_rescore*',
     'logs/*',                        # Kaggle の実行ログ全体（Actions には末尾しか出ないため）
 ]

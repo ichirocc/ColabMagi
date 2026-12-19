@@ -8996,7 +8996,20 @@
         "_note": "ColabMagi 2026-12-20: promote candidate if Blind/FLORES/CareRef not significantly worse (McNemar / bootstrap CI upper >= 0), fatal not more, and wins somewhere. Enabled only on user choice."
       },
       "field_regression_min_pass_rate": 0.9,
-      "field_regression_forbid_baseline_regression": true
+      "field_regression_forbid_baseline_regression": true,
+      "semantic": {
+        "_comment": "ユーザー 2026-12-20 選択: COMET(wmt22-comet-da) と判定役 LLM(Qwen2.5-7B-Instruct, 判定のみ) の両方を昇格の条件にする。本番より有意に悪ければ昇格しない。測れなければ未測定で止めない。",
+        "enabled": true,
+        "comet_guard": true,
+        "comet_min_drop": 0.0,
+        "judge_guard": true,
+        "alpha": 0.05,
+        "judge_model": "Qwen/Qwen2.5-7B-Instruct",
+        "judge_max_items": 800,
+        "judge_margin": 0.1,
+        "bootstrap_samples": 1000,
+        "timeout_s": 3600
+      }
     },
     "flores_per_dir": 5000
   },

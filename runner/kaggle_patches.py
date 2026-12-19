@@ -107,8 +107,13 @@ def _ddp_train(trainer, saved: str):
     import torch
     devs = _ddp_devices()
     model = trainer.model
-    if not devs or _PIPE['mod'] is None or not hasattr(model, 'peft_config') or trainer.train_dataset is None \
-            or len(trainer.train_dataset) < DDP_MIN_ROWS or not hasattr(trainer.train_dataset, 'save_to_disk'):
+    why = ('GPU が 2 枚ない' if not devs else 'パイプライン未登録' if _PIPE['mod'] is None
+           else 'LoRA でない' if not hasattr(model, 'peft_config') else '学習データなし' if trainer.train_dataset is None
+           else f'行数が少ない({len(trainer.train_dataset)}<{DDP_MIN_ROWS})' if len(trainer.train_dataset) < DDP_MIN_ROWS
+           else f'データ形式 {type(trainer.train_dataset).__name__}' if not hasattr(trainer.train_dataset, 'save_to_disk') else '')
+    if why:
+        if devs:
+            print(f'ℹ️ [MAGI] この学習は 1 枚で行います（{why}）', flush=True)
         return None
     from transformers.trainer_callback import TrainerState
     from transformers.trainer_utils import TrainOutput
@@ -302,7 +307,19 @@ def apply(pipeline_module=None) -> dict:
                 self.hit = False
                 self.bad = 0
 
+            def on_train_begin(self, args, state, control, **kw):
+                self.t0 = time.time()
+                return control
+
             def on_log(self, args, state, control, logs=None, **kw):
+                # 速度の記録: 学習 loss の 4 回に 1 回、経過時間と 1 周あたりの見込みを出す（2 枚か 1 枚かも）
+                if logs and 'loss' in logs and state.is_world_process_zero and getattr(self, 't0', 0):
+                    self.nlog = getattr(self, 'nlog', 0) + 1
+                    if self.nlog % 4 == 1 and state.epoch:
+                        mins = (time.time() - self.t0) / 60
+                        ws = int(os.environ.get('WORLD_SIZE') or 1)
+                        print(f'⏱️ [MAGI] 学習 {state.global_step}/{state.max_steps} 歩（{state.epoch:.2f} 周）: '
+                              f'経過 {mins:.1f} 分・1 周あたり約 {mins / state.epoch:.0f} 分・GPU {ws} 枚', flush=True)
                 # fp16 で桁あふれ: 学習 loss が3回続けて、または評価 loss が1回でも inf/NaN → fp32 に切り替えるため止める
                 if not use_fp16 or not logs:
                     return control

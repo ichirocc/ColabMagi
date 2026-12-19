@@ -297,6 +297,8 @@ def apply(pipeline_module=None) -> dict:
                 super().__init__(*a, **kw)
         _TAfp16.__name__ = 'TrainingArguments'
         transformers.TrainingArguments = _TAfp16
+        import transformers.training_args as _tamod
+        _tamod.TrainingArguments = _TAfp16
 
     # --- 時間上限ガード＋途中再開: Trainer を差し替える ---
     if (deadline or resume_dir) and not getattr(transformers.Trainer, '_magi_patched', False):
@@ -418,6 +420,10 @@ def apply(pipeline_module=None) -> dict:
 
         _MagiTrainer.__name__ = 'Trainer'
         transformers.Trainer = _MagiTrainer
+        # transformers 5 の遅延読み込みでは `from transformers import Trainer` が transformers.trainer.Trainer を
+        # 直接返すため、そちらも差し替える（以前はここが漏れていて、パイプラインの学習に時間上限ガード・再開・2 枚の学習が効いていなかった）
+        import transformers.trainer as _tmod
+        _tmod.Trainer = _MagiTrainer
 
     # --- 生成（loop/gate の翻訳）を fp16 autocast で ---
     if use_fp16 and pipeline_module is not None and not getattr(pipeline_module._translate_batched_safe, '_magi_patched', False):

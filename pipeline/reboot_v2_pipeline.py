@@ -856,7 +856,8 @@ def _configure_runtime_resources(torch_mod):
         if vram_gb >= 14:
             # T4 15GB fp32: [ColabMagi 2026-12-19] ユーザー指示「GPU のメモリは半分以上使う」→ 1 枚あたりのバッチを 4→8 に
             # （勾配累積 8→4 で実効 32 は同じ）。足りなければ学習側の OOM 退避でバッチ半減・累積倍増に自動で戻る
-            train_bs, grad_accum, eval_bs, inf_bs = 8, 4, 32, 48
+            # （2026-12-20）翻訳の推論バッチ 48→64。足りなければ推論側の自動半減で戻る
+            train_bs, grad_accum, eval_bs, inf_bs = 8, 4, 32, 64
         else:
             train_bs, grad_accum, eval_bs, inf_bs = 2, 16, 8, 12      # 低VRAM fp32
     return {

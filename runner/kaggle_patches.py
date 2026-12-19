@@ -121,6 +121,68 @@ def _ddp_devices() -> list:
     return devs if len(devs) >= 2 and os.environ.get('MAGI_DDP_CHILD') != '1' else []
 
 
+_TL_STATE = {'off': os.environ.get('MAGI_TARGET_LOGITS') == '0', 'said': False}
+
+
+def target_only_loss(trainer, model, inputs, num_items_in_batch=None):
+    """訳文（labels != -100）の位置だけ語彙の出力（lm_head）を計算して損失を出す。
+    PLaMo は語彙が大きく、プロンプト側まで全位置の logits（バッチ×長さ×語彙, fp32）を作るのが GPU メモリと計算の大半を占める。
+    数式は同じ（次トークン予測の交差エントロピーを訳文の位置で平均 / Trainer が件数で割る場合はその和）。
+    使えない形のときは None を返す（呼び出し元が元の計算を使う）。"""
+    import torch
+    import torch.nn.functional as F
+    labels = inputs.get('labels')
+    if _TL_STATE['off'] or labels is None or getattr(trainer, 'label_smoother', None) is not None \
+            or getattr(trainer, 'compute_loss_func', None) is not None:
+        return None
+    unwrapped = trainer.accelerator.unwrap_model(model) if hasattr(trainer, 'accelerator') else model
+    head = unwrapped.get_output_embeddings() if hasattr(unwrapped, 'get_output_embeddings') else None
+    if head is None:
+        return None
+    nxt = labels[:, 1:]
+    sel = torch.zeros_like(labels, dtype=torch.bool)
+    sel[:, :-1] = nxt != -100
+    tgt = torch.zeros_like(labels)
+    tgt[:, :-1] = nxt
+    tgt = tgt[sel]
+    fired = []
+
+    def _pre(_m, args, kwargs):
+        h = args[0] if args else kwargs.get('input')
+        if h is None or h.dim() != 3 or h.shape[:2] != sel.shape:
+            return None
+        fired.append(1)
+        h = h[sel].unsqueeze(0)
+        return ((h,) + tuple(args[1:]), kwargs) if args else ((), {**kwargs, 'input': h})
+
+    hd = head.register_forward_pre_hook(_pre, with_kwargs=True)
+    try:
+        out = model(**{k: v for k, v in inputs.items() if k != 'labels'})
+    finally:
+        hd.remove()
+    logits = out['logits'] if isinstance(out, dict) else out[0]
+    if not fired or logits.shape[1] != tgt.numel():
+        if not _TL_STATE['said']:
+            print('ℹ️ [MAGI] 訳文位置だけの損失計算はこのモデルでは使えません → 通常の計算', flush=True)
+            _TL_STATE['said'] = True
+        _TL_STATE['off'] = True
+        return None
+    if not _TL_STATE['said']:
+        print(f'⚡ [MAGI] 損失は訳文の位置だけで計算（全 {sel.numel()} 位置のうち {int(sel.sum())}）→ GPU メモリと計算を節約', flush=True)
+        _TL_STATE['said'] = True
+    lg = logits[0].float()
+    if getattr(trainer, 'model_accepts_loss_kwargs', False) and num_items_in_batch is not None:
+        loss = F.cross_entropy(lg, tgt, reduction='sum') / num_items_in_batch
+        args = trainer.args
+        if getattr(args, 'average_tokens_across_devices', False):
+            tp = trainer.get_tp_size() if hasattr(trainer, 'get_tp_size') else 1
+            sc = trainer.accelerator.num_processes // tp
+            loss = loss * (sc if args.n_gpu <= 1 else args.n_gpu)
+    else:
+        loss = F.cross_entropy(lg, tgt) if tgt.numel() else lg.sum() * 0.0
+    return loss
+
+
 def _ddp_train(trainer, saved: str):
     """親プロセス側: いまの LoRA・データ・設定を書き出し、torchrun で runner/ddp_train.py を起動して 2 枚で学習する。
     戻り値: TrainOutput（成功）/ None（使えない・失敗 → 呼び出し元が 1 枚で学習する）。時間上限なら TimeBudgetExceeded。"""
@@ -400,6 +462,14 @@ def apply(pipeline_module=None) -> dict:
                 super().__init__(*a, **kw)
                 self._magi_guard = _Guard()
                 self.add_callback(self._magi_guard)
+
+            def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
+                if not return_outputs or self.args.prediction_loss_only:
+                    loss = target_only_loss(self, model, inputs, num_items_in_batch)
+                    if loss is not None:
+                        return (loss, {'loss': loss}) if return_outputs else loss
+                return super().compute_loss(model, inputs, return_outputs=return_outputs,
+                                            num_items_in_batch=num_items_in_batch)
 
             def _magi_saved(self):
                 name = os.path.basename(os.path.normpath(self.args.output_dir))

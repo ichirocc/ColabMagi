@@ -297,6 +297,34 @@ def _track_best(work_dir: str, rd: dict, score, P=None) -> None:
               f"（{rd['no_improve']} 回目）→ 次のラウンドは最良の候補から始めます")
 
 
+def _record_collapse_signals(rd: dict, mine: dict, rep: dict, max_distinct_drop: float = 0.20,
+                             max_self_chrf_rise: float = 5.0, max_omission_rise: float = 0.01) -> None:
+    """崩壊（自分の誤りを自信を持って強化する）の見張り。学習直後の値を基準に、
+    候補の多様性（固定 64 文 × 8 通りの異なる訳の割合・訳どうしの似通い）と、一般文の省略率（本番との差）を比べる。"""
+    div = (mine or {}).get('diversity')
+    fl = (rep or {}).get('flores_200_devtest') or {}
+    om = fl.get('omission') or {}
+    om_gap = None
+    if om.get('candidate') and om.get('baseline'):
+        om_gap = round(float(om['candidate'].get('overall', 0)) - float(om['baseline'].get('overall', 0)), 4)
+    rd.setdefault('signals', []).append({'round': int(rd.get('rounds', 0)), 'diversity': div, 'omission_gap': om_gap})
+    base = next((x for x in rd['signals'] if x.get('diversity')), None)
+    why = []
+    if div and base and base is not rd['signals'][-1]:
+        b = base['diversity']
+        if div['distinct'] < b['distinct'] * (1 - max_distinct_drop):
+            why.append(f"候補の多様性が低下（異なる訳の割合 {b['distinct']:.3f}→{div['distinct']:.3f}）")
+        if div['self_chrf'] > b['self_chrf'] + max_self_chrf_rise:
+            why.append(f"候補が似通ってきた（訳どうしの chrF++ {b['self_chrf']:.1f}→{div['self_chrf']:.1f}）")
+    first_gap = next((x['omission_gap'] for x in rd['signals'] if x.get('omission_gap') is not None), None)
+    if om_gap is not None and first_gap is not None and om_gap > first_gap + max_omission_rise:
+        why.append(f"一般文の省略が増えた（本番との差 {first_gap:+.2%}→{om_gap:+.2%}）")
+    rd['collapse'] = ' / '.join(why) if why else None
+    if div:
+        print(f"🌈 [強化ラウンド] 多様性 {div}（基準 {base['diversity'] if base else None}）| 一般文の省略 本番との差 {om_gap}"
+              + (f" → ⚠️ {rd['collapse']}" if why else ' → 崩壊の兆候なし'))
+
+
 def _restore_best_if_worse(work_dir: str, rd: dict) -> None:
     """前のラウンドの判定が最良より悪ければ、最良の候補アダプターに戻してから次のラウンドを始める。"""
     if rd.get('last_is_best', True) or not rd.get('best'):
@@ -322,6 +350,9 @@ def _want_next_round(cfg: dict, rd: dict, mine: dict, promoted: bool, plan: dict
         return False
     if int(rd.get('no_improve', 0)) >= int(rc.get('max_no_improve', 2)):
         print(f"ℹ️ [強化ラウンド] {rd.get('no_improve')} 回続けて判定が良くならないので止めます（最良は {rd.get('best', {}).get('label')}）")
+        return False
+    if rd.get('collapse'):
+        print(f"🛑 [強化ラウンド] 崩壊の兆候があるので止めます: {rd['collapse']}（最良は {rd.get('best', {}).get('label')}）")
         return False
     if plan and (plan.get('anchor_dirs') or plan.get('focus_domains')):
         print(f"🔁 [強化ラウンド] 判定の落ち方から重点を立てたので次のラウンドへ: {' / '.join(plan.get('reasons') or [])}")
@@ -406,6 +437,8 @@ def _run_one(P, a, st, build, result, sync):
                     _write_rounds(a.work_dir, rd)
                 except Exception as e:
                     print(f'⚠️ 次のラウンドの作戦づくりを省略: {type(e).__name__}: {e}')
+            _record_collapse_signals(rd, result.get('distill_mine'), rep)
+            _write_rounds(a.work_dir, rd)
             result['next_round'] = _want_next_round(P._load_rules_cfg(a.work_dir), rd, result.get('distill_mine'), promoted, plan)
         if sync:
             store.push(a.work_dir, f"gate: {'合格' if promoted else '見送り'}", allow_promote=a.allow_promote,

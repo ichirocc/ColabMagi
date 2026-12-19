@@ -1077,6 +1077,23 @@ def _load_flores_items(path: str, dirs, per_dir: int):
     return items, {d: len(by_dir[d]) for d in dirs}, keys
 
 
+def _omission_rate(preds, refs, dirs_of) -> dict:
+    """訳の長さが正解の半分未満（空白を除いた文字数）の割合。全体と方向別。preds が無ければ overall=0。"""
+    import collections
+    if not preds:
+        return {'overall': 0.0}
+    tot, bad = collections.Counter(), collections.Counter()
+    for h, r, d in zip(preds, refs, dirs_of):
+        lr = len(re.sub(r'\s+', '', r or ''))
+        if lr < 8:
+            continue
+        om = len(re.sub(r'\s+', '', h or '')) < 0.5 * lr
+        for k in ('overall', d):
+            tot[k] += 1
+            bad[k] += int(om)
+    return {k: round(bad[k] / tot[k], 4) for k in tot} or {'overall': 0.0}
+
+
 def _merge_extra_general_bench(items: list, work_dir: str, out_dir: str, pipe: dict, dirs, per_dir: int) -> list:
     """一般文の物差し（FLORES devtest）に、追加の外部ベンチ（pipe.external_general_extra_files: FLORES dev・NTREX-128）を足す。
     同じ (方向, 原文) の重複と、学習データ（Phase 1/2・VAL）に原文が入っている問題は外す。"""
@@ -3418,6 +3435,18 @@ def train_reboot_v1(
                 print(f'⚠️ [Phase3:CPO] 繰り返し対策ペアを省略: {type(_rp_e).__name__}: {str(_rp_e)[:160]}')
                 if has_cuda:
                     torch.cuda.empty_cache()
+        # [ColabMagi 2026-12-20] 崩壊防止: 正解側がモデル自身の訳（自己蒸留）のペアは、正解側が実対訳のペアの 4 倍まで
+        _syn_ratio = float(cpo_cfg.get('max_synthetic_chosen_ratio', 4.0))
+        _is_syn = [str(r.get('origin', '')).startswith('self_distill') for r in cpo_rows]
+        _n_real = sum(1 for x in _is_syn if not x)
+        _n_syn = len(cpo_rows) - _n_real
+        if _n_syn > _syn_ratio * _n_real:
+            _keep = int(_syn_ratio * _n_real)
+            _syn = sorted([r for r, x in zip(cpo_rows, _is_syn) if x], key=lambda r: -float(r.get('bt_chrf') or 0))[:_keep]
+            cpo_rows = [r for r, x in zip(cpo_rows, _is_syn) if not x] + _syn
+            print(f'⚖️ [Phase3:CPO] 自己蒸留の正解側 {_n_syn} 件 > 実対訳 {_n_real} 件 × {_syn_ratio:g} → {_keep} 件に制限')
+        cpo_info['real_vs_synthetic_chosen'] = [_n_real, min(_n_syn, int(_syn_ratio * _n_real))]
+        print(f"⚖️ [Phase3:CPO] 正解側の内訳: 実対訳 {_n_real} 件 : 自己蒸留 {cpo_info['real_vs_synthetic_chosen'][1]} 件（上限 1:{_syn_ratio:g}）")
         if not cpo_rows:
             cpo_status = 'skipped_no_pairs'
             print('⚠️ [Phase3:CPO] 有効だが使えるペアが0件 → スキップ（Phase 2 の結果を最終とします）')
@@ -3572,7 +3601,7 @@ def train_reboot_v1(
             ann_cfg = tr_cfg.get('phase4_annealing') or {}
             _ann_fn = pipe.get('annealing_file', '')
             _ann_path = os.path.join(work_dir, _ann_fn) if _ann_fn else ''
-            if ann_cfg.get('enabled', False) and not cpo_only and _ann_path and os.path.isfile(_ann_path):
+            if ann_cfg.get('enabled', False) and (not cpo_only or ann_cfg.get('in_rounds', True)) and _ann_path and os.path.isfile(_ann_path):
                 cpo_info['annealing'] = _run_phase4_annealing(
                     model, _ann_path, ann_cfg, tok_fn, collator, ds_val, _eval_val_loss_for_cpo, out_dir,
                     per_dev_bs, grad_accum, use_bf16, has_cuda, cpu_workers, ta_params,
@@ -4562,6 +4591,10 @@ def plan_next_distill_round(work_dir: str = DEFAULT_WORK_DIR, rep: dict = None) 
         reasons.append(f"一般文 FLORES {float(fl['delta_overall']):+.2f} → 本番を先生にした錨を {anchor_n} 文に（弱い方向 {weak_dirs}）")
     if focus:
         reasons.append(f'Blind で落ちた分野 {dict((d, dom[d]) for d in focus)} → その分野の学習データの文を重点に')
+    _om = fl.get('omission') or {}
+    if _om.get('candidate') and _om.get('baseline') and _om['candidate'].get('overall', 0) > _om['baseline'].get('overall', 0) + 0.005:
+        reasons.append(f"一般文の省略 候補 {_om['candidate']['overall']:.2%} > 本番 {_om['baseline']['overall']:.2%}（錨で本番に寄せる）")
+        anchor_n = max(anchor_n, 800)
     fr = rep.get('field_regression_48') or {}
     if fr and not fr.get('guard_ok', True):
         reasons.append(f"FieldReg-48 {fr.get('hits')}/{fr.get('n')}（現行 {fr.get('baseline_hits')}）: 落ちた分類 "
@@ -4929,6 +4962,7 @@ def run_blind_statistical_gate_2000(
                         _f_sig = _flores_items_sig(_f_items)
                         _f_prompts = [_build_pfml3_prefix({'src_lang': x['sl'], 'tgt_lang': x['tl'], 'source': x['src']}) for x in _f_items]
                         _f_refs = [x['ref'] for x in _f_items]
+                        _f_keys_dir = [f"{x['sl']}->{x['tl']}" for x in _f_items]
                         _shared_holder = {'bm': None}
 
                         def _eval_flores_chrf(adp_name: str):
@@ -4987,7 +5021,15 @@ def run_blind_statistical_gate_2000(
                             'bootstrap': _f_boot,
                             'delta_overall': _f_delta,
                             'delta_by_dir': {d: (round(_fc[d] - _fb[d], 3) if _fc.get(d) is not None and _fb.get(d) is not None else None) for d in DIRS},
+                            # [ColabMagi 2026-12-20] 崩壊の見張り: 平均スコアとは別に「訳が短すぎる（省略）」「繰り返し」の割合を見る
+                            'omission': {'candidate': _omission_rate(_fc.get('preds'), _f_refs, _f_keys_dir),
+                                         'baseline': _omission_rate(_fb.get('preds'), _f_refs, _f_keys_dir)},
+                            'repetition': {'candidate': sum(1 for h in (_fc.get('preds') or []) if _has_repetition_loop(h or '')),
+                                           'baseline': sum(1 for h in (_fb.get('preds') or []) if _has_repetition_loop(h or ''))},
                         }
+                        print(f"✂️ [一般文] 省略（訳が正解の半分未満）: 候補 {flores_summary['omission']['candidate']['overall']:.2%} / "
+                              f"本番 {flores_summary['omission']['baseline']['overall']:.2%} | 繰り返し: 候補 {flores_summary['repetition']['candidate']} / "
+                              f"本番 {flores_summary['repetition']['baseline']}")
                         flores_guard_ok = (_f_delta >= float(gate.get('flores_min_delta_guard', -0.10)))
                         _blind_non_inferior = (mcnemar_blind['net_gain'] >= 0 and reg_rate <= float(gate['max_regression_rate']))
                         flores_promote_ok = (
@@ -5764,6 +5806,37 @@ def _self_distill_pick(src: str, cands: list, back: dict, ref_back: str, chrf_fn
     return best, best_sc
 
 
+def _diversity_stats(samples: list, chrf_fn) -> dict:
+    """各原文の k 通りの訳から、異なる訳の割合（distinct）と、訳どうしの chrF++ の平均（self_chrf, 高いほど似通う）。"""
+    import itertools
+    dist, sims = [], []
+    for ss in samples:
+        ss = [x.strip() for x in ss if x and x.strip()]
+        if len(ss) < 2:
+            continue
+        dist.append(len(set(ss)) / len(ss))
+        pairs = list(itertools.combinations(ss[:6], 2))
+        sims.append(sum(chrf_fn(a, b) for a, b in pairs) / len(pairs))
+    return {'n': len(dist), 'distinct': round(sum(dist) / max(1, len(dist)), 4),
+            'self_chrf': round(sum(sims) / max(1, len(sims)), 2)}
+
+
+def _probe_candidate_diversity(md, tok, work_dir: str, cfg: dict, stop, scfg: dict) -> dict:
+    """毎ラウンド同じ原文（固定の種で選ぶ学習用の文 64 件）で、温度つきサンプリング 8 通りのばらつきを測る。"""
+    import torch
+    n = int(scfg.get('diversity_probe_n', 64))
+    rows, _, _ = _distill_pick_sources(work_dir, cfg, n, 2026122001)
+    if not rows:
+        return None
+    prompts = [_build_pfml3_prefix({'src_lang': r['src_lang'], 'tgt_lang': r['tgt_lang'], 'source': r['source']}) for r in rows]
+    torch.manual_seed(2026122001)
+    ss = _sample_translations(md, tok, prompts, stop, k=int(scfg.get('samples', 8)), temperature=float(scfg.get('temperature', 0.8)))
+    sb = _import_sacrebleu()
+    st = _diversity_stats(ss, lambda a, b: sb.sentence_chrf(a, [b], word_order=2).score)
+    print(f"🌈 [蒸留:多様性] 固定 {st['n']} 文 × 8 通り: 異なる訳の割合 {st['distinct']:.3f} / 訳どうしの似通い chrF++ {st['self_chrf']:.1f}")
+    return st
+
+
 def mine_distill_requests(work_dir: str = DEFAULT_WORK_DIR, out_dir: str = DEFAULT_OUT_DIR, adapter_name: str = None,
                           max_sources: int = None, max_requests: int = None, seed: int = 2026121901):
     """[蒸留 1/2] 学習用の原文（Dev/Blind/外部ベンチは使わない）で、いまのモデルの誤訳を集める（GPU 推奨）。
@@ -5818,6 +5891,11 @@ def mine_distill_requests(work_dir: str = DEFAULT_WORK_DIR, out_dir: str = DEFAU
         del mc
     md = PeftModel.from_pretrained(base, _stage_adapter_from_drive(work_dir, out_dir, adapter_name, local_prefix='distill_stage_'))
     md.eval()
+    diversity = None
+    try:  # [ColabMagi 2026-12-20] 崩壊の見張り: 毎回同じ 64 文を 8 通り訳させ、訳のばらつきを測る（似通ってきたら自己模倣）
+        diversity = _probe_candidate_diversity(md, tok, work_dir, cfg, stop, scfg)
+    except Exception as e:
+        print(f'⚠️ [蒸留:多様性] 測定を省略: {type(e).__name__}: {str(e)[:160]}')
     preds = _translate_batched_safe(md, tok, prompts, stop, init_bs=bs, max_new_toks=192,
                                     label='蒸留:採取', log_every=max(1, len(prompts) // 4))
     _, errs, kinds = _distill_select_requests(picked, preds, cfg, 10 ** 9, adapter_name)
@@ -5894,7 +5972,8 @@ def mine_distill_requests(work_dir: str = DEFAULT_WORK_DIR, out_dir: str = DEFAU
         for q in out:
             f.write(json.dumps(q, ensure_ascii=False) + '\n')
     rep = {'sources': len(picked), 'errors': len(errs), 'disagree': n_dis, 'self_fixed': len(fixed),
-           'self_cpo_added': added_self, 'requests': len(out), 'kinds': dict(kinds), 'compare_adapter': cmp_name, 'file': path}
+           'self_cpo_added': added_self, 'requests': len(out), 'kinds': dict(kinds), 'compare_adapter': cmp_name, 'file': path,
+           'diversity': diversity}
     with open(os.path.join(work_dir, 'distill_mine_report.json'), 'w', encoding='utf-8') as f:
         json.dump(rep, f, ensure_ascii=False, indent=2)
     print(f"⛏️ [蒸留:採取] 誤訳 {len(errs)}/{len(picked)} 件（うち現行本番と訳が割れる {n_dis}）| 自己蒸留で直せた {len(fixed)} 件 → CPO +{added_self} | "

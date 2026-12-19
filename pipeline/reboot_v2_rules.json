@@ -8817,7 +8817,8 @@
         "max_new_toks": 256
       },
       "max_cpo_rounds": 2,
-      "on_policy_rejected": true
+      "on_policy_rejected": true,
+      "max_synthetic_chosen_ratio": 4.0
     },
     "phase1_reuse": {
       "enabled": true,
@@ -8855,7 +8856,8 @@
       "neftune_noise_alpha": 0.0,
       "max_grad_norm": 0.5,
       "max_val_loss_increase": 0.015,
-      "seed": 2026121904
+      "seed": 2026121904,
+      "in_rounds": true
     }
   },
   "autoloop": {
@@ -9012,13 +9014,16 @@
       "max_sources": 200,
       "bt_min_chrf": 30.0,
       "bt_margin": 10.0,
-      "max_new_cpo_per_run": 150
+      "max_new_cpo_per_run": 150,
+      "diversity_probe_n": 64
     },
     "rounds": {
       "_note": "強化ラウンド: gate→採取の後、自己蒸留 CPO が min_new_cpo 件以上増えたら cpo→loop→gate→採取 を繰り返す（最大 max_rounds 回。CPO が採否チェックで不採用なら止まる）",
       "enabled": true,
       "max_rounds": 3,
-      "min_new_cpo": 30
+      "min_new_cpo": 30,
+      "max_no_improve": 2,
+      "_note_collapse": "ColabMagi 2026-12-20 user anti-collapse anchors: real refs every cycle (CPO chosen/OPSD NLL), self-distill chosen <= 4x real, diversity probe (64 fixed x 8 samples) + FLORES omission vs prod -> stop on drop, Phase4 real annealing also at end of each round"
     }
   }
 }

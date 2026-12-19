@@ -4,7 +4,7 @@ import json
 import re
 import sys
 
-PAT = re.compile(r'⚠|❌|🛑|Traceback|Error|error:|OutOfMemory|OOM|NaN|\bnan\b|失敗|省略|見つかりません|打ち切|一時停止|'
+PAT = re.compile(r'GPU: |🧮|⚠|❌|🛑|Traceback|Error|error:|OutOfMemory|OOM|NaN|\bnan\b|失敗|省略|見つかりません|打ち切|一時停止|'
                  r'不採用|採用|昇格|見送り|RESULT|番犬|freeze|変わっています|劣化|退行')
 IGNORE = re.compile(r'SyntaxWarning: invalid escape sequence|FutureWarning|DeprecationWarning|UserWarning: .*fan_in_fan_out|'
                     r'warnings\.warn\(|following kwargs may not be supported')

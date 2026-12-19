@@ -37,6 +37,8 @@ PULL_PATTERNS = [
     'reboot_v4_*.jsonl',             # Drive v4: 用語集つき対訳（glossary_train）・Annealing 用の実対訳
     'eval_benchmark_glossary_*.jsonl',  # Drive v4: 用語集つき 50 問（Quad-Gate・学習から隔離）
     'glossary50_cache.json',         # Glossary-50 の訳（同じアダプターなら再利用）
+    'eval_benchmark_field_regression*.jsonl',  # Drive v4: 現場回帰 FieldReg-48（Penta-Gate・学習から隔離）
+    'field_reg_cache.json',
     '*.jsonl.gz',                    # v2: legacy_cleaned / external_bench_*（FLORES-200 など。CPO のリーク隔離にも使う）
     '*.zip',                         # check_environment が展開
     'adapter_stage11_v5/*',          # baseline_adapter_candidates
@@ -84,6 +86,7 @@ PUSH_PATTERNS = [
     'distill_*',
     'care_ref_cache.json',           # CareRef-200 の訳（同じアダプターなら再利用）
     'glossary50_cache.json',
+    'field_reg_cache.json',
     'stat_eval_care_ref_outputs_*.json',
     'stat_eval_rescore*',
     'logs/*',                        # Kaggle の実行ログ全体（Actions には末尾しか出ないため）
@@ -260,7 +263,7 @@ def create_from_folder(src: str, message: str = 'Drive から移行') -> None:
     print(f'✅ 作成: https://www.kaggle.com/datasets/{_dataset()}')
 
 
-SOURCE_PATTERNS = ['care_*.jsonl', 'eval_benchmark_care_ref_*.jsonl', 'eval_benchmark_glossary_*.jsonl', 'reboot_v2_*.jsonl', 'reboot_v4_*.jsonl', '*.jsonl.gz', 'eval_benchmark_159.json', 'eval_benchmark_2000.json',
+SOURCE_PATTERNS = ['care_*.jsonl', 'eval_benchmark_care_ref_*.jsonl', 'eval_benchmark_glossary_*.jsonl', 'eval_benchmark_field_regression*.jsonl', 'reboot_v2_*.jsonl', 'reboot_v4_*.jsonl', '*.jsonl.gz', 'eval_benchmark_159.json', 'eval_benchmark_2000.json',
                    '*.zip', 'adapter_production_current/*']
 # Drive の現行本番アダプター。ゲートの比較相手（Colab と同じ条件にする）。本番ファイル扱いだが Drive の写しなのでそのまま取り込む
 MIRROR_PREFIXES = ('adapter_production_current/',)

@@ -7479,6 +7479,24 @@
         "không",
         "chưa"
       ]
+    },
+    {
+      "tl": "ne",
+      "reason": "polarity_flip_aff_to_neg_ne",
+      "src_regex": "(?:変えます|替えます)[。]?$",
+      "gen_regex": "(?:फेर्दिनँ|गर्दिनँ|बदल्दिनँ|मिलाउँदिनँ)[।.]?$"
+    },
+    {
+      "tl": "vi",
+      "reason": "polarity_flip_aff_to_neg_vi",
+      "src_regex": "(?:変えます|替えます)[。]?$",
+      "gen_regex_ci": "\\b(?:không|chưa)\\s+(?:thay|đổi|chỉnh)\\b"
+    },
+    {
+      "tl": "ja",
+      "reason": "polarity_flip_aff_to_neg_ja",
+      "src_regex": "(?:फेर्छु|बदल्छु|परिवर्तन गर्छु|sẽ thay|sẽ đổi|sẽ chỉnh)[।.]?$",
+      "gen_regex": "(?:変えません|替えません)[。]?$"
     }
   ],
   "semantic_weakness_rules": [
@@ -8731,7 +8749,8 @@
       "external_bench_ntrex128_4dir.jsonl.gz"
     ],
     "external_general_extra_per_dir": 1000,
-    "_note_external_general": "ColabMagi 2026-12-20 user: 評価データを増やす. FLORES devtest all 1012/dir + NTREX-128 1000/dir (~8k items, ~50 min per adapter on T4x2). FLORES dev kept unused (spare)."
+    "_note_external_general": "ColabMagi 2026-12-20 user: 評価データを増やす. FLORES devtest all 1012/dir + NTREX-128 1000/dir (~8k items, ~50 min per adapter on T4x2). FLORES dev kept unused (spare).",
+    "field_regression_eval_file": "eval_benchmark_field_regression.jsonl"
   },
   "training": {
     "phase1": {
@@ -8973,7 +8992,9 @@
         "enabled": false,
         "max_blind_net_loss": 5,
         "_note": "ColabMagi 2026-12-20: promote candidate if Blind/FLORES/CareRef not significantly worse (McNemar / bootstrap CI upper >= 0), fatal not more, and wins somewhere. Enabled only on user choice."
-      }
+      },
+      "field_regression_min_pass_rate": 0.9,
+      "field_regression_forbid_baseline_regression": true
     },
     "flores_per_dir": 5000
   },

@@ -1375,7 +1375,7 @@ def prepare_reboot_v1_data(
     for _cr in _care_ref_rows(work_dir):  # [Drive 12-19 夜 準拠] CareRef-200 の原文・正解訳も学習から隔離
         leak_block_set.add((_cr['sl'], _cr['tl'], _norm_leak(_cr['src'])))
         leak_block_set.add((_cr['tl'], _cr['sl'], _norm_leak(_cr['ref'])))
-    for _gr in _glossary50_rows(work_dir, pipe):  # [Drive v4 準拠] Glossary-50 も学習から隔離
+    for _gr in _glossary50_rows(work_dir, pipe) + _field_reg_rows(work_dir, pipe):  # [Drive v4 準拠] Glossary-50・FieldReg-48 も学習から隔離
         leak_block_set.add((_gr['sl'], _gr['tl'], _norm_leak(_gr['src'])))
         leak_block_set.add((_gr['tl'], _gr['sl'], _norm_leak(_gr['ref'])))
     print(f'🛡️ ベンチマーク完全隔離キー数: {len(leak_block_set)} 件（NFKC+空白正規化・訓練混入 0件を強制）')
@@ -2602,7 +2602,7 @@ def leak_keys_for_annealing(work_dir: str, pipe: dict) -> set:
         b1 = json.load(open(p159, encoding='utf-8'))
         for sl, tl, s_ in b1.get('std_tests', []) + b1.get('unseen_tests', []):
             keys.add((sl, tl, _n(s_)))
-    for r in _care_ref_rows(work_dir) + _glossary50_rows(work_dir, pipe):
+    for r in _care_ref_rows(work_dir) + _glossary50_rows(work_dir, pipe) + _field_reg_rows(work_dir, pipe):
         keys.add((r['sl'], r['tl'], _n(r['src'])))
         keys.add((r['tl'], r['sl'], _n(r['ref'])))
     return keys
@@ -4374,6 +4374,72 @@ def _single_digit_words_ok(src: str, tl: str, gen: str) -> bool:
 
 
 GLOSSARY50_FILE = 'eval_benchmark_glossary_50.jsonl'
+FIELD_REG_FILE = 'eval_benchmark_field_regression.jsonl'
+
+
+def _field_reg_rows(work_dir: str, pipe: dict | None = None) -> list:
+    """[Drive v4 Penta-Gate] 現場回帰ベンチ FieldReg-48（過去 1 週間の現場誤訳）。無ければ空。
+    用語集は {"src","tgt"} の辞書形式なので、プロンプト用に [原文, 訳] の組へそろえる（Drive 版はここで KeyError になり評価が飛ぶ）。"""
+    import json, os
+    p = os.path.join(work_dir, (pipe or {}).get('field_regression_eval_file', FIELD_REG_FILE))
+    if not os.path.isfile(p):
+        return []
+    out = []
+    with open(p, encoding='utf-8') as f:
+        for ln in f:
+            if ln.strip():
+                r = json.loads(ln)
+                r['glossary'] = [[g.get('src', ''), g.get('tgt', '')] if isinstance(g, dict) else list(g) for g in (r.get('glossary') or [])]
+                r.setdefault('direction', f"{r['sl']}->{r['tl']}")
+                out.append(r)
+    return out
+
+
+def _score_field_regression_item(item: dict, pred: str):
+    """[Drive v4 と同じ判定] must_contain_any のどれか・must_not_contain が無い・require_digits がそのまま入っている。"""
+    import unicodedata
+    raw = pred or ''
+    if not raw.strip():
+        return False, ['empty']
+    norm_pred = re.sub(r'\s+', ' ', unicodedata.normalize('NFKC', raw)).strip()
+    low_pred = norm_pred.lower()
+    reasons = []
+    must_any = item.get('must_contain_any') or []
+    if must_any and not any(unicodedata.normalize('NFKC', kw).lower() in low_pred for kw in must_any):
+        reasons.append(f'missing_any({must_any[:3]})')
+    for bad in (item.get('must_not_contain') or []):
+        _nb = unicodedata.normalize('NFKC', bad)
+        hit = (bad in raw) if _nb != bad else ((bad in raw) or (_nb.lower() in low_pred))
+        if hit:
+            reasons.append(f'forbidden({bad})')
+    for dig in (item.get('require_digits') or []):
+        if dig not in norm_pred:
+            reasons.append(f'missing_digit({dig})')
+    return (len(reasons) == 0), reasons
+
+
+def _field_reg_score(items: list, cand: list, base: list | None, min_rate: float, forbid_reg: bool = True) -> dict:
+    by_cat, by_dir, fails, hits = {}, {}, [], 0
+    for it, pr in zip(items, cand):
+        ok, rsn = _score_field_regression_item(it, pr)
+        hits += int(ok)
+        c = by_cat.setdefault(it.get('category', 'other'), [0, 0])
+        c[0] += int(ok); c[1] += 1
+        d = by_dir.setdefault(it['direction'], [0, 0])
+        d[0] += int(ok); d[1] += 1
+        if not ok:
+            fails.append({'id': it.get('id'), 'category': it.get('category'), 'dir': it['direction'], 'src': it['src'],
+                          'pred': pr, 'ref': it.get('ref'), 'reasons': rsn, 'note': it.get('note', '')})
+    n = len(items)
+    b_hits = sum(int(_score_field_regression_item(it, pr)[0]) for it, pr in zip(items, base)) if base is not None else None
+    rate = hits / max(1, n)
+    no_reg = b_hits is None or not forbid_reg or hits >= b_hits
+    return {'n': n, 'hits': hits, 'pass_rate': round(rate, 4), 'baseline_hits': b_hits,
+            'baseline_pass_rate': (round(b_hits / max(1, n), 4) if b_hits is not None else None),
+            'delta_hits': (hits - b_hits) if b_hits is not None else None, 'min_required': min_rate,
+            'guard_ok': rate >= min_rate and no_reg,
+            'by_category': {k: f'{v[0]}/{v[1]}' for k, v in by_cat.items()},
+            'by_dir': {k: f'{v[0]}/{v[1]}' for k, v in by_dir.items()}, 'failures': fails}
 
 
 def _near_dup_any(s: str, pool: list, thr: float = 0.9) -> bool:
@@ -4957,6 +5023,59 @@ def run_blind_statistical_gate_2000(
             except Exception as _ge:
                 print(f'⚠️ Glossary-50 の評価を省略: {type(_ge).__name__}: {_ge}')
 
+            # --- [Drive v4 準拠] Penta-Gate: 現場回帰ベンチ FieldReg-48（合格率が基準以上・現行より減らない）---
+            field_regression_summary = None
+            field_reg_guard_ok = True
+            try:
+                _fr_items = _field_reg_rows(work_dir, pipe)
+                if _fr_items:
+                    _fr_cache_path = os.path.join(work_dir, 'field_reg_cache.json')
+                    _fr_cache = _read_json_safe(_fr_cache_path)
+                    _fr_prompts = [_build_pfml3_prefix({'source': x['src'], 'tgt_lang': x['tl'], 'glossary': x['glossary']},
+                                                       drop_glossary=not x['glossary']) for x in _fr_items]
+                    _fr_sig = _flores_items_sig([{'sl': x['sl'], 'tl': x['tl'], 'src': x['src'], 'ref': json.dumps(x['glossary'], ensure_ascii=False)} for x in _fr_items])
+                    _fr_holder = {'bm': None}
+
+                    def _eval_fr(adp_name: str):
+                        _key = f"{adp_name}|{_adapter_sig(work_dir, adp_name)}|{_fr_sig}|{MODEL_ID}|{eval_dtype}"
+                        if _key in _fr_cache and _fr_cache[_key].get('preds'):
+                            return _fr_cache[_key]['preds']
+                        if _fr_holder['bm'] is None:
+                            _fr_holder['bm'] = AutoModelForCausalLM.from_pretrained(MODEL_ID, trust_remote_code=True, dtype=eval_dtype, device_map=({'': 0} if has_cuda else 'cpu'))
+                        _adp_dir = _stage_adapter_from_drive(work_dir, out_dir, adp_name, local_prefix='stat_stage_', force_sync=False)
+                        _md = PeftModel.from_pretrained(_fr_holder['bm'], _adp_dir)
+                        _md.eval()
+                        _pr = list(_translate_batched_safe(_md, tokenizer, _fr_prompts, STOP_IDS, init_bs=init_bs, max_new_toks=128, label=f'FieldReg48:{adp_name}'))
+                        _fr_holder['bm'] = _md.unload()
+                        if hasattr(_fr_holder['bm'], 'peft_config'):
+                            try:
+                                delattr(_fr_holder['bm'], 'peft_config')
+                            except Exception:
+                                pass
+                        del _md
+                        if has_cuda:
+                            torch.cuda.empty_cache()
+                        _fr_cache[_key] = {'preds': _pr}
+                        _write_json_safe(_fr_cache_path, _fr_cache)
+                        return _pr
+                    _frc = _eval_fr(cand_name)
+                    _frb = _eval_fr(base_name) if (compare_baseline and base_name) else None
+                    _fr_holder['bm'] = None
+                    gc.collect()
+                    if has_cuda:
+                        torch.cuda.empty_cache()
+                    field_regression_summary = _field_reg_score(_fr_items, _frc, _frb, float(gate.get('field_regression_min_pass_rate', 0.90)),
+                                                                bool(gate.get('field_regression_forbid_baseline_regression', True)))
+                    field_reg_guard_ok = field_regression_summary['guard_ok']
+                    print(f"🩺 [Penta-Gate FieldReg-48] 候補 {field_regression_summary['hits']}/{field_regression_summary['n']} "
+                          f"({field_regression_summary['pass_rate'] * 100:.1f}%, 基準 {field_regression_summary['min_required'] * 100:.0f}%・現行から減らない, guard_ok={field_reg_guard_ok})"
+                          + (f" | 現行 {field_regression_summary['baseline_hits']}/{field_regression_summary['n']}" if _frb is not None else '')
+                          + f" | by_cat={field_regression_summary['by_category']}")
+                    for _ff in field_regression_summary['failures'][:15]:
+                        print(f"   ❌ [{_ff['id']}][{_ff['category']}][{_ff['dir']}] {_ff['src']} → {_ff['pred']} {_ff['reasons']}")
+            except Exception as _fre:
+                print(f'⚠️ FieldReg-48 の評価を省略: {type(_fre).__name__}: {_fre}')
+
             # [ColabMagi 2026-12-20] 非劣性ゲート（rules non_inferiority.enabled）: Blind は両者 99% 台で「有意な改善」が出にくいので、
             # 「どの物差しでも有意に悪くない」＋「どこかで勝つ」でも昇格候補にする。昇格そのものは今までどおり人の承認が要る
             ni_cfg = gate.get('non_inferiority') or {}
@@ -4968,7 +5087,7 @@ def run_blind_statistical_gate_2000(
                 print(f"⚖️ [非劣性ゲート] ok={ni_ok} | {ni_info['why']}")
                 if ni_ok:  # 非劣性では「有意に悪くない」が劣化ガードの代わり
                     flores_guard_ok = care_ref_guard_ok = True
-            if (stat_ok or flores_promote_ok or care_ref_promote_ok or ni_ok) and dir_ok and crit_ok and fresh_ok and flores_guard_ok and care_ref_guard_ok and glossary_guard_ok:
+            if (stat_ok or flores_promote_ok or care_ref_promote_ok or ni_ok) and dir_ok and crit_ok and fresh_ok and flores_guard_ok and care_ref_guard_ok and glossary_guard_ok and field_reg_guard_ok:
                 if os.path.exists(latest_gguf):
                     if not os.path.exists(backup_gguf):
                         shutil.copy2(latest_gguf, backup_gguf)
@@ -5009,6 +5128,9 @@ def run_blind_statistical_gate_2000(
                     fails.append(f"CareRef-200 chrF++ 劣化検知({care_ref_summary['delta_overall']:+.2f})")
                 if not glossary_guard_ok and glossary_summary:
                     fails.append(f"Glossary-50 用語集の訳語使用率不足({glossary_summary['hits']}/{glossary_summary['n']} < {glossary_summary['min_required'] * 100:.0f}%)")
+                if not field_reg_guard_ok and field_regression_summary:
+                    _frbt = f" / 現行{field_regression_summary['baseline_hits']}" if field_regression_summary.get('baseline_hits') is not None else ''
+                    fails.append(f"FieldReg-48 現場回帰未達({field_regression_summary['hits']}/{field_regression_summary['n']}={field_regression_summary['pass_rate'] * 100:.1f}%{_frbt})")
                 promo_reason = '昇格見送り: ' + ' / '.join(fails) + ' → personal_lora.gguf を安全保護'
 
     # [ColabMagi 2026-12-19] 介護分野の正解訳つき評価: Blind のうち正解訳(ref)がある問題で chrF++ を比べる（判定には使わない）
@@ -5054,6 +5176,7 @@ def run_blind_statistical_gate_2000(
         'flores_200_devtest': flores_summary if compare_baseline and base_name else None,
         'care_ref_200': care_ref_summary if compare_baseline and base_name else None,
         'glossary_50': locals().get('glossary_summary'),
+        'field_regression_48': locals().get('field_regression_summary'),
         'flores_status': (flores_status if compare_baseline and base_name else 'no_baseline'),
         'care_ref_chrf': care_ref,
     }
@@ -5124,6 +5247,14 @@ def run_blind_statistical_gate_2000(
                          f"- 新 {_g50s['hits']}/{_g50s['n']}（{_g50s['pass_rate'] * 100:.1f}%）"
                          + (f" / 現行 {_g50s['baseline_hits']}/{_g50s['n']}" if 'baseline_hits' in _g50s else '')
                          + f" / 方向別 {_g50s['by_dir']} / 外した問題 {_g50s.get('missed')}"])
+    _frs = report_json.get('field_regression_48')
+    if _frs:
+        md_lines.extend(['', f"## 現場回帰 FieldReg-48（Penta-Gate, 基準 {_frs['min_required'] * 100:.0f}%・現行から減らない）",
+                         f"- 新 {_frs['hits']}/{_frs['n']}（{_frs['pass_rate'] * 100:.1f}%）"
+                         + (f" / 現行 {_frs['baseline_hits']}/{_frs['n']}（差 {_frs['delta_hits']:+d}）" if _frs.get('baseline_hits') is not None else '')
+                         + f" / 分類別 {_frs['by_category']} / 方向別 {_frs['by_dir']}"])
+        for _ff in _frs.get('failures') or []:
+            md_lines.append(f"  - ❌ [{_ff['id']}][{_ff['category']}][{_ff['dir']}] {_ff['src']} → {_ff['pred']} {_ff['reasons']}")
     md_lines.extend(['', f"## 外部 FLORES-200 devtest（chrF++） — 状態: `{report_json.get('flores_status', 'not_run')}`"])
     if _fl:
         md_lines.extend([
@@ -5283,7 +5414,7 @@ def _distill_bench_index(work_dir: str, pipe: dict):
                 _add(it.get('tl') or it.get('tgt_lang'), it.get('ref') or it.get('reference') or it.get('target'))
         except Exception as e:
             print(f'⚠️ [蒸留] 追加ベンチを読めません {os.path.basename(p)}: {e}')
-    for it in _care_ref_rows(work_dir) + _glossary50_rows(work_dir, pipe):  # CareRef-200・Glossary-50 とも似た文は採取・自己蒸留に使わない
+    for it in _care_ref_rows(work_dir) + _glossary50_rows(work_dir, pipe) + _field_reg_rows(work_dir, pipe):  # CareRef-200・Glossary-50・FieldReg-48 と似た文は採取・自己蒸留に使わない
         _add(it.get('sl'), it.get('src'))
         _add(it.get('tl'), it.get('ref'))
     return {k: sorted(v) for k, v in texts.items()}

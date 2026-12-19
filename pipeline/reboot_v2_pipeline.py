@@ -2460,6 +2460,248 @@ def _run_phase3_cpo(
     return final_loss, post_acc, adopted
 
 
+def _opsd_pick_sources(rows: list, n: int, seed: int, exclude_keys=None) -> list:
+    """OPSD の原文を方向ごとに均等に選ぶ（学習データ・リーク除外済みの行だけ。正解訳が繰り返しを含む行は使わない）。"""
+    import collections, random
+    exclude_keys = exclude_keys or set()
+    by_dir, seen = collections.defaultdict(list), set()
+    for r in rows:
+        k = (r.get('src_lang'), r.get('tgt_lang'), (r.get('source') or '').strip())
+        if not k[2] or not (r.get('target') or '').strip() or k in seen or k in exclude_keys:
+            continue
+        if _has_repetition_loop(r['target']) or len(r['source']) > 220:
+            continue
+        seen.add(k)
+        by_dir[f'{k[0]}->{k[1]}'].append(r)
+    rng = random.Random(seed)
+    for v in by_dir.values():
+        rng.shuffle(v)
+    out, dirs = [], sorted(by_dir)
+    i = 0
+    while len(out) < n and any(by_dir[d] for d in dirs):
+        d = dirs[i % len(dirs)]
+        if by_dir[d]:
+            out.append(by_dir[d].pop())
+        i += 1
+    return out
+
+
+def _opsd_teacher_prefix(row: dict) -> str:
+    """先生役のプロンプト: 生徒と同じ形式に、学習データの正解訳を用語集（原文 => 訳）として見せる（特権情報）。
+    モデルは学習で用語集つきの形式を見ているので、新しい書式を覚えさせる必要がない。"""
+    g = [[row['source'], row['target']]] + [x for x in (row.get('glossary') or []) if len(x) >= 2][:2]
+    return _build_pfml3_prefix({**row, 'glossary': g}, drop_glossary=False)
+
+
+def _opsd_topk_kl(student_logits, t_idx, t_lp, mask):
+    """先生の上位 k 候補だけで測る KL(先生||生徒)。先生の確率は上位 k で正規化し直す（オフライン蒸留の標準形）。
+    student_logits: [B,T,V] / t_idx,t_lp: [B,T,k] / mask: [B,T]（1 = 訳の位置）"""
+    import torch
+    s_lp = torch.log_softmax(student_logits.float(), dim=-1).gather(-1, t_idx)
+    t_lp = t_lp.float()
+    t_lp = t_lp - torch.logsumexp(t_lp, dim=-1, keepdim=True)
+    kl = (t_lp.exp() * (t_lp - s_lp)).sum(-1)
+    return (kl * mask).sum() / mask.sum().clamp(min=1)
+
+
+def _run_phase3_opsd(model, tokenizer, src_rows: list, opsd_cfg: dict, max_seq_len: int, eval_fn, base_loss: float,
+                     use_bf16: bool, has_cuda: bool, stop_ids, inf_bs: int, val_rows: list, cfg: dict = None,
+                     prohib_num_eval_items: list = None, exclude_keys=None):
+    """[ColabMagi 2026-12-19] オンポリシー自己蒸留（OPSD, arXiv 2601.18734 の翻訳版）＋先生の上位候補の事前保存（オフライン蒸留）。
+    1) いまのモデルが普段のプロンプトで訳す（生徒の訳 = オンポリシー）
+    2) 同じモデルに正解訳を用語集として見せたプロンプト（先生役）で、生徒の訳の各位置の上位 k 候補の確率を 1 回だけ計算して保存
+    3) 生徒（普段のプロンプト）をその確率に近づける。崩れ（繰り返し）防止に正解訳の NLL を混ぜる（データ由来の接頭辞の混合）
+    採否: VAL の eval_loss 悪化が上限以内・Dev の禁止/数字エラーが増えない・取り置きの VAL を訳した chrF++ が上がり、
+    繰り返しが増えないときだけ採る。採らなければ学習前の重みに戻す。戻り値 (final_loss, adopted, info)。"""
+    import gc, math, random, time
+    import torch
+    from peft import get_peft_model_state_dict, set_peft_model_state_dict
+
+    info = {'status': 'skipped'}
+    if not opsd_cfg.get('enabled', False) or not src_rows:
+        return base_loss, False, info
+    t0 = time.time()
+    seed = int(opsd_cfg.get('seed', 2026121905))
+    n_src = int(opsd_cfg.get('n_sources', 800))
+    top_k = int(opsd_cfg.get('top_k', 16))
+    epochs = int(opsd_cfg.get('num_train_epochs', 1))
+    lr = float(opsd_cfg.get('learning_rate', 5e-6))
+    nll_w = float(opsd_cfg.get('nll_weight', 0.5))
+    bs = max(1, int(opsd_cfg.get('batch_size', 2)))
+    grad_accum = max(1, int(opsd_cfg.get('grad_accum', 8)))
+    max_new = int(opsd_cfg.get('max_new_tokens', 160))
+    max_val_inc = float(opsd_cfg.get('max_val_loss_increase', 0.02))
+    n_val = int(opsd_cfg.get('val_chrf_items', 240))
+    device = next(model.parameters()).device
+    tag_ids = tokenizer('<|plamo:tag|>', add_special_tokens=False).input_ids or [tokenizer.eos_token_id]
+    pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
+
+    rows = _opsd_pick_sources(src_rows, n_src, seed, exclude_keys)
+    if not rows:
+        return base_loss, False, info
+
+    # 取り置き VAL（学習に使っていない文）を訳した chrF++ と繰り返しの数。採否の主指標
+    import sacrebleu
+    vr = list(val_rows)
+    random.Random(seed + 1).shuffle(vr)
+    vr = vr[:n_val]
+
+    def _val_score():
+        if not vr:
+            return None
+        hyps = _translate_batched_safe(model, tokenizer, [_build_pfml3_prefix({**r, 'glossary': []}) for r in vr], stop_ids,
+                                       init_bs=inf_bs, max_new_toks=max_new, label='OPSD:VAL')
+        model.config.use_cache = False
+        hyps = [(h or '').strip() for h in hyps]
+        return {'chrf': round(sacrebleu.corpus_chrf(hyps, [[r['target'] for r in vr]], word_order=2).score, 3),
+                'rep': sum(1 for h in hyps if _has_repetition_loop(h))}
+
+    pre_v = _val_score()
+    pre_pn = None
+    if cfg is not None and prohib_num_eval_items:
+        pre_pn = _score_prohib_and_num_errors(model, tokenizer, prohib_num_eval_items, cfg, init_bs=inf_bs, max_new_toks=128)
+        model.config.use_cache = False
+
+    # 1) 生徒の訳（オンポリシー）
+    gens = _translate_batched_safe(model, tokenizer, [_build_pfml3_prefix({**r, 'glossary': []}) for r in rows], stop_ids,
+                                   init_bs=inf_bs, max_new_toks=max_new, label='OPSD:生徒')
+    model.config.use_cache = False
+    items = []
+    for r, g in zip(rows, gens):
+        g = (g or '').strip()
+        if not g:
+            continue
+        s_p = tokenizer(_build_pfml3_prefix({**r, 'glossary': []}), add_special_tokens=True).input_ids
+        t_p = tokenizer(_opsd_teacher_prefix(r), add_special_tokens=True).input_ids
+        y = tokenizer(g, add_special_tokens=False).input_ids + tag_ids
+        ref = tokenizer(r['target'].strip(), add_special_tokens=False).input_ids + tag_ids
+        if len(t_p) + len(y) > max_seq_len or len(s_p) + max(len(y), len(ref)) > max_seq_len:
+            continue
+        items.append({'s_p': s_p, 't_p': t_p, 'y': y, 'ref': ref, 'same': g == r['target'].strip()})
+    if not items:
+        return base_loss, False, info
+
+    def _batch(seqs):
+        ml = max(len(x) for x in seqs)
+        ids = torch.full((len(seqs), ml), pad_id, dtype=torch.long)
+        am = torch.zeros((len(seqs), ml), dtype=torch.long)
+        for i, x in enumerate(seqs):
+            ids[i, :len(x)] = torch.tensor(x, dtype=torch.long)
+            am[i, :len(x)] = 1
+        return ids.to(device), am.to(device)
+
+    # 2) 先生役（正解訳を用語集で見せた同じモデル）の上位 k 候補を 1 回だけ計算して CPU に保存 → 学習中は先生の計算なし
+    model.eval()
+    with torch.no_grad():
+        for i in range(0, len(items), bs * 2):
+            ch = items[i:i + bs * 2]
+            ids, am = _batch([x['t_p'] + x['y'] for x in ch])
+            with torch.amp.autocast('cuda', dtype=torch.bfloat16, enabled=(has_cuda and use_bf16)):
+                lg = model(input_ids=ids, attention_mask=am).logits
+            for j, x in enumerate(ch):
+                a = len(x['t_p']) - 1
+                pos = lg[j, a:a + len(x['y'])].float()
+                lp = torch.log_softmax(pos, dim=-1)
+                v, ix = lp.topk(top_k, dim=-1)
+                x['t_lp'], x['t_ix'] = v.half().cpu(), ix.int().cpu()
+            del lg
+    if has_cuda:
+        torch.cuda.empty_cache()
+    agree = sum(int(x['t_ix'][t, 0].item() == x['y'][t]) for x in items for t in range(len(x['y']))) / max(1, sum(len(x['y']) for x in items))
+    info.update({'sources': len(rows), 'items': len(items), 'same_as_ref': sum(x['same'] for x in items),
+                 'teacher_top1_agree': round(agree, 3)})
+    print(f"🧑‍🏫 [Phase3:OPSD] 生徒の訳 {len(items)} 件（正解と同じ {info['same_as_ref']} 件）・先生の上位 {top_k} 候補を保存"
+          f"（先生の 1 位が生徒の語と一致 {agree:.1%}）")
+
+    backup_sd = {k: v.detach().cpu().clone() for k, v in get_peft_model_state_dict(model).items()}
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    opt = torch.optim.AdamW(trainable, lr=lr, weight_decay=float(opsd_cfg.get('weight_decay', 0.01)))
+    total = max(1, math.ceil(len(items) * epochs / (bs * grad_accum)))
+    warm = max(1, int(total * 0.1))
+    sch = torch.optim.lr_scheduler.LambdaLR(opt, lambda st: (st + 1) / warm if st < warm else
+                                            max(0.1, 0.5 * (1 + math.cos(math.pi * (st - warm) / max(1, total - warm)))))
+    rng = random.Random(seed + 2)
+    model.train()
+    opt.zero_grad()
+    micro, tot_kl, tot_nll, nb = 0, 0.0, 0.0, 0
+    for ep in range(epochs):
+        order = list(range(len(items)))
+        rng.shuffle(order)
+        for st in range(0, len(order), bs):
+            ch = [items[k] for k in order[st:st + bs]]
+            ids, am = _batch([x['s_p'] + x['y'] for x in ch])
+            L = ids.shape[1]
+            t_ix = torch.zeros((len(ch), L, top_k), dtype=torch.long)
+            t_lp = torch.zeros((len(ch), L, top_k), dtype=torch.float32)
+            msk = torch.zeros((len(ch), L), dtype=torch.float32)
+            for j, x in enumerate(ch):
+                a = len(x['s_p']) - 1
+                n = len(x['y'])
+                t_ix[j, a:a + n] = x['t_ix'].long()
+                t_lp[j, a:a + n] = x['t_lp'].float()
+                msk[j, a:a + n] = 1.0
+            with torch.amp.autocast('cuda', dtype=torch.bfloat16, enabled=(has_cuda and use_bf16)):
+                lg = model(input_ids=ids, attention_mask=am).logits
+                kl = _opsd_topk_kl(lg, t_ix.to(device), t_lp.to(device), msk.to(device))
+                del lg
+                loss = kl
+                if nll_w > 0:
+                    rids, ram = _batch([x['s_p'] + x['ref'] for x in ch])
+                    lab = rids.clone()
+                    for j, x in enumerate(ch):
+                        lab[j, :len(x['s_p'])] = -100
+                        lab[j, len(x['s_p']) + len(x['ref']):] = -100
+                    nll = model(input_ids=rids, attention_mask=ram, labels=lab).loss
+                    loss = kl + nll_w * nll
+                    tot_nll += float(nll.detach())
+            (loss / grad_accum).backward()
+            tot_kl += float(kl.detach())
+            nb += 1
+            micro += 1
+            if micro % grad_accum == 0 or (st + bs >= len(order) and ep == epochs - 1):
+                torch.nn.utils.clip_grad_norm_(trainable, float(opsd_cfg.get('max_grad_norm', 1.0)))
+                opt.step()
+                sch.step()
+                opt.zero_grad()
+        print(f'   [Phase3:OPSD] epoch {ep + 1}/{epochs} KL={tot_kl / max(1, nb):.4f}' + (f' NLL={tot_nll / max(1, nb):.4f}' if nll_w > 0 else ''))
+    model.eval()
+    del opt, sch
+    gc.collect()
+    if has_cuda:
+        torch.cuda.empty_cache()
+
+    post_loss = float(eval_fn())
+    post_v = _val_score()
+    post_pn = None
+    if pre_pn is not None:
+        post_pn = _score_prohib_and_num_errors(model, tokenizer, prohib_num_eval_items, cfg, init_bs=inf_bs, max_new_toks=128)
+        model.config.use_cache = False
+    why = ''
+    if post_loss > base_loss + max_val_inc:
+        why = f'eval_loss 悪化が上限超え（+{post_loss - base_loss:.4f} > +{max_val_inc}）'
+    elif pre_pn is not None and (post_pn['prohib_errs'] > pre_pn['prohib_errs'] or post_pn['num_errs'] > pre_pn['num_errs']):
+        why = f"Dev 禁止/数字エラーが増えた（禁止 {pre_pn['prohib_errs']}→{post_pn['prohib_errs']} / 数字 {pre_pn['num_errs']}→{post_pn['num_errs']}）"
+    elif pre_v is not None and post_v['rep'] > pre_v['rep']:
+        why = f"VAL の繰り返しが増えた（{pre_v['rep']}→{post_v['rep']}）"
+    elif pre_v is not None and post_v['chrf'] <= pre_v['chrf'] + float(opsd_cfg.get('min_chrf_gain', 0.0)):
+        why = f"VAL の chrF++ が上がらない（{pre_v['chrf']}→{post_v['chrf']}）"
+    adopted = not why
+    info.update({'status': 'adopted' if adopted else 'rejected', 'reason': why, 'eval_loss': [round(base_loss, 4), round(post_loss, 4)],
+                 'val_chrf': [pre_v and pre_v['chrf'], post_v and post_v['chrf']], 'val_rep': [pre_v and pre_v['rep'], post_v and post_v['rep']],
+                 'dev_pn': [pre_pn and pre_pn['total_errs'], post_pn and post_pn['total_errs']], 'sec': round(time.time() - t0, 1)})
+    msg = (f"VAL chrF++ {info['val_chrf'][0]}→{info['val_chrf'][1]}（{len(vr)} 文）・繰り返し {info['val_rep'][0]}→{info['val_rep'][1]}・"
+           f"eval_loss {base_loss:.4f}→{post_loss:.4f}")
+    if adopted:
+        print(f'✅ [Phase3:OPSD] 採用: {msg} | 所要 {info["sec"]:.0f}s')
+        final = post_loss
+    else:
+        set_peft_model_state_dict(model, backup_sd)
+        print(f'↩️ [Phase3:OPSD] 見送り（{why}）: {msg} → 学習前の重みに戻しました')
+        final = base_loss
+    del backup_sd
+    return final, adopted, info
+
+
 PHASE1_CACHE_FILE = 'phase1_cache.json'
 
 
@@ -3028,6 +3270,31 @@ def train_reboot_v1(
                 final_loss, cpo_pref_acc, cpo_adopted = post_p2, 0.0, False
                 cpo_status = 'error'
                 print(f'⚠️ [Phase3:CPO] 実行時エラーのためスキップし Phase 2 の重みに戻しました: {cpo_err}')
+            # [ColabMagi 2026-12-19] オンポリシー自己蒸留（OPSD）: CPO のあとに足し、採否の基準を満たしたときだけ残す
+            opsd_cfg = tr_cfg.get('phase3_opsd') or {}
+            if opsd_cfg.get('enabled', False):
+                _opsd_backup = {k: v.detach().cpu().clone() for k, v in get_peft_model_state_dict(model).items()}
+                try:
+                    with open(P2_JSONL, encoding='utf-8') as _f:
+                        _opsd_src = [json.loads(_ln) for _ln in _f if _ln.strip()]
+                    with open(VAL_JSONL, encoding='utf-8') as _f:
+                        _opsd_val = [json.loads(_ln) for _ln in _f if _ln.strip()]
+                    _tag_id2 = tokenizer.convert_tokens_to_ids('<|plamo:tag|>')
+                    _stop2 = list({t for t in [tokenizer.eos_token_id, _tag_id2] if t is not None and t >= 0})
+                    _opsd_base = _eval_val_loss_for_cpo()
+                    final_loss, _opsd_ok, _opsd_info = _run_phase3_opsd(
+                        model, tokenizer, _opsd_src, opsd_cfg, int(tr_cfg['max_seq_len']), _eval_val_loss_for_cpo, _opsd_base,
+                        use_bf16, has_cuda, _stop2, int(rt.get('inf_bs', 24)), _opsd_val, cfg=cfg,
+                        prohib_num_eval_items=locals().get('_pn_eval_items') or [])
+                    cpo_info['opsd'] = _opsd_info
+                    del _opsd_src, _opsd_val
+                except (torch.cuda.OutOfMemoryError, RuntimeError) as _opsd_e:
+                    set_peft_model_state_dict(model, _opsd_backup)
+                    cpo_info['opsd'] = {'status': 'error', 'reason': f'{type(_opsd_e).__name__}: {str(_opsd_e)[:160]}'}
+                    print(f"⚠️ [Phase3:OPSD] 実行時エラーのため省略し、直前の重みに戻しました: {cpo_info['opsd']['reason']}")
+                    if has_cuda:
+                        torch.cuda.empty_cache()
+                del _opsd_backup
             del p2_backup_sd
             gc.collect()
             if has_cuda:
@@ -3065,6 +3332,8 @@ def train_reboot_v1(
     state[f'stage{sk}_phase3_cpo_status'] = cpo_status
     state[f'stage{sk}_phase3_cpo_pairs_used'] = int(cpo_info.get('used', 0))
     state[f'stage{sk}_phase3_cpo_synthetic'] = cpo_info.get('synthetic', {})
+    if cpo_info.get('opsd'):
+        state[f'stage{sk}_phase3_opsd'] = cpo_info['opsd']
     state[f'stage{sk}_drift'] = round(final_loss - pre_p2, 4)
     with open(state_file, 'w', encoding='utf-8') as f:
         json.dump(state, f, ensure_ascii=False, indent=2)

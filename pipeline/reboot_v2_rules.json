@@ -8730,6 +8730,21 @@
     "phase1_reuse": {
       "enabled": true,
       "max_diff_ratio": 0.02
+    },
+    "phase3_opsd": {
+      "enabled": true,
+      "n_sources": 800,
+      "top_k": 16,
+      "num_train_epochs": 1,
+      "learning_rate": 5e-06,
+      "nll_weight": 0.5,
+      "batch_size": 2,
+      "grad_accum": 8,
+      "max_new_tokens": 160,
+      "max_val_loss_increase": 0.02,
+      "val_chrf_items": 240,
+      "min_chrf_gain": 0.0,
+      "_note": "ColabMagi 2026-12-19 user approved: on-policy self-distillation (teacher = same model shown the reference as glossary) + offline top-k teacher probs; adopted only if VAL chrF++ up, repetition not up, Dev prohib/num not up, eval_loss within +0.02"
     }
   },
   "autoloop": {

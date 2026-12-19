@@ -8724,6 +8724,10 @@
         "onpolicy_max_sources": 600,
         "max_new_toks": 256
       }
+    },
+    "phase1_reuse": {
+      "enabled": true,
+      "max_diff_ratio": 0.02
     }
   },
   "autoloop": {

@@ -40,6 +40,8 @@ PULL_PATTERNS = [
     'adapter_stage10_v7/*',
     'adapter_reboot_v1/*',           # セル4/5 がセル3の出力を読む
     'adapter_reboot_v2/*',
+    'adapter_reboot_v2_phase1/*',    # 前回の Phase 1（データと設定がほぼ同じなら使い回して約 2 時間短縮）
+    'phase1_cache.json',
     'adapter_production_current/*',  # セル5の比較対象（昇格後に作られる）
     'progress.json',
     'stage_scoreboard.tsv',
@@ -59,6 +61,8 @@ PULL_PATTERNS = [
 PUSH_PATTERNS = [
     'adapter_reboot_v1/*',
     'adapter_reboot_v2/*',
+    'adapter_reboot_v2_phase1/*',
+    'phase1_cache.json',
     'adapter_production_current/*',
     'personal_lora*.gguf',
     'progress.json',

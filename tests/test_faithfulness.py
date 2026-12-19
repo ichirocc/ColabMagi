@@ -385,3 +385,27 @@ def test_care_focus_user_fix_swaps():
     assert rej['服を脱ぐので、少し万歳してください。'] == 'लुगा फुकाल्नको लागि अलिकति बाजार उठाउनुहोस्।'
     assert rej['トイレまで移動できますか？'] == 'शौचालयसम्म जान सक्छु?'
     assert rej['お食事の準備ができました。'] == 'खाना गर्नुभयो।'
+
+
+def test_phase1_reuse_check(tmp_path):
+    import json
+    rows = [{'src_lang': 'ja', 'tgt_lang': 'ne', 'source': f'文{i}', 'target': f'वाक्य{i}'} for i in range(200)]
+    p1 = tmp_path / 'p1.jsonl'
+    p1.write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in rows), encoding='utf-8')
+    val = tmp_path / 'val.jsonl'
+    val.write_text(json.dumps({'src_lang': 'ne', 'tgt_lang': 'ja', 'source': 'अर्को', 'target': '別'}, ensure_ascii=False), encoding='utf-8')
+    keys = P._phase1_row_keys(str(p1))
+    kf, kr = P._phase1_dir_keys(str(p1))
+    cache = {'fingerprint': 'x', 'row_keys': sorted(keys), 'kf': sorted(kf), 'kr': sorted(kr)}
+    vk = P._phase1_dir_keys(str(val))
+    assert P._phase1_cache_check(cache, 'x', keys, vk, 0.02)[0]
+    assert not P._phase1_cache_check(cache, 'y', keys, vk, 0.02)[0]
+    # 3 行入れ替え（200 行の 2% = 4 行まで）は可、10 行は不可
+    k3 = set(list(keys)[3:]) | {'a1', 'a2', 'a3'}
+    assert P._phase1_cache_check(cache, 'x', k3, vk, 0.02)[0]
+    k10 = set(list(keys)[10:]) | {f'b{i}' for i in range(10)}
+    assert not P._phase1_cache_check(cache, 'x', k10, vk, 0.02)[0]
+    # いまの VAL の文が前回の Phase 1 にある（ne->ja VAL の訳文 = Phase 1 ja->ne の原文）なら不可
+    val.write_text(json.dumps({'src_lang': 'ne', 'tgt_lang': 'ja', 'source': 'वाक्य5', 'target': '文5'}, ensure_ascii=False), encoding='utf-8')
+    ok, why = P._phase1_cache_check(cache, 'x', keys, P._phase1_dir_keys(str(val)), 0.02)
+    assert not ok and '学習済み' in why

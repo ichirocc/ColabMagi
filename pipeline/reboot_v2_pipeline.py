@@ -2444,6 +2444,84 @@ def _run_phase3_cpo(
     return final_loss, post_acc, adopted
 
 
+PHASE1_CACHE_FILE = 'phase1_cache.json'
+
+
+def _phase1_row_keys(path: str) -> set:
+    """Phase 1 学習ファイルの行を短いハッシュの集合にする（前回の Phase 1 を使い回せるかの比較用）。"""
+    import hashlib, json
+    out = set()
+    with open(path, encoding='utf-8') as f:
+        for ln in f:
+            if not ln.strip():
+                continue
+            r = json.loads(ln)
+            k = f"{r.get('src_lang')}|{r.get('tgt_lang')}|{r.get('source')}|{r.get('target')}"
+            out.add(hashlib.sha1(k.encode('utf-8')).hexdigest()[:12])
+    return out
+
+
+def _phase1_dir_keys(path: str):
+    """(方向, 原文) と (逆方向, 訳文) のハッシュ集合。データ準備の VAL 衝突チェック（3.1）と同じ基準で、
+    いまの VAL が前回の Phase 1 で学習済みでないかを確かめるために使う。"""
+    import hashlib, json
+
+    def _h(a, b, c):
+        return hashlib.sha1(f'{a}|{b}|{(c or "").strip()}'.encode('utf-8')).hexdigest()[:12]
+    kf, kr = set(), set()
+    with open(path, encoding='utf-8') as f:
+        for ln in f:
+            if not ln.strip():
+                continue
+            r = json.loads(ln)
+            kf.add(_h(r.get('src_lang'), r.get('tgt_lang'), r.get('source')))
+            kr.add(_h(r.get('tgt_lang'), r.get('src_lang'), r.get('target')))
+    return kf, kr
+
+
+def _phase1_cache_fingerprint(cfg: dict, rt: dict, work_dir: str) -> str:
+    """Phase 1 の結果を左右する設定（モデル・LoRA・Phase1 の学習設定・バッチ・精度・評価用ベンチ）のハッシュ。"""
+    import hashlib, json, os
+    tr = cfg.get('training') or {}
+    parts = {
+        'model': (cfg.get('pipeline') or {}).get('model_id'), 'rev': os.environ.get('MAGI_MODEL_REVISION', ''),
+        'lora': cfg.get('lora'), 'p1': tr.get('phase1'), 'seq': tr.get('max_seq_len'),
+        'bs': [rt.get('train_bs'), rt.get('grad_accum')], 'bf16': bool(rt.get('use_bf16')),
+        'fp16': os.environ.get('MAGI_FP16', ''),
+    }
+    h = hashlib.sha1(json.dumps(parts, sort_keys=True, ensure_ascii=False, default=str).encode('utf-8'))
+    for fn in ('eval_benchmark_2000.json', 'eval_benchmark_159.json', 'eval_benchmark_care_ref_200.jsonl'):
+        fp = os.path.join(work_dir, fn)
+        if os.path.isfile(fp):
+            with open(fp, 'rb') as f:
+                h.update(hashlib.sha1(f.read()).digest())
+    return h.hexdigest()[:16]
+
+
+def _phase1_cache_check(cache: dict, fp: str, cur_keys: set, val_keys, max_diff_ratio: float):
+    """前回の Phase 1 を使い回せるか。(ok, 理由) を返す。
+    条件: 設定・ベンチが同じ / Phase 1 の行の出入りがそれぞれ max_diff_ratio 以下 / いまの VAL の文が前回の Phase 1 に無い。"""
+    if not cache:
+        return False, '保存済みの Phase 1 なし'
+    if cache.get('fingerprint') != fp:
+        return False, '設定・モデル・ベンチが前回と違う'
+    old = set(cache.get('row_keys') or [])
+    if not old or not cur_keys:
+        return False, '行の記録なし'
+    removed, added = len(old - cur_keys), len(cur_keys - old)
+    lim = max_diff_ratio * len(cur_keys)
+    if removed > lim or added > lim:
+        return False, f'Phase 1 のデータが変わった（減 {removed} / 増 {added} 行 > 許容 {int(lim)} 行）'
+    v_kf, v_kr = val_keys
+    o_kf, o_kr = set(cache.get('kf') or []), set(cache.get('kr') or [])
+    if not o_kf:
+        return False, 'VAL 照合用の記録なし'
+    leak = len(o_kf & (v_kf | v_kr)) + len(o_kr & v_kf)
+    if leak:
+        return False, f'いまの検証用の文 {leak} 件が前回の Phase 1 で学習済み'
+    return True, f'Phase 1 のデータ差 減 {removed} / 増 {added} 行（許容 {int(lim)} 行）'
+
+
 def train_reboot_v1(
     work_dir: str = DEFAULT_WORK_DIR,
     out_dir: str = DEFAULT_OUT_DIR,
@@ -2507,12 +2585,28 @@ def train_reboot_v1(
         task_type=lora_cfg['task_type'],
         target_modules=list(lora_cfg['target_modules']),
     )
-    if cpo_only:
+    # [2026-12-19] 前回の Phase 1（3.2 万行×2 周・T4 で約 2 時間）を、データと設定がほぼ同じなら使い回す
+    p1_reuse_cfg = tr_cfg.get('phase1_reuse') or {}
+    p1_cache_path = os.path.join(work_dir, PHASE1_CACHE_FILE)
+    p1_cache_adp = os.path.join(work_dir, pipe['phase1_adapter_name'])
+    p1_fp = _phase1_cache_fingerprint(cfg, rt, work_dir)
+    p1_cur_keys = _phase1_row_keys(P1_JSONL) if not cpo_only else set()
+    p1_reused, p1_cache = False, {}
+    if not cpo_only and p1_reuse_cfg.get('enabled', True):
+        if os.path.isfile(p1_cache_path) and os.path.isfile(os.path.join(p1_cache_adp, 'adapter_config.json')):
+            with open(p1_cache_path, encoding='utf-8') as _cf:
+                p1_cache = json.load(_cf)
+        _ok, _why = _phase1_cache_check(p1_cache, p1_fp, p1_cur_keys, _phase1_dir_keys(VAL_JSONL),
+                                        float(p1_reuse_cfg.get('max_diff_ratio', 0.02)))
+        p1_reused = _ok
+        print(f"{'♻️' if _ok else 'ℹ️'} [Phase1] 前回の Phase 1 を{'使い回します' if _ok else '使い回しません'}: {_why}")
+    if cpo_only or p1_reused:
         from peft import PeftModel as _PeftModel
-        _cur_adp = os.path.join(work_dir, pipe['output_adapter_name'])
+        _cur_adp = p1_cache_adp if p1_reused else os.path.join(work_dir, pipe['output_adapter_name'])
         assert os.path.isfile(os.path.join(_cur_adp, 'adapter_config.json')), f'❌ 強化ラウンドの元になるアダプターがありません: {_cur_adp}'
         model = _PeftModel.from_pretrained(base_model, _cur_adp, is_trainable=True)
-        print(f'🔁 [強化ラウンド] いまの候補アダプターから Phase 3 CPO だけをやり直します: {_cur_adp}')
+        if cpo_only:
+            print(f'🔁 [強化ラウンド] いまの候補アダプターから Phase 3 CPO だけをやり直します: {_cur_adp}')
     else:
         model = get_peft_model(base_model, peft_config)
     model.print_trainable_parameters()
@@ -2526,8 +2620,9 @@ def train_reboot_v1(
     print(f"⚡ メモリ/ディスク最適化: RAM={rt.get('ram_gb', 0):.1f}GB | keep_in_memory={_kim} | fast_cache={rt.get('fast_cache_dir')}")
     ds_p1 = ds_p2 = None
     if not cpo_only:
-        raw_p1 = load_dataset('json', data_files=P1_JSONL, split='train', keep_in_memory=_kim)
-        ds_p1 = raw_p1.map(tok_fn, fn_kwargs={'is_train': True, 'phase_parity': 0}, remove_columns=raw_p1.column_names, num_proc=map_procs, keep_in_memory=_kim)
+        if not p1_reused:
+            raw_p1 = load_dataset('json', data_files=P1_JSONL, split='train', keep_in_memory=_kim)
+            ds_p1 = raw_p1.map(tok_fn, fn_kwargs={'is_train': True, 'phase_parity': 0}, remove_columns=raw_p1.column_names, num_proc=map_procs, keep_in_memory=_kim)
         raw_p2 = load_dataset('json', data_files=P2_JSONL, split='train', keep_in_memory=_kim)
         ds_p2 = raw_p2.map(tok_fn, fn_kwargs={'is_train': True, 'phase_parity': 1}, remove_columns=raw_p2.column_names, num_proc=map_procs, keep_in_memory=_kim)
     raw_val = load_dataset('json', data_files=VAL_JSONL, split='train', keep_in_memory=_kim)
@@ -2687,12 +2782,30 @@ def train_reboot_v1(
     if cpo_only:
         pre_p1 = post_p1 = pre_p2 = post_p2 = float('nan')  # Phase 3 の基準 loss は下で同条件に測り直す
     else:
-        pre_p1, post_p1 = _run_phase('Phase1:Unified33333', ds_p1, tr_cfg['phase1'], 'ckpt_reboot_v1_p1')
-        p1_local = os.path.join(out_dir, pipe['phase1_adapter_name'])
-        if os.path.exists(p1_local):
-            shutil.rmtree(p1_local)
-        model.save_pretrained(p1_local)
-        tokenizer.save_pretrained(p1_local)
+        if p1_reused:
+            pre_p1 = float(p1_cache.get('pre_p1', float('nan')))
+            post_p1 = float(p1_cache.get('post_p1', float('nan')))
+            print(f'♻️ [Phase1] 学習を省略（前回の Phase 1 の検証損失 {post_p1:.4f}）→ Phase 2 へ')
+        else:
+            pre_p1, post_p1 = _run_phase('Phase1:Unified33333', ds_p1, tr_cfg['phase1'], 'ckpt_reboot_v1_p1')
+            p1_local = os.path.join(out_dir, pipe['phase1_adapter_name'])
+            if os.path.exists(p1_local):
+                shutil.rmtree(p1_local)
+            model.save_pretrained(p1_local)
+            tokenizer.save_pretrained(p1_local)
+            if p1_reuse_cfg.get('enabled', True):  # 次回の使い回し用に work_dir（magi-store）へ残す
+                try:
+                    if os.path.exists(p1_cache_adp):
+                        shutil.rmtree(p1_cache_adp)
+                    shutil.copytree(p1_local, p1_cache_adp)
+                    _p1kf, _p1kr = _phase1_dir_keys(P1_JSONL)
+                    with open(p1_cache_path, 'w', encoding='utf-8') as _cf:
+                        json.dump({'fingerprint': p1_fp, 'pre_p1': pre_p1, 'post_p1': post_p1,
+                                   'row_keys': sorted(p1_cur_keys), 'kf': sorted(_p1kf), 'kr': sorted(_p1kr),
+                                   'saved_at': time.strftime('%Y-%m-%d %H:%M:%S')}, _cf)
+                    print(f'💾 [Phase1] 次回の使い回し用に保存: {p1_cache_adp}')
+                except OSError as _p1e:
+                    print(f'⚠️ [Phase1] 使い回し用の保存を省略: {_p1e}')
 
         pre_p2, post_p2 = _run_phase('Phase2:CarePolish', ds_p2, tr_cfg['phase2'], 'ckpt_reboot_v1_p2')
 

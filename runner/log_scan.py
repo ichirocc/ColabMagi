@@ -10,19 +10,29 @@ IGNORE = re.compile(r'SyntaxWarning: invalid escape sequence|FutureWarning|Depre
                     r'warnings\.warn\(|following kwargs may not be supported')
 
 
+def _fix(t: str) -> str:
+    """kaggle CLI が UTF-8 を Latin-1 として出したもの（文字化け）を戻す。"""
+    try:
+        return t.encode('latin-1').decode('utf-8')
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return t
+
+
 def lines(path: str):
     raw = open(path, encoding='utf-8', errors='replace').read()
-    frags = [m.group(1) for m in re.finditer(r'"data":"((?:[^"\\]|\\.)*)"', raw)]
-    if frags:
-        text = ''
-        for f in frags:
-            try:
-                text += json.loads('"' + f + '"')
-            except ValueError:
-                pass
-    else:
-        text = raw
-    return text.replace('\r', '\n').splitlines()
+    out = []
+    for ln in raw.replace('\r', '\n').splitlines():
+        ln = _fix(ln)
+        ms = list(re.finditer(r'"data":"((?:[^"\\]|\\.)*)"?', ln))
+        if ms:  # Kaggle のログの JSON 断片 → 本文だけにする
+            for m in ms:
+                try:
+                    out.extend(json.loads('"' + m.group(1) + '"').replace('\r', '\n').splitlines())
+                except ValueError:
+                    out.append(m.group(1))
+        else:
+            out.append(ln)
+    return out
 
 
 def main() -> None:

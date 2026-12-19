@@ -321,3 +321,29 @@ def test_sample_translations_tiny_model():
     m = tr.GPT2LMHeadModel(tr.GPT2Config(vocab_size=len(tok), n_layer=1, n_head=2, n_embd=16))
     out = P._sample_translations(m, tok, ['hello', 'world'], [tok.eos_token_id], k=3, max_new_toks=4)
     assert len(out) == 2 and all(len(x) == 3 for x in out)
+
+
+def test_repetition_pairs():
+    assert P._has_repetition_loop('物質が物質を支配するのと同様に, 物質が物質を支配するのと同様に, 物質が物質を支配するのと同様に, ')
+    assert not P._has_repetition_loop('科学者たちは、暗黒物質は通常の物質と同じように影響を与えると結論づけました。')
+    rows = [{'src_lang': 'ne', 'tgt_lang': 'ja', 'source': f'src{i}',
+             'target': f'利用者さんは朝食の後に{i}分ほど散歩をして、その後はお部屋で休まれました。'} for i in range(40)]
+    out, counts = P._synth_repetition_pairs(rows, max_per_kind=5, seed=1)
+    assert counts.get('repetition_loop', 0) == 5 and counts.get('ja_period_dropped', 0) == 5
+    for r in out:
+        assert r['chosen'] != r['rejected']
+        if r['domain'] == 'synth_repetition_loop':
+            assert P._has_repetition_loop(r['rejected']) and not P._has_repetition_loop(r['chosen'])
+        else:
+            assert '。' not in r['rejected']
+
+
+def test_repetition_onpolicy(monkeypatch):
+    rows = [{'src_lang': 'ne', 'tgt_lang': 'ja', 'source': 'लामो वाक्य ' * 5, 'target': '長い文の正しい訳です。とても長いです。'},
+            {'src_lang': 'ne', 'tgt_lang': 'ja', 'source': 'अर्को वाक्य', 'target': '別の文です。'}]
+
+    def fake(model, tok, prompts, stop, init_bs, max_new_toks, label=''):
+        return ['長い文の 長い文の 長い文の 長い文の 長い文の' if 'लामो' in p else '別の文です。' for p in prompts]
+    monkeypatch.setattr(P, '_translate_batched_safe', fake)
+    out, info = P._build_repetition_onpolicy_pairs(None, None, rows, [0], init_bs=2, max_sources=5)
+    assert info['sources'] == 2 and info['failed'] == 1 and out[0]['domain'] == 'onpolicy_repetition_loop'

@@ -1850,6 +1850,98 @@ def _cpo_adoption(pre_acc, post_acc, h_pre, h_post, p2_loss, cpo_loss, max_val_i
     return True, ''
 
 
+_REP_LOOP_RES = (r'(.{4,40}?)\1{2,}', r'(\S{1,12})(?:\s+\1){3,}', r'(?<!\S)(\S{2,})(?:\s+\1){2,}(?!\S)')
+
+
+def _has_repetition_loop(text: str) -> bool:
+    """同じ句を3回以上続けて出す「ループ」（ゲートの repetition と同じ型。句は最大40字まで見る）。"""
+    import re
+    return any(re.search(p, text or '') for p in _REP_LOOP_RES)
+
+
+def _synth_repetition_pairs(rows, max_per_kind: int, seed: int, exclude_keys=None, min_chars: int = 30):
+    """[2026-12-19] 長い文で同じ句を繰り返す癖・句点が抜ける癖を直すための対照ペア（学習データの正解訳から作る）。
+    - repetition_loop: 正解訳の途中の句（8〜20字）を5回繰り返して途中で切った訳を不正解側にする
+    - ja_period_dropped: 日本語訳の「。」を空白に崩した訳を不正解側にする"""
+    import random
+    rng = random.Random(seed)
+    exclude_keys = exclude_keys or set()
+    pool = [r for r in rows if r.get('target') and len(r['target']) >= min_chars
+            and (r.get('src_lang'), r.get('tgt_lang'), r.get('source')) not in exclude_keys
+            and not _has_repetition_loop(r['target'])]
+    pool.sort(key=lambda r: -len(r['target']))  # 長い文を優先
+    pool = pool[:max(1, max_per_kind * 4)]
+    rng.shuffle(pool)
+    out, counts, seen = [], {}, set()
+    for r in pool:
+        key = (r['src_lang'], r['tgt_lang'], r['source'])
+        if key in seen:
+            continue
+        t = r['target']
+        cands = []
+        if counts.get('repetition_loop', 0) < max_per_kind:
+            n = len(t)
+            a = rng.randint(n // 4, n // 2)
+            span = t[a:a + rng.randint(8, 20)]
+            if len(span.strip()) >= 6:
+                rej = t[:a] + span * 5
+                if _has_repetition_loop(rej):
+                    cands.append(('repetition_loop', rej))
+        if r['tgt_lang'] == 'ja' and '。' in t and counts.get('ja_period_dropped', 0) < max_per_kind:
+            rej = t.replace('。', ' ').strip()
+            if rej != t:
+                cands.append(('ja_period_dropped', rej))
+        for kind, rej in ([rng.choice(cands)] if cands else []):  # 1文につき1種類
+            counts[kind] = counts.get(kind, 0) + 1
+            seen.add(key)
+            out.append({'src_lang': r['src_lang'], 'tgt_lang': r['tgt_lang'], 'source': r['source'],
+                        'chosen': t, 'rejected': rej, 'glossary': [], 'domain': f'synth_{kind}'})
+    return out, counts
+
+
+def _build_repetition_onpolicy_pairs(model, tokenizer, rows, stop_ids, init_bs: int, max_sources: int = 600,
+                                     seed: int = 0, exclude_keys=None, max_new_toks: int = 256):
+    """[2026-12-19] 学習データの長い原文をいまのモデルで訳し、同じ句を繰り返した訳（ループ）や、
+    日本語で「。」が抜けた訳を不正解側にする（オンポリシー）。FLORES・ベンチは使わない（学習データのみ）。"""
+    import collections, random
+    exclude_keys = exclude_keys or set()
+    seen, cand = set(), []
+    for r in sorted(rows, key=lambda x: -len(x.get('source') or '')):
+        k = (r.get('src_lang'), r.get('tgt_lang'), r.get('source'))
+        if not r.get('target') or k in seen or k in exclude_keys or _has_repetition_loop(r['target']):
+            continue
+        seen.add(k)
+        cand.append(r)
+        if len(cand) >= max_sources * 2:
+            break
+    random.Random(seed).shuffle(cand)
+    cand = cand[:max_sources]
+    info = {'sources': len(cand), 'failed': 0, 'kinds': {}}
+    if not cand:
+        return [], info
+    prompts = [_build_pfml3_prefix({'src_lang': r['src_lang'], 'tgt_lang': r['tgt_lang'], 'source': r['source']}) for r in cand]
+    gens = _translate_batched_safe(model, tokenizer, prompts, stop_ids, init_bs=init_bs,
+                                   max_new_toks=max_new_toks, label='OnPolicy(繰り返し)')
+    out, kinds = [], collections.Counter()
+    for r, g in zip(cand, gens):
+        g = (g or '').strip()
+        if not g or g == r['target'].strip():
+            continue
+        why = ''
+        if _has_repetition_loop(g):
+            why = 'repetition_loop'
+        elif r['tgt_lang'] == 'ja' and '。' in r['target'] and '。' not in g and len(g) >= 25:
+            why = 'ja_period_dropped'
+        if not why:
+            continue
+        kinds[why] += 1
+        out.append({'src_lang': r['src_lang'], 'tgt_lang': r['tgt_lang'], 'source': r['source'],
+                    'chosen': r['target'], 'rejected': g, 'glossary': [], 'domain': f'onpolicy_{why}'})
+    info['failed'] = len(out)
+    info['kinds'] = dict(kinds)
+    return out, info
+
+
 def _build_onpolicy_cpo_pairs(model, tokenizer, rows, cfg: dict, stop_ids, init_bs: int,
                               max_sources: int = 800, seed: int = 0, exclude_keys=None, max_new_toks: int = 192):
     """[ColabMagi 2026-12-18] モデル自身の誤訳を不正解側にした CPO ペアを作る（オンポリシーの不正解例）。
@@ -2454,6 +2546,38 @@ def train_reboot_v1(
                       f"{_op_info['failed']} 件 {_op_info['kinds']} → CPO 全 {len(cpo_rows)} 件")
             except (torch.cuda.OutOfMemoryError, RuntimeError) as _op_e:
                 print(f'⚠️ [Phase3:CPO] オンポリシーの不正解例づくりを省略: {type(_op_e).__name__}: {str(_op_e)[:160]}')
+                if has_cuda:
+                    torch.cuda.empty_cache()
+        # [2026-12-19] 長い文で同じ句を繰り返す癖・「。」が抜ける癖を直す CPO ペア（学習データのみ・FLORES/ベンチは使わない）
+        rep_cfg = cpo_cfg.get('repetition_pairs') or {}
+        if rep_cfg.get('enabled', True):
+            try:
+                _rp_src = []
+                for _jp in (P2_JSONL, P1_JSONL):
+                    with open(_jp, encoding='utf-8') as _f:
+                        _rp_src += [json.loads(_ln) for _ln in _f if _ln.strip()]
+                _have_rp = {(r['src_lang'], r['tgt_lang'], r['source']) for r in cpo_rows}
+                _rs_rows, _rs_counts = _synth_repetition_pairs(
+                    _rp_src, max_per_kind=int(rep_cfg.get('synth_per_kind', 150)),
+                    seed=int(cpo_cfg.get('seed', 2026121803)) + 31, exclude_keys=_have_rp)
+                _have_rp |= {(r['src_lang'], r['tgt_lang'], r['source']) for r in _rs_rows}
+                _ro_rows, _ro_info = [], {'sources': 0, 'failed': 0, 'kinds': {}}
+                if rep_cfg.get('onpolicy', True):
+                    _tag_id2 = tokenizer.convert_tokens_to_ids('<|plamo:tag|>')
+                    _stop2 = list({t for t in [tokenizer.eos_token_id, _tag_id2] if t is not None and t >= 0})
+                    _ro_rows, _ro_info = _build_repetition_onpolicy_pairs(
+                        model, tokenizer, _rp_src, _stop2, init_bs=int(rt.get('inf_bs', 24)),
+                        max_sources=int(rep_cfg.get('onpolicy_max_sources', 600)),
+                        seed=int(cpo_cfg.get('seed', 2026121803)) + 37, exclude_keys=_have_rp,
+                        max_new_toks=int(rep_cfg.get('max_new_toks', 256)))
+                    model.config.use_cache = False
+                del _rp_src
+                cpo_rows = list(cpo_rows) + _rs_rows + _ro_rows
+                cpo_info['repetition'] = {'synthetic': _rs_counts, 'onpolicy': _ro_info}
+                print(f"🔁 [Phase3:CPO] 繰り返し・句点抜けの対照ペア: 合成 {_rs_counts} / モデル自身の誤り 原文 {_ro_info['sources']} 件中 "
+                      f"{_ro_info['failed']} 件 {_ro_info['kinds']} → CPO 全 {len(cpo_rows)} 件")
+            except (torch.cuda.OutOfMemoryError, RuntimeError) as _rp_e:
+                print(f'⚠️ [Phase3:CPO] 繰り返し対策ペアを省略: {type(_rp_e).__name__}: {str(_rp_e)[:160]}')
                 if has_cuda:
                     torch.cuda.empty_cache()
         if not cpo_rows:

@@ -8713,6 +8713,14 @@
       "onpolicy_negatives": {
         "enabled": true,
         "max_sources": 800
+      },
+      "repetition_pairs": {
+        "_note": "2026-12-19: 長い文で同じ句を繰り返す癖・日本語の「。」抜けを直す（学習データのみ。合成＋モデル自身の誤り）",
+        "enabled": true,
+        "synth_per_kind": 150,
+        "onpolicy": true,
+        "onpolicy_max_sources": 600,
+        "max_new_toks": 256
       }
     }
   },

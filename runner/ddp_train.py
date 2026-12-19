@@ -85,6 +85,9 @@ def main() -> int:
     except kaggle_patches.TimeBudgetExceeded:
         open(spec['result'] + '.paused', 'w').write('1')  # torchrun は子の終了コードを 1 にまとめるので印で伝える
         return 75
+    except torch.cuda.OutOfMemoryError:
+        open(spec['result'] + '.oom', 'w').write('1')  # 親がバッチを半分にして 2 枚のままやり直す
+        return 76
     if trainer.is_world_process_zero():
         res = spec['result']
         os.makedirs(res, exist_ok=True)

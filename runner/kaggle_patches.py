@@ -95,6 +95,27 @@ def _any_rank(flag: bool) -> bool:
     return flag
 
 
+def _res_usage() -> str:
+    """いまの資源の使い方（GPU メモリの最大使用率・RAM・CPU 負荷）を 1 行で。取れない値は省く。"""
+    out = []
+    try:
+        import torch
+        if torch.cuda.is_available():
+            d = torch.cuda.current_device()
+            tot = torch.cuda.get_device_properties(d).total_memory
+            out.append(f'GPU メモリ最大 {torch.cuda.max_memory_reserved(d) / tot:.0%}')
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        mi = dict(ln.split(':', 1) for ln in open('/proc/meminfo') if ':' in ln)
+        tot, avail = int(mi['MemTotal'].split()[0]), int(mi['MemAvailable'].split()[0])
+        out.append(f'RAM {(tot - avail) / tot:.0%}')
+        out.append(f'CPU 負荷 {os.getloadavg()[0] / (os.cpu_count() or 1):.0%}')
+    except Exception:  # noqa: BLE001
+        pass
+    return '・'.join(out)
+
+
 def _ddp_devices() -> list:
     devs = [d for d in (os.environ.get('MAGI_DDP_DEVICES') or '').split(',') if d.strip()]
     return devs if len(devs) >= 2 and os.environ.get('MAGI_DDP_CHILD') != '1' else []
@@ -153,9 +174,25 @@ def _ddp_train(trainer, saved: str):
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         print(f'🧮 [MAGI] {len(devs)} 枚の GPU で学習します（子プロセス・DDP）: {os.path.basename(os.path.normpath(trainer.args.output_dir))}', flush=True)
-        cmd = [sys.executable, '-m', 'torch.distributed.run', '--nproc_per_node', str(len(devs)), '--master_addr', '127.0.0.1',
-               '--master_port', str(port), os.path.join(os.path.dirname(os.path.abspath(__file__)), 'ddp_train.py'), spec_p]
-        rc = subprocess.call(cmd, env=env)
+        for _try in range(3):
+            cmd = [sys.executable, '-m', 'torch.distributed.run', '--nproc_per_node', str(len(devs)), '--master_addr', '127.0.0.1',
+                   '--master_port', str(port), os.path.join(os.path.dirname(os.path.abspath(__file__)), 'ddp_train.py'), spec_p]
+            rc = subprocess.call(cmd, env=env)
+            a = spec['args']
+            if rc == 0 or not os.path.isfile(spec['result'] + '.oom') or int(a.get('per_device_train_batch_size') or 1) <= 2:
+                break
+            # GPU メモリ不足: 1 枚あたりのバッチを半分・勾配累積を倍にして（実効バッチは同じ）2 枚のままやり直す
+            os.remove(spec['result'] + '.oom')
+            a['per_device_train_batch_size'] = max(1, int(a['per_device_train_batch_size']) // 2)
+            a['gradient_accumulation_steps'] = int(a.get('gradient_accumulation_steps') or 1) * 2
+            a['per_device_eval_batch_size'] = max(1, int(a.get('per_device_eval_batch_size') or 8) // 2)
+            with open(spec_p, 'wb') as f:
+                pickle.dump(spec, f)
+            with socket.socket() as so:
+                so.bind(('127.0.0.1', 0))
+                port = so.getsockname()[1]
+            print(f"⚠️ [MAGI] 2 枚の学習で GPU メモリ不足 → 1 枚あたりのバッチ {a['per_device_train_batch_size']}・勾配累積 "
+                  f"{a['gradient_accumulation_steps']} で 2 枚のままやり直します", flush=True)
         model.to(dev)
         if rc == 75 or os.path.isfile(spec['result'] + '.paused'):
             print('⏸️ [MAGI] 時間上限の手前で停止（2 枚の学習）。次回はここから再開します', flush=True)
@@ -321,7 +358,7 @@ def apply(pipeline_module=None) -> dict:
                         mins = (time.time() - self.t0) / 60
                         ws = int(os.environ.get('WORLD_SIZE') or 1)
                         print(f'⏱️ [MAGI] 学習 {state.global_step}/{state.max_steps} 歩（{state.epoch:.2f} 周）: '
-                              f'経過 {mins:.1f} 分・1 周あたり約 {mins / state.epoch:.0f} 分・GPU {ws} 枚', flush=True)
+                              f'経過 {mins:.1f} 分・1 周あたり約 {mins / state.epoch:.0f} 分・GPU {ws} 枚・{_res_usage()}', flush=True)
                 # fp16 で桁あふれ: 学習 loss が3回続けて、または評価 loss が1回でも inf/NaN → fp32 に切り替えるため止める
                 if not use_fp16 or not logs:
                     return control

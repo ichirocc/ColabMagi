@@ -34,6 +34,9 @@ PULL_PATTERNS = [
     'eval_benchmark_care_ref_*.jsonl',  # 介護の正解訳つき難問 CareRef-200（ゲートの参考指標・学習から隔離）
     'care_*.jsonl',                  # priority_datasets_ordered + fix_bank_files + cpo_pairs_file + glob(care_*.jsonl)
     'reboot_v2_*.jsonl',             # v2: care_core / cpo_pairs
+    'reboot_v4_*.jsonl',             # Drive v4: 用語集つき対訳（glossary_train）・Annealing 用の実対訳
+    'eval_benchmark_glossary_*.jsonl',  # Drive v4: 用語集つき 50 問（Quad-Gate・学習から隔離）
+    'glossary50_cache.json',         # Glossary-50 の訳（同じアダプターなら再利用）
     '*.jsonl.gz',                    # v2: legacy_cleaned / external_bench_*（FLORES-200 など。CPO のリーク隔離にも使う）
     '*.zip',                         # check_environment が展開
     'adapter_stage11_v5/*',          # baseline_adapter_candidates
@@ -80,6 +83,7 @@ PUSH_PATTERNS = [
     'flores_eval_reboot_v*.md',
     'distill_*',
     'care_ref_cache.json',           # CareRef-200 の訳（同じアダプターなら再利用）
+    'glossary50_cache.json',
     'stat_eval_care_ref_outputs_*.json',
     'stat_eval_rescore*',
     'logs/*',                        # Kaggle の実行ログ全体（Actions には末尾しか出ないため）
@@ -256,7 +260,7 @@ def create_from_folder(src: str, message: str = 'Drive から移行') -> None:
     print(f'✅ 作成: https://www.kaggle.com/datasets/{_dataset()}')
 
 
-SOURCE_PATTERNS = ['care_*.jsonl', 'eval_benchmark_care_ref_*.jsonl', 'reboot_v2_*.jsonl', '*.jsonl.gz', 'eval_benchmark_159.json', 'eval_benchmark_2000.json',
+SOURCE_PATTERNS = ['care_*.jsonl', 'eval_benchmark_care_ref_*.jsonl', 'eval_benchmark_glossary_*.jsonl', 'reboot_v2_*.jsonl', 'reboot_v4_*.jsonl', '*.jsonl.gz', 'eval_benchmark_159.json', 'eval_benchmark_2000.json',
                    '*.zip', 'adapter_production_current/*']
 # Drive の現行本番アダプター。ゲートの比較相手（Colab と同じ条件にする）。本番ファイル扱いだが Drive の写しなのでそのまま取り込む
 MIRROR_PREFIXES = ('adapter_production_current/',)

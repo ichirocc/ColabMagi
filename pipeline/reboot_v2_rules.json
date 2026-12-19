@@ -8630,6 +8630,69 @@
         "土曜",
         "土"
       ]
+    },
+    {
+      "sl": "ja",
+      "tl": "ne",
+      "domain": "v4_banzai",
+      "reason": "v4_banzai_literal_ne",
+      "src_regex": "万歳|バンザイ",
+      "gen_any": [
+        "बान्जाई"
+      ]
+    },
+    {
+      "sl": "ja",
+      "tl": "ne",
+      "domain": "v4_person_dekimasuka",
+      "reason": "v4_dekimasuka_1stperson_ne",
+      "src_regex": "できますか",
+      "gen_any": [
+        "सक्छु"
+      ]
+    },
+    {
+      "sl": "ja",
+      "tl": "ne",
+      "domain": "v4_dekimashita",
+      "reason": "v4_dekimashita_garnubhayo_ne",
+      "src_regex": "できました",
+      "gen_any": [
+        "गर्नुभयो"
+      ]
+    },
+    {
+      "sl": "ja",
+      "tl": "ne",
+      "domain": "v4_bodypart_oshiri",
+      "reason": "v4_oshiri_pithyun_ne",
+      "src_regex": "お尻",
+      "src_none": [
+        "背中"
+      ],
+      "gen_any": [
+        "पिठ्युँ"
+      ]
+    },
+    {
+      "sl": "ja",
+      "tl": "ne",
+      "domain": "v4_clean_kirei",
+      "reason": "v4_kirei_ramri_ne",
+      "src_regex": "綺麗になりました|きれいになりました",
+      "gen_any": [
+        "राम्री"
+      ]
+    },
+    {
+      "sl": "ja",
+      "tl": "ne",
+      "domain": "v4_verb_hidari",
+      "reason": "v4_hidari_hernuhos_ne",
+      "src_regex": "左(?:を)?向い|左向き|左へ体|左側に寝返り",
+      "gen_any": [
+        "हेर्नुहोस्"
+      ]
     }
   ],
   "pipeline": {
@@ -8660,7 +8723,10 @@
       "reboot_v2_care_core.jsonl"
     ],
     "cpo_pairs_file": "reboot_v2_cpo_pairs.jsonl",
-    "external_flores_gz": "external_bench_flores200_devtest_4dir.jsonl.gz"
+    "external_flores_gz": "external_bench_flores200_devtest_4dir.jsonl.gz",
+    "glossary_train_file": "reboot_v4_glossary_train.jsonl",
+    "annealing_file": "reboot_v4_annealing.jsonl",
+    "glossary_eval_file": "eval_benchmark_glossary_50.jsonl"
   },
   "training": {
     "phase1": {
@@ -8725,7 +8791,9 @@
         "onpolicy": true,
         "onpolicy_max_sources": 600,
         "max_new_toks": 256
-      }
+      },
+      "max_cpo_rounds": 2,
+      "on_policy_rejected": true
     },
     "phase1_reuse": {
       "enabled": true,
@@ -8745,6 +8813,17 @@
       "val_chrf_items": 240,
       "min_chrf_gain": 0.0,
       "_note": "ColabMagi 2026-12-19 user approved: on-policy self-distillation (teacher = same model shown the reference as glossary) + offline top-k teacher probs; adopted only if VAL chrF++ up, repetition not up, Dev prohib/num not up, eval_loss within +0.02"
+    },
+    "phase4_annealing": {
+      "enabled": true,
+      "num_train_epochs": 1,
+      "learning_rate": 1.5e-05,
+      "warmup_ratio": 0.1,
+      "weight_decay": 0.02,
+      "neftune_noise_alpha": 0.0,
+      "max_grad_norm": 0.5,
+      "max_val_loss_increase": 0.015,
+      "seed": 2026121904
     }
   },
   "autoloop": {
@@ -8875,7 +8954,8 @@
       "require_critical_err_le_base": true,
       "require_gguf_freshness": true,
       "flores_min_delta_guard": -0.1,
-      "flores_promote_delta_ge": 0.3
+      "flores_promote_delta_ge": 0.3,
+      "glossary_eval_min_pass_rate": 0.9
     },
     "flores_per_dir": 250
   },

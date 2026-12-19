@@ -1331,6 +1331,9 @@ def prepare_reboot_v1_data(
     for _cr in _care_ref_rows(work_dir):  # [Drive 12-19 夜 準拠] CareRef-200 の原文・正解訳も学習から隔離
         leak_block_set.add((_cr['sl'], _cr['tl'], _norm_leak(_cr['src'])))
         leak_block_set.add((_cr['tl'], _cr['sl'], _norm_leak(_cr['ref'])))
+    for _gr in _glossary50_rows(work_dir, pipe):  # [Drive v4 準拠] Glossary-50 も学習から隔離
+        leak_block_set.add((_gr['sl'], _gr['tl'], _norm_leak(_gr['src'])))
+        leak_block_set.add((_gr['tl'], _gr['sl'], _norm_leak(_gr['ref'])))
     print(f'🛡️ ベンチマーク完全隔離キー数: {len(leak_block_set)} 件（NFKC+空白正規化・訓練混入 0件を強制）')
     _prof.mark('ベンチマーク隔離セット構築')
 
@@ -1772,6 +1775,41 @@ def prepare_reboot_v1_data(
     rng.shuffle(phase2_rows)
 
     # 6) Hard zero-leakage assertions against BOTH VAL_OUT and ALL 2,000 benchmark items
+    # [Drive v4 準拠] 用語集つき対訳（glossary 付き）を Phase 1 に合流。用語集は Phase ごとに半分ずつ外して学ぶ（Glossary Dropout）。
+    # ColabMagi 追加: VAL と衝突する行・ベンチの文と 9 割以上同じ型の行（判定の水増し防止）は入れない
+    _glos_tr_fn = pipe.get('glossary_train_file', '')
+    _glos_tr_p = os.path.join(work_dir, _glos_tr_fn) if _glos_tr_fn else ''
+    if _glos_tr_p and os.path.isfile(_glos_tr_p):
+        _bench_src = sorted({re.sub(r'\s+', '', k[2]) for k in leak_block_set})
+        _g_add = _g_skip_leak = _g_skip_val = _g_skip_near = 0
+        with open(_glos_tr_p, encoding='utf-8') as _gtf:
+            for _ln in _gtf:
+                if not _ln.strip():
+                    continue
+                _gr = json.loads(_ln)
+                _sl, _tl = _gr.get('src_lang'), _gr.get('tgt_lang')
+                _s, _t = (_gr.get('source') or '').strip(), (_gr.get('target') or '').strip()
+                if not (_s and _t and _gr.get('glossary')):
+                    continue
+                _row = {'src_lang': _sl, 'tgt_lang': _tl, 'source': _s, 'target': _t, 'glossary': _gr['glossary'],
+                        'domain': _gr.get('domain', 'v4_glossary')}
+                if (_sl, _tl, _norm_leak(_s)) in leak_block_set or (_tl, _sl, _norm_leak(_t)) in leak_block_set:
+                    _g_skip_leak += 1
+                    continue
+                if _collides_val(_row):
+                    _g_skip_val += 1
+                    continue
+                if _near_dup_any(_norm_leak(_s), _bench_src, 0.9):
+                    _g_skip_near += 1
+                    continue
+                phase1_rows.append(_row)
+                _g_add += 1
+        random.Random(20261219).shuffle(phase1_rows)
+        print(f'📚 [v4 用語集層] {_glos_tr_fn} から {_g_add} 件を Phase 1 に合流（除外: ベンチ一致 {_g_skip_leak} / VAL 衝突 {_g_skip_val} '
+              f'/ ベンチと 9 割以上同じ型 {_g_skip_near}）')
+    elif _glos_tr_fn:
+        print(f'⚠️⚠️ 用語集つき対訳 {_glos_tr_fn} が見つかりません（この分は学習に入りません）')
+
     for name_tag, rows in (('phase1', phase1_rows), ('phase2', phase2_rows)):
         l_val = sum(
             1 for r in rows
@@ -2503,6 +2541,100 @@ def _opsd_topk_kl(student_logits, t_idx, t_lp, mask):
     t_lp = t_lp - torch.logsumexp(t_lp, dim=-1, keepdim=True)
     kl = (t_lp.exp() * (t_lp - s_lp)).sum(-1)
     return (kl * mask).sum() / mask.sum().clamp(min=1)
+
+
+def leak_keys_for_annealing(work_dir: str, pipe: dict) -> set:
+    """Annealing の行もベンチ（Blind/Dev/CareRef/Glossary-50）と重なるものは使わない（念のため。prepare と同じ正規化）。"""
+    import json, os, unicodedata
+    def _n(t):
+        return re.sub(r'\s+', ' ', unicodedata.normalize('NFKC', t or '')).strip()
+    keys = set()
+    p2000 = os.path.join(work_dir, pipe.get('stat_eval_benchmark_file', 'eval_benchmark_2000.json'))
+    if os.path.isfile(p2000):
+        for it in json.load(open(p2000, encoding='utf-8')).get('items', []):
+            keys.add((it['sl'], it['tl'], _n(it['src'])))
+    p159 = os.path.join(work_dir, pipe.get('eval_benchmark_file', 'eval_benchmark_159.json'))
+    if os.path.isfile(p159):
+        b1 = json.load(open(p159, encoding='utf-8'))
+        for sl, tl, s_ in b1.get('std_tests', []) + b1.get('unseen_tests', []):
+            keys.add((sl, tl, _n(s_)))
+    for r in _care_ref_rows(work_dir) + _glossary50_rows(work_dir, pipe):
+        keys.add((r['sl'], r['tl'], _n(r['src'])))
+        keys.add((r['tl'], r['sl'], _n(r['ref'])))
+    return keys
+
+
+def _run_phase4_annealing(model, ann_path: str, ann_cfg: dict, tok_fn, collator, ds_val, eval_fn, out_dir: str,
+                          bs: int, grad_accum: int, use_bf16: bool, has_cuda: bool, cpu_workers: int, ta_params: set,
+                          leak_keys: set | None = None) -> dict:
+    """[Drive v4 準拠] Phase 4 Annealing。戻り値: {'adopted', 'pre', 'post', 'rows', ...}。失敗・悪化時は重みを戻す。"""
+    import gc, json, os, shutil, time, unicodedata
+    import torch
+    from datasets import Dataset
+    from peft import get_peft_model_state_dict, set_peft_model_state_dict
+    from transformers import Trainer, TrainingArguments
+    def _n(t):
+        return re.sub(r'\s+', ' ', unicodedata.normalize('NFKC', t or '')).strip()
+    t0 = time.time()
+    rows = []
+    skipped = 0
+    with open(ann_path, encoding='utf-8') as f:
+        for ln in f:
+            if not ln.strip():
+                continue
+            r = json.loads(ln)
+            if not (r.get('source') and r.get('target')):
+                continue
+            if leak_keys and ((r['src_lang'], r['tgt_lang'], _n(r['source'])) in leak_keys
+                              or (r['tgt_lang'], r['src_lang'], _n(r['target'])) in leak_keys):
+                skipped += 1
+                continue
+            rows.append({'src_lang': r['src_lang'], 'tgt_lang': r['tgt_lang'], 'source': r['source'], 'target': r['target']})
+    info = {'rows': len(rows), 'skipped_bench': skipped, 'adopted': False}
+    if not rows:
+        info['status'] = 'no_rows'
+        return info
+    backup = {k: v.detach().cpu().clone() for k, v in get_peft_model_state_dict(model).items()}
+    ann_dir = os.path.join(out_dir, 'ckpt_reboot_v4_p4_anneal')
+    try:
+        pre = float(eval_fn())
+        print(f'🧊 [Phase4:Annealing] 人手の実対訳 {len(rows)} 行で仕上げ（除外: ベンチと一致 {skipped}）| 基準 eval_loss {pre:.4f}', flush=True)
+        ds = Dataset.from_list(rows).map(tok_fn, fn_kwargs={'is_train': True, 'phase_parity': 1}, remove_columns=list(rows[0].keys()))
+        for _mn, _m in model.named_modules():
+            if isinstance(_m, torch.nn.Dropout) and 'lora_dropout' in _mn:
+                _m.p = float(ann_cfg.get('dropout', _m.p))
+        kw = dict(output_dir=ann_dir, num_train_epochs=float(ann_cfg.get('num_train_epochs', 1)),
+                  per_device_train_batch_size=bs, gradient_accumulation_steps=grad_accum,
+                  learning_rate=float(ann_cfg.get('learning_rate', 1.5e-5)), warmup_ratio=float(ann_cfg.get('warmup_ratio', 0.1)),
+                  weight_decay=float(ann_cfg.get('weight_decay', 0.02)), max_grad_norm=float(ann_cfg.get('max_grad_norm', 0.5)),
+                  bf16=use_bf16, fp16=False, logging_steps=25, eval_strategy='no', save_strategy='no', report_to='none',
+                  seed=int(ann_cfg.get('seed', 2026121904)), remove_unused_columns=False, disable_tqdm=True,
+                  dataloader_num_workers=min(4, cpu_workers), dataloader_pin_memory=has_cuda, group_by_length=True)
+        nef = float(ann_cfg.get('neftune_noise_alpha', 0.0))
+        if nef > 0:
+            kw['neftune_noise_alpha'] = nef
+        kw = {k: v for k, v in kw.items() if k in ta_params}
+        Trainer(model=model, args=TrainingArguments(**kw), train_dataset=ds, data_collator=collator).train()
+        post = float(eval_fn())
+        max_inc = float(ann_cfg.get('max_val_loss_increase', 0.015))
+        info.update(pre=round(pre, 4), post=round(post, 4), max_inc=max_inc, sec=round(time.time() - t0, 1))
+        if post <= pre + max_inc:
+            info['adopted'] = True
+            print(f'✅ [Phase4:Annealing] 採用: eval_loss {pre:.4f} → {post:.4f}（上限 +{max_inc}）| 所要 {info["sec"]:.0f}s', flush=True)
+        else:
+            set_peft_model_state_dict(model, backup)
+            print(f'↩️ [Phase4:Annealing] 見送り: eval_loss {pre:.4f} → {post:.4f}（上限 +{max_inc} 超え）→ 直前の重みに戻しました', flush=True)
+    except (torch.cuda.OutOfMemoryError, RuntimeError, ValueError) as e:
+        set_peft_model_state_dict(model, backup)
+        info['status'] = f'error: {type(e).__name__}: {str(e)[:160]}'
+        print(f"⚠️ [Phase4:Annealing] エラーのため直前の重みに戻しました: {info['status']}", flush=True)
+    finally:
+        shutil.rmtree(ann_dir, ignore_errors=True)
+        del backup
+        gc.collect()
+        if has_cuda:
+            torch.cuda.empty_cache()
+    return info
 
 
 def _run_phase3_opsd(model, tokenizer, src_rows: list, opsd_cfg: dict, max_seq_len: int, eval_fn, base_loss: float,
@@ -3247,20 +3379,32 @@ def train_reboot_v1(
                     _pn_eval_items = [{'sl': r['src_lang'], 'tl': r['tgt_lang'], 'src': r['source']}
                                       for r in cpo_rows if _is_prohibition_or_number_row(r)][:80]
                 cpo_info['dev_prohib_num_items'] = len(_pn_eval_items)
-                final_loss, cpo_pref_acc, cpo_adopted = _run_phase3_cpo(
-                    model=model,
-                    tokenizer=tokenizer,
-                    cpo_rows=cpo_rows,
-                    cpo_cfg=cpo_cfg,
-                    max_seq_len=int(tr_cfg['max_seq_len']),
-                    eval_fn=_eval_val_loss_for_cpo,
-                    post_p2_loss=p2_ref_loss,
-                    use_bf16=use_bf16,
-                    has_cuda=has_cuda,
-                    prof=_prof,
-                    cfg=cfg,
-                    prohib_num_eval_items=_pn_eval_items,
-                )
+                # [Drive v4 準拠] CPO を最大 2 回まで繰り返す（採用されたら、その結果を基準に次の回。不採用ならそこで止める）
+                _max_cpo_rounds = max(1, min(2, int(cpo_cfg.get('max_cpo_rounds', 1))))
+                _cur_ref_loss = p2_ref_loss
+                final_loss, cpo_pref_acc, cpo_adopted = post_p2, 0.0, False
+                for _cpo_rd in range(1, _max_cpo_rounds + 1):
+                    _rd_loss, _rd_acc, _rd_adopted = _run_phase3_cpo(
+                        model=model,
+                        tokenizer=tokenizer,
+                        cpo_rows=cpo_rows,
+                        cpo_cfg=cpo_cfg,
+                        max_seq_len=int(tr_cfg['max_seq_len']),
+                        eval_fn=_eval_val_loss_for_cpo,
+                        post_p2_loss=_cur_ref_loss,
+                        use_bf16=use_bf16,
+                        has_cuda=has_cuda,
+                        prof=_prof,
+                        cfg=cfg,
+                        prohib_num_eval_items=_pn_eval_items,
+                    )
+                    if _max_cpo_rounds > 1:
+                        print(f'🔁 [Phase3:CPO {_cpo_rd}/{_max_cpo_rounds} 回目] eval_loss={_rd_loss:.4f}, pref_acc={_rd_acc:.3f}, 採用={_rd_adopted}')
+                    if not _rd_adopted:
+                        break
+                    final_loss, cpo_pref_acc, cpo_adopted = _rd_loss, _rd_acc, True
+                    _cur_ref_loss = _rd_loss
+                    cpo_info['rounds_adopted'] = _cpo_rd
                 cpo_status = 'adopted' if cpo_adopted else 'rejected_by_gate'
                 if not cpo_adopted:
                     final_loss = post_p2
@@ -3296,6 +3440,18 @@ def train_reboot_v1(
                     if has_cuda:
                         torch.cuda.empty_cache()
                 del _opsd_backup
+            # [Drive v4 準拠] Phase 4 Annealing: 人手の実対訳（介護コアの一部）を低い学習率で 1 周して仕上げる。
+            # 検証損失の悪化が上限以内なら採用、超えたら直前の重みに戻す（CPO だけのラウンドでは行わない）
+            ann_cfg = tr_cfg.get('phase4_annealing') or {}
+            _ann_fn = pipe.get('annealing_file', '')
+            _ann_path = os.path.join(work_dir, _ann_fn) if _ann_fn else ''
+            if ann_cfg.get('enabled', False) and not cpo_only and _ann_path and os.path.isfile(_ann_path):
+                cpo_info['annealing'] = _run_phase4_annealing(
+                    model, _ann_path, ann_cfg, tok_fn, collator, ds_val, _eval_val_loss_for_cpo, out_dir,
+                    per_dev_bs, grad_accum, use_bf16, has_cuda, cpu_workers, ta_params,
+                    leak_keys=leak_keys_for_annealing(work_dir, pipe))
+                if cpo_info['annealing'].get('adopted'):
+                    final_loss = cpo_info['annealing']['post']
             del p2_backup_sd
             gc.collect()
             if has_cuda:
@@ -3335,6 +3491,8 @@ def train_reboot_v1(
     state[f'stage{sk}_phase3_cpo_synthetic'] = cpo_info.get('synthetic', {})
     if cpo_info.get('opsd'):
         state[f'stage{sk}_phase3_opsd'] = cpo_info['opsd']
+    if 'annealing' in cpo_info:
+        state[f'stage{sk}_phase4_annealing'] = cpo_info['annealing']
     state[f'stage{sk}_drift'] = round(final_loss - pre_p2, 4)
     with open(state_file, 'w', encoding='utf-8') as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
@@ -4104,6 +4262,51 @@ def _single_digit_words_ok(src: str, tl: str, gen: str) -> bool:
     return bool(nums) and all(n in words and any(w in g for w in words[n]) for n in nums)
 
 
+GLOSSARY50_FILE = 'eval_benchmark_glossary_50.jsonl'
+
+
+def _near_dup_any(s: str, pool: list, thr: float = 0.9) -> bool:
+    """s が pool のどれかと difflib の類似度 thr 以上か（長さと先頭/末尾で先に絞る）。"""
+    import difflib
+    s = re.sub(r'\s+', '', s)
+    for b in pool:  # pool は空白を除いた文字列で渡す
+        if abs(len(b) - len(s)) > max(6, len(s) * 0.15) or (s[:3] != b[:3] and s[-3:] != b[-3:]):
+            continue
+        if difflib.SequenceMatcher(None, s, b).ratio() >= thr:
+            return True
+    return False
+
+
+def _glossary50_rows(work_dir: str, pipe: dict | None = None) -> list:
+    """[Drive v4] 用語集つき 50 問（未知の固有名詞を用語集どおりに訳せるか）。無ければ空。"""
+    import json, os
+    p = os.path.join(work_dir, (pipe or {}).get('glossary_eval_file', GLOSSARY50_FILE))
+    if not os.path.isfile(p):
+        return []
+    with open(p, encoding='utf-8') as f:
+        return [json.loads(ln) for ln in f if ln.strip()]
+
+
+def _glossary50_score(items: list, cand: list, base: list | None, min_rate: float) -> dict:
+    """訳文に expected_term が入っているか（大文字小文字は無視）。候補の通過率が min_rate 以上で guard_ok。"""
+    def _hits(preds):
+        return [int(it['expected_term'].lower() in (pr or '').lower()) for it, pr in zip(items, preds)]
+    hc = _hits(cand)
+    by = {}
+    for it, h in zip(items, hc):
+        d = it.get('direction') or f"{it['sl']}->{it['tl']}"
+        a = by.setdefault(d, [0, 0])
+        a[0] += h
+        a[1] += 1
+    rate = sum(hc) / max(1, len(items))
+    out = {'n': len(items), 'hits': sum(hc), 'pass_rate': round(rate, 4), 'min_required': min_rate,
+           'guard_ok': rate >= min_rate, 'by_dir': {d: f'{v[0]}/{v[1]}' for d, v in by.items()},
+           'missed': [it['id'] for it, h in zip(items, hc) if not h][:20]}
+    if base is not None:
+        out['baseline_hits'] = sum(_hits(base))
+    return out
+
+
 def _care_ref_rows(work_dir: str) -> list:
     """介護の正解訳つき難問 CareRef-200（eval_benchmark_care_ref_200.jsonl）。無ければ空。"""
     import json, os
@@ -4547,7 +4750,57 @@ def run_blind_statistical_gate_2000(
             except Exception as _cre:
                 print(f'⚠️ CareRef-200 の評価を省略（ゲートは Blind・FLORES で判定）: {type(_cre).__name__}: {_cre}')
 
-            if (stat_ok or flores_promote_ok or care_ref_promote_ok) and dir_ok and crit_ok and fresh_ok and flores_guard_ok and care_ref_guard_ok:
+            # --- [Drive v4 準拠] Quad-Gate: 用語集つき 50 問（Glossary-50）。用語集の訳語を訳文に使えたか（候補が基準以上）---
+            glossary_summary = None
+            glossary_guard_ok = True
+            try:
+                _g50_items = _glossary50_rows(work_dir, pipe)
+                if _g50_items:
+                    _g50_cache_path = os.path.join(work_dir, 'glossary50_cache.json')
+                    _g50_cache = _read_json_safe(_g50_cache_path)
+                    _g50_prompts = [_build_pfml3_prefix({'source': x['src'], 'tgt_lang': x['tl'], 'glossary': x.get('glossary', [])},
+                                                        drop_glossary=False) for x in _g50_items]
+                    _g50_sig = _flores_items_sig([{'sl': x['sl'], 'tl': x['tl'], 'src': x['src'], 'ref': x.get('expected_term', '')} for x in _g50_items])
+                    _g50_holder = {'bm': None}
+
+                    def _eval_g50(adp_name: str):
+                        _key = f"{adp_name}|{_adapter_sig(work_dir, adp_name)}|{_g50_sig}|{MODEL_ID}|{eval_dtype}"
+                        if _key in _g50_cache and _g50_cache[_key].get('preds'):
+                            return _g50_cache[_key]['preds']
+                        if _g50_holder['bm'] is None:
+                            _g50_holder['bm'] = AutoModelForCausalLM.from_pretrained(MODEL_ID, trust_remote_code=True, dtype=eval_dtype, device_map=({'': 0} if has_cuda else 'cpu'))
+                        _adp_dir = _stage_adapter_from_drive(work_dir, out_dir, adp_name, local_prefix='stat_stage_', force_sync=False)
+                        _md = PeftModel.from_pretrained(_g50_holder['bm'], _adp_dir)
+                        _md.eval()
+                        _pr = list(_translate_batched_safe(_md, tokenizer, _g50_prompts, STOP_IDS, init_bs=init_bs, max_new_toks=128, label=f'Glossary50:{adp_name}'))
+                        _g50_holder['bm'] = _md.unload()
+                        if hasattr(_g50_holder['bm'], 'peft_config'):
+                            try:
+                                delattr(_g50_holder['bm'], 'peft_config')
+                            except Exception:
+                                pass
+                        del _md
+                        if has_cuda:
+                            torch.cuda.empty_cache()
+                        _g50_cache[_key] = {'preds': _pr}
+                        _write_json_safe(_g50_cache_path, _g50_cache)
+                        return _pr
+                    _g50c = _eval_g50(cand_name)
+                    _g50b = _eval_g50(base_name) if (compare_baseline and base_name) else None
+                    _g50_holder['bm'] = None
+                    gc.collect()
+                    if has_cuda:
+                        torch.cuda.empty_cache()
+                    glossary_summary = _glossary50_score(_g50_items, _g50c, _g50b, float(gate.get('glossary_eval_min_pass_rate', 0.90)))
+                    glossary_guard_ok = glossary_summary['guard_ok']
+                    print(f"📖 [Quad-Gate Glossary-50] 候補 {glossary_summary['hits']}/{glossary_summary['n']} "
+                          f"({glossary_summary['pass_rate'] * 100:.1f}%, 基準 {glossary_summary['min_required'] * 100:.0f}%, guard_ok={glossary_guard_ok})"
+                          + (f" | 現行 {glossary_summary['baseline_hits']}/{glossary_summary['n']}" if _g50b is not None else '')
+                          + f" | by_dir={glossary_summary['by_dir']}")
+            except Exception as _ge:
+                print(f'⚠️ Glossary-50 の評価を省略: {type(_ge).__name__}: {_ge}')
+
+            if (stat_ok or flores_promote_ok or care_ref_promote_ok) and dir_ok and crit_ok and fresh_ok and flores_guard_ok and care_ref_guard_ok and glossary_guard_ok:
                 if os.path.exists(latest_gguf):
                     if not os.path.exists(backup_gguf):
                         shutil.copy2(latest_gguf, backup_gguf)
@@ -4585,6 +4838,8 @@ def run_blind_statistical_gate_2000(
                     fails.append(f"FLORES-200 chrF++ 劣化検知({flores_summary['delta_overall']:+.2f})")
                 if not care_ref_guard_ok and care_ref_summary:
                     fails.append(f"CareRef-200 chrF++ 劣化検知({care_ref_summary['delta_overall']:+.2f})")
+                if not glossary_guard_ok and glossary_summary:
+                    fails.append(f"Glossary-50 用語集の訳語使用率不足({glossary_summary['hits']}/{glossary_summary['n']} < {glossary_summary['min_required'] * 100:.0f}%)")
                 promo_reason = '昇格見送り: ' + ' / '.join(fails) + ' → personal_lora.gguf を安全保護'
 
     # [ColabMagi 2026-12-19] 介護分野の正解訳つき評価: Blind のうち正解訳(ref)がある問題で chrF++ を比べる（判定には使わない）
@@ -4629,6 +4884,7 @@ def run_blind_statistical_gate_2000(
         'promotion_reason': promo_reason,
         'flores_200_devtest': flores_summary if compare_baseline and base_name else None,
         'care_ref_200': care_ref_summary if compare_baseline and base_name else None,
+        'glossary_50': locals().get('glossary_summary'),
         'flores_status': (flores_status if compare_baseline and base_name else 'no_baseline'),
         'care_ref_chrf': care_ref,
     }
@@ -4693,6 +4949,12 @@ def run_blind_statistical_gate_2000(
         md_lines.extend(['', f"## 介護の正解訳つき難問 CareRef-200（chrF++, {_crs['n']}問, Triple-Gate）",
                          f"- 新 {_crs['candidate']['overall']:.2f} / 現行 {_crs['baseline']['overall']:.2f} / 差 {_crs['delta_overall']:+.2f}"]
                         + _bootstrap_md(_crs['bootstrap'], DIRS))
+    _g50s = report_json.get('glossary_50')
+    if _g50s:
+        md_lines.extend(['', f"## 用語集つき 50 問 Glossary-50（Quad-Gate, 基準 {_g50s['min_required'] * 100:.0f}%）",
+                         f"- 新 {_g50s['hits']}/{_g50s['n']}（{_g50s['pass_rate'] * 100:.1f}%）"
+                         + (f" / 現行 {_g50s['baseline_hits']}/{_g50s['n']}" if 'baseline_hits' in _g50s else '')
+                         + f" / 方向別 {_g50s['by_dir']} / 外した問題 {_g50s.get('missed')}"])
     md_lines.extend(['', f"## 外部 FLORES-200 devtest（chrF++） — 状態: `{report_json.get('flores_status', 'not_run')}`"])
     if _fl:
         md_lines.extend([
@@ -4852,7 +5114,7 @@ def _distill_bench_index(work_dir: str, pipe: dict):
                 _add(it.get('tl') or it.get('tgt_lang'), it.get('ref') or it.get('reference') or it.get('target'))
         except Exception as e:
             print(f'⚠️ [蒸留] 追加ベンチを読めません {os.path.basename(p)}: {e}')
-    for it in _care_ref_rows(work_dir):  # CareRef-200（Triple-Gate）とも似た文は採取・自己蒸留に使わない
+    for it in _care_ref_rows(work_dir) + _glossary50_rows(work_dir, pipe):  # CareRef-200・Glossary-50 とも似た文は採取・自己蒸留に使わない
         _add(it.get('sl'), it.get('src'))
         _add(it.get('tl'), it.get('ref'))
     return {k: sorted(v) for k, v in texts.items()}

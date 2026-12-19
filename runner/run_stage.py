@@ -216,6 +216,10 @@ def main() -> int:
     result = {'stages': stages, 'promoted': False}
     if sync:
         store.pull(a.work_dir)
+        # 保管場所には Drive から取り込んだ古い rules.json も入っており、pull で上書きされる。
+        # Kaggle ノートブック内（--no-sync）と同じく、いつもコードの rules.json を使う
+        shutil.copy2(os.path.join(a.code_dir, rules), os.path.join(a.work_dir, rules))
+        print(f'📏 設定はコードの {rules} を使います（保管場所の古い写しは使わない）', flush=True)
     _extract_zips(a.work_dir, a.extract_dir)
     if GPU_STAGES & set(stages):
         P.check_environment(work_dir=a.work_dir, extract_dir=a.extract_dir)  # GPU確認込み

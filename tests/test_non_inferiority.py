@@ -31,3 +31,17 @@ def test_needs_a_win_and_limits_blind_loss():
     r = P._non_inferiority_check({'net_gain': -6, 'p_exact': 0.06}, 0.004, GATE, NI, 0, 1, None, None)
     assert not r['ok'] and '純減' in r['why']
     assert not P._non_inferiority_check({'net_gain': -9, 'p_exact': 0.01}, 0.005, GATE, NI, 0, 1, None, None)['ok']
+
+
+def test_merge_extra_general_bench(tmp_path):
+    import gzip, json
+    def w(name, rows):
+        with gzip.open(tmp_path / name, 'wt', encoding='utf-8') as f:
+            for r in rows:
+                f.write(json.dumps(r, ensure_ascii=False) + '\n')
+    w('external_bench_ntrex128_4dir.jsonl.gz', [{'src_lang': 'ja', 'tgt_lang': 'ne', 'source': f'文{i}', 'reference': f'r{i}'} for i in range(5)])
+    (tmp_path / 'p1.jsonl').write_text(json.dumps({'source': '文3', 'target': 'x'}, ensure_ascii=False) + '\n', encoding='utf-8')
+    pipe = {'external_general_extra_files': ['external_bench_ntrex128_4dir.jsonl.gz'], 'train_phase1_jsonl': 'p1.jsonl'}
+    base = [{'sl': 'ja', 'tl': 'ne', 'src': '文0', 'ref': 'r0'}]
+    out = P._merge_extra_general_bench(base, str(tmp_path), str(tmp_path), pipe, ['ja->ne'], 5000)
+    assert [x['src'] for x in out] == ['文0', '文1', '文2', '文4']  # 重複(文0)と学習データの原文(文3)は外す

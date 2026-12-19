@@ -1077,6 +1077,50 @@ def _load_flores_items(path: str, dirs, per_dir: int):
     return items, {d: len(by_dir[d]) for d in dirs}, keys
 
 
+def _merge_extra_general_bench(items: list, work_dir: str, out_dir: str, pipe: dict, dirs, per_dir: int) -> list:
+    """一般文の物差し（FLORES devtest）に、追加の外部ベンチ（pipe.external_general_extra_files: FLORES dev・NTREX-128）を足す。
+    同じ (方向, 原文) の重複と、学習データ（Phase 1/2・VAL）に原文が入っている問題は外す。"""
+    import json, os, unicodedata
+    extra = [f for f in (pipe.get('external_general_extra_files') or []) if f]
+    if not extra:
+        return items
+
+    def _n(t):
+        return re.sub(r'\s+', ' ', unicodedata.normalize('NFKC', t or '')).strip()
+    train = set()
+    for fn in (pipe.get('train_phase1_jsonl'), pipe.get('train_phase2_jsonl'), pipe.get('val_jsonl_name')):
+        for root in (out_dir, os.path.join(work_dir, 'build'), work_dir):
+            pth = os.path.join(root, fn) if fn and root else ''
+            if pth and os.path.isfile(pth):
+                with open(pth, encoding='utf-8') as f:
+                    for ln in f:
+                        if ln.strip():
+                            r = json.loads(ln)
+                            train.add(_n(r.get('source')))
+                break
+    seen = {(x['sl'], x['tl'], _n(x['src'])) for x in items}
+    out, added, dropped = list(items), {}, 0
+    for fn in extra:
+        pth, _ = _find_flores_file(work_dir, out_dir, fn)
+        if not pth:
+            print(f'⚠️ [一般文ベンチ] {fn} が見つからないので足しません')
+            continue
+        its, cnt, _ = _load_flores_items(pth, dirs, int(pipe.get('external_general_extra_per_dir', per_dir)))
+        n = 0
+        for x in its:
+            k = (x['sl'], x['tl'], _n(x['src']))
+            if k in seen or k[2] in train:
+                dropped += 1
+                continue
+            seen.add(k)
+            out.append(x)
+            n += 1
+        added[os.path.basename(pth)] = n
+    print(f"🌍 [一般文ベンチ] FLORES devtest {len(items)} 問 ＋ 追加 {added}（重複・学習データと同じ原文で外した {dropped} 問）"
+          f"＝ 計 {len(out)} 問（学習データ照合 {len(train)} 文）")
+    return out
+
+
 def _paired_bootstrap_chrf(sacrebleu, hyp_c, hyp_b, refs, n_boot: int = 1000, seed: int = 20261219):
     """[ColabMagi 2026-12-19] 同じ問題での chrF++ の差（候補−比較相手）を対応ありブートストラップで検定する（Koehn 2004）。
     文ごとの統計量を引き直してコーパス chrF++ を再計算する。判定には使わずレポートに載せるだけ。
@@ -4695,6 +4739,9 @@ def run_blind_statistical_gate_2000(
                     _per_dir = int(stat_cfg.get('flores_per_dir', 250))
                     _f_items, _f_counts, _f_keys = _load_flores_items(flores_gz, DIRS, _per_dir)
                     print(f"🌍 [FLORES-200] {flores_gz} | 方向別={_f_counts} (上限 {_per_dir}/方向)")
+                    # [ColabMagi 2026-12-20] 評価データを増やす: FLORES dev・NTREX-128 も同じ一般文の物差しに足す（学習には使っていない外部ベンチ）
+                    _f_items = _merge_extra_general_bench(_f_items, work_dir, out_dir, pipe, DIRS, _per_dir)
+                    _f_counts = {d: sum(1 for x in _f_items if f"{x['sl']}->{x['tl']}" == d) for d in DIRS}
                     if not _f_items:
                         flores_status = 'no_items'
                         print(f"⚠️⚠️ FLORES-200: 使える行が0件（列名={sorted(_f_keys)}）→ 実行できません")

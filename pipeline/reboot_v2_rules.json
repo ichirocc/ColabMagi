@@ -8726,7 +8726,12 @@
     "external_flores_gz": "external_bench_flores200_devtest_4dir.jsonl.gz",
     "glossary_train_file": "reboot_v4_glossary_train.jsonl",
     "annealing_file": "reboot_v4_annealing.jsonl",
-    "glossary_eval_file": "eval_benchmark_glossary_50.jsonl"
+    "glossary_eval_file": "eval_benchmark_glossary_50.jsonl",
+    "external_general_extra_files": [
+      "external_bench_ntrex128_4dir.jsonl.gz"
+    ],
+    "external_general_extra_per_dir": 1000,
+    "_note_external_general": "ColabMagi 2026-12-20 user: 評価データを増やす. FLORES devtest all 1012/dir + NTREX-128 1000/dir (~8k items, ~50 min per adapter on T4x2). FLORES dev kept unused (spare)."
   },
   "training": {
     "phase1": {
@@ -8970,7 +8975,7 @@
         "_note": "ColabMagi 2026-12-20: promote candidate if Blind/FLORES/CareRef not significantly worse (McNemar / bootstrap CI upper >= 0), fatal not more, and wins somewhere. Enabled only on user choice."
       }
     },
-    "flores_per_dir": 250
+    "flores_per_dir": 5000
   },
   "distill": {
     "_note": "アクティブ蒸留（自己蒸留＋自信のない文の優先、外部 API なし）。Dev159・Blind・CareRef は使わない。現行本番と訳が割れる文・サンプルがばらつく文を優先 → 自己蒸留で直せたら CPO（distill_cpo.jsonl, origin=self_distill）",

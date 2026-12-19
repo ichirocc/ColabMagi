@@ -365,3 +365,12 @@ def test_care_focus():
     assert P._care_focus_conflict({'src_lang': 'ja', 'tgt_lang': 'ne', 'source': 'お尻を奥まで入れます。', 'target': 'कम्मरलाई भित्र सार्छौं।'})
     assert not P._care_focus_conflict({'src_lang': 'ja', 'tgt_lang': 'ne', 'source': 'お尻を拭きます。', 'target': 'नितम्ब पुछ्छौं।'})
     assert P._ja_asr_noise_variant('車椅子を押します。', __import__('random').Random(0)) == '車椅子押します。'
+
+
+def test_care_focus_clean_and_fix_swaps():
+    rows = [{'src_lang': 'ja', 'tgt_lang': 'ne', 'source': 'お尻をきれいに拭きます。', 'target': 'चाक सफा गरेर पुछ्छु।'},
+            {'src_lang': 'ja', 'tgt_lang': 'ne', 'source': '襟を直します。', 'target': 'कलर मिलाउँछु।'}]
+    out, _ = P._care_focus_cpo_pairs(rows, max_per_kind=10, seed=1)
+    rej = {r['source']: r['rejected'] for r in out}
+    assert 'राम्री' in rej['お尻をきれいに拭きます。'] or 'पिठ्युँ' in rej['お尻をきれいに拭きます。']
+    assert rej['襟を直します。'] == 'कलर मर्मत गर्छु।'

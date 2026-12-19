@@ -2495,14 +2495,14 @@ def _phase1_dir_keys(path: str):
     return kf, kr
 
 
-def _phase1_cache_fingerprint(cfg: dict, rt: dict, work_dir: str) -> str:
+def _phase1_cache_fingerprint(cfg: dict, rt: dict, work_dir: str, bs_pair=None) -> str:
     """Phase 1 の結果を左右する設定（モデル・LoRA・Phase1 の学習設定・バッチ・精度・評価用ベンチ）のハッシュ。"""
     import hashlib, json, os
     tr = cfg.get('training') or {}
     parts = {
         'model': (cfg.get('pipeline') or {}).get('model_id'), 'rev': os.environ.get('MAGI_MODEL_REVISION', ''),
         'lora': cfg.get('lora'), 'p1': tr.get('phase1'), 'seq': tr.get('max_seq_len'),
-        'bs': [rt.get('train_bs'), rt.get('grad_accum')], 'bf16': bool(rt.get('use_bf16')),
+        'bs': list(bs_pair) if bs_pair else [rt.get('train_bs'), rt.get('grad_accum')], 'bf16': bool(rt.get('use_bf16')),
         'fp16': os.environ.get('MAGI_FP16', ''),
     }
     h = hashlib.sha1(json.dumps(parts, sort_keys=True, ensure_ascii=False, default=str).encode('utf-8'))
@@ -2612,7 +2612,11 @@ def train_reboot_v1(
         if os.path.isfile(p1_cache_path) and os.path.isfile(os.path.join(p1_cache_adp, 'adapter_config.json')):
             with open(p1_cache_path, encoding='utf-8') as _cf:
                 p1_cache = json.load(_cf)
-        _ok, _why = _phase1_cache_check(p1_cache, p1_fp, p1_cur_keys, _phase1_dir_keys(VAL_JSONL),
+        # 実効バッチ（1 枚あたり × 勾配累積）が同じなら、分け方が違っても同じ学習 → 前回の分け方の指紋も受け入れる
+        _eff = int(rt.get('train_bs') or 1) * int(rt.get('grad_accum') or 1)
+        _alt_fps = {_phase1_cache_fingerprint(cfg, rt, work_dir, (b, _eff // b)) for b in range(1, _eff + 1) if _eff % b == 0}
+        _fp_cmp = p1_cache.get('fingerprint') if p1_cache.get('fingerprint') in _alt_fps else p1_fp
+        _ok, _why = _phase1_cache_check(p1_cache, _fp_cmp, p1_cur_keys, _phase1_dir_keys(VAL_JSONL),
                                         float(p1_reuse_cfg.get('max_diff_ratio', 0.02)))
         p1_reused = _ok
         print(f"{'♻️' if _ok else 'ℹ️'} [Phase1] 前回の Phase 1 を{'使い回します' if _ok else '使い回しません'}: {_why}")

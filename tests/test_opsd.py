@@ -56,3 +56,49 @@ def test_opsd_runs_and_restores(monkeypatch, gain, expect):
     after = get_peft_model_state_dict(model)
     same = all(torch.equal(before[k], after[k]) for k in before)
     assert same is (not expect)  # 見送りなら学習前の重みに戻る
+
+
+def test_opsd_anchor_uses_production_teacher_and_keeps_student(monkeypatch, tmp_path):
+    """錨蒸留: 本番アダプターを先生として一時的に読み、計算後は外して生徒（default）だけが学習される。"""
+    from peft import get_peft_model_state_dict
+    model, tok = _tiny()
+    prod, _ = _tiny()
+    for n, p in prod.named_parameters():
+        if 'lora_' in n:
+            p.data.normal_(0, 0.5)
+    prod.save_pretrained(str(tmp_path / 'prod'))
+    rows = [{'src_lang': 'ja', 'tgt_lang': 'ne', 'source': f'あいう{i}', 'target': f'abc {i}.'} for i in range(12)]
+    gen = [{'src_lang': 'ne', 'tgt_lang': 'ja', 'source': f'xyz {i}', 'target': f'かきく{i}。'} for i in range(20)]
+    monkeypatch.setattr(P, '_translate_batched_safe', lambda m, t, prompts, *a, **k: ['abd 1.' if 'ne' in p[-40:] else 'かきけ1。' for p in prompts])
+    before = {k: v.clone() for k, v in get_peft_model_state_dict(model).items()}
+    cfg = {'enabled': True, 'n_sources': 6, 'top_k': 4, 'batch_size': 2, 'grad_accum': 2, 'learning_rate': 1e-2,
+           'nll_weight': 0.5, 'max_val_loss_increase': 1.0, 'val_chrf_items': 4, 'min_chrf_gain': -100.0,
+           'anchor': {'enabled': True, 'n_sources': 8, 'val_items': 4, 'max_chrf_drop': 100.0}}
+    final, adopted, info = P._run_phase3_opsd(model, tok, rows, cfg, 200, lambda: 1.0, 1.0, False, False, [1], 4, rows[:4],
+                                              anchor_rows=gen, anchor_adapter=str(tmp_path / 'prod'))
+    assert info['anchor_items'] == 8 and info['items'] == 6 and adopted
+    assert list(model.peft_config) == ['default']  # 先生の本番アダプターは外れている
+    after = get_peft_model_state_dict(model)
+    assert set(after) == set(before) and not all(torch.equal(before[k], after[k]) for k in before)
+    assert all(p.requires_grad for n, p in model.named_parameters() if 'lora_' in n)
+
+
+def test_opsd_anchor_rejects_when_general_chrf_drops(monkeypatch, tmp_path):
+    model, tok = _tiny()
+    model.save_pretrained(str(tmp_path / 'prod'))
+    rows = [{'src_lang': 'ja', 'tgt_lang': 'ne', 'source': f'あいう{i}', 'target': f'abc {i}.'} for i in range(12)]
+    gen = [{'src_lang': 'ne', 'tgt_lang': 'ja', 'source': f'xyz {i}', 'target': f'かきく{i}。'} for i in range(20)]
+    calls = {'n': 0}
+
+    def fake(m, t, prompts, *a, label='', **k):
+        calls['n'] += 1
+        if label == 'OPSD:一般文':  # 学習前は正解どおり、学習後は崩れる
+            return [x['target'] for x in gen[:len(prompts)]] if calls['n'] < 4 else ['zzz'] * len(prompts)
+        return ['abd 1.' if 'ne' in p[-40:] else 'かきけ1。' for p in prompts]
+    monkeypatch.setattr(P, '_translate_batched_safe', fake)
+    cfg = {'enabled': True, 'n_sources': 6, 'top_k': 4, 'batch_size': 2, 'grad_accum': 2, 'learning_rate': 1e-2,
+           'nll_weight': 0.5, 'max_val_loss_increase': 1.0, 'val_chrf_items': 4, 'min_chrf_gain': -100.0,
+           'anchor': {'enabled': True, 'n_sources': 4, 'val_items': 4}}
+    _, adopted, info = P._run_phase3_opsd(model, tok, rows, cfg, 200, lambda: 1.0, 1.0, False, False, [1], 4, rows[:4],
+                                          anchor_rows=gen, anchor_adapter=str(tmp_path / 'prod'))
+    assert not adopted and '一般文' in info['reason']

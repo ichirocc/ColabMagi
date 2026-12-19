@@ -8812,7 +8812,15 @@
       "max_val_loss_increase": 0.02,
       "val_chrf_items": 240,
       "min_chrf_gain": 0.0,
-      "_note": "ColabMagi 2026-12-19 user approved: on-policy self-distillation (teacher = same model shown the reference as glossary) + offline top-k teacher probs; adopted only if VAL chrF++ up, repetition not up, Dev prohib/num not up, eval_loss within +0.02"
+      "_note": "ColabMagi 2026-12-19 user approved: on-policy self-distillation (teacher = same model shown the reference as glossary) + offline top-k teacher probs; adopted only if VAL chrF++ up, repetition not up, Dev prohib/num not up, eval_loss within +0.02",
+      "anchor": {
+        "enabled": true,
+        "teacher_adapter": "adapter_production_current",
+        "n_sources": 400,
+        "val_items": 200,
+        "max_chrf_drop": 0.0,
+        "_note": "ColabMagi 2026-12-20 user approved (推奨で蒸留学習する): production adapter as teacher on general (non-care Phase 1) rows to stop FLORES drift; adopted only if general chrF++ does not drop"
+      }
     },
     "phase4_annealing": {
       "enabled": true,

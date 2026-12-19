@@ -2639,14 +2639,18 @@ def _run_phase4_annealing(model, ann_path: str, ann_cfg: dict, tok_fn, collator,
 
 def _run_phase3_opsd(model, tokenizer, src_rows: list, opsd_cfg: dict, max_seq_len: int, eval_fn, base_loss: float,
                      use_bf16: bool, has_cuda: bool, stop_ids, inf_bs: int, val_rows: list, cfg: dict = None,
-                     prohib_num_eval_items: list = None, exclude_keys=None):
+                     prohib_num_eval_items: list = None, exclude_keys=None, anchor_rows: list = None,
+                     anchor_adapter: str = None):
     """[ColabMagi 2026-12-19] オンポリシー自己蒸留（OPSD, arXiv 2601.18734 の翻訳版）＋先生の上位候補の事前保存（オフライン蒸留）。
     1) いまのモデルが普段のプロンプトで訳す（生徒の訳 = オンポリシー）
     2) 同じモデルに正解訳を用語集として見せたプロンプト（先生役）で、生徒の訳の各位置の上位 k 候補の確率を 1 回だけ計算して保存
     3) 生徒（普段のプロンプト）をその確率に近づける。崩れ（繰り返し）防止に正解訳の NLL を混ぜる（データ由来の接頭辞の混合）
     採否: VAL の eval_loss 悪化が上限以内・Dev の禁止/数字エラーが増えない・取り置きの VAL を訳した chrF++ が上がり、
-    繰り返しが増えないときだけ採る。採らなければ学習前の重みに戻す。戻り値 (final_loss, adopted, info)。"""
-    import gc, math, random, time
+    繰り返しが増えないときだけ採る。採らなければ学習前の重みに戻す。戻り値 (final_loss, adopted, info)。
+    [ColabMagi 2026-12-20] 本番を先生にした錨（いかり）蒸留: anchor_rows（介護以外の一般文）について、生徒の訳の各位置を
+    本番アダプター（anchor_adapter）が普段のプロンプトで見た上位 k 候補へ近づける。介護に寄せた学習で一般文の訳（FLORES）が
+    本番より崩れるのを防ぐ。採否には「一般文の chrF++ が下がらない」を足す。"""
+    import gc, math, os, random, time
     import torch
     from peft import get_peft_model_state_dict, set_peft_model_state_dict
 
@@ -2672,6 +2676,14 @@ def _run_phase3_opsd(model, tokenizer, src_rows: list, opsd_cfg: dict, max_seq_l
     rows = _opsd_pick_sources(src_rows, n_src, seed, exclude_keys)
     if not rows:
         return base_loss, False, info
+    anc_cfg = opsd_cfg.get('anchor') or {}
+    a_rows, a_val = [], []
+    if anchor_rows and anchor_adapter and anc_cfg.get('enabled', False) and os.path.isfile(os.path.join(anchor_adapter, 'adapter_config.json')):
+        _src_keys = {(r.get('src_lang'), r.get('tgt_lang'), (r.get('source') or '').strip()) for r in rows}
+        _pool = _opsd_pick_sources(anchor_rows, int(anc_cfg.get('n_sources', 400)) + int(anc_cfg.get('val_items', 200)),
+                                   seed + 7, set(exclude_keys or set()) | _src_keys)
+        a_val = _pool[:int(anc_cfg.get('val_items', 200))]
+        a_rows = _pool[len(a_val):]
 
     # 取り置き VAL（学習に使っていない文）を訳した chrF++ と繰り返しの数。採否の主指標
     import sacrebleu
@@ -2689,28 +2701,39 @@ def _run_phase3_opsd(model, tokenizer, src_rows: list, opsd_cfg: dict, max_seq_l
         return {'chrf': round(sacrebleu.corpus_chrf(hyps, [[r['target'] for r in vr]], word_order=2).score, 3),
                 'rep': sum(1 for h in hyps if _has_repetition_loop(h))}
 
+    def _anchor_score():
+        if not a_val:
+            return None
+        hyps = _translate_batched_safe(model, tokenizer, [_build_pfml3_prefix({**r, 'glossary': []}) for r in a_val], stop_ids,
+                                       init_bs=inf_bs, max_new_toks=max_new, label='OPSD:一般文')
+        model.config.use_cache = False
+        hyps = [(h or '').strip() for h in hyps]
+        return round(sacrebleu.corpus_chrf(hyps, [[r['target'] for r in a_val]], word_order=2).score, 3)
+
     pre_v = _val_score()
+    pre_a = _anchor_score()
     pre_pn = None
     if cfg is not None and prohib_num_eval_items:
         pre_pn = _score_prohib_and_num_errors(model, tokenizer, prohib_num_eval_items, cfg, init_bs=inf_bs, max_new_toks=128)
         model.config.use_cache = False
 
-    # 1) 生徒の訳（オンポリシー）
-    gens = _translate_batched_safe(model, tokenizer, [_build_pfml3_prefix({**r, 'glossary': []}) for r in rows], stop_ids,
+    # 1) 生徒の訳（オンポリシー）。錨の一般文も同じく生徒が訳す
+    gens = _translate_batched_safe(model, tokenizer, [_build_pfml3_prefix({**r, 'glossary': []}) for r in rows + a_rows], stop_ids,
                                    init_bs=inf_bs, max_new_toks=max_new, label='OPSD:生徒')
     model.config.use_cache = False
     items = []
-    for r, g in zip(rows, gens):
+    for n_r, (r, g) in enumerate(zip(rows + a_rows, gens)):
+        is_anchor = n_r >= len(rows)
         g = (g or '').strip()
         if not g:
             continue
         s_p = tokenizer(_build_pfml3_prefix({**r, 'glossary': []}), add_special_tokens=True).input_ids
-        t_p = tokenizer(_opsd_teacher_prefix(r), add_special_tokens=True).input_ids
+        t_p = s_p if is_anchor else tokenizer(_opsd_teacher_prefix(r), add_special_tokens=True).input_ids
         y = tokenizer(g, add_special_tokens=False).input_ids + tag_ids
         ref = tokenizer(r['target'].strip(), add_special_tokens=False).input_ids + tag_ids
         if len(t_p) + len(y) > max_seq_len or len(s_p) + max(len(y), len(ref)) > max_seq_len:
             continue
-        items.append({'s_p': s_p, 't_p': t_p, 'y': y, 'ref': ref, 'same': g == r['target'].strip()})
+        items.append({'s_p': s_p, 't_p': t_p, 'y': y, 'ref': ref, 'same': g == r['target'].strip(), 'anchor': is_anchor})
     if not items:
         return base_loss, False, info
 
@@ -2724,27 +2747,54 @@ def _run_phase3_opsd(model, tokenizer, src_rows: list, opsd_cfg: dict, max_seq_l
         return ids.to(device), am.to(device)
 
     # 2) 先生役（正解訳を用語集で見せた同じモデル）の上位 k 候補を 1 回だけ計算して CPU に保存 → 学習中は先生の計算なし
-    model.eval()
-    with torch.no_grad():
-        for i in range(0, len(items), bs * 2):
-            ch = items[i:i + bs * 2]
-            ids, am = _batch([x['t_p'] + x['y'] for x in ch])
-            with torch.amp.autocast('cuda', dtype=torch.bfloat16, enabled=(has_cuda and use_bf16)):
-                lg = model(input_ids=ids, attention_mask=am).logits
-            for j, x in enumerate(ch):
-                a = len(x['t_p']) - 1
-                pos = lg[j, a:a + len(x['y'])].float()
-                lp = torch.log_softmax(pos, dim=-1)
-                v, ix = lp.topk(top_k, dim=-1)
-                x['t_lp'], x['t_ix'] = v.half().cpu(), ix.int().cpu()
-            del lg
-    if has_cuda:
-        torch.cuda.empty_cache()
-    agree = sum(int(x['t_ix'][t, 0].item() == x['y'][t]) for x in items for t in range(len(x['y']))) / max(1, sum(len(x['y']) for x in items))
-    info.update({'sources': len(rows), 'items': len(items), 'same_as_ref': sum(x['same'] for x in items),
-                 'teacher_top1_agree': round(agree, 3)})
-    print(f"🧑‍🏫 [Phase3:OPSD] 生徒の訳 {len(items)} 件（正解と同じ {info['same_as_ref']} 件）・先生の上位 {top_k} 候補を保存"
+    def _teacher_topk(its):
+        model.eval()
+        with torch.no_grad():
+            for i in range(0, len(its), bs * 2):
+                ch = its[i:i + bs * 2]
+                ids, am = _batch([x['t_p'] + x['y'] for x in ch])
+                with torch.amp.autocast('cuda', dtype=torch.bfloat16, enabled=(has_cuda and use_bf16)):
+                    lg = model(input_ids=ids, attention_mask=am).logits
+                for j, x in enumerate(ch):
+                    a = len(x['t_p']) - 1
+                    pos = lg[j, a:a + len(x['y'])].float()
+                    lp = torch.log_softmax(pos, dim=-1)
+                    v, ix = lp.topk(top_k, dim=-1)
+                    x['t_lp'], x['t_ix'] = v.half().cpu(), ix.int().cpu()
+                del lg
+        if has_cuda:
+            torch.cuda.empty_cache()
+
+    _teacher_topk([x for x in items if not x['anchor']])
+    anc_items = [x for x in items if x['anchor']]
+    if anc_items:
+        # 錨: 本番アダプターを別名で読み、先生として切り替えて計算 → すぐ外して生徒（default）に戻す
+        _cur = getattr(model, 'active_adapter', 'default')
+        _cur = _cur if isinstance(_cur, str) else 'default'
+        _req = {n: p.requires_grad for n, p in model.named_parameters()}
+        try:
+            model.load_adapter(anchor_adapter, adapter_name='magi_anchor', is_trainable=False)
+            model.set_adapter('magi_anchor')
+            _teacher_topk(anc_items)
+        finally:
+            model.set_adapter(_cur)
+            if 'magi_anchor' in getattr(model, 'peft_config', {}):
+                model.delete_adapter('magi_anchor')
+            for n, p in model.named_parameters():
+                if n in _req:
+                    p.requires_grad_(_req[n])
+    _self = [x for x in items if not x['anchor']]
+    agree = sum(int(x['t_ix'][t, 0].item() == x['y'][t]) for x in _self for t in range(len(x['y']))) / max(1, sum(len(x['y']) for x in _self))
+    a_agree = (sum(int(x['t_ix'][t, 0].item() == x['y'][t]) for x in anc_items for t in range(len(x['y'])))
+               / max(1, sum(len(x['y']) for x in anc_items))) if anc_items else None
+    info.update({'sources': len(rows), 'items': len(_self), 'same_as_ref': sum(x['same'] for x in _self),
+                 'teacher_top1_agree': round(agree, 3), 'anchor_items': len(anc_items),
+                 'anchor_top1_agree': (round(a_agree, 3) if a_agree is not None else None)})
+    print(f"🧑‍🏫 [Phase3:OPSD] 生徒の訳 {len(_self)} 件（正解と同じ {info['same_as_ref']} 件）・先生の上位 {top_k} 候補を保存"
           f"（先生の 1 位が生徒の語と一致 {agree:.1%}）")
+    if anc_items:
+        print(f"⚓ [Phase3:OPSD] 本番を先生にした一般文 {len(anc_items)} 件（本番の 1 位が生徒の語と一致 {a_agree:.1%}）"
+              f"・一般文の確認用 {len(a_val)} 文")
 
     backup_sd = {k: v.detach().cpu().clone() for k, v in get_peft_model_state_dict(model).items()}
     trainable = [p for p in model.parameters() if p.requires_grad]
@@ -2805,6 +2855,7 @@ def _run_phase3_opsd(model, tokenizer, src_rows: list, opsd_cfg: dict, max_seq_l
 
     post_loss = float(eval_fn())
     post_v = _val_score()
+    post_a = _anchor_score()
     post_pn = None
     if pre_pn is not None:
         post_pn = _score_prohib_and_num_errors(model, tokenizer, prohib_num_eval_items, cfg, init_bs=inf_bs, max_new_toks=128)
@@ -2818,12 +2869,15 @@ def _run_phase3_opsd(model, tokenizer, src_rows: list, opsd_cfg: dict, max_seq_l
         why = f"VAL の繰り返しが増えた（{pre_v['rep']}→{post_v['rep']}）"
     elif pre_v is not None and post_v['chrf'] <= pre_v['chrf'] + float(opsd_cfg.get('min_chrf_gain', 0.0)):
         why = f"VAL の chrF++ が上がらない（{pre_v['chrf']}→{post_v['chrf']}）"
+    elif pre_a is not None and post_a < pre_a - float(anc_cfg.get('max_chrf_drop', 0.0)):
+        why = f"一般文の chrF++ が下がった（{pre_a}→{post_a}）"
     adopted = not why
     info.update({'status': 'adopted' if adopted else 'rejected', 'reason': why, 'eval_loss': [round(base_loss, 4), round(post_loss, 4)],
                  'val_chrf': [pre_v and pre_v['chrf'], post_v and post_v['chrf']], 'val_rep': [pre_v and pre_v['rep'], post_v and post_v['rep']],
-                 'dev_pn': [pre_pn and pre_pn['total_errs'], post_pn and post_pn['total_errs']], 'sec': round(time.time() - t0, 1)})
+                 'dev_pn': [pre_pn and pre_pn['total_errs'], post_pn and post_pn['total_errs']],
+                 'anchor_chrf': [pre_a, post_a], 'sec': round(time.time() - t0, 1)})
     msg = (f"VAL chrF++ {info['val_chrf'][0]}→{info['val_chrf'][1]}（{len(vr)} 文）・繰り返し {info['val_rep'][0]}→{info['val_rep'][1]}・"
-           f"eval_loss {base_loss:.4f}→{post_loss:.4f}")
+           f"eval_loss {base_loss:.4f}→{post_loss:.4f}" + (f"・一般文 chrF++ {pre_a}→{post_a}" if pre_a is not None else ''))
     if adopted:
         print(f'✅ [Phase3:OPSD] 採用: {msg} | 所要 {info["sec"]:.0f}s')
         final = post_loss
@@ -3426,11 +3480,24 @@ def train_reboot_v1(
                         _opsd_val = [json.loads(_ln) for _ln in _f if _ln.strip()]
                     _tag_id2 = tokenizer.convert_tokens_to_ids('<|plamo:tag|>')
                     _stop2 = list({t for t in [tokenizer.eos_token_id, _tag_id2] if t is not None and t >= 0})
+                    # 錨の一般文 = Phase 1 のうち Phase 2（介護の仕上げ）に無い行（ベンチ・FLORES はデータ準備で除外済み）
+                    _anc_rows = []
+                    if (opsd_cfg.get('anchor') or {}).get('enabled', False) and os.path.isfile(P1_JSONL):
+                        _p2k = {(r.get('src_lang'), r.get('tgt_lang'), (r.get('source') or '').strip()) for r in _opsd_src}
+                        with open(P1_JSONL, encoding='utf-8') as _f:
+                            for _ln in _f:
+                                if _ln.strip():
+                                    _r = json.loads(_ln)
+                                    if (_r.get('src_lang'), _r.get('tgt_lang'), (_r.get('source') or '').strip()) not in _p2k \
+                                            and not _r.get('glossary'):
+                                        _anc_rows.append(_r)
+                    _anc_ad = os.path.join(work_dir, (opsd_cfg.get('anchor') or {}).get('teacher_adapter', 'adapter_production_current'))
                     _opsd_base = _eval_val_loss_for_cpo()
                     final_loss, _opsd_ok, _opsd_info = _run_phase3_opsd(
                         model, tokenizer, _opsd_src, opsd_cfg, int(tr_cfg['max_seq_len']), _eval_val_loss_for_cpo, _opsd_base,
                         use_bf16, has_cuda, _stop2, int(rt.get('inf_bs', 24)), _opsd_val, cfg=cfg,
-                        prohib_num_eval_items=locals().get('_pn_eval_items') or [])
+                        prohib_num_eval_items=locals().get('_pn_eval_items') or [], anchor_rows=_anc_rows, anchor_adapter=_anc_ad)
+                    del _anc_rows
                     cpo_info['opsd'] = _opsd_info
                     del _opsd_src, _opsd_val
                 except (torch.cuda.OutOfMemoryError, RuntimeError) as _opsd_e:

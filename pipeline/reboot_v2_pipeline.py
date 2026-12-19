@@ -4354,6 +4354,49 @@ def _glossary50_rows(work_dir: str, pipe: dict | None = None) -> list:
         return [json.loads(ln) for ln in f if ln.strip()]
 
 
+def _non_inferiority_check(mc: dict, reg_rate: float, gate: dict, ni: dict, cand_crit: int, base_crit: int,
+                           flores: dict = None, care_ref: dict = None) -> dict:
+    """非劣性ゲート: (1) Blind が有意に悪くない（純減が p<基準 でない・純減が上限以内・退行率が上限以内）
+    (2) FLORES / CareRef がブートストラップで有意に悪くない（95%CI の上端が 0 以上）(3) どこかで勝つ
+    （Blind 純増 > 0 / 致命エラーが少ない / CareRef の差 > 0 / FLORES の差 > 0）。戻り値 {'ok', 'why'}。"""
+    why, bad = [], []
+    net, p = int(mc['net_gain']), float(mc['p_exact'])
+    if net < 0 and p < float(gate.get('require_p_lt', 0.05)):
+        bad.append(f'Blind が有意に悪い(純増{net:+d}, p={p:.3g})')
+    elif net < -int(ni.get('max_blind_net_loss', 5)):
+        bad.append(f"Blind の純減が大きい({net:+d} < -{int(ni.get('max_blind_net_loss', 5))})")
+    if reg_rate > float(gate.get('max_regression_rate', 0.01)):
+        bad.append(f'退行率{reg_rate * 100:.2f}%')
+
+    def _ci_hi(summ):
+        b = (summ or {}).get('bootstrap') or {}
+        b = b.get('overall', b) if isinstance(b, dict) else {}
+        ci = b.get('ci95') if isinstance(b, dict) else None
+        return float(ci[1]) if ci else None
+
+    for name, summ in (('FLORES', flores), ('CareRef', care_ref)):
+        if not summ:
+            continue
+        hi = _ci_hi(summ)
+        if hi is not None and hi < 0:
+            bad.append(f"{name} が有意に悪い({summ['delta_overall']:+.2f}, CI上端{hi:+.2f})")
+        elif hi is None and float(summ['delta_overall']) < 0:
+            bad.append(f"{name} が悪い({summ['delta_overall']:+.2f}, 検定なし)")
+    wins = []
+    if net > 0:
+        wins.append(f'Blind 純増{net:+d}')
+    if cand_crit < base_crit:
+        wins.append(f'致命エラー{cand_crit}<{base_crit}')
+    if care_ref and float(care_ref['delta_overall']) > 0:
+        wins.append(f"CareRef {care_ref['delta_overall']:+.2f}")
+    if flores and float(flores['delta_overall']) > 0:
+        wins.append(f"FLORES {flores['delta_overall']:+.2f}")
+    if not wins:
+        bad.append('どの物差しでも勝っていない')
+    why = ('勝ち: ' + '・'.join(wins) if wins else '') + (' / ' if wins and bad else '') + ('不可: ' + '・'.join(bad) if bad else '')
+    return {'ok': not bad, 'why': why, 'wins': wins, 'bad': bad}
+
+
 def _glossary50_score(items: list, cand: list, base: list | None, min_rate: float) -> dict:
     """訳文に expected_term が入っているか（大文字小文字は無視）。候補の通過率が min_rate 以上で guard_ok。"""
     def _hits(preds):
@@ -4867,7 +4910,18 @@ def run_blind_statistical_gate_2000(
             except Exception as _ge:
                 print(f'⚠️ Glossary-50 の評価を省略: {type(_ge).__name__}: {_ge}')
 
-            if (stat_ok or flores_promote_ok or care_ref_promote_ok) and dir_ok and crit_ok and fresh_ok and flores_guard_ok and care_ref_guard_ok and glossary_guard_ok:
+            # [ColabMagi 2026-12-20] 非劣性ゲート（rules non_inferiority.enabled）: Blind は両者 99% 台で「有意な改善」が出にくいので、
+            # 「どの物差しでも有意に悪くない」＋「どこかで勝つ」でも昇格候補にする。昇格そのものは今までどおり人の承認が要る
+            ni_cfg = gate.get('non_inferiority') or {}
+            ni_ok, ni_info = False, None
+            if ni_cfg.get('enabled', False):
+                ni_info = _non_inferiority_check(mcnemar_blind, reg_rate, gate, ni_cfg, cand_blind['critical_errs'],
+                                                 base_blind['critical_errs'], flores_summary, care_ref_summary)
+                ni_ok = ni_info['ok']
+                print(f"⚖️ [非劣性ゲート] ok={ni_ok} | {ni_info['why']}")
+                if ni_ok:  # 非劣性では「有意に悪くない」が劣化ガードの代わり
+                    flores_guard_ok = care_ref_guard_ok = True
+            if (stat_ok or flores_promote_ok or care_ref_promote_ok or ni_ok) and dir_ok and crit_ok and fresh_ok and flores_guard_ok and care_ref_guard_ok and glossary_guard_ok:
                 if os.path.exists(latest_gguf):
                     if not os.path.exists(backup_gguf):
                         shutil.copy2(latest_gguf, backup_gguf)
@@ -4886,7 +4940,8 @@ def run_blind_statistical_gate_2000(
                     print(f'💾 次回比較用の現行本番アダプターを更新: {prod_cur_dir}')
                 promoted = True
                 _fl_tag = f", FLORES chrF++ {flores_summary['delta_overall']:+.2f}" if flores_summary else ""
-                _via = "Blind統計有意改善" if stat_ok else ("Dual-Gate(Blind非劣化+FLORES改善)" if flores_promote_ok else "Triple-Gate(Blind非劣化+CareRef200改善)")
+                _via = "Blind統計有意改善" if stat_ok else ("Dual-Gate(Blind非劣化+FLORES改善)" if flores_promote_ok else (
+                    "Triple-Gate(Blind非劣化+CareRef200改善)" if care_ref_promote_ok else f"非劣性ゲート({ni_info['why']})"))
                 promo_reason = (
                     f"{_via} (p={mcnemar_blind['p_exact']}, 純増{mcnemar_blind['net_gain']:+d}, "
                     f"退行率{reg_rate*100:.2f}%, 致命エラー{cand_blind['critical_errs']}<=base{base_blind['critical_errs']}{_fl_tag}) → personal_lora.gguf 本番昇格"
@@ -4894,7 +4949,7 @@ def run_blind_statistical_gate_2000(
             else:
                 fails = []
                 if not (stat_ok or flores_promote_ok or care_ref_promote_ok):
-                    fails.append(f"統計基準未達(p={mcnemar_blind['p_exact']}, 純増{mcnemar_blind['net_gain']:+d}, 退行率{reg_rate*100:.2f}%)")
+                    fails.append(f"統計基準未達(p={mcnemar_blind['p_exact']}, 純増{mcnemar_blind['net_gain']:+d}, 退行率{reg_rate*100:.2f}%)" + (f" / 非劣性も不可({ni_info['why']})" if ni_info else ''))
                 if not dir_ok:
                     fails.append(f"方向別有意劣化検知({sig_reg_dirs})")
                 if not crit_ok:

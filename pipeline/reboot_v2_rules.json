@@ -8963,7 +8963,12 @@
       "require_gguf_freshness": true,
       "flores_min_delta_guard": -0.1,
       "flores_promote_delta_ge": 0.3,
-      "glossary_eval_min_pass_rate": 0.9
+      "glossary_eval_min_pass_rate": 0.9,
+      "non_inferiority": {
+        "enabled": false,
+        "max_blind_net_loss": 5,
+        "_note": "ColabMagi 2026-12-20: promote candidate if Blind/FLORES/CareRef not significantly worse (McNemar / bootstrap CI upper >= 0), fatal not more, and wins somewhere. Enabled only on user choice."
+      }
     },
     "flores_per_dir": 250
   },

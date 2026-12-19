@@ -438,6 +438,197 @@ def _synth_contrast_pairs_extra(row: dict):
     return out
 
 
+# ---------------------------------------------------------------------------
+# [2026-12-19] 介護現場の誤訳傾向への重点強化（ユーザーの指示: 身体部位 / 体位・機器の動詞 / 口語・フィラー /
+# 順序・数字カウント / 用品）。新しい対訳は作らず、学習データ（ユーザーのデータ）から:
+#   (1) 該当する行を Phase 2 で重く学ぶ（倍率）
+#   (2) 日本語の原文にフィラー（はい、じゃあ / 〜ね）や助詞1つの抜け（音声認識の崩れ）を入れた変種（訳はそのまま）
+#   (3) 数字・カウント（1、2、3 / いち、に、さん）の決まった対訳
+#   (4) CPO: 正しい訳の部位・動詞を、実際に起きた取り違え（お尻→背中、向く→見る、ベッドが動く→歩く など）に
+#       差し替えたものを不正解側にする
+# ---------------------------------------------------------------------------
+CARE_FOCUS_DEFAULT = {
+    'enabled': True, 'oversample': 3, 'max_extra_ratio': 0.15,
+    'filler_variants': 300, 'asr_noise_variants': 300, 'count_rows': True, 'cpo_per_kind': 60,
+    'ja_regex': r'お尻|おしり|臀部|腰|背中|肩|首|膝|ひざ|肘|ひじ|手足|足|ベッド.{0,8}(上が|下が|動|起こ|上げ|下げ)|'
+                r'(右|左|横|こちら|向こう)を?向|当て物|パッド|おむつ|オムツ|冷たいですよ|温かいですよ|チクッ|今度は|次は|'
+                r'もう一度|このまま|たまま|ナースコール|ポータブルトイレ|ベッド柵|フットレスト|防水シーツ|ズボン|布団|力を(入れ|抜)',
+    'ne_regex': r'चाक|नितम्ब|कम्मर|पिठ्युँ|ढाड|काँध|घाँटी|घुँडा|कुहिना|खुट्टा|फर्क|कोल्टे|प्याड|डाइपर|यसपछि',
+}
+# (ja 原文の手がかり, 正しい訳語の正規表現, 取り違えた訳語) … ja->ne の訳文で差し替える
+_CF_NE_SWAPS = [
+    ('body_hip', r'お尻|おしり|臀部', r'नितम्ब|चाक', 'पिठ्युँ'),
+    ('body_waist', r'腰', r'कम्मर', 'पिठ्युँ'),
+    ('body_back', r'背中', r'पिठ्युँ|ढाड', 'कम्मर'),
+    ('body_shoulder', r'肩', r'काँध', 'घाँटी'),
+    ('body_neck', r'首', r'घाँटी', 'काँध'),
+    ('body_knee', r'膝|ひざ', r'घुँडा', 'कुहिना'),
+    ('body_elbow', r'肘|ひじ', r'कुहिना', 'घुँडा'),
+    ('turn_vs_look', r'(右|左|横|こちら|向こう)を?向', r'फर्कनुहोस्|फर्किनुहोस्', 'हेर्नुहोस्'),
+    ('bed_move_vs_walk', r'ベッド', r'उठ्दै|झर्दै|चल्दै', 'हिँड्दै'),
+    ('next_vs_when_come', r'今度は|次は', r'यसपछि|अब', 'आउने बेला'),
+]
+# (ne 原文の手がかり, 正しい日本語訳の語, 取り違えた語) … ne->ja の訳文で差し替える
+_CF_JA_SWAPS = [
+    ('ja_body_hip', r'नितम्ब|चाक', r'お尻|臀部', '背中'),
+    ('ja_body_waist', r'कम्मर', r'腰', '背中'),
+    ('ja_body_back', r'पिठ्युँ|ढाड', r'背中', '腰'),
+    ('ja_body_shoulder', r'काँध', r'肩', '首'),
+    ('ja_body_knee', r'घुँडा', r'膝', '肘'),
+    ('ja_turn_vs_look', r'फर्क|कोल्टे', r'向いて', '見て'),
+]
+_NE_DIGITS = str.maketrans('0123456789', '०१२३४५६७८९')
+_JA_KANA_NUM = ['いち', 'に', 'さん', 'よん', 'ご', 'ろく', 'なな', 'はち', 'きゅう', 'じゅう']
+_NE_WORD_NUM = ['एक', 'दुई', 'तीन', 'चार', 'पाँच', 'छ', 'सात', 'आठ', 'नौ', 'दस']
+
+
+def _care_focus_cfg(prep: dict) -> dict:
+    c = dict(CARE_FOCUS_DEFAULT)
+    c.update(prep.get('care_focus') or {})
+    return c
+
+
+def _care_focus_match(r: dict, cf: dict) -> bool:
+    import re
+    if r.get('src_lang') == 'ja' and re.search(cf['ja_regex'], r.get('source', '')):
+        return True
+    if r.get('tgt_lang') == 'ja' and re.search(cf['ja_regex'], r.get('target', '')):
+        return True
+    if r.get('src_lang') == 'ne' and re.search(cf['ne_regex'], r.get('source', '')):
+        return True
+    return r.get('tgt_lang') == 'ne' and bool(re.search(cf['ne_regex'], r.get('target', '')))
+
+
+def _ja_filler_variant(src: str, rng) -> str:
+    """日本語の話し言葉らしくフィラーを入れる（意味は変えない）。"""
+    import re
+    opts = []
+    opts.append('はい、じゃあ、' + src)
+    if '、' in src:
+        i = src.index('、')
+        opts.append(src[:i] + 'ね' + src[i:])
+    if re.search(r'ください。$', src):
+        opts.append(re.sub(r'ください。$', 'くださいね。', src))
+    if re.search(r'ます。$', src):
+        opts.append(re.sub(r'ます。$', 'ますね。', src))
+    return rng.choice(opts)
+
+
+def _ja_asr_noise_variant(src: str, rng) -> str:
+    """音声認識の軽い崩れ: 助詞（を・が・に・は・で）を1つ落とす。落とせなければ ''。"""
+    import re
+    pos = [m.start() for m in re.finditer(r'(?<=[\u4e00-\u9fff\u30a0-\u30ff])[をがにはで](?=[\u3040-\u30ff\u4e00-\u9fff])', src)]
+    if not pos:
+        return ''
+    i = rng.choice(pos)
+    return src[:i] + src[i + 1:]
+
+
+def _care_count_rows() -> list:
+    """数字・カウントの決まった対訳（リハビリ・体位保持の数え上げ。「に。」「さん。」の取り違え対策）。"""
+    rows = []
+    for start in range(1, 48, 3):
+        for n in (3, 5):
+            seq = list(range(start, start + n))
+            if seq[-1] > 50:
+                continue
+            ja = '、'.join(str(x) for x in seq) + '。'
+            ne = ', '.join(str(x) for x in seq).translate(_NE_DIGITS) + '।'
+            rows.append({'src_lang': 'ja', 'tgt_lang': 'ne', 'source': ja, 'target': ne, 'domain': 'care_focus_count'})
+            rows.append({'src_lang': 'ne', 'tgt_lang': 'ja', 'source': ne, 'target': ja, 'domain': 'care_focus_count'})
+    for a in range(0, 8):
+        for n in (3,):
+            idx = list(range(a, a + n))
+            ja = '、'.join(_JA_KANA_NUM[i] for i in idx) + '。'
+            ne = ', '.join(_NE_WORD_NUM[i] for i in idx) + '।'
+            ja_d = '、'.join(str(i + 1) for i in idx) + '。'
+            rows.append({'src_lang': 'ja', 'tgt_lang': 'ne', 'source': ja, 'target': ne, 'domain': 'care_focus_count'})
+            rows.append({'src_lang': 'ne', 'tgt_lang': 'ja', 'source': ne, 'target': ja_d, 'domain': 'care_focus_count'})
+    return rows
+
+
+def _care_focus_conflict(r: dict) -> bool:
+    """部位の訳が食い違う行（お尻 ↔ कम्मर＝腰 で、नितम्ब/चाक が無い）。お尻と腰を取り違える癖のもとになるので学習から外す。"""
+    import re
+    sl, tl, s, t = r.get('src_lang'), r.get('tgt_lang'), r.get('source', ''), r.get('target', '')
+    ja, ne = (s, t) if (sl, tl) == ('ja', 'ne') else (t, s) if (sl, tl) == ('ne', 'ja') else ('', '')
+    return bool(ja and re.search(r'お尻|おしり(?!ふき)|臀部', ja) and re.search(r'कम्मर', ne)
+                and not re.search(r'नितम्ब|चाक', ne) and not re.search(r'腰', ja))
+
+
+def _care_focus_extra_rows(pool: list, cf: dict, max_extra: int, seed=0):
+    """Phase 2 に足す行（重点カテゴリの複製・フィラー/音声崩れの変種・数字カウント）と内訳を返す。"""
+    import random
+    rng = random.Random(seed)
+    seen, focus = set(), []
+    for r in pool:
+        k = (r.get('src_lang'), r.get('tgt_lang'), r.get('source'))
+        if k in seen or not r.get('target'):
+            continue
+        seen.add(k)
+        if _care_focus_match(r, cf):
+            focus.append(r)
+    rng.shuffle(focus)
+    extra, counts = [], {}
+    for _ in range(max(0, int(cf.get('oversample', 3)) - 1)):
+        extra += [dict(r) for r in focus]
+    counts['focus_rows'] = len(focus)
+    counts['focus_copies'] = len(extra)
+    ja_src = [r for r in focus if r['src_lang'] == 'ja' and len(r['source']) >= 12 and r['source'].endswith(('。', '？', '！'))]
+    rng.shuffle(ja_src)
+    fil = []
+    for r in ja_src[:int(cf.get('filler_variants', 300))]:
+        v = _ja_filler_variant(r['source'], rng)
+        if v and v != r['source'] and (r['src_lang'], r['tgt_lang'], v) not in seen:
+            seen.add((r['src_lang'], r['tgt_lang'], v))
+            fil.append(dict(r, source=v, domain='care_focus_filler'))
+    rng.shuffle(ja_src)
+    noi = []
+    for r in ja_src[:int(cf.get('asr_noise_variants', 300))]:
+        v = _ja_asr_noise_variant(r['source'], rng)
+        if v and (r['src_lang'], r['tgt_lang'], v) not in seen:
+            seen.add((r['src_lang'], r['tgt_lang'], v))
+            noi.append(dict(r, source=v, domain='care_focus_asr_noise'))
+    cnt = [r for r in (_care_count_rows() if cf.get('count_rows', True) else [])
+           if (r['src_lang'], r['tgt_lang'], r['source']) not in seen]
+    counts.update({'filler': len(fil), 'asr_noise': len(noi), 'count': len(cnt)})
+    new = fil + noi + cnt
+    extra = extra[:max(0, max_extra - len(new))] + new
+    counts['total'] = len(extra)
+    return extra, counts
+
+
+def _care_focus_cpo_pairs(rows: list, max_per_kind: int, seed=0, exclude_keys=None):
+    """正しい訳の部位・動詞を、実際に起きた取り違えに差し替えたものを不正解側にする（学習データのみ）。"""
+    import random, re
+    rng = random.Random(seed)
+    pool = list(rows)
+    rng.shuffle(pool)
+    exclude_keys = exclude_keys or set()
+    out, counts, seen = [], {}, set()
+    for r in pool:
+        k = (r.get('src_lang'), r.get('tgt_lang'), r.get('source'))
+        t = r.get('target') or ''
+        if k in seen or k in exclude_keys or not t:
+            continue
+        swaps = _CF_NE_SWAPS if (r['src_lang'] == 'ja' and r['tgt_lang'] == 'ne') else \
+            _CF_JA_SWAPS if (r['src_lang'] == 'ne' and r['tgt_lang'] == 'ja') else []
+        for kind, src_re, good_re, bad in swaps:
+            if counts.get(kind, 0) >= max_per_kind:
+                continue
+            if not re.search(src_re, r['source']) or not re.search(good_re, t):
+                continue
+            rej = re.sub(good_re, bad, t, count=1)
+            if rej == t:
+                continue
+            counts[kind] = counts.get(kind, 0) + 1
+            seen.add(k)
+            out.append({'src_lang': r['src_lang'], 'tgt_lang': r['tgt_lang'], 'source': r['source'],
+                        'chosen': t, 'rejected': rej, 'glossary': [], 'domain': f'carefocus_{kind}'})
+            break
+    return out, counts
+
+
 def _faithfulness_oversample_rows(rows, factor: int, max_extra: int, seed=0):
     """禁止（ja->ne/vi の禁止文）と数字（原文に算用数字）の行を factor 倍にするための複製分を返す。"""
     import random, re
@@ -1540,6 +1731,20 @@ def prepare_reboot_v1_data(
     if p2_faith_extra:
         phase2_rows += p2_faith_extra
         print(f'⚖️ Phase 2: 禁止・数字の行を {_fo} 倍に（複製 {len(p2_faith_extra)} 行を追加）')
+    # [2026-12-19] 介護現場の誤訳傾向（部位・体位/機器の動詞・口語/フィラー・順序/数字カウント・用品）を重点強化
+    _cf = _care_focus_cfg(prep)
+    if _cf.get('enabled', True):
+        _n1, _n2 = len(phase1_rows), len(phase2_rows)
+        phase1_rows = [r for r in phase1_rows if not _care_focus_conflict(r)]
+        phase2_rows = [r for r in phase2_rows if not _care_focus_conflict(r)]
+        p2_balanced_core = [r for r in p2_balanced_core if not _care_focus_conflict(r)]
+        print(f'🩺 部位の訳が食い違う行（お尻↔腰）を除外: Phase 1 {_n1 - len(phase1_rows)} / Phase 2 {_n2 - len(phase2_rows)} 行')
+        _cf_extra, _cf_counts = _care_focus_extra_rows(list(p2_balanced_core) + list(phase1_rows), _cf,
+                                                       max_extra=int(len(phase2_rows) * float(_cf.get('max_extra_ratio', 0.15))),
+                                                       seed=rng.random())
+        _cf_extra = [r for r in _cf_extra if (r['src_lang'], r['tgt_lang'], _norm_leak(r['source'])) not in leak_block_set]
+        phase2_rows += _cf_extra
+        print(f'🩺 Phase 2: 介護の重点強化（部位・体位/機器の動詞・口語・数字カウントなど）: {_cf_counts}')
     rng.shuffle(phase2_rows)
 
     # 6) Hard zero-leakage assertions against BOTH VAL_OUT and ALL 2,000 benchmark items
@@ -2548,6 +2753,20 @@ def train_reboot_v1(
                 print(f'⚠️ [Phase3:CPO] オンポリシーの不正解例づくりを省略: {type(_op_e).__name__}: {str(_op_e)[:160]}')
                 if has_cuda:
                     torch.cuda.empty_cache()
+        # [2026-12-19] 介護の重点: 部位・体位の動詞などを実際に起きた取り違えに差し替えた訳を不正解側にする（学習データのみ）
+        if _care_focus_cfg(cfg.get('data_prep') or {}).get('enabled', True):
+            _cf_src = []
+            for _jp in (P2_JSONL, P1_JSONL):
+                with open(_jp, encoding='utf-8') as _f:
+                    _cf_src += [json.loads(_ln) for _ln in _f if _ln.strip()]
+            _cf_rows, _cf_cnt = _care_focus_cpo_pairs(
+                _cf_src, max_per_kind=int(_care_focus_cfg(cfg.get('data_prep') or {}).get('cpo_per_kind', 60)),
+                seed=int(cpo_cfg.get('seed', 2026121803)) + 41,
+                exclude_keys={(r['src_lang'], r['tgt_lang'], r['source']) for r in cpo_rows})
+            del _cf_src
+            cpo_rows = list(cpo_rows) + _cf_rows
+            cpo_info['care_focus'] = _cf_cnt
+            print(f"🩺 [Phase3:CPO] 部位・体位の取り違えを不正解側にしたペア: {_cf_cnt}（合計 {len(_cf_rows)} 件）→ CPO 全 {len(cpo_rows)} 件")
         # [2026-12-19] 長い文で同じ句を繰り返す癖・「。」が抜ける癖を直す CPO ペア（学習データのみ・FLORES/ベンチは使わない）
         rep_cfg = cpo_cfg.get('repetition_pairs') or {}
         if rep_cfg.get('enabled', True):

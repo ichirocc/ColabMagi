@@ -347,3 +347,21 @@ def test_repetition_onpolicy(monkeypatch):
     monkeypatch.setattr(P, '_translate_batched_safe', fake)
     out, info = P._build_repetition_onpolicy_pairs(None, None, rows, [0], init_bs=2, max_sources=5)
     assert info['sources'] == 2 and info['failed'] == 1 and out[0]['domain'] == 'onpolicy_repetition_loop'
+
+
+def test_care_focus():
+    cf = P._care_focus_cfg({})
+    rows = [{'src_lang': 'ja', 'tgt_lang': 'ne', 'source': f'お尻を少し上げてください{i}。', 'target': f'नितम्ब अलिकति माथि उठाउनुहोस् {i}।'} for i in range(5)]
+    rows += [{'src_lang': 'ja', 'tgt_lang': 'ne', 'source': '右を向いてください。', 'target': 'दायाँतिर फर्कनुहोस्।'},
+             {'src_lang': 'ja', 'tgt_lang': 'vi', 'source': '今日は晴れです。', 'target': 'Hôm nay trời nắng.'}]
+    ex, c = P._care_focus_extra_rows(rows, cf, max_extra=100, seed=1)
+    assert c['focus_rows'] == 6 and c['count'] > 0
+    assert all(r['source'] != '今日は晴れです。' for r in ex)
+    out, cnt = P._care_focus_cpo_pairs(rows, max_per_kind=10, seed=1)
+    kinds = {r['domain'] for r in out}
+    assert 'carefocus_body_hip' in kinds and 'carefocus_turn_vs_look' in kinds
+    hip = [r for r in out if r['domain'] == 'carefocus_body_hip'][0]
+    assert 'पिठ्युँ' in hip['rejected'] and 'नितम्ब' in hip['chosen']
+    assert P._care_focus_conflict({'src_lang': 'ja', 'tgt_lang': 'ne', 'source': 'お尻を奥まで入れます。', 'target': 'कम्मरलाई भित्र सार्छौं।'})
+    assert not P._care_focus_conflict({'src_lang': 'ja', 'tgt_lang': 'ne', 'source': 'お尻を拭きます。', 'target': 'नितम्ब पुछ्छौं।'})
+    assert P._ja_asr_noise_variant('車椅子を押します。', __import__('random').Random(0)) == '車椅子押します。'

@@ -374,3 +374,14 @@ def test_care_focus_clean_and_fix_swaps():
     rej = {r['source']: r['rejected'] for r in out}
     assert 'राम्री' in rej['お尻をきれいに拭きます。'] or 'पिठ्युँ' in rej['お尻をきれいに拭きます。']
     assert rej['襟を直します。'] == 'कलर मर्मत गर्छु।'
+
+
+def test_care_focus_user_fix_swaps():
+    rows = [{'src_lang': 'ja', 'tgt_lang': 'ne', 'source': '服を脱ぐので、少し万歳してください。', 'target': 'लुगा फुकाल्नको लागि अलिकति दुवै हात माथि उठाउनुहोस्।'},
+            {'src_lang': 'ja', 'tgt_lang': 'ne', 'source': 'トイレまで移動できますか？', 'target': 'शौचालयसम्म जान सक्नुहुन्छ?'},
+            {'src_lang': 'ja', 'tgt_lang': 'ne', 'source': 'お食事の準備ができました。', 'target': 'खाना तयार भयो।'}]
+    out, _ = P._care_focus_cpo_pairs(rows, max_per_kind=10, seed=1)
+    rej = {r['source']: r['rejected'] for r in out}
+    assert rej['服を脱ぐので、少し万歳してください。'] == 'लुगा फुकाल्नको लागि अलिकति बाजार उठाउनुहोस्।'
+    assert rej['トイレまで移動できますか？'] == 'शौचालयसम्म जान सक्छु?'
+    assert rej['お食事の準備ができました。'] == 'खाना गर्नुभयो।'

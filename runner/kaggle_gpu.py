@@ -85,6 +85,15 @@ try:
     # GPU は1枚だけ使う。T4x2 だと Trainer が nn.DataParallel になり、毎ステップ 0.9B のモデルを複製して遅く、
     # 実効バッチも2倍になって Colab（1枚）で調整した設定と変わるため
     os.environ.setdefault('CUDA_VISIBLE_DEVICES', '0')
+    # T4x2: 大きな学習（Phase 1/2）だけは子プロセスで 2 枚とも使う（DDP。1 枚ずつモデルを持ち、勾配だけ交換するので速い）。
+    # 実効バッチは 1 枚のときと同じ。失敗したら magi_flags/NO_DDP の印を残して 1 枚に戻る
+    try:
+        _ngpu = len([ln for ln in subprocess.run(['nvidia-smi', '-L'], capture_output=True, text=True).stdout.splitlines() if ln.startswith('GPU ')])
+    except OSError:
+        _ngpu = 0
+    if _ngpu >= 2 and not os.path.exists(f'{W}/work/magi_flags/NO_DDP'):
+        os.environ['MAGI_DDP_DEVICES'] = ','.join(str(i) for i in range(_ngpu))
+    print('GPU:', _ngpu, '/ DDP:', os.environ.get('MAGI_DDP_DEVICES') or 'なし')
     # ベースモデル（とその remote code）の版を固定。Hugging Face 側の更新で突然動かなくなるのを防ぐ
     os.environ['MAGI_MODEL_REVISION'] = __MODEL_REV__
     print('fp16:', os.environ['MAGI_FP16'])

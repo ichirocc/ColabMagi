@@ -1852,6 +1852,7 @@ def _make_loraplus_trainer_cls(trainer_base, lr_ratio: float = 1.0):
                 self.optimizer = torch.optim.AdamW(groups, **kw)
             return self.optimizer
 
+    _LoRAPlusTrainer._magi_lr_ratio = float(lr_ratio)  # Kaggle の 2 GPU 学習（runner/ddp_train.py）で同じクラスを作り直すため
     return _LoRAPlusTrainer
 
 

@@ -4,6 +4,8 @@
   MAGI_DEADLINE    : この UNIX 時刻を過ぎたら、学習を安全に止める（チェックポイントを保存してから止める）
   MAGI_RESUME_DIR  : 止めたときのチェックポイントの置き場所。次回はここから続きを学習する
   MAGI_FLAG_DIR    : fp16 が不安定だったときに NO_FP16 の印を書く場所（次回の起動スクリプトが読んで fp32 にする）
+  MAGI_DDP_DEVICES : '0,1' のように 2 つ以上なら、大きな学習（Trainer.train）だけを子プロセス（runner/ddp_train.py）で
+                     その GPU 全部を使って DDP で行う。失敗したら印（NO_DDP）を残し、その場で 1 枚の学習に戻す
   MAGI_FP16        : '1' なら、bf16 が使えない GPU（T4）で fp16 混合精度を使う（学習・評価・生成）
                      重みは fp32 のまま、計算だけ fp16（AMP）。bf16 が使える GPU では何もしない
 
@@ -57,6 +59,121 @@ def _sync_ckpts(src: str, dst: str) -> None:
             shutil.rmtree(c, ignore_errors=True)
 
 
+_PIPE = {'mod': None}
+DDP_MIN_ROWS = 3000  # これより小さい学習（ループの補習など）は子プロセスの起動・モデル読込の手間の方が大きいので 1 枚で
+
+
+def _rank0() -> bool:
+    try:
+        import torch.distributed as dist
+        return not (dist.is_available() and dist.is_initialized()) or dist.get_rank() == 0
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _barrier() -> None:
+    try:
+        import torch.distributed as dist
+        if dist.is_available() and dist.is_initialized():
+            dist.barrier()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _any_rank(flag: bool) -> bool:
+    """DDP の全プロセスで同じ判断にする（時間上限の判定が 1 ステップずれると、片方だけ止まって固まるため）。"""
+    try:
+        import torch
+        import torch.distributed as dist
+        if dist.is_available() and dist.is_initialized():
+            dev = torch.device('cuda', torch.cuda.current_device()) if (torch.cuda.is_available() and dist.get_backend() == 'nccl') else 'cpu'
+            t = torch.tensor([1 if flag else 0], device=dev)
+            dist.all_reduce(t, op=dist.ReduceOp.MAX)
+            return bool(t.item())
+    except Exception:  # noqa: BLE001
+        pass
+    return flag
+
+
+def _ddp_devices() -> list:
+    devs = [d for d in (os.environ.get('MAGI_DDP_DEVICES') or '').split(',') if d.strip()]
+    return devs if len(devs) >= 2 and os.environ.get('MAGI_DDP_CHILD') != '1' else []
+
+
+def _ddp_train(trainer, saved: str):
+    """親プロセス側: いまの LoRA・データ・設定を書き出し、torchrun で runner/ddp_train.py を起動して 2 枚で学習する。
+    戻り値: TrainOutput（成功）/ None（使えない・失敗 → 呼び出し元が 1 枚で学習する）。時間上限なら TimeBudgetExceeded。"""
+    import dataclasses, pickle, socket, subprocess, sys, tempfile
+    import torch
+    devs = _ddp_devices()
+    model = trainer.model
+    if not devs or _PIPE['mod'] is None or not hasattr(model, 'peft_config') or trainer.train_dataset is None \
+            or len(trainer.train_dataset) < DDP_MIN_ROWS or not hasattr(trainer.train_dataset, 'save_to_disk'):
+        return None
+    from transformers.trainer_callback import TrainerState
+    from transformers.trainer_utils import TrainOutput
+    from peft import set_peft_model_state_dict
+    tmp = tempfile.mkdtemp(prefix='magi_ddp_', dir=os.path.dirname(os.path.normpath(trainer.args.output_dir)) or None)
+    try:
+        adp = os.path.join(tmp, 'adapter')
+        model.save_pretrained(adp)
+        trainer.train_dataset.save_to_disk(os.path.join(tmp, 'train'))
+        ev = None
+        if trainer.eval_dataset is not None and hasattr(trainer.eval_dataset, 'save_to_disk'):
+            ev = os.path.join(tmp, 'eval')
+            trainer.eval_dataset.save_to_disk(ev)
+        args_kw = {f.name: getattr(trainer.args, f.name) for f in dataclasses.fields(trainer.args) if f.init}
+        drop = next((m.p for n, m in model.named_modules() if isinstance(m, torch.nn.Dropout) and 'lora_dropout' in n), None)
+        es = [(cb.early_stopping_patience, cb.early_stopping_threshold) for cb in trainer.callback_handler.callbacks
+              if type(cb).__name__ == 'EarlyStoppingCallback']
+        pc = model.peft_config[getattr(model, 'active_adapter', 'default')]
+        mod = _PIPE['mod']
+        spec = {'pipe_dir': os.path.dirname(os.path.abspath(mod.__file__)), 'pipe_mod': mod.__name__,
+                'base': pc.base_model_name_or_path, 'dtype': str(next(model.parameters()).dtype).replace('torch.', ''),
+                'adapter': adp, 'train': os.path.join(tmp, 'train'), 'eval': ev, 'args': args_kw, 'dropout': drop,
+                'grad_ckpt': bool(getattr(model, 'is_gradient_checkpointing', False)), 'early_stop': es,
+                'lr_ratio': float(getattr(type(trainer), '_magi_lr_ratio', 1.0)), 'result': os.path.join(tmp, 'result'),
+                'cpu': devs[0] == 'cpu'}
+        spec_p = os.path.join(tmp, 'spec.pkl')
+        with open(spec_p, 'wb') as f:
+            pickle.dump(spec, f)
+        with socket.socket() as so:
+            so.bind(('127.0.0.1', 0))
+            port = so.getsockname()[1]
+        env = dict(os.environ, MAGI_DDP_CHILD='1')
+        if not spec['cpu']:
+            env['CUDA_VISIBLE_DEVICES'] = ','.join(devs)
+        dev = next(model.parameters()).device
+        model.to('cpu')  # 親の重みを GPU から退かして、子の 1 枚目に場所を空ける
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        print(f'🧮 [MAGI] {len(devs)} 枚の GPU で学習します（子プロセス・DDP）: {os.path.basename(os.path.normpath(trainer.args.output_dir))}', flush=True)
+        cmd = [sys.executable, '-m', 'torch.distributed.run', '--nproc_per_node', str(len(devs)), '--master_addr', '127.0.0.1',
+               '--master_port', str(port), os.path.join(os.path.dirname(os.path.abspath(__file__)), 'ddp_train.py'), spec_p]
+        rc = subprocess.call(cmd, env=env)
+        model.to(dev)
+        if rc == 75 or os.path.isfile(spec['result'] + '.paused'):
+            print('⏸️ [MAGI] 時間上限の手前で停止（2 枚の学習）。次回はここから再開します', flush=True)
+            raise TimeBudgetExceeded(f'{trainer.args.output_dir} (ddp)')
+        res = spec['result']
+        if rc != 0 or not os.path.isfile(os.path.join(res, 'trainer_state.json')):
+            flag_dir = os.environ.get('MAGI_FLAG_DIR')
+            if flag_dir:
+                os.makedirs(flag_dir, exist_ok=True)
+                open(os.path.join(flag_dir, 'NO_DDP'), 'w').write(f'rc={rc}')
+            os.environ['MAGI_DDP_DEVICES'] = ''
+            print(f'⚠️ [MAGI] 2 枚の学習に失敗（終了コード {rc}）→ この場で 1 枚の学習に切り替えます（次回以降も 1 枚）', flush=True)
+            return None
+        from safetensors.torch import load_file
+        set_peft_model_state_dict(model, load_file(os.path.join(res, 'adapter_model.safetensors')))
+        trainer.state = TrainerState.load_from_json(os.path.join(res, 'trainer_state.json'))
+        info = json.load(open(os.path.join(res, 'result.json')))
+        print(f"✅ [MAGI] 2 枚の学習が完了（step {info['global_step']}）→ ベストの重みを読み込みました", flush=True)
+        return TrainOutput(info['global_step'], info['training_loss'], info.get('metrics') or {})
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def _beat() -> None:
     hb = os.environ.get('MAGI_HEARTBEAT')
     if hb:
@@ -73,6 +190,8 @@ def apply(pipeline_module=None) -> dict:
     want_fp16 = os.environ.get('MAGI_FP16') == '1'
     model_rev = os.environ.get('MAGI_MODEL_REVISION') or ''  # 'モデルID@コミット'
     info = {'deadline': deadline, 'resume_dir': resume_dir, 'fp16': False, 'model_revision': model_rev}
+    if pipeline_module is not None:
+        _PIPE['mod'] = pipeline_module
     if not (deadline or resume_dir or want_fp16 or model_rev):
         return info
 
@@ -143,7 +262,7 @@ def apply(pipeline_module=None) -> dict:
 
             def on_save(self, args, state, control, **kw):
                 # 保存のたびに再開用の置き場へ写す → 固まって打ち切られても、最後に保存した所から再開できる
-                if resume_dir:
+                if resume_dir and state.is_world_process_zero:
                     _sync_ckpts(args.output_dir, os.path.join(resume_dir, os.path.basename(os.path.normpath(args.output_dir))))
                 return control
 
@@ -153,7 +272,7 @@ def apply(pipeline_module=None) -> dict:
 
             def on_step_end(self, args, state, control, **kw):
                 _beat()
-                if deadline and time.time() >= deadline:
+                if deadline and _any_rank(time.time() >= deadline):
                     self.hit = True
                     control.should_save = True           # このステップで必ずチェックポイントを保存
                     control.should_training_stop = True  # その後に止める
@@ -176,10 +295,16 @@ def apply(pipeline_module=None) -> dict:
                 if saved and os.path.isfile(os.path.join(saved, 'COMPLETED')):
                     # 前回この学習は最後まで終わっている → 学習せずに結果（ベストの重みと履歴）だけ戻す
                     return self._magi_restore_completed(saved)
+                if 'resume_from_checkpoint' not in kw and _ddp_devices():
+                    out = _ddp_train(self, saved)  # T4x2: 2 枚で学習（使えない・失敗なら None → 下の 1 枚の学習へ）
+                    if out is not None:
+                        return out
                 if saved and 'resume_from_checkpoint' not in kw and _latest_ckpt(saved):
-                    if os.path.isdir(self.args.output_dir):
-                        shutil.rmtree(self.args.output_dir)
-                    _sync_ckpts(saved, self.args.output_dir)
+                    if _rank0():
+                        if os.path.isdir(self.args.output_dir):
+                            shutil.rmtree(self.args.output_dir)
+                        _sync_ckpts(saved, self.args.output_dir)
+                    _barrier()
                     kw['resume_from_checkpoint'] = _latest_ckpt(self.args.output_dir)
                     print(f"⏯️ [MAGI] 前回の続きから学習を再開: {kw['resume_from_checkpoint']}", flush=True)
                 try:
@@ -194,7 +319,7 @@ def apply(pipeline_module=None) -> dict:
                 return out
 
             def _magi_keep(self, saved, completed):
-                if saved and _latest_ckpt(self.args.output_dir):
+                if saved and _rank0() and _latest_ckpt(self.args.output_dir):
                     _sync_ckpts(self.args.output_dir, saved)
                     if completed:
                         with open(os.path.join(saved, 'COMPLETED'), 'w') as f:

@@ -9023,7 +9023,8 @@
       "max_rounds": 3,
       "min_new_cpo": 30,
       "max_no_improve": 2,
-      "_note_collapse": "ColabMagi 2026-12-20 user anti-collapse anchors: real refs every cycle (CPO chosen/OPSD NLL), self-distill chosen <= 4x real, diversity probe (64 fixed x 8 samples) + FLORES omission vs prod -> stop on drop, Phase4 real annealing also at end of each round"
+      "_note_collapse": "ColabMagi 2026-12-20 user anti-collapse anchors: real refs every cycle (CPO chosen/OPSD NLL), self-distill chosen <= 4x real, diversity probe (64 fixed x 8 samples) + FLORES omission vs prod -> stop on drop, Phase4 real annealing also at end of each round",
+      "first_round_from_production": true
     }
   }
 }

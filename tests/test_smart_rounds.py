@@ -73,3 +73,17 @@ def test_want_next_round_uses_plan_and_stops_when_stuck():
     assert not R._want_next_round(cfg, {'rounds': 1, 'no_improve': 2}, {'self_cpo_added': 99}, False, plan)
     assert not R._want_next_round(cfg, {'rounds': 3}, {'self_cpo_added': 99}, False, plan)
     assert not R._want_next_round(cfg, {'rounds': 0}, {'self_cpo_added': 99}, True, plan)
+
+
+def test_first_round_from_production(tmp_path):
+    for n, t in (('adapter_reboot_v2', 'V4'), ('adapter_production_current', 'PROD')):
+        (tmp_path / n).mkdir()
+        (tmp_path / n / 'adapter_config.json').write_text(t)
+    cfg = {'distill': {'rounds': {'first_round_from_production': True}}}
+    rd = {'rounds': 0}
+    R._maybe_start_from_production(str(tmp_path), rd, cfg)
+    assert (tmp_path / 'adapter_reboot_v2' / 'adapter_config.json').read_text() == 'PROD' and rd['started_from_production']
+    (tmp_path / 'adapter_reboot_v2' / 'adapter_config.json').write_text('R1')
+    rd['rounds'] = 1
+    R._maybe_start_from_production(str(tmp_path), rd, cfg)  # 2 回目以降は何もしない
+    assert (tmp_path / 'adapter_reboot_v2' / 'adapter_config.json').read_text() == 'R1'

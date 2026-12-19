@@ -325,6 +325,23 @@ def _record_collapse_signals(rd: dict, mine: dict, rep: dict, max_distinct_drop:
               + (f" → ⚠️ {rd['collapse']}" if why else ' → 崩壊の兆候なし'))
 
 
+def _maybe_start_from_production(work_dir: str, rd: dict, cfg: dict) -> None:
+    """最初の強化ラウンドだけ、学習し直した候補ではなく本番の重みから始める（rules distill.rounds.first_round_from_production）。
+    一から学習し直すと本番の強み（ne→ja の数の言葉など）を失いやすいため。学習し直した候補は最良として保持済みなので、
+    判定の良いほうが次のラウンドに残る。"""
+    rc = ((cfg.get('distill') or {}).get('rounds') or {})
+    if not rc.get('first_round_from_production', False) or int(rd.get('rounds', 0)) != 0 or rd.get('started_from_production'):
+        return
+    src = os.path.join(work_dir, 'adapter_production_current')
+    if not os.path.isfile(os.path.join(src, 'adapter_config.json')):
+        return
+    dst = os.path.join(work_dir, 'adapter_reboot_v2')
+    shutil.rmtree(dst, ignore_errors=True)
+    shutil.copytree(src, dst)
+    rd['started_from_production'] = True
+    print('🏛️ [強化ラウンド] 最初のラウンドは本番の重みから始めます（学習し直した候補は最良候補として保持済み・判定の良いほうを残す）')
+
+
 def _restore_best_if_worse(work_dir: str, rd: dict) -> None:
     """前のラウンドの判定が最良より悪ければ、最良の候補アダプターに戻してから次のラウンドを始める。"""
     if rd.get('last_is_best', True) or not rd.get('best'):
@@ -394,6 +411,7 @@ def _run_one(P, a, st, build, result, sync):
             shutil.copy2(src, os.path.join(a.out_dir, fn))
         rd = _read_rounds(a.work_dir)
         _restore_best_if_worse(a.work_dir, rd)
+        _maybe_start_from_production(a.work_dir, rd, P._load_rules_cfg(a.work_dir))
         rd['rounds'] = int(rd.get('rounds', 0)) + 1
         rep = P.train_reboot_v1(work_dir=a.work_dir, out_dir=a.out_dir, cpo_only=True) or {}
         result['cpo_adopted'] = bool(rep.get('phase3_cpo_adopted'))

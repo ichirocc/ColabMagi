@@ -2,6 +2,7 @@
 # 流れ: Kaggle ノートブックを起動（private データセット magi-store を添付）→ 待機 → 結果を magi-store の新バージョンとして保存
 # Actions の待機上限(約5.5時間)を超えたら、自分自身を「attach（実行中を待つ）」で起動し直して待ち続ける
 # 自動続行(auto_next): 12時間上限の手前で一時停止 → 続きから / train 完了 → loop / loop 完了 → gate。失敗したら止まる
+# 強化ラウンド: gate 後の誤訳採取で自己蒸留 CPO が十分増えたら cpo,loop,gate を自動で繰り返す（上限 rules.json distill.rounds.max_rounds）
 # 本番昇格は自動では絶対にしない（自動続行は常に allow_promote=false）
 name: GPUステージ（Kaggle 無料GPU）
 on:
@@ -11,7 +12,7 @@ on:
         description: 実行するステージ（T4 は遅いので1つずつを推奨。1回12時間まで）
         type: choice
         default: train
-        options: ["train", "loop", "gate", "loop,gate", "train,loop,gate", "flores", "attach"]
+        options: ["train", "loop", "gate", "loop,gate", "train,loop,gate", "cpo,loop,gate", "flores", "mine", "attach"]
       allow_promote:
         description: ゲート合格時に本番 personal_lora.gguf まで即反映する（OFF なら承認待ちに置く）
         type: boolean

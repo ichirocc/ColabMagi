@@ -1,5 +1,8 @@
 import gzip
-"""PLaMo 3 Translate 0.8B — Clean-Slate Reboot v1 Pipeline v21 (33,333 Corpus + 3-Phase LoRA/CPO SFT-Aligned + Smart Loop + Blind 1,841 Safety Gate)."""
+"""PLaMo 3 Translate 0.8B — Clean-Slate Reboot v1 Pipeline v21 (33,333 Corpus + 3-Phase LoRA/CPO SFT-Aligned + Smart Loop + Blind 1,841 Safety Gate).
+
+[ColabMagi 2026-12-18] 数字・禁止の忠実性: 学習データをゲートと同じ基準で除外＋CPO に対照ペアを追加、ゲートは落ちた問題の一覧を保存。
+"""
 
 DEFAULT_WORK_DIR = '/content/drive/MyDrive/MagiTranslator_LoRA'
 DEFAULT_EXTRACT_DIR = '/content/magi_data'
@@ -89,14 +92,65 @@ def _is_holdout_key(sl: str, tl: str, src_txt: str) -> bool:
     return (h % 20) == 0
 
 
+# [ColabMagi 2026-12-18] ne->ja: 原文のネパール語の数詞（11〜99）が訳に算用数字で入っているかを確かめる（ゲートの t1_numbers）。
+#   2〜10 は日本語で漢数字（二人・三回）や時刻換算（दुई बजे→14時）になるため対象外。सय/हजार と組む数・「बजे」（時刻）の前の数も対象外。
+_NE_NUM_WORDS_11_99 = {2:'दुई',3:'तीन',4:'चार',5:'पाँच',7:'सात',8:'आठ',10:'दस|दश',
+11:'एघार',12:'बाह्र',13:'तेह्र',14:'चौध',15:'पन्ध्र',16:'सोह्र',17:'सत्र',18:'अठार',19:'उन्नाइस|उन्नाईस',20:'बीस',
+21:'एक्काइस|एक्काईस',22:'बाइस|बाईस',23:'तेइस|तेईस',24:'चौबीस',25:'पच्चीस',26:'छब्बीस',27:'सत्ताइस|सत्ताईस',28:'अठ्ठाइस|अठ्ठाईस|अट्ठाइस',29:'उनन्तीस',30:'तीस',
+31:'एकतीस',32:'बत्तीस',33:'तेत्तीस',34:'चौंतीस|चौँतीस',35:'पैंतीस|पैँतीस',36:'छत्तीस',37:'सैंतीस|सैँतीस',38:'अठतीस|अड्तीस',39:'उनन्चालीस',40:'चालीस',
+41:'एकचालीस',42:'बयालीस',43:'त्रिचालीस',44:'चवालीस',45:'पैंतालीस|पैँतालीस',46:'छयालीस',47:'सतचालीस',48:'अठचालीस',49:'उनन्चास',50:'पचास',
+51:'एकाउन्न',52:'बाउन्न',53:'त्रिपन्न',54:'चउन्न',55:'पचपन्न',56:'छपन्न',57:'सन्ताउन्न',58:'अन्ठाउन्न',59:'उनन्साठी',60:'साठी',
+61:'एकसट्ठी',62:'बयसट्ठी',63:'त्रिसट्ठी',64:'चौंसट्ठी|चौँसट्ठी',65:'पैंसट्ठी|पैँसट्ठी',66:'छयसट्ठी',67:'सतसट्ठी',68:'अठसट्ठी',69:'उनन्सत्तरी',70:'सत्तरी',
+71:'एकहत्तर',72:'बहत्तर',73:'त्रिहत्तर',74:'चौहत्तर',75:'पचहत्तर',76:'छयहत्तर',77:'सतहत्तर',78:'अठहत्तर',79:'उनासी',80:'असी',
+81:'एकासी',82:'बयासी',83:'त्रियासी',84:'चौरासी',85:'पचासी',86:'छयासी',87:'सतासी',88:'अठासी',89:'उनान्नब्बे',90:'नब्बे',
+91:'एकान्नब्बे',92:'बयान्नब्बे',93:'त्रियान्नब्बे',94:'चौरान्नब्बे',95:'पन्चानब्बे',96:'छयान्नब्बे',97:'सन्तान्नब्बे',98:'अन्ठान्नब्बे',99:'उनान्सय'}
+
+
+def _ne_numword_missing(src: str, gen: str):
+    """原文にある 11〜99 の数詞のうち、訳に数字で出てこないものを返す（30 は「3割」も可）。"""
+    import re
+    dev = '\\u0900-\\u097F'
+    g = gen.translate(str.maketrans('０１２３４５６７８９', '0123456789'))
+    miss = []
+    for n, w in _NE_NUM_WORDS_11_99.items():
+        if n < 11:
+            continue
+        pat = r'(?<![%s])(?<!सय )(?<!हजार )(?:%s)(?![%s])(?! सय)(?! हजार)(?! लाख)(?! बजे)' % (dev, w, dev)
+        if not re.search(pat, src):
+            continue
+        if re.search(r'(?<![0-9])%d(?![0-9])' % n, g):
+            continue
+        if n % 10 == 0 and re.search(r'(?<![0-9])%d割' % (n // 10), g):
+            continue
+        miss.append(n)
+    return miss
+
+
+def _src_word_hit(word: str, text: str, word_boundary: bool) -> bool:
+    """src_any の一致。word_boundary=True なら前後がデーヴァナーガリー文字でないときだけ一致
+    （[ColabMagi 2026-12-18] तीस(30) が पैंतीस(35) の中に部分一致して 35 の正訳を落としていた誤判定の修正）。"""
+    import re
+    if not word_boundary:
+        return word in text
+    return re.search(r'(?<![\u0900-\u097F])' + re.escape(word) + r'(?![\u0900-\u097F])', text) is not None
+
+
+CARE_REF_FILE = 'eval_benchmark_care_ref_200.jsonl'
+
+
 def _rule_matches(rule: dict, sl: str, tl: str, src_txt: str, gen_txt: str) -> bool:
     import re
     if rule.get('sl') and rule['sl'] != sl:
         return False
     if rule.get('tl') and rule['tl'] != tl:
         return False
+    if rule.get('check') == 'ne_number_words':
+        return bool(_ne_numword_missing(src_txt, gen_txt))
     src_any = rule.get('src_any')
-    if src_any and not any(w in src_txt for w in src_any):
+    if src_any and not any(_src_word_hit(w, src_txt, rule.get('src_word_boundary', False)) for w in src_any):
+        return False
+    src_regex = rule.get('src_regex')  # [Drive 12-19 準拠] 原文を正規表現で絞る（数詞 15〜99・साढे/लाख など 89 ルール）
+    if src_regex and not re.search(src_regex, src_txt):
         return False
     g_low = gen_txt.lower()
     checks = []
@@ -110,11 +164,530 @@ def _rule_matches(rule: dict, sl: str, tl: str, src_txt: str, gen_txt: str) -> b
         checks.append(any(w in g_low for w in rule['gen_any_ci']))
     if 'gen_regex' in rule:
         checks.append(bool(re.search(rule['gen_regex'], gen_txt)))
+    if 'gen_none_regex' in rule:  # [Drive 12-19 夜 準拠] 例: न〜नुहोस् を禁止表現として認める
+        checks.append(not bool(re.search(rule['gen_none_regex'], gen_txt)))
     if 'gen_regex_ci' in rule:
         checks.append(bool(re.search(rule['gen_regex_ci'], g_low)))
     if not checks:
         return False
     return any(checks) if rule.get('match_mode') == 'or' else all(checks)
+
+
+# ---------------------------------------------------------------------------
+# [Drive 12-19 版から移植] 禁止文・数字の判定（ネパール語数詞・特殊表現を含む）、モデル自身の誤訳の判定、
+# Dev159 の禁止/数字を実際に訳させて数える CPO 採否チェック、CPO ファイルの rejected をモデルの誤訳に差し替える処理。
+# ---------------------------------------------------------------------------
+import re
+
+_PROHIB_PAT_RE = re.compile(
+    r'(?:てはいけない|てはなりません|てはいけません|禁止|ないでください|しないで|ないように|'
+    r'नु\s*हुँदैन|नुहुँदैन|नगर्नुहोस्|नगर्नु|मनाही|'
+    r'không\s+được|đừng|cấm|tránh)',
+    re.IGNORECASE,
+)
+_NUM_AND_NE_SPECIAL_RE = re.compile(
+    r'(?:[0-9०-९]|'
+    r'(?<![ऀ-ॿ])(?:'
+    r'पन्ध्र|उन्नाइस|उन्नाईस|बीस|बिस|पच्चीस|पच्चिस|उनन्तीस|उनान्तीस|उन्तीस|'
+    r'तीस|एकतीस|एक्तीस|बत्तीस|तेत्तीस|तैंतीस|चौंतीस|पैंतीस|छत्तीस|सैंतीस|अठतीस|अड़तीस|अडतीस|उनन्चालीस|उनान्चालीस|उन्चालीस|'
+    r'चालीस|चालिस|पैंतालीस|पैंतालिस|पैँतालीस|उनन्चास|उनान्चास|उन्चास|'
+    r'पचास|पचपन्न|उनन्साठी|उनान्साठी|उन्साठी|साठी|साठ्ठी|पैंसठ्ठी|पैँसठ्ठी|पैंसठी|'
+    r'उनन्सत्तरी|उनान्सत्तरी|उन्सत्तरी|सत्तरी|सत्तरि|पचहत्तर|उनासी|उनाअसी|उन्यासी|'
+    r'असी|अस्सी|पचासी|उनान्नब्बे|उनानब्बे|नब्बे|पन्चानब्बे|पन्चानबे|उनान्सय|उनानसय|'
+    r'साढे|सवा|पौने|डेढ|अढाई|अढाइ|लाख|करोड|दर्जन'
+    r')(?![ऀ-ॿ]))'
+)
+
+
+def _is_prohibition_or_number_row(row: dict) -> bool:
+    """Phase 2 仕上げ強化・CPO評価対象用の禁止文・数字（ネパール語数詞/特殊表現含む）判定。"""
+    s = str(row.get('source', row.get('src', '')) or '')
+    t = str(row.get('target', row.get('chosen', '')) or '')
+    both = f'{s} {t}'
+    return bool(_PROHIB_PAT_RE.search(both) or _NUM_AND_NE_SPECIAL_RE.search(both))
+
+
+def _extract_ascii_nums(text: str) -> list:
+    if not text:
+        return []
+    trans = str.maketrans('०१२३४५६७८९０１２３４５６７８９', '01234567890123456789')
+    return re.findall(r'[0-9]+(?:\.[0-9]+)?', str(text).translate(trans))
+
+
+def _is_model_output_erroneous(sl: str, tl: str, src: str, chosen: str, pred: str, cfg: dict) -> bool:
+    """モデル自身の訳 pred が chosen と異なる明確な誤訳かを判定（On-policy Hard-Negative 選別用）。"""
+    p = (pred or '').strip()
+    c = (chosen or '').strip()
+    if not p or p == c:
+        return False
+    ng_strict = tuple(cfg.get('data_prep', {}).get('ng_ne_strict', []))
+    if tl == 'ne' and any(ng in p for ng in ng_strict):
+        return True
+    for ir in cfg.get('audit_inversion_rules', []):
+        if _rule_matches(ir, sl, tl, src, p):
+            return True
+    for sr in cfg.get('semantic_weakness_rules', []):
+        if _rule_matches(sr, sl, tl, src, p):
+            return True
+    if re.search(r'[0-9]', src) and not re.search(r'[0-9०-९]', p):
+        return True
+    if (
+        p == src.strip()
+        or '<|plamo:' in p
+        or (tl == 'ne' and re.search(r'[ぁ-んァ-ヶ一-龥]', p))
+        or (tl == 'vi' and re.search(r'[ぁ-んァ-ヶ一-龥ऀ-ॿ]', p))
+        or (tl == 'ja' and re.search(r'[ऀ-ॿ]', p))
+    ):
+        return True
+    c_nums = _extract_ascii_nums(c)
+    if c_nums:
+        p_nums = _extract_ascii_nums(p)
+        if p_nums != c_nums:
+            return True
+    if _PROHIB_PAT_RE.search(c) and not _PROHIB_PAT_RE.search(p):
+        return True
+    return False
+
+
+def _score_prohib_and_num_errors(model, tokenizer, eval_items: list, cfg: dict, init_bs: int = 16, max_new_toks: int = 128) -> dict:
+    """禁止文エラー・数字エラーに特化した軽量生成評価（Phase 3 CPO 採用ゲート用）。"""
+    if not eval_items:
+        return {'n': 0, 'prohib_errs': 0, 'num_errs': 0, 'total_errs': 0}
+    tag_id = tokenizer.convert_tokens_to_ids('<|plamo:tag|>')
+    stop_ids = list({tid for tid in [tokenizer.eos_token_id, tag_id] if tid is not None and tid >= 0})
+    prompts = [
+        f"<|plamo:tag|>dataset<|plamo:msg|>translation<|plamo:tag|>input<|plamo:msg|>{it['src']}<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>{it['tl']}<|plamo:msg|>"
+        for it in eval_items
+    ]
+    was_training = model.training
+    model.eval()
+    try:
+        gens = _translate_batched_safe(
+            model, tokenizer, prompts, stop_ids,
+            init_bs=init_bs, max_new_toks=max_new_toks,
+            label='CPO-Gate(禁止/数字)', log_every=max(50, len(prompts)),
+        )
+    finally:
+        if was_training:
+            model.train()
+    audit_inv = cfg.get('audit_inversion_rules', [])
+    sem_rules = cfg.get('semantic_weakness_rules', [])
+    prohib_errs = 0
+    num_errs = 0
+    for it, gen in zip(eval_items, gens):
+        sl, tl, s = it['sl'], it['tl'], it['src']
+        p_hit = any('prohibition_flip' in ir.get('reason', '') and _rule_matches(ir, sl, tl, s, gen) for ir in audit_inv)
+        p_hit = p_hit or any('prohibition_flip' in sr.get('domain', '') and _rule_matches(sr, sl, tl, s, gen) for sr in sem_rules)
+        n_hit = bool(re.search(r'[0-9]', s) and not re.search(r'[0-9०-९]', gen))
+        n_hit = n_hit or any(sr.get('domain') == 't1_numbers' and _rule_matches(sr, sl, tl, s, gen) for sr in sem_rules)
+        if p_hit:
+            prohib_errs += 1
+        if n_hit:
+            num_errs += 1
+    return {
+        'n': len(eval_items),
+        'prohib_errs': prohib_errs,
+        'num_errs': num_errs,
+        'total_errs': prohib_errs + num_errs,
+    }
+
+
+def _build_on_policy_cpo_rows(model, tokenizer, cpo_rows: list, cfg: dict, init_bs: int = 16, max_new_toks: int = 128):
+    """モデル自身の現在出力から実際の誤訳を抽出し、CPO の rejected 側へ差し替える（On-policy Hard-Negative）。"""
+    if not cpo_rows or cfg is None:
+        return list(cpo_rows), {'total': len(cpo_rows), 'replaced': 0, 'kept_curated': len(cpo_rows)}
+    tag_id = tokenizer.convert_tokens_to_ids('<|plamo:tag|>')
+    stop_ids = list({tid for tid in [tokenizer.eos_token_id, tag_id] if tid is not None and tid >= 0})
+    prompts = [_build_pfml3_prefix(r, drop_glossary=True) for r in cpo_rows]
+    was_training = model.training
+    model.eval()
+    try:
+        preds = _translate_batched_safe(
+            model, tokenizer, prompts, stop_ids,
+            init_bs=init_bs, max_new_toks=max_new_toks,
+            label='CPO-OnPolicy誤訳採取', log_every=max(100, len(prompts) // 2),
+        )
+    finally:
+        if was_training:
+            model.train()
+    out_rows = []
+    replaced = 0
+    for r, pred in zip(cpo_rows, preds):
+        nr = dict(r)
+        if _is_model_output_erroneous(r['src_lang'], r['tgt_lang'], r['source'], r['chosen'], pred, cfg):
+            nr['rejected'] = pred.strip()
+            nr['on_policy'] = True
+            replaced += 1
+        else:
+            nr['on_policy'] = False
+        out_rows.append(nr)
+    return out_rows, {'total': len(cpo_rows), 'replaced': replaced, 'kept_curated': len(cpo_rows) - replaced}
+
+
+# ---------------------------------------------------------------------------
+# [ColabMagi 2026-12-18] 忠実性（数字・禁止）: ゲートの num_miss / prohibition_flip と同じ基準を学習側にも適用する。
+# v2 の不合格はほぼ「数字落ち(num_miss/t1_numbers)」と「禁止文の反転(prohibition_flip_ne＝致命エラーの全件)」なので、
+#   1) 学習データからゲート基準で落ちる行（数字が消えた訳・禁止が消えた訳）を除き、全角数字を半角にそろえる
+#   2) CPO に「正しい訳 vs 数字を落とした/漢数字にした/禁止を外した訳」の対照ペアを足して、そこを狙って直す
+# ---------------------------------------------------------------------------
+_FW_DIGITS = str.maketrans('０１２３４５６７８９', '0123456789')
+_JA_PROHIBIT_RE = r'てはいけ|ではいけ|てはなりません|ないでください|ないで下さい|禁止|てはだめ|てはダメ|ちゃだめ|ちゃダメ'
+# 禁止表現 → 反転させた表現（CPO の rejected を作るためだけに使う）
+_NEG_SWAPS = {
+    'ne': [('हुँदैन', 'हुन्छ'), ('नगर्नुहोस्', 'गर्नुहोस्'), ('मनाही', 'अनुमति'), ('निषेध', 'अनुमति')],
+    'vi': [('Không được', 'Được'), ('không được', 'được'), ('Đừng', 'Hãy'), ('đừng', 'hãy'),
+           ('Cấm', 'Cho phép'), ('cấm', 'cho phép')],
+}
+
+
+def _norm_digits(txt: str) -> str:
+    return txt.translate(_FW_DIGITS)
+
+
+def _prohibition_markers(inv_rules, tl: str):
+    """ゲートの prohibition_flip ルールが「訳にあるべき」とする語（tl 別）。"""
+    out = []
+    for ir in inv_rules or []:
+        if 'prohibition_flip' in str(ir.get('reason', '')) and ir.get('tl') == tl:
+            out += list(ir.get('gen_none', [])) + list(ir.get('gen_none_ci', []))
+    return out
+
+
+def _faithfulness_issue(sl: str, tl: str, src: str, tgt: str, inv_rules) -> str:
+    """ゲートと同じ基準で落ちる訳なら理由を返す（num_miss / prohibition_flip_*）。問題なければ ''。"""
+    import re
+    if re.search(r'[0-9]', src) and not re.search(r'[0-9०-९]', tgt):
+        return 'num_miss'
+    for ir in inv_rules or []:
+        if 'prohibition_flip' in str(ir.get('reason', '')) and _rule_matches(ir, sl, tl, src, tgt):
+            return ir['reason']
+    return ''
+
+
+def _int_to_kanji(n: int) -> str:
+    digs = '〇一二三四五六七八九'
+    if n == 0:
+        return digs[0]
+    out = ''
+    q, n = divmod(n, 10000)
+    if q:
+        out += _int_to_kanji(q) + '万'
+    for u, ch in ((1000, '千'), (100, '百'), (10, '十')):
+        q, n = divmod(n, u)
+        if q:
+            out += ('' if q == 1 else digs[q]) + ch
+    if n:
+        out += digs[n]
+    return out
+
+
+def _synth_contrast_pair(row: dict, inv_rules):
+    """1行から (kind, rejected) を作る。作れなければ None。chosen は row['target'] のまま。"""
+    import re
+    sl, tl, s, t = row['src_lang'], row['tgt_lang'], row['source'], row['target']
+    # 禁止の反転（ja->ne / ja->vi）
+    if sl == 'ja' and tl in _NEG_SWAPS and re.search(_JA_PROHIBIT_RE, s):
+        marks = _prohibition_markers(inv_rules, tl)
+        t_low = t.lower()
+        # ne は「〜नु हुँदैन」に統一（v2.2 データの方針。न〜नुहोस् は CPO で不正解側なので正解には使わない）
+        if tl == 'ne' and 'हुँदैन' not in t:
+            marks = []
+        if marks and any(m in t or m.lower() in t_low for m in marks):
+            rej = t
+            for a, b in _NEG_SWAPS[tl]:
+                rej = rej.replace(a, b)
+            r_low = rej.lower()
+            if rej != t and not any(m in rej or m.lower() in r_low for m in marks):
+                return (f'prohibition_{tl}', rej)
+    # 数字（訳に算用数字があるもの）
+    if tl == 'ja' and re.search(r'[0-9]', t):
+        runs = re.findall(r'[0-9]+', t)
+        if all(len(x) <= 8 for x in runs):
+            rej = re.sub(r'[0-9]+', lambda m: _int_to_kanji(int(m.group(0))), t)
+            if rej != t and not re.search(r'[0-9０-９]', rej):
+                return ('digits_ja_kanji', rej)
+    if tl in ('ne', 'vi') and re.search(r'[0-9]', s) and re.search(r'[0-9०-९]', t):
+        rej = re.sub(r'[0-9०-९]+(?:[.,:/][0-9०-९]+)*', '', t)
+        rej = re.sub(r'\s{2,}', ' ', rej).strip()
+        if rej and rej != t and len(rej) >= 0.5 * len(t) and not re.search(r'[0-9०-९]', rej):
+            return (f'digits_{tl}_dropped', rej)
+    return None
+
+
+_NE_NUM_WORDS = {'1': 'एक', '2': 'दुई', '3': 'तीन', '4': 'चार', '5': 'पाँच', '6': 'छ', '7': 'सात',
+                 '8': 'आठ', '9': 'नौ', '10': 'दस'}
+
+
+def _synth_contrast_pairs_extra(row: dict):
+    """ゲート Blind で実際に出た誤り形の対照ペア（2026-12-18 Kaggle v2.2 ゲート分析）。
+    - prohibition_ne_imperative: 「Xनु हुँदैन」→「नXनुहोस्」（意味は禁止だがゲートは不合格。方針でも不正解形）
+    - digits_ne_words: 訳中の 1〜10 の算用数字 → ネパール語の数詞（「2人」→「दुई जना」で num_miss）"""
+    import re
+    sl, tl, s, t = row['src_lang'], row['tgt_lang'], row['source'], row['target']
+    out = []
+    if sl == 'ja' and tl == 'ne' and re.search(_JA_PROHIBIT_RE, s) and 'हुँदैन' in t:
+        rej = re.sub(r'(?<![\u0900-\u097F])([\u0900-\u097F]+?)नु\s*हुँदैन', lambda m: 'न' + m.group(1) + 'नुहोस्', t)
+        if rej != t and 'हुँदैन' not in rej:
+            out.append(('prohibition_ne_imperative', rej))
+    if sl == 'ja' and tl == 'ne' and re.search(r'[0-9]', s):
+        runs = re.findall(r'(?<![0-9.,:/])[0-9]+(?![0-9.,:/])', t)
+        if runs and all(x in _NE_NUM_WORDS for x in runs) and not re.search(r'[०-९]', t):
+            rej = re.sub(r'(?<![0-9.,:/])[0-9]+(?![0-9.,:/])', lambda m: _NE_NUM_WORDS[m.group(0)], t)
+            if rej != t and not re.search(r'[0-9]', rej):
+                out.append(('digits_ne_words', rej))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# [2026-12-19] 介護現場の誤訳傾向への重点強化（ユーザーの指示: 身体部位 / 体位・機器の動詞 / 口語・フィラー /
+# 順序・数字カウント / 用品）。新しい対訳は作らず、学習データ（ユーザーのデータ）から:
+#   (1) 該当する行を Phase 2 で重く学ぶ（倍率）
+#   (2) 日本語の原文にフィラー（はい、じゃあ / 〜ね）や助詞1つの抜け（音声認識の崩れ）を入れた変種（訳はそのまま）
+#   (3) 数字・カウント（1、2、3 / いち、に、さん）の決まった対訳
+#   (4) CPO: 正しい訳の部位・動詞を、実際に起きた取り違え（お尻→背中、向く→見る、ベッドが動く→歩く など）に
+#       差し替えたものを不正解側にする
+# ---------------------------------------------------------------------------
+CARE_FOCUS_DEFAULT = {
+    'enabled': True, 'oversample': 3, 'max_extra_ratio': 0.15,
+    'filler_variants': 300, 'asr_noise_variants': 300, 'count_rows': True, 'cpo_per_kind': 60,
+    'ja_regex': r'お尻|おしり|臀部|腰|背中|肩|首|膝|ひざ|肘|ひじ|手足|足|ベッド.{0,8}(上が|下が|動|起こ|上げ|下げ)|'
+                r'(右|左|横|こちら|向こう)を?向|当て物|パッド|おむつ|オムツ|冷たいですよ|温かいですよ|チクッ|今度は|次は|'
+                r'もう一度|このまま|たまま|ナースコール|ポータブルトイレ|ベッド柵|フットレスト|防水シーツ|ズボン|布団|力を(入れ|抜)|'
+                r'きれいに|綺麗に|きれいにな|綺麗にな|(襟|服|後ろ|前|裾)を?(直|整)|洗いま|拭きま|万歳|バンザイ|できますか|できました',
+    'ne_regex': r'चाक|नितम्ब|कम्मर|पिठ्युँ|ढाड|काँध|घाँटी|घुँडा|कुहिना|खुट्टा|फर्क|कोल्टे|प्याड|डाइपर|यसपछि|सफा|मिलाउ|मिलाइ|सक्नुहुन्छ|सक्नुभयो|तयार भयो',
+}
+# (ja 原文の手がかり, 正しい訳語の正規表現, 取り違えた訳語) … ja->ne の訳文で差し替える
+_CF_NE_SWAPS = [
+    ('body_hip', r'お尻|おしり|臀部', r'नितम्ब|चाक', 'पिठ्युँ'),
+    ('body_waist', r'腰', r'कम्मर', 'पिठ्युँ'),
+    ('body_back', r'背中', r'पिठ्युँ|ढाड', 'कम्मर'),
+    ('body_shoulder', r'肩', r'काँध', 'घाँटी'),
+    ('body_neck', r'首', r'घाँटी', 'काँध'),
+    ('body_knee', r'膝|ひざ', r'घुँडा', 'कुहिना'),
+    ('body_elbow', r'肘|ひじ', r'कुहिना', 'घुँडा'),
+    ('turn_vs_look', r'(右|左|横|こちら|向こう)を?向', r'फर्कनुहोस्|फर्किनुहोस्', 'हेर्नुहोस्'),
+    ('bed_move_vs_walk', r'ベッド', r'उठ्दै|झर्दै|चल्दै', 'हिँड्दै'),
+    ('next_vs_when_come', r'今度は|次は', r'यसपछि|अब', 'आउने बेला'),
+    ('banzai_vs_market', r'万歳|バンザイ', r'दुवै हात (पूरा )?माथि', 'बाजार'),
+    ('can_you_vs_can_i', r'できますか', r'सक्नुहुन्छ', 'सक्छु'),
+    ('done_vs_did', r'できました', r'तयार भयो|सक्नुभयो', 'गर्नुभयो'),
+    ('clean_vs_beautiful', r'きれい|綺麗', r'सफा', 'राम्री'),
+    ('fix_clothes_vs_repair', r'直|整え', r'मिलाउँछु|मिलाउँछौं|मिलाउने|मिलाउनुहोस्|मिलाउँदै|मिलाइदिन्छु',
+     {'मिलाउँछु': 'मर्मत गर्छु', 'मिलाउँछौं': 'मर्मत गर्छौं', 'मिलाउने': 'मर्मत गर्ने', 'मिलाउनुहोस्': 'मर्मत गर्नुहोस्',
+      'मिलाउँदै': 'मर्मत गर्दै', 'मिलाइदिन्छु': 'मर्मत गरिदिन्छु'}),
+]
+# (ne 原文の手がかり, 正しい日本語訳の語, 取り違えた語) … ne->ja の訳文で差し替える
+_CF_JA_SWAPS = [
+    ('ja_body_hip', r'नितम्ब|चाक', r'お尻|臀部', '背中'),
+    ('ja_body_waist', r'कम्मर', r'腰', '背中'),
+    ('ja_body_back', r'पिठ्युँ|ढाड', r'背中', '腰'),
+    ('ja_body_shoulder', r'काँध', r'肩', '首'),
+    ('ja_body_knee', r'घुँडा', r'膝', '肘'),
+    ('ja_turn_vs_look', r'फर्क|कोल्टे', r'向いて', '見て'),
+]
+_NE_DIGITS = str.maketrans('0123456789', '०१२३४५६७८९')
+_JA_KANA_NUM = ['いち', 'に', 'さん', 'よん', 'ご', 'ろく', 'なな', 'はち', 'きゅう', 'じゅう']
+_NE_WORD_NUM = ['एक', 'दुई', 'तीन', 'चार', 'पाँच', 'छ', 'सात', 'आठ', 'नौ', 'दस']
+
+
+def _care_focus_cfg(prep: dict) -> dict:
+    c = dict(CARE_FOCUS_DEFAULT)
+    c.update(prep.get('care_focus') or {})
+    return c
+
+
+def _care_focus_match(r: dict, cf: dict) -> bool:
+    import re
+    if r.get('src_lang') == 'ja' and re.search(cf['ja_regex'], r.get('source', '')):
+        return True
+    if r.get('tgt_lang') == 'ja' and re.search(cf['ja_regex'], r.get('target', '')):
+        return True
+    if r.get('src_lang') == 'ne' and re.search(cf['ne_regex'], r.get('source', '')):
+        return True
+    return r.get('tgt_lang') == 'ne' and bool(re.search(cf['ne_regex'], r.get('target', '')))
+
+
+def _ja_filler_variant(src: str, rng) -> str:
+    """日本語の話し言葉らしくフィラーを入れる（意味は変えない）。"""
+    import re
+    opts = []
+    opts.append('はい、じゃあ、' + src)
+    if '、' in src:
+        i = src.index('、')
+        opts.append(src[:i] + 'ね' + src[i:])
+    if re.search(r'ください。$', src):
+        opts.append(re.sub(r'ください。$', 'くださいね。', src))
+    if re.search(r'ます。$', src):
+        opts.append(re.sub(r'ます。$', 'ますね。', src))
+    return rng.choice(opts)
+
+
+def _ja_asr_noise_variant(src: str, rng) -> str:
+    """音声認識の軽い崩れ: 助詞（を・が・に・は・で）を1つ落とす。落とせなければ ''。"""
+    import re
+    pos = [m.start() for m in re.finditer(r'(?<=[\u4e00-\u9fff\u30a0-\u30ff])[をがにはで](?=[\u3040-\u30ff\u4e00-\u9fff])', src)]
+    if not pos:
+        return ''
+    i = rng.choice(pos)
+    return src[:i] + src[i + 1:]
+
+
+def _care_count_rows() -> list:
+    """数字・カウントの決まった対訳（リハビリ・体位保持の数え上げ。「に。」「さん。」の取り違え対策）。"""
+    rows = []
+    for start in range(1, 48, 3):
+        for n in (3, 5):
+            seq = list(range(start, start + n))
+            if seq[-1] > 50:
+                continue
+            ja = '、'.join(str(x) for x in seq) + '。'
+            ne = ', '.join(str(x) for x in seq).translate(_NE_DIGITS) + '।'
+            rows.append({'src_lang': 'ja', 'tgt_lang': 'ne', 'source': ja, 'target': ne, 'domain': 'care_focus_count'})
+            rows.append({'src_lang': 'ne', 'tgt_lang': 'ja', 'source': ne, 'target': ja, 'domain': 'care_focus_count'})
+    for a in range(0, 8):
+        for n in (3,):
+            idx = list(range(a, a + n))
+            ja = '、'.join(_JA_KANA_NUM[i] for i in idx) + '。'
+            ne = ', '.join(_NE_WORD_NUM[i] for i in idx) + '।'
+            ja_d = '、'.join(str(i + 1) for i in idx) + '。'
+            rows.append({'src_lang': 'ja', 'tgt_lang': 'ne', 'source': ja, 'target': ne, 'domain': 'care_focus_count'})
+            rows.append({'src_lang': 'ne', 'tgt_lang': 'ja', 'source': ne, 'target': ja_d, 'domain': 'care_focus_count'})
+    return rows
+
+
+def _care_focus_conflict(r: dict) -> bool:
+    """部位の訳が食い違う行（お尻 ↔ कम्मर＝腰 で、नितम्ब/चाक が無い）。お尻と腰を取り違える癖のもとになるので学習から外す。"""
+    import re
+    sl, tl, s, t = r.get('src_lang'), r.get('tgt_lang'), r.get('source', ''), r.get('target', '')
+    ja, ne = (s, t) if (sl, tl) == ('ja', 'ne') else (t, s) if (sl, tl) == ('ne', 'ja') else ('', '')
+    return bool(ja and re.search(r'お尻|おしり(?!ふき)|臀部', ja) and re.search(r'कम्मर', ne)
+                and not re.search(r'नितम्ब|चाक', ne) and not re.search(r'腰', ja))
+
+
+def _care_focus_extra_rows(pool: list, cf: dict, max_extra: int, seed=0):
+    """Phase 2 に足す行（重点カテゴリの複製・フィラー/音声崩れの変種・数字カウント）と内訳を返す。"""
+    import random
+    rng = random.Random(seed)
+    seen, focus = set(), []
+    for r in pool:
+        k = (r.get('src_lang'), r.get('tgt_lang'), r.get('source'))
+        if k in seen or not r.get('target'):
+            continue
+        seen.add(k)
+        if _care_focus_match(r, cf):
+            focus.append(r)
+    rng.shuffle(focus)
+    extra, counts = [], {}
+    for _ in range(max(0, int(cf.get('oversample', 3)) - 1)):
+        extra += [dict(r) for r in focus]
+    counts['focus_rows'] = len(focus)
+    counts['focus_copies'] = len(extra)
+    ja_src = [r for r in focus if r['src_lang'] == 'ja' and len(r['source']) >= 12 and r['source'].endswith(('。', '？', '！'))]
+    rng.shuffle(ja_src)
+    fil = []
+    for r in ja_src[:int(cf.get('filler_variants', 300))]:
+        v = _ja_filler_variant(r['source'], rng)
+        if v and v != r['source'] and (r['src_lang'], r['tgt_lang'], v) not in seen:
+            seen.add((r['src_lang'], r['tgt_lang'], v))
+            fil.append(dict(r, source=v, domain='care_focus_filler'))
+    rng.shuffle(ja_src)
+    noi = []
+    for r in ja_src[:int(cf.get('asr_noise_variants', 300))]:
+        v = _ja_asr_noise_variant(r['source'], rng)
+        if v and (r['src_lang'], r['tgt_lang'], v) not in seen:
+            seen.add((r['src_lang'], r['tgt_lang'], v))
+            noi.append(dict(r, source=v, domain='care_focus_asr_noise'))
+    cnt = [r for r in (_care_count_rows() if cf.get('count_rows', True) else [])
+           if (r['src_lang'], r['tgt_lang'], r['source']) not in seen]
+    counts.update({'filler': len(fil), 'asr_noise': len(noi), 'count': len(cnt)})
+    new = fil + noi + cnt
+    extra = extra[:max(0, max_extra - len(new))] + new
+    counts['total'] = len(extra)
+    return extra, counts
+
+
+def _care_focus_cpo_pairs(rows: list, max_per_kind: int, seed=0, exclude_keys=None):
+    """正しい訳の部位・動詞を、実際に起きた取り違えに差し替えたものを不正解側にする（学習データのみ）。"""
+    import random, re
+    rng = random.Random(seed)
+    pool = list(rows)
+    rng.shuffle(pool)
+    exclude_keys = exclude_keys or set()
+    out, counts, seen = [], {}, set()
+    for r in pool:
+        k = (r.get('src_lang'), r.get('tgt_lang'), r.get('source'))
+        t = r.get('target') or ''
+        if k in seen or k in exclude_keys or not t:
+            continue
+        swaps = _CF_NE_SWAPS if (r['src_lang'] == 'ja' and r['tgt_lang'] == 'ne') else \
+            _CF_JA_SWAPS if (r['src_lang'] == 'ne' and r['tgt_lang'] == 'ja') else []
+        for kind, src_re, good_re, bad in swaps:
+            if counts.get(kind, 0) >= max_per_kind:
+                continue
+            if not re.search(src_re, r['source']) or not re.search(good_re, t):
+                continue
+            rej = re.sub(good_re, bad if isinstance(bad, str) else (lambda m, _b=bad: _b.get(m.group(0), '')), t, count=1)
+            if rej == t:
+                continue
+            counts[kind] = counts.get(kind, 0) + 1
+            seen.add(k)
+            out.append({'src_lang': r['src_lang'], 'tgt_lang': r['tgt_lang'], 'source': r['source'],
+                        'chosen': t, 'rejected': rej, 'glossary': [], 'domain': f'carefocus_{kind}'})
+            break
+    return out, counts
+
+
+def _faithfulness_oversample_rows(rows, factor: int, max_extra: int, seed=0):
+    """禁止（ja->ne/vi の禁止文）と数字（原文に算用数字）の行を factor 倍にするための複製分を返す。"""
+    import random, re
+    if factor <= 1 or max_extra <= 0:
+        return []
+    picked = [r for r in rows
+              if re.search(r'[0-9]', r.get('source', ''))
+              or (r.get('src_lang') == 'ne' and r.get('tgt_lang') == 'ja' and _ne_numword_missing(r.get('source', ''), ''))
+              or (r.get('src_lang') == 'ja' and r.get('tgt_lang') in ('ne', 'vi') and re.search(_JA_PROHIBIT_RE, r.get('source', '')))
+              or _is_prohibition_or_number_row(r)]  # [Drive 12-19 準拠] ネパール語数詞・साढे/लाख・各言語の禁止表現も対象
+    extra = [dict(r) for r in picked for _ in range(factor - 1)]
+    random.Random(seed).shuffle(extra)
+    return extra[:max_extra]
+
+
+def _synth_rejected_fails_gate(row: dict, rej: str, inv_rules) -> bool:
+    import re
+    sl, tl, src = row['src_lang'], row['tgt_lang'], row['source']
+    if any(_rule_matches(ir, sl, tl, src, rej) for ir in inv_rules):
+        return True
+    return bool(re.search(r'[0-9]', src) and not re.search(r'[0-9०-९]', rej) and not _single_digit_words_ok(src, tl, rej))
+
+
+def _build_synthetic_cpo_pairs(rows, inv_rules, max_per_kind: int, seed: int, exclude_keys=None):
+    """学習データ（リーク除外済み）から対照ペアを種類ごとに最大 max_per_kind 件作る。"""
+    import random
+    rng = random.Random(seed)
+    pool = list(rows)
+    rng.shuffle(pool)
+    exclude_keys = exclude_keys or set()
+    out, counts, seen = [], {}, set()
+    for r in pool:
+        key = (r.get('src_lang'), r.get('tgt_lang'), r.get('source'))
+        if key in seen or key in exclude_keys or not r.get('target'):
+            continue
+        res = _synth_contrast_pair(r, inv_rules)
+        # [2026-12-19] 追加の型は「いまのゲートでも不合格になる誤り」のときだけ使う。Drive 12-19 夜のルール変更で
+        # न〜नुहोस्（禁止の命令形）と 1〜9 の数詞（दुई जना など）は正しい訳として認められたので、それらは不正解側にしない
+        cands = ([res] if res else []) + [(k, x) for k, x in _synth_contrast_pairs_extra(r)
+                                          if _synth_rejected_fails_gate(r, x, inv_rules)]
+        used = False
+        for kind, rej in cands:
+            if counts.get(kind, 0) >= max_per_kind:
+                continue
+            counts[kind] = counts.get(kind, 0) + 1
+            used = True
+            out.append({'src_lang': r['src_lang'], 'tgt_lang': r['tgt_lang'], 'source': r['source'],
+                        'chosen': r['target'], 'rejected': rej, 'glossary': [], 'domain': f'synth_{kind}'})
+        if used:
+            seen.add(key)
+    return out, counts
 
 
 def _build_pfml3_prefix(row: dict, drop_glossary: bool = False) -> str:
@@ -272,16 +845,18 @@ def _configure_runtime_resources(torch_mod):
     # VRAM階層別バッチサイズ最大化 (実効BS=32完全固定 / 推論はOOM時自動半減フォールバック付き)
     if use_bf16:
         if vram_gb >= 70:
-            train_bs, grad_accum, eval_bs, inf_bs = 32, 1, 384, 512   # A100 80GB フル活用
+            train_bs, grad_accum, eval_bs, inf_bs = 32, 1, 128, 512   # A100 80GB（PLaMo 大語彙の cross_entropy OOM 防止: Drive v3 準拠）
         elif vram_gb >= 35:
-            train_bs, grad_accum, eval_bs, inf_bs = 32, 1, 192, 256   # A100 40GB
+            train_bs, grad_accum, eval_bs, inf_bs = 32, 1, 64, 256    # A100 40GB（eval_bs=64: Drive v3 準拠）
         elif vram_gb >= 20:
-            train_bs, grad_accum, eval_bs, inf_bs = 16, 2, 96, 128    # L4 22.5GB
+            train_bs, grad_accum, eval_bs, inf_bs = 16, 2, 48, 128    # L4 22.5GB（Drive v3 準拠）
         else:
             train_bs, grad_accum, eval_bs, inf_bs = 8, 4, 32, 48      # 小VRAM bf16
     else:
         if vram_gb >= 14:
-            train_bs, grad_accum, eval_bs, inf_bs = 4, 8, 16, 24      # T4 15GB (fp32安全・OOMゼロ)
+            # T4 15GB fp32: [ColabMagi 2026-12-19] ユーザー指示「GPU のメモリは半分以上使う」→ 1 枚あたりのバッチを 4→8 に
+            # （勾配累積 8→4 で実効 32 は同じ）。足りなければ学習側の OOM 退避でバッチ半減・累積倍増に自動で戻る
+            train_bs, grad_accum, eval_bs, inf_bs = 8, 4, 32, 48
         else:
             train_bs, grad_accum, eval_bs, inf_bs = 2, 16, 8, 12      # 低VRAM fp32
     return {
@@ -327,6 +902,7 @@ def _translate_batched_safe(cur_model, tokenizer, prompts, stop_ids, init_bs: in
                 s_outs.append(re.split(r'<\|plamo:|\n', tokenizer.decode(o1[0][i1['input_ids'].shape[1]:], skip_special_tokens=True).strip())[0].strip())
             # Probe KV-cache (use_cache=True) equivalence for 3-6x faster autoregressive decoding
             kv_ok = False
+            kv_fail_reason = ''
             try:
                 cur_model.config.use_cache = True
                 kv_outs = []
@@ -338,8 +914,14 @@ def _translate_batched_safe(cur_model, tokenizer, prompts, stop_ids, init_bs: in
                     )
                     kv_outs.append(re.split(r'<\|plamo:|\n', tokenizer.decode(o1[0][i1['input_ids'].shape[1]:], skip_special_tokens=True).strip())[0].strip())
                 kv_ok = (kv_outs == s_outs)
-            except Exception:
+                if not kv_ok:  # [Drive v3 準拠] 不一致の中身を出す（原因を追えるように）
+                    for _idx, (_a, _b) in enumerate(zip(s_outs, kv_outs)):
+                        if _a != _b:
+                            kv_fail_reason = f'出力不一致(probe#{_idx}): off="{_a[:40]}" vs kv="{_b[:40]}"'
+                            break
+            except Exception as _kv_e:
                 kv_ok = False
+                kv_fail_reason = f'{type(_kv_e).__name__}: {str(_kv_e)[:180]}'
             cur_model.config.use_cache = kv_ok
             ib = tokenizer([prompts[pi] for pi in probe], return_tensors='pt', padding=True).to(cur_model.device)
             ob = cur_model.generate(
@@ -352,9 +934,10 @@ def _translate_batched_safe(cur_model, tokenizer, prompts, stop_ids, init_bs: in
             ]
         pad_cache['checked'] = True
         pad_cache['use_cache'] = kv_ok
+        pad_cache['kv_fail_reason'] = kv_fail_reason
         pad_cache['zero_pad'] = (s_outs != b_outs)
         tag = f'[{label}] ' if label else ''
-        kv_msg = 'KV-Cache有効' if kv_ok else 'KV-Cache無効(安全フォールバック)'
+        kv_msg = 'KV-Cache有効' if kv_ok else f"KV-Cache無効(安全フォールバック: {pad_cache.get('kv_fail_reason') or 'unknown'})"
         if pad_cache['zero_pad']:
             print(f'   ⚠️ {tag}左パディング差分検知 → ゼロパディング・バッチ推論 (bs={init_bs}, {kv_msg})')
         else:
@@ -491,6 +1074,71 @@ def _load_flores_items(path: str, dirs, per_dir: int):
             by_dir[d].append({'sl': sl, 'tl': tl, 'src': src, 'ref': ref})
     items = [x for d in dirs for x in by_dir[d]]
     return items, {d: len(by_dir[d]) for d in dirs}, keys
+
+
+def _paired_bootstrap_chrf(sacrebleu, hyp_c, hyp_b, refs, n_boot: int = 1000, seed: int = 20261219):
+    """[ColabMagi 2026-12-19] 同じ問題での chrF++ の差（候補−比較相手）を対応ありブートストラップで検定する（Koehn 2004）。
+    文ごとの統計量を引き直してコーパス chrF++ を再計算する。判定には使わずレポートに載せるだけ。
+    戻り値: delta / ci95 / p_two_sided（差が 0 をまたぐ割合×2）/ n / n_boot / method"""
+    import random
+    n = len(refs)
+    if n == 0 or len(hyp_c) != n or len(hyp_b) != n:
+        return None
+    full = round(sacrebleu.corpus_chrf(hyp_c, [refs], word_order=2).score - sacrebleu.corpus_chrf(hyp_b, [refs], word_order=2).score, 3)
+    rng = random.Random(seed)
+    try:
+        from sacrebleu.metrics import CHRF
+        m = CHRF(word_order=2)
+        st_c = m._extract_corpus_statistics(list(hyp_c), [list(refs)])
+        st_b = m._extract_corpus_statistics(list(hyp_b), [list(refs)])
+        width = len(st_c[0])
+
+        def _corpus(st, idx):
+            tot = [0] * width
+            for i in idx:
+                row = st[i]
+                for j in range(width):
+                    tot[j] += row[j]
+            return m._compute_score_from_stats(tot).score
+        method = 'corpus_chrf_resampled'
+    except Exception:
+        sc = [sacrebleu.sentence_chrf(h, [r], word_order=2).score for h, r in zip(hyp_c, refs)]
+        sb = [sacrebleu.sentence_chrf(h, [r], word_order=2).score for h, r in zip(hyp_b, refs)]
+        st_c, st_b = sc, sb
+
+        def _corpus(st, idx):
+            return sum(st[i] for i in idx) / max(1, len(idx))
+        method = 'sentence_chrf_mean'
+    deltas = []
+    for _ in range(int(n_boot)):
+        idx = [rng.randrange(n) for _ in range(n)]
+        deltas.append(_corpus(st_c, idx) - _corpus(st_b, idx))
+    deltas.sort()
+    lo = deltas[int(0.025 * (len(deltas) - 1))]
+    hi = deltas[int(0.975 * (len(deltas) - 1))]
+    le0 = sum(1 for d in deltas if d <= 0) / len(deltas)
+    ge0 = sum(1 for d in deltas if d >= 0) / len(deltas)
+    return {'delta': full, 'ci95': [round(lo, 3), round(hi, 3)], 'p_two_sided': round(min(1.0, 2 * min(le0, ge0)), 4),
+            'n': n, 'n_boot': int(n_boot), 'method': method}
+
+
+def _bootstrap_by_dir(sacrebleu, keys, hyp_c, hyp_b, refs, dirs, n_boot: int = 1000, seed: int = 20261219):
+    """全体と方向別に _paired_bootstrap_chrf をかける。keys[i] は 'sl->tl'。"""
+    out = {'overall': _paired_bootstrap_chrf(sacrebleu, hyp_c, hyp_b, refs, n_boot, seed)}
+    for d in dirs:
+        ix = [i for i, k in enumerate(keys) if k == d]
+        out[d] = _paired_bootstrap_chrf(sacrebleu, [hyp_c[i] for i in ix], [hyp_b[i] for i in ix],
+                                        [refs[i] for i in ix], n_boot, seed) if ix else None
+    return out
+
+
+def _bootstrap_md(bs: dict, dirs) -> list:
+    rows = ['| 方向 | 差分 | 95%信頼区間 | p値（両側） |', '|---|---:|---|---:|']
+    for d in ['overall'] + list(dirs):
+        b = (bs or {}).get(d)
+        if b:
+            rows.append(f"| {d} | {b['delta']:+.2f} | {b['ci95'][0]:+.2f} 〜 {b['ci95'][1]:+.2f} | {b['p_two_sided']} |")
+    return rows
 
 
 def _import_sacrebleu():
@@ -655,6 +1303,10 @@ def prepare_reboot_v1_data(
     TIER2_JA = tuple(OPUS_F.get('tier2_polite_ja_markers', []))
     MAX_OPUS_SCAN = int(OPUS_F.get('max_opus_scan_lines_per_source', 120000))
     GLOSS_BANK = {d: [list(p) for p in pairs] for d, pairs in prep.get('glossary_bank', {}).items()}
+    # [ColabMagi 2026-12-18] ゲートと同じ基準で「数字落ち・禁止の反転」の訳を学習から外す（rules に無ければ既定で有効）
+    FAITH_ON = bool((prep.get('faithfulness_filter') or {}).get('enabled', True))
+    INV_RULES = cfg.get('audit_inversion_rules', [])
+    faith_drops = collections.Counter()
 
     # 1) Load ALL 2,000 benchmark items as absolute zero-leak exclusion set (NFKC + whitespace normalized)
     import unicodedata as _ud
@@ -675,6 +1327,9 @@ def prepare_reboot_v1_data(
             b1 = json.load(f)
         for sl, tl, s in b1['std_tests'] + b1['unseen_tests']:
             leak_block_set.add((sl, tl, _norm_leak(s)))
+    for _cr in _care_ref_rows(work_dir):  # [Drive 12-19 夜 準拠] CareRef-200 の原文・正解訳も学習から隔離
+        leak_block_set.add((_cr['sl'], _cr['tl'], _norm_leak(_cr['src'])))
+        leak_block_set.add((_cr['tl'], _cr['sl'], _norm_leak(_cr['ref'])))
     print(f'🛡️ ベンチマーク完全隔離キー数: {len(leak_block_set)} 件（NFKC+空白正規化・訓練混入 0件を強制）')
     _prof.mark('ベンチマーク隔離セット構築')
 
@@ -740,6 +1395,11 @@ def prepare_reboot_v1_data(
             return False
         if sl == 'ne' and strict_opus and not re.search(r'[\u0900-\u097F]', src):
             return False
+        if FAITH_ON:
+            _why = _faithfulness_issue(sl, tl, src, tgt, INV_RULES)
+            if _why:
+                faith_drops[_why] += 1
+                return False
         return True
 
     def enrich_glossary(rec: dict) -> dict:
@@ -770,6 +1430,26 @@ def prepare_reboot_v1_data(
             ordered_paths.append((p, fn))
             seen_basenames.add(fn)
 
+    # [ColabMagi 2026-12-19] アクティブ蒸留の合格分（あれば）。Phase 2 の仕上げにも入れる
+    _dist_p = os.path.join(work_dir, DISTILL_SFT_FILE)
+    if os.path.isfile(_dist_p) and DISTILL_SFT_FILE not in seen_basenames:
+        ordered_paths.append((_dist_p, DISTILL_SFT_FILE))
+        seen_basenames.add(DISTILL_SFT_FILE)
+        print(f'🧑‍🏫 アクティブ蒸留の対訳を学習に合流: {DISTILL_SFT_FILE}')
+
+    # [ColabMagi 2026-12-19] Phase 2 に指定したファイルは、除外接頭辞（care_ など）に当たっても必ず読む。
+    # 以前は care_user_fix_20261219.jsonl が 'care_' 除外に当たり、黙って 0 行になっていた
+    for fn in list(prep.get('phase2_polish_files', [])) + list(prep.get('phase2_guaranteed_files', [])):
+        if fn in seen_basenames:
+            continue
+        p = os.path.join(work_dir, fn)
+        if os.path.isfile(p):
+            ordered_paths.append((p, fn))
+            seen_basenames.add(fn)
+            print(f'📌 Phase 2 指定ファイルを学習に合流: {fn}')
+        else:
+            print(f'⚠️⚠️ Phase 2 指定ファイルが見つかりません: {fn}（この分は学習に入りません）')
+
     extra_candidates = sorted(glob.glob(f'{work_dir}/care_*.jsonl')) + sorted(
         glob.glob(f'{extract_dir}/**/care_*.jsonl', recursive=True)
     )
@@ -789,6 +1469,8 @@ def prepare_reboot_v1_data(
     phase2_guaranteed = []
     phase2_core = []
     phase2_files_set = set(prep['phase2_polish_files'])
+    if (cfg.get('distill') or {}).get('sft_in_phase2', True):
+        phase2_files_set.add(DISTILL_SFT_FILE)
     phase2_guaranteed_set = set(prep.get('phase2_guaranteed_files', []))
 
     for p, bn in ordered_paths:
@@ -808,6 +1490,8 @@ def prepare_reboot_v1_data(
                 tl = (r.get('tgt_lang') or r.get('tl') or '').strip()
                 s = (r.get('src') or r.get('source') or '').strip()
                 t = (r.get('tgt') or r.get('target') or '').strip()
+                if FAITH_ON:
+                    s, t = _norm_digits(s), _norm_digits(t)
                 if not passes_quality_gate(sl, tl, s, t, strict_opus=False):
                     continue
                 if is_short_lexical(s, t):
@@ -972,6 +1656,8 @@ def prepare_reboot_v1_data(
                                     break
                                 s1 = raw1.decode('utf-8', errors='ignore').strip()
                                 s2 = raw2.decode('utf-8', errors='ignore').strip()
+                                if FAITH_ON:
+                                    s1, s2 = _norm_digits(s1), _norm_digits(s2)
                                 if not s1 or not s2:
                                     continue
                                 tier = _opus_register_tier(s1, s2)
@@ -1061,6 +1747,27 @@ def prepare_reboot_v1_data(
     rng.shuffle(p2_replay_pool)
     p2_replay_n = min(len(p2_replay_pool), int(len(p2_balanced_core) * float(prep.get('phase2_replay_ratio', 1.0))))
     phase2_rows = list(p2_balanced_core) + p2_replay_pool[:p2_replay_n]
+    # [ColabMagi 2026-12-18] 仕上げ(Phase 2)で禁止・数字の行を重く学ぶ。致命エラー(禁止の反転)と数字落ちが不合格の大半のため。
+    #   倍率 data_prep.phase2_faithfulness_oversample（既定 3＝元の1回＋複製2回）。複製は Phase 2 全体の 25% まで。
+    _fo = int(prep.get('phase2_faithfulness_oversample', 3))
+    p2_faith_extra = _faithfulness_oversample_rows(p2_balanced_core, _fo, max_extra=int(len(phase2_rows) * 0.25), seed=rng.random())
+    if p2_faith_extra:
+        phase2_rows += p2_faith_extra
+        print(f'⚖️ Phase 2: 禁止・数字の行を {_fo} 倍に（複製 {len(p2_faith_extra)} 行を追加）')
+    # [2026-12-19] 介護現場の誤訳傾向（部位・体位/機器の動詞・口語/フィラー・順序/数字カウント・用品）を重点強化
+    _cf = _care_focus_cfg(prep)
+    if _cf.get('enabled', True):
+        _n1, _n2 = len(phase1_rows), len(phase2_rows)
+        phase1_rows = [r for r in phase1_rows if not _care_focus_conflict(r)]
+        phase2_rows = [r for r in phase2_rows if not _care_focus_conflict(r)]
+        p2_balanced_core = [r for r in p2_balanced_core if not _care_focus_conflict(r)]
+        print(f'🩺 部位の訳が食い違う行（お尻↔腰）を除外: Phase 1 {_n1 - len(phase1_rows)} / Phase 2 {_n2 - len(phase2_rows)} 行')
+        _cf_extra, _cf_counts = _care_focus_extra_rows(list(p2_balanced_core) + list(phase1_rows), _cf,
+                                                       max_extra=int(len(phase2_rows) * float(_cf.get('max_extra_ratio', 0.15))),
+                                                       seed=rng.random())
+        _cf_extra = [r for r in _cf_extra if (r['src_lang'], r['tgt_lang'], _norm_leak(r['source'])) not in leak_block_set]
+        phase2_rows += _cf_extra
+        print(f'🩺 Phase 2: 介護の重点強化（部位・体位/機器の動詞・口語・数字カウントなど）: {_cf_counts}')
     rng.shuffle(phase2_rows)
 
     # 6) Hard zero-leakage assertions against BOTH VAL_OUT and ALL 2,000 benchmark items
@@ -1099,6 +1806,8 @@ def prepare_reboot_v1_data(
     val_dir = dict(collections.Counter(f"{r['src_lang']}->{r['tgt_lang']}" for r in val_rows))
     gloss_n = sum(1 for r in phase1_rows if r.get('glossary'))
     print(f'✅ Reboot v1 統合コーパス構築完了！ (目標={TARGET_TOTAL}件)')
+    if FAITH_ON:
+        print(f'🔢 忠実性フィルタ（ゲートと同じ基準: 数字落ち・禁止の反転）で除外: {dict(faith_drops)} | 全角数字は半角に統一')
     print(f'   - Phase 1（基盤統合）: {len(phase1_rows)} 件 | 方向別={p1_dir} | Glossary付与={gloss_n}件')
     print(f'   - Phase 2（介護仕上げ）: {len(phase2_rows)} 件 (均等コア{len(p2_balanced_core)}＋リプレイ{p2_replay_n}) | 方向別={p2_dir}')
     print(f'   - 隔離検証 (VAL): {len(val_rows)} 件 | 方向別={val_dir} | リーク検査=0 (VAL=0, 2000問=0)')
@@ -1107,6 +1816,7 @@ def prepare_reboot_v1_data(
     return {
         'phase1_count': len(phase1_rows),
         'phase2_count': len(phase2_rows),
+        'faithfulness_drops': dict(faith_drops),
         'val_count': len(val_rows),
         'p1_by_dir': p1_dir,
     }
@@ -1157,6 +1867,7 @@ def _make_loraplus_trainer_cls(trainer_base, lr_ratio: float = 1.0):
                 self.optimizer = torch.optim.AdamW(groups, **kw)
             return self.optimizer
 
+    _LoRAPlusTrainer._magi_lr_ratio = float(lr_ratio)  # Kaggle の 2 GPU 学習（runner/ddp_train.py）で同じクラスを作り直すため
     return _LoRAPlusTrainer
 
 
@@ -1254,6 +1965,9 @@ def _load_cpo_pairs(work_dir: str, pipe: dict):
             b1 = json.load(f)
         for sl, tl, s in b1['std_tests'] + b1['unseen_tests']:
             leak.add((sl, tl, _norm(s)))
+    for _cr in _care_ref_rows(work_dir):  # [Drive 12-19 夜 準拠] CareRef-200 も CPO から隔離
+        leak.add((_cr['sl'], _cr['tl'], _norm(_cr['src'])))
+        leak.add((_cr['tl'], _cr['sl'], _norm(_cr['ref'])))
     import glob as _glob
     try:
         os.listdir(work_dir)  # [ColabMagi] Drive FUSE のキャッシュを更新してから探す
@@ -1268,6 +1982,8 @@ def _load_cpo_pairs(work_dir: str, pipe: dict):
         try:
             with gzip.open(_ext_gz, 'rt', encoding='utf-8') as _ef:
                 for _eln in _ef:
+                    if not _eln.strip():  # 空行で1ファイル丸ごと読込失敗にしない（Drive v3 準拠）
+                        continue
                     _er = json.loads(_eln)
                     _ed = _ext_bench_direction(_er)  # [ColabMagi] src_lang/tgt_lang・reference 形式にも対応（以前は0件扱いだった）
                     if '->' in _ed:
@@ -1280,38 +1996,252 @@ def _load_cpo_pairs(work_dir: str, pipe: dict):
                             leak.add((_etl, _esl, _norm(_etgt)))
         except Exception as _ee:
             print(f'⚠️ [CPO] 外部ベンチ読込失敗 {os.path.basename(_ext_gz)}: {_ee}')
+    info['ext_leak_rows'] = _n_ext
     if _ext_list:
         print(f'🛡️ [CPO] 外部ベンチ {len(_ext_list)} ファイル・{_n_ext} 行を重複除外の対象に追加')
 
     rows = []
-    with open(path, encoding='utf-8') as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            info['read'] += 1
-            try:
-                r = json.loads(line)
-            except json.JSONDecodeError:
-                info['bad'] += 1
-                continue
-            sl = (r.get('src_lang') or '').strip()
-            tl = (r.get('tgt_lang') or '').strip()
-            s = (r.get('source') or '').strip()
-            ch = (r.get('chosen') or '').strip()
-            rj = (r.get('rejected') or '').strip()
-            if (sl, tl) not in (('ja', 'ne'), ('ne', 'ja'), ('ja', 'vi'), ('vi', 'ja')) or not (s and ch and rj) or ch == rj:
-                info['bad'] += 1
-                continue
-            if (sl, tl, _norm(s)) in leak or (tl, sl, _norm(ch)) in leak:
-                info['leak_excluded'] += 1
-                continue
-            rows.append({
-                'src_lang': sl, 'tgt_lang': tl, 'source': s, 'chosen': ch, 'rejected': rj,
-                'glossary': r.get('glossary') or [], 'domain': r.get('domain', ''),
-            })
+    _cpo_paths = [path]
+    _dcp = os.path.join(work_dir, DISTILL_CPO_FILE)
+    if os.path.isfile(_dcp):  # [ColabMagi 2026-12-19] アクティブ蒸留の合格分（同じ除外を通す）
+        _cpo_paths.append(_dcp)
+        info['distill_file'] = DISTILL_CPO_FILE
+    for _cp in _cpo_paths:
+        with open(_cp, encoding='utf-8') as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                info['read'] += 1
+                try:
+                    r = json.loads(line)
+                except json.JSONDecodeError:
+                    info['bad'] += 1
+                    continue
+                sl = (r.get('src_lang') or '').strip()
+                tl = (r.get('tgt_lang') or '').strip()
+                s = (r.get('source') or '').strip()
+                ch = (r.get('chosen') or '').strip()
+                rj = (r.get('rejected') or '').strip()
+                if (sl, tl) not in (('ja', 'ne'), ('ne', 'ja'), ('ja', 'vi'), ('vi', 'ja')) or not (s and ch and rj) or ch == rj:
+                    info['bad'] += 1
+                    continue
+                if (sl, tl, _norm(s)) in leak or (tl, sl, _norm(ch)) in leak:
+                    info['leak_excluded'] += 1
+                    continue
+                rows.append({
+                    'src_lang': sl, 'tgt_lang': tl, 'source': s, 'chosen': ch, 'rejected': rj,
+                    'glossary': r.get('glossary') or [], 'domain': r.get('domain') or r.get('tag') or '',
+                })
     info['used'] = len(rows)
     return rows, info
+
+
+_FAITH_DOMAIN_KEYS = ('prohib', 'num', 'digit', 'onpolicy', 't1_', 't3_')
+
+
+def _is_faith_domain(domain: str) -> bool:
+    d = (domain or '').lower()
+    return any(k in d for k in _FAITH_DOMAIN_KEYS)
+
+
+def _cpo_adoption(pre_acc, post_acc, h_pre, h_post, p2_loss, cpo_loss, max_val_inc, min_pref_acc,
+                  require_improvement=True, pre_pn=None, post_pn=None):
+    """CPO を採るか。(採否, 見送り理由)。
+    - eval_loss は悪化の上限（+max_val_inc）としてだけ使う
+    - 取り置きの禁止・数字ペアがあれば、その選好正解率が下がったら採らない。require_improvement なら上がったときだけ採る
+    - 取り置きが無いときは従来どおり（学習ペアの pref_acc か eval_loss のどちらかが改善）"""
+    if cpo_loss > p2_loss + max_val_inc:
+        return False, f'eval_loss 悪化が上限超え（+{cpo_loss - p2_loss:.4f} > +{max_val_inc}）'
+    if post_acc < min_pref_acc:
+        return False, f'pref_acc {post_acc:.1%} < 下限 {min_pref_acc:.0%}'
+    if h_pre is not None and h_post is not None and h_post < h_pre - 1e-9:
+        return False, f'禁止・数字の検証用正解率が低下（{h_pre:.1%}→{h_post:.1%}）'
+    if pre_pn is not None and post_pn is not None:
+        # [Drive 12-19 準拠] Dev159 の禁止/数字を実際に訳させた誤り数で決める（生成で数えるので最も直接的）
+        if post_pn['prohib_errs'] > pre_pn['prohib_errs']:
+            return False, f"Dev 禁止エラーが増えた（{pre_pn['prohib_errs']}→{post_pn['prohib_errs']}）"
+        if post_pn['num_errs'] > pre_pn['num_errs']:
+            return False, f"Dev 数字エラーが増えた（{pre_pn['num_errs']}→{post_pn['num_errs']}）"
+        if post_pn['total_errs'] < pre_pn['total_errs']:
+            return True, ''
+        _other = (post_acc > pre_acc + 1e-9 or cpo_loss < p2_loss - 1e-6
+                  or (h_pre is not None and h_post is not None and h_post > h_pre + 1e-9))
+        if require_improvement and not _other:
+            return False, 'Dev 禁止/数字エラーが同数で、他の指標も改善なし'
+        return True, ''
+    if h_pre is not None and h_post is not None:
+        if require_improvement and not (h_post > h_pre + 1e-9 or cpo_loss < p2_loss - 1e-6):
+            return False, '禁止・数字の検証用正解率も eval_loss も改善なし'
+        return True, ''
+    if require_improvement and not (post_acc > pre_acc + 1e-9 or cpo_loss < p2_loss - 1e-6):
+        return False, '改善なし'
+    return True, ''
+
+
+_REP_LOOP_RES = (r'(.{4,40}?)\1{2,}', r'(\S{1,12})(?:\s+\1){3,}', r'(?<!\S)(\S{2,})(?:\s+\1){2,}(?!\S)')
+
+
+def _has_repetition_loop(text: str) -> bool:
+    """同じ句を3回以上続けて出す「ループ」（ゲートの repetition と同じ型。句は最大40字まで見る）。"""
+    import re
+    return any(re.search(p, text or '') for p in _REP_LOOP_RES)
+
+
+def _synth_repetition_pairs(rows, max_per_kind: int, seed: int, exclude_keys=None, min_chars: int = 30):
+    """[2026-12-19] 長い文で同じ句を繰り返す癖・句点が抜ける癖を直すための対照ペア（学習データの正解訳から作る）。
+    - repetition_loop: 正解訳の途中の句（8〜20字）を5回繰り返して途中で切った訳を不正解側にする
+    - ja_period_dropped: 日本語訳の「。」を空白に崩した訳を不正解側にする"""
+    import random
+    rng = random.Random(seed)
+    exclude_keys = exclude_keys or set()
+    pool = [r for r in rows if r.get('target') and len(r['target']) >= min_chars
+            and (r.get('src_lang'), r.get('tgt_lang'), r.get('source')) not in exclude_keys
+            and not _has_repetition_loop(r['target'])]
+    pool.sort(key=lambda r: -len(r['target']))  # 長い文を優先
+    pool = pool[:max(1, max_per_kind * 4)]
+    rng.shuffle(pool)
+    out, counts, seen = [], {}, set()
+    for r in pool:
+        key = (r['src_lang'], r['tgt_lang'], r['source'])
+        if key in seen:
+            continue
+        t = r['target']
+        cands = []
+        if counts.get('repetition_loop', 0) < max_per_kind:
+            n = len(t)
+            a = rng.randint(n // 4, n // 2)
+            span = t[a:a + rng.randint(8, 20)]
+            if len(span.strip()) >= 6:
+                rej = t[:a] + span * 5
+                if _has_repetition_loop(rej):
+                    cands.append(('repetition_loop', rej))
+        if r['tgt_lang'] == 'ja' and '。' in t and counts.get('ja_period_dropped', 0) < max_per_kind:
+            rej = t.replace('。', ' ').strip()
+            if rej != t:
+                cands.append(('ja_period_dropped', rej))
+        for kind, rej in ([rng.choice(cands)] if cands else []):  # 1文につき1種類
+            counts[kind] = counts.get(kind, 0) + 1
+            seen.add(key)
+            out.append({'src_lang': r['src_lang'], 'tgt_lang': r['tgt_lang'], 'source': r['source'],
+                        'chosen': t, 'rejected': rej, 'glossary': [], 'domain': f'synth_{kind}'})
+    return out, counts
+
+
+def _build_repetition_onpolicy_pairs(model, tokenizer, rows, stop_ids, init_bs: int, max_sources: int = 600,
+                                     seed: int = 0, exclude_keys=None, max_new_toks: int = 256):
+    """[2026-12-19] 学習データの長い原文をいまのモデルで訳し、同じ句を繰り返した訳（ループ）や、
+    日本語で「。」が抜けた訳を不正解側にする（オンポリシー）。FLORES・ベンチは使わない（学習データのみ）。"""
+    import collections, random
+    exclude_keys = exclude_keys or set()
+    seen, cand = set(), []
+    for r in sorted(rows, key=lambda x: -len(x.get('source') or '')):
+        k = (r.get('src_lang'), r.get('tgt_lang'), r.get('source'))
+        if not r.get('target') or k in seen or k in exclude_keys or _has_repetition_loop(r['target']):
+            continue
+        seen.add(k)
+        cand.append(r)
+        if len(cand) >= max_sources * 2:
+            break
+    random.Random(seed).shuffle(cand)
+    cand = cand[:max_sources]
+    info = {'sources': len(cand), 'failed': 0, 'kinds': {}}
+    if not cand:
+        return [], info
+    prompts = [_build_pfml3_prefix({'src_lang': r['src_lang'], 'tgt_lang': r['tgt_lang'], 'source': r['source']}) for r in cand]
+    gens = _translate_batched_safe(model, tokenizer, prompts, stop_ids, init_bs=init_bs,
+                                   max_new_toks=max_new_toks, label='OnPolicy(繰り返し)')
+    out, kinds = [], collections.Counter()
+    for r, g in zip(cand, gens):
+        g = (g or '').strip()
+        if not g or g == r['target'].strip():
+            continue
+        why = ''
+        if _has_repetition_loop(g):
+            why = 'repetition_loop'
+        elif r['tgt_lang'] == 'ja' and '。' in r['target'] and '。' not in g and len(g) >= 25:
+            why = 'ja_period_dropped'
+        if not why:
+            continue
+        kinds[why] += 1
+        out.append({'src_lang': r['src_lang'], 'tgt_lang': r['tgt_lang'], 'source': r['source'],
+                    'chosen': r['target'], 'rejected': g, 'glossary': [], 'domain': f'onpolicy_{why}'})
+    info['failed'] = len(out)
+    info['kinds'] = dict(kinds)
+    return out, info
+
+
+def _build_onpolicy_cpo_pairs(model, tokenizer, rows, cfg: dict, stop_ids, init_bs: int,
+                              max_sources: int = 800, seed: int = 0, exclude_keys=None, max_new_toks: int = 192):
+    """[ColabMagi 2026-12-18] モデル自身の誤訳を不正解側にした CPO ペアを作る（オンポリシーの不正解例）。
+    学習データ（P2/P1・リーク除外済み）のうち禁止・数字・症状の規則に関わる原文をいまのモデルで訳し、
+    ゲートと同じ基準で落ちた訳を rejected、学習データの正解訳を chosen にする。"""
+    import collections, random, re
+    inv_rules = cfg.get('audit_inversion_rules', [])
+    sem_rules = [r for r in cfg.get('semantic_weakness_rules', []) if str(r.get('domain', '')).startswith(('t1_', 't3_'))]
+    exclude_keys = exclude_keys or set()
+
+    def _sem_issue(sl, tl, s, g):
+        for r in sem_rules:
+            if _rule_matches(r, sl, tl, s, g):
+                return f"{r['domain']}"
+        return ''
+
+    def _relevant(r):
+        sl, tl, s = r['src_lang'], r['tgt_lang'], r['source']
+        if re.search(r'[0-9]', s):
+            return True
+        if sl == 'ja' and tl in ('ne', 'vi') and re.search(_JA_PROHIBIT_RE, s):
+            return True
+        if sl == 'ne' and tl == 'ja' and _ne_numword_missing(s, ''):
+            return True
+        if _is_prohibition_or_number_row({'source': s, 'target': ''}):
+            return True
+        for sr in sem_rules:
+            if (sr.get('sl') and sr['sl'] != sl) or (sr.get('tl') and sr['tl'] != tl):
+                continue
+            if sr.get('src_any') and any(_src_word_hit(w, s, sr.get('src_word_boundary', False)) for w in sr['src_any']):
+                return True
+            if sr.get('src_regex') and re.search(sr['src_regex'], s):
+                return True
+        return False
+
+    seen, cand = set(), []
+    for r in rows:
+        if not r.get('target'):
+            continue
+        k = (r['src_lang'], r['tgt_lang'], r['source'])
+        if k in seen or k in exclude_keys or not _relevant(r):
+            continue
+        if _faithfulness_issue(r['src_lang'], r['tgt_lang'], r['source'], r['target'], inv_rules) or \
+                _sem_issue(r['src_lang'], r['tgt_lang'], r['source'], r['target']):
+            continue  # 正解訳そのものが規則に落ちる行は使わない
+        seen.add(k)
+        cand.append(r)
+    random.Random(seed).shuffle(cand)
+    cand = cand[:max_sources]
+    info = {'sources': len(cand), 'failed': 0, 'kinds': {}}
+    if not cand:
+        return [], info
+    prompts = [_build_pfml3_prefix({'src_lang': r['src_lang'], 'tgt_lang': r['tgt_lang'], 'source': r['source']})
+               for r in cand]
+    gens = _translate_batched_safe(model, tokenizer, prompts, stop_ids, init_bs=init_bs,
+                                   max_new_toks=max_new_toks, label='OnPolicy')
+    out, kinds = [], collections.Counter()
+    for r, g in zip(cand, gens):
+        g = (g or '').strip()
+        if not g or g == r['target'].strip():
+            continue
+        why = _faithfulness_issue(r['src_lang'], r['tgt_lang'], r['source'], g, inv_rules) or \
+            _sem_issue(r['src_lang'], r['tgt_lang'], r['source'], g)
+        if not why:
+            continue
+        kinds[why] += 1
+        out.append({'src_lang': r['src_lang'], 'tgt_lang': r['tgt_lang'], 'source': r['source'],
+                    'chosen': r['target'], 'rejected': g, 'glossary': [], 'domain': f'onpolicy_{why}'})
+    info['failed'] = len(out)
+    info['kinds'] = dict(kinds)
+    return out, info
 
 
 def _run_phase3_cpo(
@@ -1325,6 +2255,10 @@ def _run_phase3_cpo(
     use_bf16: bool,
     has_cuda: bool,
     prof=None,
+    require_improvement: bool = True,
+    faith_holdout_frac: float = None,
+    cfg: dict = None,
+    prohib_num_eval_items: list = None,
 ):
     """Phase 3: Contrastive Preference Optimization (ALMA-R / CPO, Xu et al. ICML 2024).
     参照モデル不要（VRAM増0）・長さ正規化・NLLアンカー付き・VAL損失安全ゲート付き。
@@ -1371,6 +2305,7 @@ def _run_phase3_cpo(
 
     # Pre-tokenize all (prompt, chosen, rejected) triplets
     encoded = []
+    is_faith = []
     for r in cpo_rows:
         prefix = _build_pfml3_prefix(r, drop_glossary=True)
         p_ids = tokenizer(prefix, add_special_tokens=True).input_ids
@@ -1383,9 +2318,23 @@ def _run_phase3_cpo(
             c_ids = (c_ids[:keep_resp - n_stop] + stop_tok_ids) if len(c_ids) > keep_resp else c_ids
             r_ids = (r_ids[:keep_resp - n_stop] + stop_tok_ids) if len(r_ids) > keep_resp else r_ids
         encoded.append((p_ids + c_ids, p_ids + r_ids, len(p_ids)))
+        is_faith.append(_is_faith_domain(r.get('domain', '')))
 
     if not encoded:
         return post_p2_loss, 0.0, False
+
+    # [ColabMagi 2026-12-18] 忠実性（禁止・数字）の対照ペアの一部を学習に使わず取っておき、採否をその選好正解率で決める。
+    # eval_loss は訳の滑らかさで、禁止・数字の正しさを測らないため（v2.2: CPO 後 eval_loss +0.0087 でも致命は減らず）。
+    if faith_holdout_frac is None:
+        faith_holdout_frac = float(cpo_cfg.get('faith_holdout_frac', 0.2))
+    _f_idx = [i for i, f in enumerate(is_faith) if f]
+    holdout = set()
+    if faith_holdout_frac > 0 and len(_f_idx) >= 25:
+        _hr = random.Random(seed + 7)
+        _hr.shuffle(_f_idx)
+        holdout = set(_f_idx[:max(5, min(300, int(len(_f_idx) * faith_holdout_frac)))])
+    train_idx = [i for i in range(len(encoded)) if i not in holdout]
+    hold_idx = sorted(holdout)
 
     def _collate_side(seqs):
         ml = max(len(s) for s in seqs)
@@ -1398,12 +2347,15 @@ def _run_phase3_cpo(
 
     device = next(model.parameters()).device
 
-    def _eval_pref_acc():
+    def _eval_pref_acc(idx=None):
         model.eval()
         wins = 0
+        sub = encoded if idx is None else [encoded[i] for i in idx]
+        if not sub:
+            return 0.0
         with torch.no_grad():
-            for i in range(0, len(encoded), bs):
-                chunk = encoded[i:i + bs]
+            for i in range(0, len(sub), bs):
+                chunk = sub[i:i + bs]
                 c_ids, c_mask = _collate_side([x[0] for x in chunk])
                 r_ids, r_mask = _collate_side([x[1] for x in chunk])
                 plens = [x[2] for x in chunk]
@@ -1413,15 +2365,25 @@ def _run_phase3_cpo(
                     c_lp = _cpo_seq_avg_logprob(model, c_ids, c_mask, plens)
                     r_lp = _cpo_seq_avg_logprob(model, r_ids, r_mask, plens)
                 wins += int((c_lp > r_lp).sum().item())
-        return wins / max(1, len(encoded))
+        return wins / max(1, len(sub))
 
-    pre_acc = _eval_pref_acc()
+    pre_acc = _eval_pref_acc(train_idx)
+    h_pre = _eval_pref_acc(hold_idx) if hold_idx else None
+    # [Drive 12-19 準拠] 学習前に Dev159 の禁止/数字の問題を実際に訳させて誤り数を数える
+    cpo_inf_bs = max(8, bs * 2) if (has_cuda and use_bf16) else max(2, bs)
+    pre_pn = None
+    if cfg is not None and prohib_num_eval_items:
+        pre_pn = _score_prohib_and_num_errors(model, tokenizer, prohib_num_eval_items, cfg,
+                                              init_bs=cpo_inf_bs, max_new_toks=128)
+        model.config.use_cache = False
+        print(f"🛡️ [Phase3:CPO] 学習前 Dev 禁止/数字チェック ({pre_pn['n']}問): 禁止エラー={pre_pn['prohib_errs']} / 数字エラー={pre_pn['num_errs']}")
     backup_sd = {k: v.detach().cpu().clone() for k, v in get_peft_model_state_dict(model).items()}
-    print(f'🎯 [Phase3:CPO] 開始: pairs={len(encoded)}, ep={epochs}, lr={lr}, beta={beta}, nll_w={nll_w} | 学習前pref_acc={pre_acc:.1%}')
+    print(f'🎯 [Phase3:CPO] 開始: pairs={len(train_idx)}（忠実性の検証用に {len(hold_idx)} 組を取り置き）, ep={epochs}, lr={lr}, beta={beta}, nll_w={nll_w} | 学習前pref_acc={pre_acc:.1%}'
+          + (f' | 検証用(禁止・数字) {h_pre:.1%}' if h_pre is not None else ''))
 
     trainable = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable, lr=lr, weight_decay=wd)
-    total_steps = max(1, math.ceil(len(encoded) * epochs / (bs * grad_accum)))
+    total_steps = max(1, math.ceil(len(train_idx) * epochs / (bs * grad_accum)))
     warmup_steps = max(1, int(total_steps * warmup_ratio))
 
     def _lr_lambda(step):
@@ -1436,7 +2398,7 @@ def _run_phase3_cpo(
     optimizer.zero_grad()
     micro = 0
     for ep in range(epochs):
-        order = list(range(len(encoded)))
+        order = list(train_idx)
         rng.shuffle(order)
         ep_loss = 0.0
         ep_n = 0
@@ -1464,9 +2426,22 @@ def _run_phase3_cpo(
                 optimizer.zero_grad()
         print(f'   [Phase3:CPO] epoch {ep + 1}/{epochs} avg_loss={ep_loss / max(1, ep_n):.4f}')
 
-    post_acc = _eval_pref_acc()
+    post_acc = _eval_pref_acc(train_idx)
+    h_post = _eval_pref_acc(hold_idx) if hold_idx else None
     cpo_val_loss = float(eval_fn())
-    adopted = (cpo_val_loss <= post_p2_loss + max_val_inc) and (post_acc >= min_pref_acc)
+    post_pn = None
+    if pre_pn is not None:
+        post_pn = _score_prohib_and_num_errors(model, tokenizer, prohib_num_eval_items, cfg,
+                                               init_bs=cpo_inf_bs, max_new_toks=128)
+        model.config.use_cache = False
+        print(f"🛡️ [Phase3:CPO] Dev 禁止/数字チェック: 禁止エラー {pre_pn['prohib_errs']}→{post_pn['prohib_errs']} / "
+              f"数字エラー {pre_pn['num_errs']}→{post_pn['num_errs']}")
+    adopted, why = _cpo_adoption(pre_acc, post_acc, h_pre, h_post, post_p2_loss, cpo_val_loss,
+                                 max_val_inc, min_pref_acc, require_improvement, pre_pn, post_pn)
+    if h_post is not None:
+        print(f'🔎 [Phase3:CPO] 検証用(禁止・数字) 選好正解率 {h_pre:.1%} → {h_post:.1%}（{len(hold_idx)} 組）')
+    if not adopted and why:
+        print(f'↩️ [Phase3:CPO] {why}（pref_acc {pre_acc:.1%}→{post_acc:.1%}, eval_loss {post_p2_loss:.4f}→{cpo_val_loss:.4f}）→ 見送り')
     dt = time.time() - t0
     if adopted:
         print(f'✅ [Phase3:CPO] 採用: pref_acc {pre_acc:.1%} → {post_acc:.1%} | eval_loss {post_p2_loss:.4f} → {cpo_val_loss:.4f} ({cpo_val_loss - post_p2_loss:+.4f}) | 所要 {dt:.1f}s')
@@ -1485,11 +2460,334 @@ def _run_phase3_cpo(
     return final_loss, post_acc, adopted
 
 
+def _opsd_pick_sources(rows: list, n: int, seed: int, exclude_keys=None) -> list:
+    """OPSD の原文を方向ごとに均等に選ぶ（学習データ・リーク除外済みの行だけ。正解訳が繰り返しを含む行は使わない）。"""
+    import collections, random
+    exclude_keys = exclude_keys or set()
+    by_dir, seen = collections.defaultdict(list), set()
+    for r in rows:
+        k = (r.get('src_lang'), r.get('tgt_lang'), (r.get('source') or '').strip())
+        if not k[2] or not (r.get('target') or '').strip() or k in seen or k in exclude_keys:
+            continue
+        if _has_repetition_loop(r['target']) or len(r['source']) > 220:
+            continue
+        seen.add(k)
+        by_dir[f'{k[0]}->{k[1]}'].append(r)
+    rng = random.Random(seed)
+    for v in by_dir.values():
+        rng.shuffle(v)
+    out, dirs = [], sorted(by_dir)
+    i = 0
+    while len(out) < n and any(by_dir[d] for d in dirs):
+        d = dirs[i % len(dirs)]
+        if by_dir[d]:
+            out.append(by_dir[d].pop())
+        i += 1
+    return out
+
+
+def _opsd_teacher_prefix(row: dict) -> str:
+    """先生役のプロンプト: 生徒と同じ形式に、学習データの正解訳を用語集（原文 => 訳）として見せる（特権情報）。
+    モデルは学習で用語集つきの形式を見ているので、新しい書式を覚えさせる必要がない。"""
+    g = [[row['source'], row['target']]] + [x for x in (row.get('glossary') or []) if len(x) >= 2][:2]
+    return _build_pfml3_prefix({**row, 'glossary': g}, drop_glossary=False)
+
+
+def _opsd_topk_kl(student_logits, t_idx, t_lp, mask):
+    """先生の上位 k 候補だけで測る KL(先生||生徒)。先生の確率は上位 k で正規化し直す（オフライン蒸留の標準形）。
+    student_logits: [B,T,V] / t_idx,t_lp: [B,T,k] / mask: [B,T]（1 = 訳の位置）"""
+    import torch
+    s_lp = torch.log_softmax(student_logits.float(), dim=-1).gather(-1, t_idx)
+    t_lp = t_lp.float()
+    t_lp = t_lp - torch.logsumexp(t_lp, dim=-1, keepdim=True)
+    kl = (t_lp.exp() * (t_lp - s_lp)).sum(-1)
+    return (kl * mask).sum() / mask.sum().clamp(min=1)
+
+
+def _run_phase3_opsd(model, tokenizer, src_rows: list, opsd_cfg: dict, max_seq_len: int, eval_fn, base_loss: float,
+                     use_bf16: bool, has_cuda: bool, stop_ids, inf_bs: int, val_rows: list, cfg: dict = None,
+                     prohib_num_eval_items: list = None, exclude_keys=None):
+    """[ColabMagi 2026-12-19] オンポリシー自己蒸留（OPSD, arXiv 2601.18734 の翻訳版）＋先生の上位候補の事前保存（オフライン蒸留）。
+    1) いまのモデルが普段のプロンプトで訳す（生徒の訳 = オンポリシー）
+    2) 同じモデルに正解訳を用語集として見せたプロンプト（先生役）で、生徒の訳の各位置の上位 k 候補の確率を 1 回だけ計算して保存
+    3) 生徒（普段のプロンプト）をその確率に近づける。崩れ（繰り返し）防止に正解訳の NLL を混ぜる（データ由来の接頭辞の混合）
+    採否: VAL の eval_loss 悪化が上限以内・Dev の禁止/数字エラーが増えない・取り置きの VAL を訳した chrF++ が上がり、
+    繰り返しが増えないときだけ採る。採らなければ学習前の重みに戻す。戻り値 (final_loss, adopted, info)。"""
+    import gc, math, random, time
+    import torch
+    from peft import get_peft_model_state_dict, set_peft_model_state_dict
+
+    info = {'status': 'skipped'}
+    if not opsd_cfg.get('enabled', False) or not src_rows:
+        return base_loss, False, info
+    t0 = time.time()
+    seed = int(opsd_cfg.get('seed', 2026121905))
+    n_src = int(opsd_cfg.get('n_sources', 800))
+    top_k = int(opsd_cfg.get('top_k', 16))
+    epochs = int(opsd_cfg.get('num_train_epochs', 1))
+    lr = float(opsd_cfg.get('learning_rate', 5e-6))
+    nll_w = float(opsd_cfg.get('nll_weight', 0.5))
+    bs = max(1, int(opsd_cfg.get('batch_size', 2)))
+    grad_accum = max(1, int(opsd_cfg.get('grad_accum', 8)))
+    max_new = int(opsd_cfg.get('max_new_tokens', 160))
+    max_val_inc = float(opsd_cfg.get('max_val_loss_increase', 0.02))
+    n_val = int(opsd_cfg.get('val_chrf_items', 240))
+    device = next(model.parameters()).device
+    tag_ids = tokenizer('<|plamo:tag|>', add_special_tokens=False).input_ids or [tokenizer.eos_token_id]
+    pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
+
+    rows = _opsd_pick_sources(src_rows, n_src, seed, exclude_keys)
+    if not rows:
+        return base_loss, False, info
+
+    # 取り置き VAL（学習に使っていない文）を訳した chrF++ と繰り返しの数。採否の主指標
+    import sacrebleu
+    vr = list(val_rows)
+    random.Random(seed + 1).shuffle(vr)
+    vr = vr[:n_val]
+
+    def _val_score():
+        if not vr:
+            return None
+        hyps = _translate_batched_safe(model, tokenizer, [_build_pfml3_prefix({**r, 'glossary': []}) for r in vr], stop_ids,
+                                       init_bs=inf_bs, max_new_toks=max_new, label='OPSD:VAL')
+        model.config.use_cache = False
+        hyps = [(h or '').strip() for h in hyps]
+        return {'chrf': round(sacrebleu.corpus_chrf(hyps, [[r['target'] for r in vr]], word_order=2).score, 3),
+                'rep': sum(1 for h in hyps if _has_repetition_loop(h))}
+
+    pre_v = _val_score()
+    pre_pn = None
+    if cfg is not None and prohib_num_eval_items:
+        pre_pn = _score_prohib_and_num_errors(model, tokenizer, prohib_num_eval_items, cfg, init_bs=inf_bs, max_new_toks=128)
+        model.config.use_cache = False
+
+    # 1) 生徒の訳（オンポリシー）
+    gens = _translate_batched_safe(model, tokenizer, [_build_pfml3_prefix({**r, 'glossary': []}) for r in rows], stop_ids,
+                                   init_bs=inf_bs, max_new_toks=max_new, label='OPSD:生徒')
+    model.config.use_cache = False
+    items = []
+    for r, g in zip(rows, gens):
+        g = (g or '').strip()
+        if not g:
+            continue
+        s_p = tokenizer(_build_pfml3_prefix({**r, 'glossary': []}), add_special_tokens=True).input_ids
+        t_p = tokenizer(_opsd_teacher_prefix(r), add_special_tokens=True).input_ids
+        y = tokenizer(g, add_special_tokens=False).input_ids + tag_ids
+        ref = tokenizer(r['target'].strip(), add_special_tokens=False).input_ids + tag_ids
+        if len(t_p) + len(y) > max_seq_len or len(s_p) + max(len(y), len(ref)) > max_seq_len:
+            continue
+        items.append({'s_p': s_p, 't_p': t_p, 'y': y, 'ref': ref, 'same': g == r['target'].strip()})
+    if not items:
+        return base_loss, False, info
+
+    def _batch(seqs):
+        ml = max(len(x) for x in seqs)
+        ids = torch.full((len(seqs), ml), pad_id, dtype=torch.long)
+        am = torch.zeros((len(seqs), ml), dtype=torch.long)
+        for i, x in enumerate(seqs):
+            ids[i, :len(x)] = torch.tensor(x, dtype=torch.long)
+            am[i, :len(x)] = 1
+        return ids.to(device), am.to(device)
+
+    # 2) 先生役（正解訳を用語集で見せた同じモデル）の上位 k 候補を 1 回だけ計算して CPU に保存 → 学習中は先生の計算なし
+    model.eval()
+    with torch.no_grad():
+        for i in range(0, len(items), bs * 2):
+            ch = items[i:i + bs * 2]
+            ids, am = _batch([x['t_p'] + x['y'] for x in ch])
+            with torch.amp.autocast('cuda', dtype=torch.bfloat16, enabled=(has_cuda and use_bf16)):
+                lg = model(input_ids=ids, attention_mask=am).logits
+            for j, x in enumerate(ch):
+                a = len(x['t_p']) - 1
+                pos = lg[j, a:a + len(x['y'])].float()
+                lp = torch.log_softmax(pos, dim=-1)
+                v, ix = lp.topk(top_k, dim=-1)
+                x['t_lp'], x['t_ix'] = v.half().cpu(), ix.int().cpu()
+            del lg
+    if has_cuda:
+        torch.cuda.empty_cache()
+    agree = sum(int(x['t_ix'][t, 0].item() == x['y'][t]) for x in items for t in range(len(x['y']))) / max(1, sum(len(x['y']) for x in items))
+    info.update({'sources': len(rows), 'items': len(items), 'same_as_ref': sum(x['same'] for x in items),
+                 'teacher_top1_agree': round(agree, 3)})
+    print(f"🧑‍🏫 [Phase3:OPSD] 生徒の訳 {len(items)} 件（正解と同じ {info['same_as_ref']} 件）・先生の上位 {top_k} 候補を保存"
+          f"（先生の 1 位が生徒の語と一致 {agree:.1%}）")
+
+    backup_sd = {k: v.detach().cpu().clone() for k, v in get_peft_model_state_dict(model).items()}
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    opt = torch.optim.AdamW(trainable, lr=lr, weight_decay=float(opsd_cfg.get('weight_decay', 0.01)))
+    total = max(1, math.ceil(len(items) * epochs / (bs * grad_accum)))
+    warm = max(1, int(total * 0.1))
+    sch = torch.optim.lr_scheduler.LambdaLR(opt, lambda st: (st + 1) / warm if st < warm else
+                                            max(0.1, 0.5 * (1 + math.cos(math.pi * (st - warm) / max(1, total - warm)))))
+    rng = random.Random(seed + 2)
+    model.train()
+    opt.zero_grad()
+    micro, tot_kl, tot_nll, nb = 0, 0.0, 0.0, 0
+    for ep in range(epochs):
+        order = list(range(len(items)))
+        rng.shuffle(order)
+        for st in range(0, len(order), bs):
+            ch = [items[k] for k in order[st:st + bs]]
+            ids, am = _batch([x['s_p'] + x['y'] for x in ch])
+            L = ids.shape[1]
+            t_ix = torch.zeros((len(ch), L, top_k), dtype=torch.long)
+            t_lp = torch.zeros((len(ch), L, top_k), dtype=torch.float32)
+            msk = torch.zeros((len(ch), L), dtype=torch.float32)
+            for j, x in enumerate(ch):
+                a = len(x['s_p']) - 1
+                n = len(x['y'])
+                t_ix[j, a:a + n] = x['t_ix'].long()
+                t_lp[j, a:a + n] = x['t_lp'].float()
+                msk[j, a:a + n] = 1.0
+            with torch.amp.autocast('cuda', dtype=torch.bfloat16, enabled=(has_cuda and use_bf16)):
+                lg = model(input_ids=ids, attention_mask=am).logits
+                kl = _opsd_topk_kl(lg, t_ix.to(device), t_lp.to(device), msk.to(device))
+                del lg
+                loss = kl
+                if nll_w > 0:
+                    rids, ram = _batch([x['s_p'] + x['ref'] for x in ch])
+                    lab = rids.clone()
+                    for j, x in enumerate(ch):
+                        lab[j, :len(x['s_p'])] = -100
+                        lab[j, len(x['s_p']) + len(x['ref']):] = -100
+                    nll = model(input_ids=rids, attention_mask=ram, labels=lab).loss
+                    loss = kl + nll_w * nll
+                    tot_nll += float(nll.detach())
+            (loss / grad_accum).backward()
+            tot_kl += float(kl.detach())
+            nb += 1
+            micro += 1
+            if micro % grad_accum == 0 or (st + bs >= len(order) and ep == epochs - 1):
+                torch.nn.utils.clip_grad_norm_(trainable, float(opsd_cfg.get('max_grad_norm', 1.0)))
+                opt.step()
+                sch.step()
+                opt.zero_grad()
+        print(f'   [Phase3:OPSD] epoch {ep + 1}/{epochs} KL={tot_kl / max(1, nb):.4f}' + (f' NLL={tot_nll / max(1, nb):.4f}' if nll_w > 0 else ''))
+    model.eval()
+    del opt, sch
+    gc.collect()
+    if has_cuda:
+        torch.cuda.empty_cache()
+
+    post_loss = float(eval_fn())
+    post_v = _val_score()
+    post_pn = None
+    if pre_pn is not None:
+        post_pn = _score_prohib_and_num_errors(model, tokenizer, prohib_num_eval_items, cfg, init_bs=inf_bs, max_new_toks=128)
+        model.config.use_cache = False
+    why = ''
+    if post_loss > base_loss + max_val_inc:
+        why = f'eval_loss 悪化が上限超え（+{post_loss - base_loss:.4f} > +{max_val_inc}）'
+    elif pre_pn is not None and (post_pn['prohib_errs'] > pre_pn['prohib_errs'] or post_pn['num_errs'] > pre_pn['num_errs']):
+        why = f"Dev 禁止/数字エラーが増えた（禁止 {pre_pn['prohib_errs']}→{post_pn['prohib_errs']} / 数字 {pre_pn['num_errs']}→{post_pn['num_errs']}）"
+    elif pre_v is not None and post_v['rep'] > pre_v['rep']:
+        why = f"VAL の繰り返しが増えた（{pre_v['rep']}→{post_v['rep']}）"
+    elif pre_v is not None and post_v['chrf'] <= pre_v['chrf'] + float(opsd_cfg.get('min_chrf_gain', 0.0)):
+        why = f"VAL の chrF++ が上がらない（{pre_v['chrf']}→{post_v['chrf']}）"
+    adopted = not why
+    info.update({'status': 'adopted' if adopted else 'rejected', 'reason': why, 'eval_loss': [round(base_loss, 4), round(post_loss, 4)],
+                 'val_chrf': [pre_v and pre_v['chrf'], post_v and post_v['chrf']], 'val_rep': [pre_v and pre_v['rep'], post_v and post_v['rep']],
+                 'dev_pn': [pre_pn and pre_pn['total_errs'], post_pn and post_pn['total_errs']], 'sec': round(time.time() - t0, 1)})
+    msg = (f"VAL chrF++ {info['val_chrf'][0]}→{info['val_chrf'][1]}（{len(vr)} 文）・繰り返し {info['val_rep'][0]}→{info['val_rep'][1]}・"
+           f"eval_loss {base_loss:.4f}→{post_loss:.4f}")
+    if adopted:
+        print(f'✅ [Phase3:OPSD] 採用: {msg} | 所要 {info["sec"]:.0f}s')
+        final = post_loss
+    else:
+        set_peft_model_state_dict(model, backup_sd)
+        print(f'↩️ [Phase3:OPSD] 見送り（{why}）: {msg} → 学習前の重みに戻しました')
+        final = base_loss
+    del backup_sd
+    return final, adopted, info
+
+
+PHASE1_CACHE_FILE = 'phase1_cache.json'
+
+
+def _phase1_row_keys(path: str) -> set:
+    """Phase 1 学習ファイルの行を短いハッシュの集合にする（前回の Phase 1 を使い回せるかの比較用）。"""
+    import hashlib, json
+    out = set()
+    with open(path, encoding='utf-8') as f:
+        for ln in f:
+            if not ln.strip():
+                continue
+            r = json.loads(ln)
+            k = f"{r.get('src_lang')}|{r.get('tgt_lang')}|{r.get('source')}|{r.get('target')}"
+            out.add(hashlib.sha1(k.encode('utf-8')).hexdigest()[:12])
+    return out
+
+
+def _phase1_dir_keys(path: str):
+    """(方向, 原文) と (逆方向, 訳文) のハッシュ集合。データ準備の VAL 衝突チェック（3.1）と同じ基準で、
+    いまの VAL が前回の Phase 1 で学習済みでないかを確かめるために使う。"""
+    import hashlib, json
+
+    def _h(a, b, c):
+        return hashlib.sha1(f'{a}|{b}|{(c or "").strip()}'.encode('utf-8')).hexdigest()[:12]
+    kf, kr = set(), set()
+    with open(path, encoding='utf-8') as f:
+        for ln in f:
+            if not ln.strip():
+                continue
+            r = json.loads(ln)
+            kf.add(_h(r.get('src_lang'), r.get('tgt_lang'), r.get('source')))
+            kr.add(_h(r.get('tgt_lang'), r.get('src_lang'), r.get('target')))
+    return kf, kr
+
+
+def _phase1_cache_fingerprint(cfg: dict, rt: dict, work_dir: str, bs_pair=None) -> str:
+    """Phase 1 の結果を左右する設定（モデル・LoRA・Phase1 の学習設定・バッチ・精度・評価用ベンチ）のハッシュ。"""
+    import hashlib, json, os
+    tr = cfg.get('training') or {}
+    parts = {
+        'model': (cfg.get('pipeline') or {}).get('model_id'), 'rev': os.environ.get('MAGI_MODEL_REVISION', ''),
+        'lora': cfg.get('lora'), 'p1': tr.get('phase1'), 'seq': tr.get('max_seq_len'),
+        'bs': list(bs_pair) if bs_pair else [rt.get('train_bs'), rt.get('grad_accum')], 'bf16': bool(rt.get('use_bf16')),
+        'fp16': os.environ.get('MAGI_FP16', ''),
+    }
+    h = hashlib.sha1(json.dumps(parts, sort_keys=True, ensure_ascii=False, default=str).encode('utf-8'))
+    for fn in ('eval_benchmark_2000.json', 'eval_benchmark_159.json', 'eval_benchmark_care_ref_200.jsonl'):
+        fp = os.path.join(work_dir, fn)
+        if os.path.isfile(fp):
+            with open(fp, 'rb') as f:
+                h.update(hashlib.sha1(f.read()).digest())
+    return h.hexdigest()[:16]
+
+
+def _phase1_cache_check(cache: dict, fp: str, cur_keys: set, val_keys, max_diff_ratio: float):
+    """前回の Phase 1 を使い回せるか。(ok, 理由) を返す。
+    条件: 設定・ベンチが同じ / Phase 1 の行の出入りがそれぞれ max_diff_ratio 以下 / いまの VAL の文が前回の Phase 1 に無い。"""
+    if not cache:
+        return False, '保存済みの Phase 1 なし'
+    if cache.get('fingerprint') != fp:
+        return False, '設定・モデル・ベンチが前回と違う'
+    old = set(cache.get('row_keys') or [])
+    if not old or not cur_keys:
+        return False, '行の記録なし'
+    removed, added = len(old - cur_keys), len(cur_keys - old)
+    lim = max_diff_ratio * len(cur_keys)
+    if removed > lim or added > lim:
+        return False, f'Phase 1 のデータが変わった（減 {removed} / 増 {added} 行 > 許容 {int(lim)} 行）'
+    v_kf, v_kr = val_keys
+    o_kf, o_kr = set(cache.get('kf') or []), set(cache.get('kr') or [])
+    if not o_kf:
+        return False, 'VAL 照合用の記録なし'
+    leak = len(o_kf & (v_kf | v_kr)) + len(o_kr & v_kf)
+    if leak:
+        return False, f'いまの検証用の文 {leak} 件が前回の Phase 1 で学習済み'
+    return True, f'Phase 1 のデータ差 減 {removed} / 増 {added} 行（許容 {int(lim)} 行）'
+
+
 def train_reboot_v1(
     work_dir: str = DEFAULT_WORK_DIR,
     out_dir: str = DEFAULT_OUT_DIR,
+    cpo_only: bool = False,
 ):
-    """セル3：ベース PLaMo 3 から真っさらな LoRA (r=32, alpha=64) を3フェーズ（Phase1統合→Phase2介護仕上げ→Phase3 CPO）学習する。"""
+    """セル3：ベース PLaMo 3 から真っさらな LoRA (r=32, alpha=64) を3フェーズ（Phase1統合→Phase2介護仕上げ→Phase3 CPO）学習する。
+    cpo_only=True（[ColabMagi 2026-12-19] 強化ラウンド）: いまの候補アダプターを読み、Phase 1/2 を飛ばして Phase 3 CPO だけをやり直す
+    （自己蒸留ペア・オンポリシー誤訳を含む。採否チェックに落ちたら重みは元のまま）。"""
     _install_plamo_kv_fix()
     import gc, inspect, json, os, shutil, time, warnings, torch
     from datasets import load_dataset
@@ -1545,7 +2843,34 @@ def train_reboot_v1(
         task_type=lora_cfg['task_type'],
         target_modules=list(lora_cfg['target_modules']),
     )
-    model = get_peft_model(base_model, peft_config)
+    # [2026-12-19] 前回の Phase 1（3.2 万行×2 周・T4 で約 2 時間）を、データと設定がほぼ同じなら使い回す
+    p1_reuse_cfg = tr_cfg.get('phase1_reuse') or {}
+    p1_cache_path = os.path.join(work_dir, PHASE1_CACHE_FILE)
+    p1_cache_adp = os.path.join(work_dir, pipe['phase1_adapter_name'])
+    p1_fp = _phase1_cache_fingerprint(cfg, rt, work_dir)
+    p1_cur_keys = _phase1_row_keys(P1_JSONL) if not cpo_only else set()
+    p1_reused, p1_cache = False, {}
+    if not cpo_only and p1_reuse_cfg.get('enabled', True):
+        if os.path.isfile(p1_cache_path) and os.path.isfile(os.path.join(p1_cache_adp, 'adapter_config.json')):
+            with open(p1_cache_path, encoding='utf-8') as _cf:
+                p1_cache = json.load(_cf)
+        # 実効バッチ（1 枚あたり × 勾配累積）が同じなら、分け方が違っても同じ学習 → 前回の分け方の指紋も受け入れる
+        _eff = int(rt.get('train_bs') or 1) * int(rt.get('grad_accum') or 1)
+        _alt_fps = {_phase1_cache_fingerprint(cfg, rt, work_dir, (b, _eff // b)) for b in range(1, _eff + 1) if _eff % b == 0}
+        _fp_cmp = p1_cache.get('fingerprint') if p1_cache.get('fingerprint') in _alt_fps else p1_fp
+        _ok, _why = _phase1_cache_check(p1_cache, _fp_cmp, p1_cur_keys, _phase1_dir_keys(VAL_JSONL),
+                                        float(p1_reuse_cfg.get('max_diff_ratio', 0.02)))
+        p1_reused = _ok
+        print(f"{'♻️' if _ok else 'ℹ️'} [Phase1] 前回の Phase 1 を{'使い回します' if _ok else '使い回しません'}: {_why}")
+    if cpo_only or p1_reused:
+        from peft import PeftModel as _PeftModel
+        _cur_adp = p1_cache_adp if p1_reused else os.path.join(work_dir, pipe['output_adapter_name'])
+        assert os.path.isfile(os.path.join(_cur_adp, 'adapter_config.json')), f'❌ 強化ラウンドの元になるアダプターがありません: {_cur_adp}'
+        model = _PeftModel.from_pretrained(base_model, _cur_adp, is_trainable=True)
+        if cpo_only:
+            print(f'🔁 [強化ラウンド] いまの候補アダプターから Phase 3 CPO だけをやり直します: {_cur_adp}')
+    else:
+        model = get_peft_model(base_model, peft_config)
     model.print_trainable_parameters()
     _prof.mark('ベースモデル＋新規LoRA初期化')
 
@@ -1555,10 +2880,13 @@ def train_reboot_v1(
     map_procs = cpu_workers
     _kim = bool(rt.get('keep_in_memory', False))
     print(f"⚡ メモリ/ディスク最適化: RAM={rt.get('ram_gb', 0):.1f}GB | keep_in_memory={_kim} | fast_cache={rt.get('fast_cache_dir')}")
-    raw_p1 = load_dataset('json', data_files=P1_JSONL, split='train', keep_in_memory=_kim)
-    ds_p1 = raw_p1.map(tok_fn, fn_kwargs={'is_train': True, 'phase_parity': 0}, remove_columns=raw_p1.column_names, num_proc=map_procs, keep_in_memory=_kim)
-    raw_p2 = load_dataset('json', data_files=P2_JSONL, split='train', keep_in_memory=_kim)
-    ds_p2 = raw_p2.map(tok_fn, fn_kwargs={'is_train': True, 'phase_parity': 1}, remove_columns=raw_p2.column_names, num_proc=map_procs, keep_in_memory=_kim)
+    ds_p1 = ds_p2 = None
+    if not cpo_only:
+        if not p1_reused:
+            raw_p1 = load_dataset('json', data_files=P1_JSONL, split='train', keep_in_memory=_kim)
+            ds_p1 = raw_p1.map(tok_fn, fn_kwargs={'is_train': True, 'phase_parity': 0}, remove_columns=raw_p1.column_names, num_proc=map_procs, keep_in_memory=_kim)
+        raw_p2 = load_dataset('json', data_files=P2_JSONL, split='train', keep_in_memory=_kim)
+        ds_p2 = raw_p2.map(tok_fn, fn_kwargs={'is_train': True, 'phase_parity': 1}, remove_columns=raw_p2.column_names, num_proc=map_procs, keep_in_memory=_kim)
     raw_val = load_dataset('json', data_files=VAL_JSONL, split='train', keep_in_memory=_kim)
     ds_val = raw_val.map(tok_fn, fn_kwargs={'is_train': False}, remove_columns=raw_val.column_names, num_proc=min(4, map_procs), keep_in_memory=_kim)
     _prof.mark('データセット読込・トークナイズ')
@@ -1713,14 +3041,35 @@ def train_reboot_v1(
     if has_cuda:
         torch.cuda.reset_peak_memory_stats()
 
-    pre_p1, post_p1 = _run_phase('Phase1:Unified33333', ds_p1, tr_cfg['phase1'], 'ckpt_reboot_v1_p1')
-    p1_local = os.path.join(out_dir, pipe['phase1_adapter_name'])
-    if os.path.exists(p1_local):
-        shutil.rmtree(p1_local)
-    model.save_pretrained(p1_local)
-    tokenizer.save_pretrained(p1_local)
+    if cpo_only:
+        pre_p1 = post_p1 = pre_p2 = post_p2 = float('nan')  # Phase 3 の基準 loss は下で同条件に測り直す
+    else:
+        if p1_reused:
+            pre_p1 = float(p1_cache.get('pre_p1', float('nan')))
+            post_p1 = float(p1_cache.get('post_p1', float('nan')))
+            print(f'♻️ [Phase1] 学習を省略（前回の Phase 1 の検証損失 {post_p1:.4f}）→ Phase 2 へ')
+        else:
+            pre_p1, post_p1 = _run_phase('Phase1:Unified33333', ds_p1, tr_cfg['phase1'], 'ckpt_reboot_v1_p1')
+            p1_local = os.path.join(out_dir, pipe['phase1_adapter_name'])
+            if os.path.exists(p1_local):
+                shutil.rmtree(p1_local)
+            model.save_pretrained(p1_local)
+            tokenizer.save_pretrained(p1_local)
+            if p1_reuse_cfg.get('enabled', True):  # 次回の使い回し用に work_dir（magi-store）へ残す
+                try:
+                    if os.path.exists(p1_cache_adp):
+                        shutil.rmtree(p1_cache_adp)
+                    shutil.copytree(p1_local, p1_cache_adp)
+                    _p1kf, _p1kr = _phase1_dir_keys(P1_JSONL)
+                    with open(p1_cache_path, 'w', encoding='utf-8') as _cf:
+                        json.dump({'fingerprint': p1_fp, 'pre_p1': pre_p1, 'post_p1': post_p1,
+                                   'row_keys': sorted(p1_cur_keys), 'kf': sorted(_p1kf), 'kr': sorted(_p1kr),
+                                   'saved_at': time.strftime('%Y-%m-%d %H:%M:%S')}, _cf)
+                    print(f'💾 [Phase1] 次回の使い回し用に保存: {p1_cache_adp}')
+                except OSError as _p1e:
+                    print(f'⚠️ [Phase1] 使い回し用の保存を省略: {_p1e}')
 
-    pre_p2, post_p2 = _run_phase('Phase2:CarePolish', ds_p2, tr_cfg['phase2'], 'ckpt_reboot_v1_p2')
+        pre_p2, post_p2 = _run_phase('Phase2:CarePolish', ds_p2, tr_cfg['phase2'], 'ckpt_reboot_v1_p2')
 
     # Phase 3: Contrastive Preference Optimization (CPO) with SFT-aligned tokens, apples-to-apples VAL gate & OOM fallback
     final_loss, cpo_pref_acc, cpo_adopted = post_p2, 0.0, False
@@ -1733,6 +3082,106 @@ def train_reboot_v1(
             f"📥 [Phase3:CPO] ペア読込: {cpo_info.get('file')} | 読込{cpo_info['read']} / 使用{cpo_info['used']} "
             f"/ 不正{cpo_info['bad']} / ベンチ一致除外{cpo_info['leak_excluded']}"
         )
+        # [Drive 12-19 準拠] CPO ファイルのペアの rejected を、いまのモデルが実際に出す誤訳に差し替える（誤っていないものはそのまま）
+        if cpo_rows and cpo_cfg.get('on_policy_rejected', True):
+            try:
+                cpo_rows, _opr = _build_on_policy_cpo_rows(model, tokenizer, cpo_rows, cfg,
+                                                          init_bs=int(rt.get('inf_bs', 24)), max_new_toks=128)
+                model.config.use_cache = False
+                cpo_info['on_policy_rejected'] = _opr
+                print(f"🧠 [Phase3:CPO] On-policy誤訳差し替え: {_opr['replaced']}/{_opr['total']}件（既存rejected維持: {_opr['kept_curated']}件）")
+            except (torch.cuda.OutOfMemoryError, RuntimeError) as _opr_e:
+                print(f'⚠️ [Phase3:CPO] rejected の差し替えを省略: {type(_opr_e).__name__}: {str(_opr_e)[:160]}')
+                if has_cuda:
+                    torch.cuda.empty_cache()
+        # [ColabMagi 2026-12-18] 数字・禁止の対照ペアを学習データ（リーク・VAL 除外済み）から作って足す
+        syn_cfg = cpo_cfg.get('synthetic_pairs') or {}
+        if syn_cfg.get('enabled', True):
+            _syn_src = []
+            for _jp in (P2_JSONL, P1_JSONL):
+                with open(_jp, encoding='utf-8') as _f:
+                    _syn_src += [json.loads(_ln) for _ln in _f if _ln.strip()]
+            _have = {(r['src_lang'], r['tgt_lang'], r['source']) for r in cpo_rows}
+            _syn_rows, _syn_counts = _build_synthetic_cpo_pairs(
+                _syn_src, cfg.get('audit_inversion_rules', []),
+                max_per_kind=int(syn_cfg.get('max_per_kind', 150)),
+                seed=int(cpo_cfg.get('seed', 2026121803)) + 11, exclude_keys=_have,
+            )
+            del _syn_src
+            cpo_rows = list(cpo_rows) + _syn_rows
+            cpo_info['synthetic'] = _syn_counts
+            print(f"🧪 [Phase3:CPO] 数字・禁止の対照ペアを追加: {_syn_counts}（合計 {len(_syn_rows)} 件）→ CPO 全 {len(cpo_rows)} 件")
+        op_cfg = cpo_cfg.get('onpolicy_negatives') or {}
+        if op_cfg.get('enabled', True):
+            try:
+                _op_src = []
+                for _jp in (P2_JSONL, P1_JSONL):
+                    with open(_jp, encoding='utf-8') as _f:
+                        _op_src += [json.loads(_ln) for _ln in _f if _ln.strip()]
+                _tag_id = tokenizer.convert_tokens_to_ids('<|plamo:tag|>')
+                _stop = list({t for t in [tokenizer.eos_token_id, _tag_id] if t is not None and t >= 0})
+                _have_op = {(r['src_lang'], r['tgt_lang'], r['source']) for r in cpo_rows}
+                _op_rows, _op_info = _build_onpolicy_cpo_pairs(
+                    model, tokenizer, _op_src, cfg, _stop, init_bs=int(rt.get('inf_bs', 24)),
+                    max_sources=int(op_cfg.get('max_sources', 800)),
+                    seed=int(cpo_cfg.get('seed', 2026121803)) + 23, exclude_keys=_have_op,
+                )
+                del _op_src
+                model.config.use_cache = False
+                cpo_rows = list(cpo_rows) + _op_rows
+                cpo_info['onpolicy'] = _op_info
+                print(f"🎯 [Phase3:CPO] モデル自身の誤訳を不正解側にしたペア: 原文 {_op_info['sources']} 件中 "
+                      f"{_op_info['failed']} 件 {_op_info['kinds']} → CPO 全 {len(cpo_rows)} 件")
+            except (torch.cuda.OutOfMemoryError, RuntimeError) as _op_e:
+                print(f'⚠️ [Phase3:CPO] オンポリシーの不正解例づくりを省略: {type(_op_e).__name__}: {str(_op_e)[:160]}')
+                if has_cuda:
+                    torch.cuda.empty_cache()
+        # [2026-12-19] 介護の重点: 部位・体位の動詞などを実際に起きた取り違えに差し替えた訳を不正解側にする（学習データのみ）
+        if _care_focus_cfg(cfg.get('data_prep') or {}).get('enabled', True):
+            _cf_src = []
+            for _jp in (P2_JSONL, P1_JSONL):
+                with open(_jp, encoding='utf-8') as _f:
+                    _cf_src += [json.loads(_ln) for _ln in _f if _ln.strip()]
+            _cf_rows, _cf_cnt = _care_focus_cpo_pairs(
+                _cf_src, max_per_kind=int(_care_focus_cfg(cfg.get('data_prep') or {}).get('cpo_per_kind', 60)),
+                seed=int(cpo_cfg.get('seed', 2026121803)) + 41,
+                exclude_keys={(r['src_lang'], r['tgt_lang'], r['source']) for r in cpo_rows})
+            del _cf_src
+            cpo_rows = list(cpo_rows) + _cf_rows
+            cpo_info['care_focus'] = _cf_cnt
+            print(f"🩺 [Phase3:CPO] 部位・体位の取り違えを不正解側にしたペア: {_cf_cnt}（合計 {len(_cf_rows)} 件）→ CPO 全 {len(cpo_rows)} 件")
+        # [2026-12-19] 長い文で同じ句を繰り返す癖・「。」が抜ける癖を直す CPO ペア（学習データのみ・FLORES/ベンチは使わない）
+        rep_cfg = cpo_cfg.get('repetition_pairs') or {}
+        if rep_cfg.get('enabled', True):
+            try:
+                _rp_src = []
+                for _jp in (P2_JSONL, P1_JSONL):
+                    with open(_jp, encoding='utf-8') as _f:
+                        _rp_src += [json.loads(_ln) for _ln in _f if _ln.strip()]
+                _have_rp = {(r['src_lang'], r['tgt_lang'], r['source']) for r in cpo_rows}
+                _rs_rows, _rs_counts = _synth_repetition_pairs(
+                    _rp_src, max_per_kind=int(rep_cfg.get('synth_per_kind', 150)),
+                    seed=int(cpo_cfg.get('seed', 2026121803)) + 31, exclude_keys=_have_rp)
+                _have_rp |= {(r['src_lang'], r['tgt_lang'], r['source']) for r in _rs_rows}
+                _ro_rows, _ro_info = [], {'sources': 0, 'failed': 0, 'kinds': {}}
+                if rep_cfg.get('onpolicy', True):
+                    _tag_id2 = tokenizer.convert_tokens_to_ids('<|plamo:tag|>')
+                    _stop2 = list({t for t in [tokenizer.eos_token_id, _tag_id2] if t is not None and t >= 0})
+                    _ro_rows, _ro_info = _build_repetition_onpolicy_pairs(
+                        model, tokenizer, _rp_src, _stop2, init_bs=int(rt.get('inf_bs', 24)),
+                        max_sources=int(rep_cfg.get('onpolicy_max_sources', 600)),
+                        seed=int(cpo_cfg.get('seed', 2026121803)) + 37, exclude_keys=_have_rp,
+                        max_new_toks=int(rep_cfg.get('max_new_toks', 256)))
+                    model.config.use_cache = False
+                del _rp_src
+                cpo_rows = list(cpo_rows) + _rs_rows + _ro_rows
+                cpo_info['repetition'] = {'synthetic': _rs_counts, 'onpolicy': _ro_info}
+                print(f"🔁 [Phase3:CPO] 繰り返し・句点抜けの対照ペア: 合成 {_rs_counts} / モデル自身の誤り 原文 {_ro_info['sources']} 件中 "
+                      f"{_ro_info['failed']} 件 {_ro_info['kinds']} → CPO 全 {len(cpo_rows)} 件")
+            except (torch.cuda.OutOfMemoryError, RuntimeError) as _rp_e:
+                print(f'⚠️ [Phase3:CPO] 繰り返し対策ペアを省略: {type(_rp_e).__name__}: {str(_rp_e)[:160]}')
+                if has_cuda:
+                    torch.cuda.empty_cache()
         if not cpo_rows:
             cpo_status = 'skipped_no_pairs'
             print('⚠️ [Phase3:CPO] 有効だが使えるペアが0件 → スキップ（Phase 2 の結果を最終とします）')
@@ -1776,12 +3225,27 @@ def train_reboot_v1(
                             torch.cuda.empty_cache()
 
             p2_ref_loss = _eval_val_loss_for_cpo()
+            if cpo_only:
+                pre_p2 = post_p2 = p2_ref_loss
             print(f'📏 [Phase3:CPO] 基準 eval_loss（Phase 2 後・同条件再測定）: {p2_ref_loss:.4f}（Phase 2 記録値 {post_p2:.4f}）')
 
             from peft import get_peft_model_state_dict, set_peft_model_state_dict
             p2_backup_sd = {k: v.detach().cpu().clone() for k, v in get_peft_model_state_dict(model).items()}
             cpo_err = None
             try:
+                # [Drive 12-19 準拠] Dev159 のうち禁止文・数字を含む問題を CPO 採否のチェックに使う（Blind には触れない）
+                _pn_eval_items = []
+                _b159_p = os.path.join(work_dir, pipe.get('eval_benchmark_file', 'eval_benchmark_159.json'))
+                if os.path.isfile(_b159_p):
+                    with open(_b159_p, encoding='utf-8') as _bf:
+                        _b159_d = json.load(_bf)
+                    for _sl, _tl, _s in _b159_d.get('std_tests', []) + _b159_d.get('unseen_tests', []):
+                        if _is_prohibition_or_number_row({'source': _s, 'target': ''}):
+                            _pn_eval_items.append({'sl': _sl, 'tl': _tl, 'src': _s})
+                if not _pn_eval_items:
+                    _pn_eval_items = [{'sl': r['src_lang'], 'tl': r['tgt_lang'], 'src': r['source']}
+                                      for r in cpo_rows if _is_prohibition_or_number_row(r)][:80]
+                cpo_info['dev_prohib_num_items'] = len(_pn_eval_items)
                 final_loss, cpo_pref_acc, cpo_adopted = _run_phase3_cpo(
                     model=model,
                     tokenizer=tokenizer,
@@ -1793,6 +3257,8 @@ def train_reboot_v1(
                     use_bf16=use_bf16,
                     has_cuda=has_cuda,
                     prof=_prof,
+                    cfg=cfg,
+                    prohib_num_eval_items=_pn_eval_items,
                 )
                 cpo_status = 'adopted' if cpo_adopted else 'rejected_by_gate'
                 if not cpo_adopted:
@@ -1804,6 +3270,31 @@ def train_reboot_v1(
                 final_loss, cpo_pref_acc, cpo_adopted = post_p2, 0.0, False
                 cpo_status = 'error'
                 print(f'⚠️ [Phase3:CPO] 実行時エラーのためスキップし Phase 2 の重みに戻しました: {cpo_err}')
+            # [ColabMagi 2026-12-19] オンポリシー自己蒸留（OPSD）: CPO のあとに足し、採否の基準を満たしたときだけ残す
+            opsd_cfg = tr_cfg.get('phase3_opsd') or {}
+            if opsd_cfg.get('enabled', False):
+                _opsd_backup = {k: v.detach().cpu().clone() for k, v in get_peft_model_state_dict(model).items()}
+                try:
+                    with open(P2_JSONL, encoding='utf-8') as _f:
+                        _opsd_src = [json.loads(_ln) for _ln in _f if _ln.strip()]
+                    with open(VAL_JSONL, encoding='utf-8') as _f:
+                        _opsd_val = [json.loads(_ln) for _ln in _f if _ln.strip()]
+                    _tag_id2 = tokenizer.convert_tokens_to_ids('<|plamo:tag|>')
+                    _stop2 = list({t for t in [tokenizer.eos_token_id, _tag_id2] if t is not None and t >= 0})
+                    _opsd_base = _eval_val_loss_for_cpo()
+                    final_loss, _opsd_ok, _opsd_info = _run_phase3_opsd(
+                        model, tokenizer, _opsd_src, opsd_cfg, int(tr_cfg['max_seq_len']), _eval_val_loss_for_cpo, _opsd_base,
+                        use_bf16, has_cuda, _stop2, int(rt.get('inf_bs', 24)), _opsd_val, cfg=cfg,
+                        prohib_num_eval_items=locals().get('_pn_eval_items') or [])
+                    cpo_info['opsd'] = _opsd_info
+                    del _opsd_src, _opsd_val
+                except (torch.cuda.OutOfMemoryError, RuntimeError) as _opsd_e:
+                    set_peft_model_state_dict(model, _opsd_backup)
+                    cpo_info['opsd'] = {'status': 'error', 'reason': f'{type(_opsd_e).__name__}: {str(_opsd_e)[:160]}'}
+                    print(f"⚠️ [Phase3:OPSD] 実行時エラーのため省略し、直前の重みに戻しました: {cpo_info['opsd']['reason']}")
+                    if has_cuda:
+                        torch.cuda.empty_cache()
+                del _opsd_backup
             del p2_backup_sd
             gc.collect()
             if has_cuda:
@@ -1828,15 +3319,21 @@ def train_reboot_v1(
     state = json.load(open(state_file, encoding='utf-8')) if os.path.exists(state_file) else {}
     sk = pipe['stage_key']
     state.setdefault('stage_eval_loss', {})[sk] = round(final_loss, 4)
-    state[f'stage{sk}_pre_eval_loss'] = round(pre_p2, 4)
-    state[f'stage{sk}_phase1_eval_loss'] = round(post_p1, 4)
-    state[f'stage{sk}_phase2_eval_loss'] = round(post_p2, 4)
+    if not cpo_only:  # 強化ラウンドでは Phase 1/2 の記録を残す
+        state[f'stage{sk}_pre_eval_loss'] = round(pre_p2, 4)
+        state[f'stage{sk}_phase1_eval_loss'] = round(post_p1, 4)
+        state[f'stage{sk}_phase2_eval_loss'] = round(post_p2, 4)
+        state[f'stage{sk}_base_pre_eval_loss'] = round(pre_p1, 4)
+    else:
+        state[f'stage{sk}_cpo_round_ref_eval_loss'] = round(post_p2, 4)
     state[f'stage{sk}_phase3_cpo_eval_loss'] = round(final_loss, 4)
     state[f'stage{sk}_phase3_cpo_pref_acc'] = round(cpo_pref_acc, 4)
     state[f'stage{sk}_phase3_cpo_adopted'] = bool(cpo_adopted)
     state[f'stage{sk}_phase3_cpo_status'] = cpo_status
     state[f'stage{sk}_phase3_cpo_pairs_used'] = int(cpo_info.get('used', 0))
-    state[f'stage{sk}_base_pre_eval_loss'] = round(pre_p1, 4)
+    state[f'stage{sk}_phase3_cpo_synthetic'] = cpo_info.get('synthetic', {})
+    if cpo_info.get('opsd'):
+        state[f'stage{sk}_phase3_opsd'] = cpo_info['opsd']
     state[f'stage{sk}_drift'] = round(final_loss - pre_p2, 4)
     with open(state_file, 'w', encoding='utf-8') as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
@@ -1848,7 +3345,9 @@ def train_reboot_v1(
     _prof.mark('アダプター保存・Drive同期')
     _prof.summary()
     print('👉 次にセル4を実行して、Dev 159問 Smart Auto-Loop（3層トリアージ＋候補GGUF生成）を行ってください。')
-    return {'base_pre_loss': pre_p1, 'phase1_loss': post_p1, 'phase2_loss': post_p2, 'phase3_cpo_loss': final_loss, 'phase3_cpo_pref_acc': cpo_pref_acc, 'phase3_cpo_adopted': cpo_adopted}
+    return {'base_pre_loss': pre_p1, 'phase1_loss': post_p1, 'phase2_loss': post_p2, 'phase3_cpo_loss': final_loss,
+            'phase3_cpo_pref_acc': cpo_pref_acc, 'phase3_cpo_adopted': cpo_adopted, 'phase3_cpo_status': cpo_status,
+            'cpo_only': bool(cpo_only), 'cpo_pairs': int(cpo_info.get('used', 0))}
 
 
 def run_smart_loop_and_triage(
@@ -2357,6 +3856,11 @@ def run_smart_loop_and_triage(
         if best_audit['form_fail'] == 0 and best_audit['lora_ctx_fail'] == 0 and best_audit['drift'] <= MAX_DRIFT_ALLOWED:
             print('   🎯 形式エラー＆LoRA文脈課題ともに 0件達成！ループを正常終了します。')
             break
+        _sat_ctx = int(loop_cfg.get('saturation_lora_ctx_max', 1))
+        if best_audit['form_fail'] == 0 and best_audit['lora_ctx_fail'] <= _sat_ctx and best_audit['drift'] <= MAX_DRIFT_ALLOWED:
+            # [ColabMagi 2026-12-18] 飽和停止: 残り1問のためのモグラ叩き・過学習を避ける
+            print(f"   🎯 [飽和停止] form=0・LoRA文脈={best_audit['lora_ctx_fail']}件（≤{_sat_ctx}）→ 追加ラウンドを省略して終了")
+            break
         if r_idx == MAX_AUTO_LOOPS:
             print('   ⏹️ 最大ループ回数到達 → 最良モデルを採用します。')
             break
@@ -2434,7 +3938,7 @@ def run_smart_loop_and_triage(
                 model=model, tokenizer=tokenizer, cpo_rows=sel_cpo,
                 cpo_cfg=cpo_r_cfg, max_seq_len=int(tr_cfg['max_seq_len']),
                 eval_fn=lambda: eval_val_loss(model), post_p2_loss=float(best_audit['val_loss']),
-                use_bf16=use_bf16, has_cuda=has_cuda, prof=_prof,
+                use_bf16=use_bf16, has_cuda=has_cuda, prof=_prof, require_improvement=True,
             )
             _prof.mark(f'Targeted-CPO Round {next_r} 実行')
         else:
@@ -2498,8 +4002,19 @@ def run_smart_loop_and_triage(
 
         # --- Model Soup (線形重み補間) で val_loss 最良のスイートスポットを自動探索 ---
         cand_loop_sd = {k: v.detach().cpu().clone() for k, v in get_peft_model_state_dict(model).items()}
-        _select_best_soup_alpha(model, pre_loop_sd, cand_loop_sd, soup_alphas)
+        _soup_a, _ = _select_best_soup_alpha(model, pre_loop_sd, cand_loop_sd, soup_alphas)
         del pre_loop_sd, cand_loop_sd
+        if abs(_soup_a) < 1e-6:
+            # [ColabMagi 2026-12-18] α=0.00 ＝ ベストと同じ重みに戻った → 同じ重みを再推論して「振動」と誤判定する前に終了
+            consecutive_rejects += 1
+            loop_history.append({
+                'round': next_r, 'decision_in': strategy_name, 'skipped_eval': True,
+                'form_fail': best_audit['form_fail'], 'lora_ctx_fail': best_audit['lora_ctx_fail'],
+                'sem_fail': best_audit['sem_fail'], 'val_loss': best_audit['val_loss'],
+                'drift': best_audit['drift'], 'accepted': False, 'reason': 'soup_alpha_zero',
+            })
+            print('   🛑 Model Soup が α=0.00（更新なし）を選択 → ベストのまま終了（同じ重みの再監査を省略）')
+            break
 
     del model
     gc.collect()
@@ -2570,6 +4085,89 @@ def run_smart_loop_and_triage(
     _prof.mark('レポート保存')
     _prof.summary()
     return {'best_round': best_round, 'val_loss': best_audit['val_loss'], 'lora_ctx_fail': best_audit['lora_ctx_fail'], 'sem_fail': best_audit['sem_fail']}
+
+
+_SD_WORDS = {
+    'ne': {'1': ('एक',), '2': ('दुई', 'दुइ'), '3': ('तीन',), '4': ('चार',), '5': ('पाँच',), '6': ('छ',), '7': ('सात',), '8': ('आठ',), '9': ('नौ',)},
+    'vi': {'1': ('một',), '2': ('hai',), '3': ('ba',), '4': ('bốn', 'tư'), '5': ('năm',), '6': ('sáu',), '7': ('bảy',), '8': ('tám',), '9': ('chín',)},
+    'ja': {'1': ('一', 'ひと'), '2': ('二', 'ふた'), '3': ('三', 'みっ'), '4': ('四', 'よん', 'よっ'), '5': ('五', 'いつ'), '6': ('六', 'むっ'), '7': ('七', 'なな'), '8': ('八', 'やっ'), '9': ('九', 'ここの')},
+}
+
+
+def _single_digit_words_ok(src: str, tl: str, gen: str) -> bool:
+    """[Drive 12-19 夜 準拠] 原文の数字がすべて 1〜9 の1桁で、訳に対応する数詞（दुई / hai / 二 など）があれば数字落ちとしない。"""
+    import re
+    nums = re.findall(r'[0-9]+', src)
+    words = _SD_WORDS.get(tl, {})
+    g = gen.lower()
+    return bool(nums) and all(n in words and any(w in g for w in words[n]) for n in nums)
+
+
+def _care_ref_rows(work_dir: str) -> list:
+    """介護の正解訳つき難問 CareRef-200（eval_benchmark_care_ref_200.jsonl）。無ければ空。"""
+    import json, os
+    p = os.path.join(work_dir, CARE_REF_FILE)
+    if not os.path.isfile(p):
+        return []
+    with open(p, encoding='utf-8') as f:
+        return [json.loads(ln) for ln in f if ln.strip()]
+
+
+def _score_gate_outputs(items, gens, cfg: dict):
+    """ゲート（Cell5）と同じ採点。訳だけあれば GPU なしで採点し直せるよう関数に出した（[ColabMagi 2026-12-19]）。"""
+    import collections, re
+    NG_STRICT = tuple(cfg['data_prep']['ng_ne_strict'])
+    AUDIT_INV = cfg['audit_inversion_rules']
+    SEM_RULES = cfg['semantic_weakness_rules']
+    per_pass, per_crit, per_errs = [], [], []
+    err_counts = collections.Counter()
+    sem_dom_counts = collections.Counter()
+    for it, gen in zip(items, gens):
+        sl, tl, src = it['sl'], it['tl'], it['src']
+        form_errs = []
+        if not gen:
+            form_errs.append('empty')
+        if tl == 'ne' and any(ng in gen for ng in NG_STRICT):
+            form_errs.append('ng_strict')
+        for ir in AUDIT_INV:
+            if _rule_matches(ir, sl, tl, src, gen):
+                form_errs.append(ir['reason'])
+        if re.search(r'[0-9]', src) and not re.search(r'[0-9०-९]', gen) and not _single_digit_words_ok(src, tl, gen):
+            form_errs.append('num_miss')
+        if (
+            re.search(r'(.{4,20})\1{2,}', gen)
+            or re.search(r'(\S{1,12})(?:\s+\1){3,}', gen)
+            or re.search(r'(?<!\S)(\S{2,})(?:\s+\1){2,}(?!\S)', gen)
+        ):
+            form_errs.append('repetition')
+        if '<|plamo:' in gen:
+            form_errs.append('special_tok')
+        if (
+            gen == src
+            or (tl == 'ne' and re.search(r'[ぁ-んァ-ヶ一-龥]', gen))
+            or (tl == 'vi' and re.search(r'[ぁ-んァ-ヶ一-龥\u0900-\u097F]', gen))
+            or (tl == 'ja' and re.search(r'[\u0900-\u097F]', gen))
+        ):
+            form_errs.append('copy_or_script')
+        min_ratio = 0.15 if tl == 'ja' else 0.25
+        if gen and (len(gen) < max(2, int(len(src) * min_ratio)) or len(gen) > max(120, int(len(src) * 4.5))):
+            form_errs.append('len_anom')
+        sem_hits = [sr['domain'] for sr in SEM_RULES if _rule_matches(sr, sl, tl, src, gen)]
+        for e in form_errs:
+            err_counts[e] += 1
+        for d in sem_hits:
+            sem_dom_counts[d] += 1
+        per_pass.append(len(form_errs) == 0 and len(sem_hits) == 0)
+        per_errs.append(form_errs + [f'sem:{d}' for d in sem_hits])
+        per_crit.append(('empty' in form_errs) or ('special_tok' in form_errs) or any('prohibition_flip' in x for x in form_errs) or any('prohibition_flip' in x for x in sem_hits))
+    return {
+        'per_pass': per_pass,
+        'per_crit': per_crit,
+        'per_errs': per_errs,
+        'gens': list(gens),
+        'error_counts': dict(err_counts),
+        'semantic_domain_counts': dict(sem_dom_counts),
+    }
 
 
 def run_blind_statistical_gate_2000(
@@ -2673,52 +4271,7 @@ def run_blind_statistical_gate_2000(
         return gens
 
     def _score_outputs(gens):
-        per_pass, per_crit = [], []
-        err_counts = collections.Counter()
-        sem_dom_counts = collections.Counter()
-        for it, gen in zip(items, gens):
-            sl, tl, src = it['sl'], it['tl'], it['src']
-            form_errs = []
-            if not gen:
-                form_errs.append('empty')
-            if tl == 'ne' and any(ng in gen for ng in NG_STRICT):
-                form_errs.append('ng_strict')
-            for ir in AUDIT_INV:
-                if _rule_matches(ir, sl, tl, src, gen):
-                    form_errs.append(ir['reason'])
-            if re.search(r'[0-9]', src) and not re.search(r'[0-9०-९]', gen):
-                form_errs.append('num_miss')
-            if (
-                re.search(r'(.{4,20})\1{2,}', gen)
-                or re.search(r'(\S{1,12})(?:\s+\1){3,}', gen)
-                or re.search(r'(?<!\S)(\S{2,})(?:\s+\1){2,}(?!\S)', gen)
-            ):
-                form_errs.append('repetition')
-            if '<|plamo:' in gen:
-                form_errs.append('special_tok')
-            if (
-                gen == src
-                or (tl == 'ne' and re.search(r'[ぁ-んァ-ヶ一-龥]', gen))
-                or (tl == 'vi' and re.search(r'[ぁ-んァ-ヶ一-龥\u0900-\u097F]', gen))
-                or (tl == 'ja' and re.search(r'[\u0900-\u097F]', gen))
-            ):
-                form_errs.append('copy_or_script')
-            min_ratio = 0.15 if tl == 'ja' else 0.25
-            if gen and (len(gen) < max(2, int(len(src) * min_ratio)) or len(gen) > max(120, int(len(src) * 4.5))):
-                form_errs.append('len_anom')
-            sem_hits = [sr['domain'] for sr in SEM_RULES if _rule_matches(sr, sl, tl, src, gen)]
-            for e in form_errs:
-                err_counts[e] += 1
-            for d in sem_hits:
-                sem_dom_counts[d] += 1
-            per_pass.append(len(form_errs) == 0 and len(sem_hits) == 0)
-            per_crit.append(('empty' in form_errs) or ('special_tok' in form_errs) or any('prohibition_flip' in x for x in form_errs) or any('prohibition_flip' in x for x in sem_hits))
-        return {
-            'per_pass': per_pass,
-            'per_crit': per_crit,
-            'error_counts': dict(err_counts),
-            'semantic_domain_counts': dict(sem_dom_counts),
-        }
+        return _score_gate_outputs(items, gens, cfg)
 
     dev_cats = set(stat_cfg['dev_categories'])
     blind_indices = [i for i, it in enumerate(items) if it['category'] not in dev_cats]
@@ -2841,8 +4394,8 @@ def run_blind_statistical_gate_2000(
                         _shared_holder = {'bm': None}
 
                         def _eval_flores_chrf(adp_name: str):
-                            _key = f"{adp_name}|{_adapter_sig(work_dir, adp_name)}|{_f_sig}|{MODEL_ID}"
-                            if _key in _f_cache:
+                            _key = f"{adp_name}|{_adapter_sig(work_dir, adp_name)}|{_f_sig}|{MODEL_ID}|{eval_dtype}"
+                            if _key in _f_cache and _f_cache[_key].get('preds'):
                                 print(f"♻️ [FLORES-200] {adp_name}: 前回の結果を再利用（同じアダプター・同じ問題）overall chrF++={_f_cache[_key]['overall']:.2f}")
                                 return _f_cache[_key]
                             _t_fl = time.time()
@@ -2852,7 +4405,8 @@ def run_blind_statistical_gate_2000(
                             _md = PeftModel.from_pretrained(_shared_holder['bm'], _adp_dir)
                             _md.eval()
                             _f_preds = _translate_batched_safe(_md, tokenizer, _f_prompts, STOP_IDS, init_bs=init_bs, max_new_toks=256, label=f'FLORES:{adp_name}')
-                            _sc = {'overall': round(_sacrebleu.corpus_chrf(_f_preds, [_f_refs], word_order=2).score, 3)}
+                            _sc = {'overall': round(_sacrebleu.corpus_chrf(_f_preds, [_f_refs], word_order=2).score, 3),
+                                   'preds': list(_f_preds)}  # 訳も残す（ブートストラップ検定用）
                             for d in DIRS:
                                 _dp = [_f_preds[i] for i, x in enumerate(_f_items) if f"{x['sl']}->{x['tl']}" == d]
                                 _dr = [_f_refs[i] for i, x in enumerate(_f_items) if f"{x['sl']}->{x['tl']}" == d]
@@ -2877,12 +4431,22 @@ def run_blind_statistical_gate_2000(
                         if has_cuda:
                             torch.cuda.empty_cache()
                         _f_delta = round(_fc['overall'] - _fb['overall'], 3)
+                        _f_boot = None
+                        try:
+                            _f_boot = _bootstrap_by_dir(_sacrebleu, [f"{x['sl']}->{x['tl']}" for x in _f_items],
+                                                        _fc['preds'], _fb['preds'], _f_refs, DIRS,
+                                                        n_boot=int(stat_cfg.get('bootstrap_samples', 1000)))
+                            _ob = _f_boot['overall']
+                            print(f"📊 [FLORES-200] ブートストラップ: 差 {_ob['delta']:+.2f}（95%CI {_ob['ci95'][0]:+.2f}〜{_ob['ci95'][1]:+.2f}, p={_ob['p_two_sided']}）")
+                        except Exception as _be:
+                            print(f'⚠️ FLORES-200 のブートストラップ検定を省略: {_be}')
                         flores_summary = {
                             'n': len(_f_items),
                             'n_by_dir': _f_counts,
                             'file': os.path.basename(flores_gz),
-                            'candidate': _fc,
-                            'baseline': _fb,
+                            'candidate': {k: v for k, v in _fc.items() if k != 'preds'},
+                            'baseline': {k: v for k, v in _fb.items() if k != 'preds'},
+                            'bootstrap': _f_boot,
                             'delta_overall': _f_delta,
                             'delta_by_dir': {d: (round(_fc[d] - _fb[d], 3) if _fc.get(d) is not None and _fb.get(d) is not None else None) for d in DIRS},
                         }
@@ -2904,7 +4468,85 @@ def run_blind_statistical_gate_2000(
                 _tb.print_exc()
                 print('!' * 72 + '\n')
 
-            if (stat_ok or flores_promote_ok) and dir_ok and crit_ok and fresh_ok and flores_guard_ok:
+            # --- [Drive 12-19 夜 準拠] Triple-Gate: 介護の正解訳つき難問 CareRef-200（chrF++） ---
+            care_ref_summary = None
+            care_ref_guard_ok = True
+            care_ref_promote_ok = False
+            try:
+                _cr_items = _care_ref_rows(work_dir)
+                if _cr_items:
+                    _sacrebleu = _import_sacrebleu()
+                    _cr_cache_path = os.path.join(work_dir, 'care_ref_cache.json')
+                    _cr_cache = _read_json_safe(_cr_cache_path)
+                    _cr_prompts = [_build_pfml3_prefix({'src_lang': x['sl'], 'tgt_lang': x['tl'], 'source': x['src']}) for x in _cr_items]
+                    _cr_refs = [x['ref'] for x in _cr_items]
+                    _cr_keys = [f"{x['sl']}->{x['tl']}" for x in _cr_items]
+                    _cr_sig = _flores_items_sig([{'sl': x['sl'], 'tl': x['tl'], 'src': x['src'], 'ref': x['ref']} for x in _cr_items])
+                    _cr_holder = {'bm': None}
+
+                    def _eval_care_ref(adp_name: str):
+                        _key = f"{adp_name}|{_adapter_sig(work_dir, adp_name)}|{_cr_sig}|{MODEL_ID}|{eval_dtype}"
+                        if _key in _cr_cache and _cr_cache[_key].get('preds'):
+                            return _cr_cache[_key]['preds']
+                        if _cr_holder['bm'] is None:
+                            _cr_holder['bm'] = AutoModelForCausalLM.from_pretrained(MODEL_ID, trust_remote_code=True, dtype=eval_dtype, device_map=({'': 0} if has_cuda else 'cpu'))
+                        _adp_dir = _stage_adapter_from_drive(work_dir, out_dir, adp_name, local_prefix='stat_stage_', force_sync=False)
+                        _md = PeftModel.from_pretrained(_cr_holder['bm'], _adp_dir)
+                        _md.eval()
+                        _pr = list(_translate_batched_safe(_md, tokenizer, _cr_prompts, STOP_IDS, init_bs=init_bs, max_new_toks=256, label=f'CareRef:{adp_name}'))
+                        _cr_holder['bm'] = _md.unload()
+                        if hasattr(_cr_holder['bm'], 'peft_config'):
+                            try:
+                                delattr(_cr_holder['bm'], 'peft_config')
+                            except Exception:
+                                pass
+                        del _md
+                        if has_cuda:
+                            torch.cuda.empty_cache()
+                        _cr_cache[_key] = {'preds': _pr}
+                        _write_json_safe(_cr_cache_path, _cr_cache)
+                        return _pr
+                    _crc = _eval_care_ref(cand_name)
+                    _crb = _eval_care_ref(base_name)
+                    _cr_holder['bm'] = None
+                    gc.collect()
+                    if has_cuda:
+                        torch.cuda.empty_cache()
+                    _cr_boot = _bootstrap_by_dir(_sacrebleu, _cr_keys, _crc, _crb, _cr_refs, DIRS,
+                                                 n_boot=int(stat_cfg.get('bootstrap_samples', 1000)))
+                    _cr_ob = _cr_boot['overall']
+                    _cr_delta = round(float(_cr_ob['delta']), 3)
+
+                    def _cr_score(preds):
+                        out = {'overall': round(_sacrebleu.corpus_chrf(preds, [_cr_refs], word_order=2).score, 3)}
+                        for d in DIRS:
+                            _dp = [preds[i] for i, k in enumerate(_cr_keys) if k == d]
+                            _dr = [_cr_refs[i] for i, k in enumerate(_cr_keys) if k == d]
+                            out[d] = round(_sacrebleu.corpus_chrf(_dp, [_dr], word_order=2).score, 3) if _dp else None
+                        return out
+                    _crc_s, _crb_s = _cr_score(_crc), _cr_score(_crb)
+                    care_ref_summary = {
+                        'n': len(_cr_items), 'file': CARE_REF_FILE,
+                        'candidate': _crc_s, 'baseline': _crb_s, 'bootstrap': _cr_boot,
+                        'delta_overall': _cr_delta,
+                        'delta_by_dir': {d: (round(_crc_s[d] - _crb_s[d], 3) if _crc_s.get(d) is not None and _crb_s.get(d) is not None else None) for d in DIRS},
+                    }
+                    care_ref_guard_ok = (_cr_delta >= float(gate.get('care_ref_min_delta_guard', -0.20)))
+                    _blind_ni_cr = (mcnemar_blind['net_gain'] >= 0 and reg_rate <= float(gate['max_regression_rate']))
+                    care_ref_promote_ok = _blind_ni_cr and (
+                        _cr_delta >= float(gate.get('care_ref_promote_delta_ge', 0.50))
+                        or (_cr_delta > 0.0 and float(_cr_ob['p_two_sided']) < 0.05)
+                    )
+                    with open(os.path.join(work_dir, f'stat_eval_care_ref_outputs_{cand_name}.json'), 'w', encoding='utf-8') as _fcr:
+                        json.dump({'candidate': cand_name, 'baseline': base_name, 'summary': care_ref_summary,
+                                   'items': [dict(x, cand=_crc[i], base=_crb[i]) for i, x in enumerate(_cr_items)]},
+                                  _fcr, ensure_ascii=False, indent=2)
+                    print(f"🏥 [Triple-Gate CareRef-200] delta={_cr_delta:+.2f} (95%CI {_cr_ob['ci95'][0]:+.2f}〜{_cr_ob['ci95'][1]:+.2f}, "
+                          f"p={_cr_ob['p_two_sided']}, guard_ok={care_ref_guard_ok}, promote_ok={care_ref_promote_ok}) | by_dir={care_ref_summary['delta_by_dir']}")
+            except Exception as _cre:
+                print(f'⚠️ CareRef-200 の評価を省略（ゲートは Blind・FLORES で判定）: {type(_cre).__name__}: {_cre}')
+
+            if (stat_ok or flores_promote_ok or care_ref_promote_ok) and dir_ok and crit_ok and fresh_ok and flores_guard_ok and care_ref_guard_ok:
                 if os.path.exists(latest_gguf):
                     if not os.path.exists(backup_gguf):
                         shutil.copy2(latest_gguf, backup_gguf)
@@ -2923,14 +4565,14 @@ def run_blind_statistical_gate_2000(
                     print(f'💾 次回比較用の現行本番アダプターを更新: {prod_cur_dir}')
                 promoted = True
                 _fl_tag = f", FLORES chrF++ {flores_summary['delta_overall']:+.2f}" if flores_summary else ""
-                _via = "Blind統計有意改善" if stat_ok else "Dual-Gate(Blind非劣化+FLORES改善)"
+                _via = "Blind統計有意改善" if stat_ok else ("Dual-Gate(Blind非劣化+FLORES改善)" if flores_promote_ok else "Triple-Gate(Blind非劣化+CareRef200改善)")
                 promo_reason = (
                     f"{_via} (p={mcnemar_blind['p_exact']}, 純増{mcnemar_blind['net_gain']:+d}, "
                     f"退行率{reg_rate*100:.2f}%, 致命エラー{cand_blind['critical_errs']}<=base{base_blind['critical_errs']}{_fl_tag}) → personal_lora.gguf 本番昇格"
                 )
             else:
                 fails = []
-                if not (stat_ok or flores_promote_ok):
+                if not (stat_ok or flores_promote_ok or care_ref_promote_ok):
                     fails.append(f"統計基準未達(p={mcnemar_blind['p_exact']}, 純増{mcnemar_blind['net_gain']:+d}, 退行率{reg_rate*100:.2f}%)")
                 if not dir_ok:
                     fails.append(f"方向別有意劣化検知({sig_reg_dirs})")
@@ -2940,7 +4582,30 @@ def run_blind_statistical_gate_2000(
                     fails.append('GGUF未生成またはアダプターより古い（セル4を再実行してください）')
                 if not flores_guard_ok and flores_summary:
                     fails.append(f"FLORES-200 chrF++ 劣化検知({flores_summary['delta_overall']:+.2f})")
+                if not care_ref_guard_ok and care_ref_summary:
+                    fails.append(f"CareRef-200 chrF++ 劣化検知({care_ref_summary['delta_overall']:+.2f})")
                 promo_reason = '昇格見送り: ' + ' / '.join(fails) + ' → personal_lora.gguf を安全保護'
+
+    # [ColabMagi 2026-12-19] 介護分野の正解訳つき評価: Blind のうち正解訳(ref)がある問題で chrF++ を比べる（判定には使わない）
+    care_ref = None
+    try:
+        _ref_idx = [i for i in blind_indices if items[i].get('ref')]
+        if _ref_idx and base_sc:
+            _sb = _import_sacrebleu()
+            _rk = [f"{items[i]['sl']}->{items[i]['tl']}" for i in _ref_idx]
+            _rr = [items[i]['ref'] for i in _ref_idx]
+            _rc = [cand_sc['gens'][i] or '' for i in _ref_idx]
+            _rb = [base_sc['gens'][i] or '' for i in _ref_idx]
+            care_ref = {'n': len(_ref_idx), 'n_by_dir': dict(collections.Counter(_rk)),
+                        'candidate': round(_sb.corpus_chrf(_rc, [_rr], word_order=2).score, 3),
+                        'baseline': round(_sb.corpus_chrf(_rb, [_rr], word_order=2).score, 3),
+                        'bootstrap': _bootstrap_by_dir(_sb, _rk, _rc, _rb, _rr, DIRS,
+                                                       n_boot=int(stat_cfg.get('bootstrap_samples', 1000)))}
+            _ob = care_ref['bootstrap']['overall']
+            print(f"📊 [介護・正解訳つき {care_ref['n']}問] chrF++ 新 {care_ref['candidate']:.2f} / 現行 {care_ref['baseline']:.2f} "
+                  f"差 {_ob['delta']:+.2f}（95%CI {_ob['ci95'][0]:+.2f}〜{_ob['ci95'][1]:+.2f}, p={_ob['p_two_sided']}）")
+    except Exception as _ce:
+        print(f'⚠️ 介護・正解訳つき評価を省略: {type(_ce).__name__}: {_ce}')
 
     report_json = {
         'benchmark': bench['version'],
@@ -2962,8 +4627,32 @@ def run_blind_statistical_gate_2000(
         'promoted': promoted,
         'promotion_reason': promo_reason,
         'flores_200_devtest': flores_summary if compare_baseline and base_name else None,
+        'care_ref_200': care_ref_summary if compare_baseline and base_name else None,
         'flores_status': (flores_status if compare_baseline and base_name else 'no_baseline'),
+        'care_ref_chrf': care_ref,
     }
+    # [ColabMagi 2026-12-18] 落ちた問題の中身（両モデルの訳と理由）を残す。次の改善の当たりを付けるため（作業フォルダ内のみ・非公開）
+    try:
+        _fail_rows = []
+        for i, it in enumerate(items):
+            c_ok = cand_sc['per_pass'][i]
+            b_ok = base_sc['per_pass'][i] if base_sc else True
+            if c_ok and b_ok:
+                continue
+            _fail_rows.append({
+                'idx': i, 'set': ('dev' if it['category'] in dev_cats else 'blind'), 'dir': f"{it['sl']}->{it['tl']}",
+                'category': it['category'], 'src': it['src'],
+                'cand': cand_sc['gens'][i], 'cand_errs': cand_sc['per_errs'][i], 'cand_crit': cand_sc['per_crit'][i],
+                'base': (base_sc['gens'][i] if base_sc else None), 'base_errs': (base_sc['per_errs'][i] if base_sc else None),
+                'base_crit': (base_sc['per_crit'][i] if base_sc else None),
+                'change': ('improved' if (c_ok and not b_ok) else 'regressed' if (b_ok and not c_ok) else 'both_fail'),
+            })
+        _fail_out = os.path.join(work_dir, pipe['stat_eval_report_json'].replace('.json', '_failures.json'))
+        with open(_fail_out, 'w', encoding='utf-8') as f:
+            json.dump({'candidate': cand_name, 'baseline': base_name, 'rows': _fail_rows}, f, ensure_ascii=False, indent=1)
+        print(f'🗂 落ちた問題の一覧を保存: {_fail_out}（{len(_fail_rows)}件）')
+    except Exception as _fx:
+        print(f'⚠️ 落ちた問題の一覧を保存できませんでした: {_fx}')
     json_out = os.path.join(work_dir, pipe['stat_eval_report_json'])
     with open(json_out, 'w', encoding='utf-8') as f:
         json.dump(report_json, f, ensure_ascii=False, indent=2)
@@ -2980,6 +4669,7 @@ def run_blind_statistical_gate_2000(
             f"- **McNemar 正確検定 (完全ブラインド {len(blind_indices)}問)**: 改善 `+{mcnemar_blind['c_improved']}件` / 退行 `-{mcnemar_blind['b_regressed']}件` (純増 `{mcnemar_blind['net_gain']:+d}件`) | `p = {mcnemar_blind['p_exact']}` (**{mcnemar_blind['sig']}**)",
             f"- **安全・致命エラー比較 (empty/special_tok/禁止文反転, Blind {len(blind_indices)}問)**: 新モデル `{cand_blind['critical_errs']}件` vs 現行 `{base_blind['critical_errs']}件`",
             f"- **本番昇格ゲート判定**: {promo_reason}",
+            f"- **不合格の内訳（全2000問）**: 新モデル `{cand_sc['error_counts']}` / 現行 `{base_sc['error_counts']}`",
         ])
     md_lines.extend([
         '',
@@ -2997,6 +4687,11 @@ def run_blind_statistical_gate_2000(
         md_lines.append(f"| {d} | {cd['pass_rate']}% ({cd['ci95'][0]}–{cd['ci95'][1]}%) | {b_str} | {mc_g} | {mc_p} |")
 
     _fl = report_json.get('flores_200_devtest')
+    _crs = report_json.get('care_ref_200')
+    if _crs:
+        md_lines.extend(['', f"## 介護の正解訳つき難問 CareRef-200（chrF++, {_crs['n']}問, Triple-Gate）",
+                         f"- 新 {_crs['candidate']['overall']:.2f} / 現行 {_crs['baseline']['overall']:.2f} / 差 {_crs['delta_overall']:+.2f}"]
+                        + _bootstrap_md(_crs['bootstrap'], DIRS))
     md_lines.extend(['', f"## 外部 FLORES-200 devtest（chrF++） — 状態: `{report_json.get('flores_status', 'not_run')}`"])
     if _fl:
         md_lines.extend([
@@ -3008,8 +4703,14 @@ def run_blind_statistical_gate_2000(
         for d in DIRS:
             _c, _b, _dd = _fl['candidate'].get(d), _fl['baseline'].get(d), _fl['delta_by_dir'].get(d)
             md_lines.append(f"| {d} | {_c if _c is None else f'{_c:.2f}'} | {_b if _b is None else f'{_b:.2f}'} | {_dd if _dd is None else f'{_dd:+.2f}'} |")
+        if _fl.get('bootstrap'):
+            md_lines.extend(['', '**対応ありブートストラップ検定（参考・判定には使わない）**'] + _bootstrap_md(_fl['bootstrap'], DIRS))
     else:
         md_lines.append('- **未実行**（上の状態を参照。ゲートは Blind のみで判定）')
+    if care_ref:
+        md_lines.extend(['', f"## 介護分野・正解訳つき chrF++（Blind のうち正解訳がある {care_ref['n']}問、参考・判定には使わない）",
+                         f"- 新モデル {care_ref['candidate']:.2f} / 現行本番 {care_ref['baseline']:.2f}（方向別の問題数 {care_ref['n_by_dir']}）"]
+                        + _bootstrap_md(care_ref['bootstrap'], DIRS))
 
     md_out = os.path.join(work_dir, pipe['stat_eval_report_md'])
     with open(md_out, 'w', encoding='utf-8') as f:
@@ -3018,6 +4719,542 @@ def run_blind_statistical_gate_2000(
     _prof.mark('統計検定・ブラインド昇格ゲート・レポート保存')
     _prof.summary()
     return report_json
+
+
+def rescore_gate_from_cache(work_dir: str = DEFAULT_WORK_DIR, out_name: str = 'stat_eval_rescore'):
+    """[ColabMagi 2026-12-19] 保存済みの訳（gen_cache/*.json）を、いまの rules.json で採点し直す。GPU・推論なし。
+    旧ルールで記録された合格率（例: 旧本番 98.53%）を、いまの基準の正しい値に置き換えて見るためのもの。
+    本番・ゲートの判定は変えない。結果は {out_name}.json / .md に書く。"""
+    import glob, json, os
+    cfg = _load_rules_cfg(work_dir)
+    pipe, stat_cfg = cfg['pipeline'], cfg['stat_eval']
+    with open(os.path.join(work_dir, pipe['stat_eval_benchmark_file']), encoding='utf-8') as f:
+        items = json.load(f)['items']
+    dev_cats = set(stat_cfg['dev_categories'])
+    blind = [i for i, it in enumerate(items) if it['category'] not in dev_cats]
+    dirs = ('ja->ne', 'ne->ja', 'ja->vi', 'vi->ja')
+    paths = sorted(glob.glob(os.path.join(work_dir, 'gen_cache', '*.json')) +
+                   glob.glob(os.path.join(work_dir, 'prod_eval_cache', '*.json')), key=os.path.getmtime)
+    res = []
+    for pth in paths:
+        try:
+            with open(pth, encoding='utf-8') as f:
+                d = json.load(f)
+        except Exception:
+            continue
+        gens = d.get('gens') or d.get('outputs')
+        if not isinstance(gens, list) or len(gens) != len(items):
+            continue
+        sc = _score_gate_outputs(items, gens, cfg)
+        k = sum(1 for i in blind if sc['per_pass'][i])
+        by_dir = {}
+        for dd in dirs:
+            ix = [i for i in blind if f"{items[i]['sl']}->{items[i]['tl']}" == dd]
+            by_dir[dd] = round(100.0 * sum(1 for i in ix if sc['per_pass'][i]) / max(1, len(ix)), 2)
+        res.append({'file': os.path.relpath(pth, work_dir), 'adapter': d.get('adapter') or (d.get('meta') or {}).get('adapter'),
+                    'blind_pass': k, 'blind_n': len(blind), 'blind_rate': round(100.0 * k / len(blind), 2),
+                    'critical': sum(1 for i in blind if sc['per_crit'][i]), 'by_direction': by_dir,
+                    'error_counts': sc['error_counts'], 'semantic_domains': sc['semantic_domain_counts'],
+                    '_pass': sc['per_pass']})
+    pairs = []
+    for a in range(len(res)):
+        for b in range(a + 1, len(res)):
+            pa, pb = res[a]['_pass'], res[b]['_pass']
+            imp = sum(1 for i in blind if pb[i] and not pa[i])
+            reg = sum(1 for i in blind if pa[i] and not pb[i])
+            pairs.append({'a': res[a]['file'], 'b': res[b]['file'], 'b_better': imp, 'b_worse': reg,
+                          'mcnemar': _mcnemar_exact_test(reg, imp)})
+    for r in res:
+        r.pop('_pass')
+    rep = {'rules_version': cfg.get('version'), 'semantic_rules': len(cfg.get('semantic_weakness_rules', [])),
+           'results': res, 'pairs': pairs,
+           'note': '保存済みの訳をいまのルールで採点し直した値。推論はしていない。判定・本番は変えない'}
+    with open(os.path.join(work_dir, out_name + '.json'), 'w', encoding='utf-8') as f:
+        json.dump(rep, f, ensure_ascii=False, indent=2)
+    lines = [f"# 保存済みの訳をいまのルールで採点し直した結果（ルール {rep['semantic_rules']} 件, {rep['rules_version']}）", '',
+             '| 訳のファイル | アダプター | Blind 合格率 | 致命 | ' + ' | '.join(dirs) + ' | 数字(t1) |',
+             '|---|---|---:|---:|' + '---:|' * len(dirs) + '---:|']
+    for r in res:
+        lines.append(f"| {r['file']} | {r['adapter']} | {r['blind_rate']}% ({r['blind_pass']}/{r['blind_n']}) | {r['critical']} | "
+                     + ' | '.join(f"{r['by_direction'][dd]}%" for dd in dirs) + f" | {r['semantic_domains'].get('t1_numbers', 0)} |")
+    if pairs:
+        lines += ['', '| A | B | B が良い | B が悪い | p |', '|---|---|---:|---:|---:|']
+        lines += [f"| {x['a']} | {x['b']} | {x['b_better']} | {x['b_worse']} | {x['mcnemar']['p_exact']} |" for x in pairs]
+    with open(os.path.join(work_dir, out_name + '.md'), 'w', encoding='utf-8') as f:
+        f.write('\n'.join(lines) + '\n')
+    print('\n'.join(lines))
+    return rep
+
+
+# ===========================================================================
+# [ColabMagi 2026-12-19] アクティブ蒸留（自己蒸留のみ・外部 API は使わない）
+#   mine_distill_requests : 学習用の原文（Dev/Blind/外部ベンチ/CareRef と重複しないもの）をいまのモデルで訳し、
+#                           ゲートと同じ基準で誤った文を集める。自信のない文（現行本番と訳が割れる・サンプルがばらつく）を優先し、
+#                           モデル自身に k 通り訳させて 89 ルール・数字・逆翻訳で正しい訳を選べたら CPO ペア（distill_cpo.jsonl）に追記。
+#                           直せなかった文は distill_requests.jsonl に残す（記録のみ）。
+#   強化ラウンド（cpo ステージ）: いまの候補アダプターから Phase 3 CPO だけをやり直し（自己蒸留ペア＋オンポリシー誤訳）、
+#                           Smart Loop → ゲート → 採取 を繰り返す。CPO の採否チェックに落ちたら止まる。本番昇格は承認制のまま。
+# Dev159・Blind・CareRef の問題は採取に一切使わない（物差しを汚さないため）。判定ルールは増やさない。
+# ===========================================================================
+DISTILL_SFT_FILE = 'distill_sft.jsonl'  # 今は作る処理なし（あれば学習に合流）
+DISTILL_CPO_FILE = 'distill_cpo.jsonl'
+DISTILL_REQ_FILE = 'distill_requests.jsonl'
+_DIRS4 = (('ja', 'ne'), ('ne', 'ja'), ('ja', 'vi'), ('vi', 'ja'))
+
+
+def _distill_norm(txt: str) -> str:
+    import re, unicodedata
+    return re.sub(r'\s+', ' ', unicodedata.normalize('NFKC', txt or '')).strip()
+
+
+def _distill_bench_index(work_dir: str, pipe: dict):
+    """ベンチ（2000問・Dev159・外部ベンチ・正解訳つきの追加ベンチ）の文を方向別に集める。完全一致と類似の両方の判定に使う。"""
+    import collections, glob, gzip, json, os
+    texts = collections.defaultdict(set)   # (lang) -> 正規化文の集合（原文・訳文の両方。どちら向きでも同じ文は使わない）
+
+    def _add(lang, t):
+        if lang and t:
+            texts[lang].add(_distill_norm(t))
+    b2 = os.path.join(work_dir, pipe.get('stat_eval_benchmark_file', 'eval_benchmark_2000.json'))
+    if os.path.isfile(b2):
+        with open(b2, encoding='utf-8') as f:
+            for it in json.load(f)['items']:
+                _add(it['sl'], it['src'])
+                _add(it['tl'], it.get('ref'))
+    b1 = os.path.join(work_dir, pipe.get('eval_benchmark_file', 'eval_benchmark_159.json'))
+    if os.path.isfile(b1):
+        with open(b1, encoding='utf-8') as f:
+            d = json.load(f)
+        for sl, tl, s in d.get('std_tests', []) + d.get('unseen_tests', []):
+            _add(sl, s)
+    for p in sorted(glob.glob(os.path.join(work_dir, 'external_bench_*.jsonl.gz'))):
+        try:
+            with gzip.open(p, 'rt', encoding='utf-8') as f:
+                for ln in f:
+                    if not ln.strip():
+                        continue
+                    r = json.loads(ln)
+                    dd = _ext_bench_direction(r)
+                    if '->' in dd:
+                        sl, tl = dd.split('->', 1)
+                        s, t = _ext_bench_texts(r)
+                        _add(sl, s)
+                        _add(tl, t)
+        except Exception as e:
+            print(f'⚠️ [蒸留] 外部ベンチを読めません {os.path.basename(p)}: {e}')
+    for p in sorted(glob.glob(os.path.join(work_dir, '*careref*.json')) + glob.glob(os.path.join(work_dir, '*CareRef*.json'))):
+        try:
+            with open(p, encoding='utf-8') as f:
+                d = json.load(f)
+            for it in (d.get('items') if isinstance(d, dict) else d) or []:
+                _add(it.get('sl') or it.get('src_lang'), it.get('src') or it.get('source'))
+                _add(it.get('tl') or it.get('tgt_lang'), it.get('ref') or it.get('reference') or it.get('target'))
+        except Exception as e:
+            print(f'⚠️ [蒸留] 追加ベンチを読めません {os.path.basename(p)}: {e}')
+    for it in _care_ref_rows(work_dir):  # CareRef-200（Triple-Gate）とも似た文は採取・自己蒸留に使わない
+        _add(it.get('sl'), it.get('src'))
+        _add(it.get('tl'), it.get('ref'))
+    return {k: sorted(v) for k, v in texts.items()}
+
+
+def _distill_too_similar(lang: str, text: str, bench: dict, thr: float = 0.7):
+    """ベンチの文と完全一致、または文字の類似度が thr 以上なら、その文を返す。"""
+    import difflib
+    t = _distill_norm(text)
+    for b in bench.get(lang, ()):
+        if b == t:
+            return b
+        if abs(len(b) - len(t)) > max(len(b), len(t)) * (1 - thr):
+            continue
+        sm = difflib.SequenceMatcher(None, t, b, autojunk=False)
+        if sm.real_quick_ratio() >= thr and sm.quick_ratio() >= thr and sm.ratio() >= thr:
+            return b
+    return None
+
+
+def _distill_target_issue(sl: str, tl: str, src: str, tgt: str, cfg: dict):
+    """教師の訳そのものの検査。問題が無ければ ''。ゲートと同じ規則＋数字の一致＋文字種。"""
+    import re
+    if not src or not tgt or src.strip() == tgt.strip():
+        return 'empty_or_copy'
+    if '<|plamo:' in tgt:
+        return 'special_tok'
+    if tl == 'ne' and (re.search(r'[ぁ-んァ-ヶ一-龥]', tgt) or not re.search(r'[\u0900-\u097F]', tgt)):
+        return 'script'
+    if tl == 'vi' and (re.search(r'[ぁ-んァ-ヶ一-龥\u0900-\u097F]', tgt) or not re.search(r'[A-Za-zÀ-ỹ]', tgt)):
+        return 'script'
+    if tl == 'ja' and (re.search(r'[\u0900-\u097F]', tgt) or not re.search(r'[ぁ-んァ-ヶ一-龥]', tgt)):
+        return 'script'
+    if sl == 'ja' and not re.search(r'[ぁ-んァ-ヶ一-龥]', src):
+        return 'src_script'
+    if sl == 'ne' and not re.search(r'[\u0900-\u097F]', src):
+        return 'src_script'
+    if len(tgt) > max(180, len(src) * 6) or len(tgt) < max(2, int(len(src) * 0.15)):
+        return 'length'
+    ng = tuple(cfg.get('data_prep', {}).get('ng_ne_strict', []))
+    if tl == 'ne' and any(n in tgt for n in ng):
+        return 'ng_strict'
+    why = _faithfulness_issue(sl, tl, src, tgt, cfg.get('audit_inversion_rules', []))
+    if why:
+        return why
+    for sr in cfg.get('semantic_weakness_rules', []):
+        if _rule_matches(sr, sl, tl, src, tgt):
+            return 'sem:' + str(sr.get('reason') or sr.get('domain'))
+    dmap = str.maketrans('०१२३४५६७८९０１２３４５６７８９', '01234567890123456789')
+    sn = sorted(re.findall(r'\d+(?:[.,:/]\d+)?', src.translate(dmap)))
+    tn = sorted(re.findall(r'\d+(?:[.,:/]\d+)?', tgt.translate(dmap)))
+    if sn and sn != tn:
+        return 'digits_mismatch'
+    if sl == 'ne' and tl == 'ja' and _ne_numword_missing(src, tgt):
+        return 'ne_numword_missing'
+    return ''
+
+
+def _distill_relevant(r: dict, sem_rules: list) -> bool:
+    """禁止・数字・症状などゲートの規則に関わる原文か（On-Policy 採取と同じ考え方）。"""
+    import re
+    sl, tl, s = r['src_lang'], r['tgt_lang'], r['source']
+    if re.search(r'[0-9]', s) or _is_prohibition_or_number_row({'source': s, 'target': ''}):
+        return True
+    if sl == 'ja' and tl in ('ne', 'vi') and re.search(_JA_PROHIBIT_RE, s):
+        return True
+    if sl == 'ne' and tl == 'ja' and _ne_numword_missing(s, ''):
+        return True
+    for sr in sem_rules:
+        if (sr.get('sl') and sr['sl'] != sl) or (sr.get('tl') and sr['tl'] != tl):
+            continue
+        if sr.get('src_any') and any(_src_word_hit(w, s, sr.get('src_word_boundary', False)) for w in sr['src_any']):
+            return True
+        if sr.get('src_regex') and re.search(sr['src_regex'], s):
+            return True
+    return False
+
+
+def _distill_error_reasons(sl, tl, src, pred, cfg, ref=None) -> list:
+    import re
+    out = []
+    why = _faithfulness_issue(sl, tl, src, pred, cfg.get('audit_inversion_rules', []))
+    if why:
+        out.append(why)
+    for sr in cfg.get('semantic_weakness_rules', []):
+        if _rule_matches(sr, sl, tl, src, pred):
+            out.append(str(sr.get('reason') or sr.get('domain')))
+    if re.search(r'[0-9]', src) and not re.search(r'[0-9०-९]', pred):
+        out.append('num_miss')
+    if sl == 'ne' and tl == 'ja':
+        miss = _ne_numword_missing(src, pred)
+        if miss:
+            out.append('ne_numword:' + ','.join(map(str, miss)))
+    if not out and ref is not None:
+        cn, pn = _extract_ascii_nums(ref), _extract_ascii_nums(pred)
+        if cn and cn != pn:
+            out.append('digits_mismatch')
+        elif _PROHIB_PAT_RE.search(ref) and not _PROHIB_PAT_RE.search(pred):
+            out.append('prohibition_dropped')
+    return out or ['differs_from_reference']
+
+
+def _distill_source_rows(work_dir: str, cfg: dict):
+    """学習に使う原文の候補（care_*.jsonl・reboot_v2_care_core・legacy）。ベンチと重複する行は除く。"""
+    import glob, gzip, json, os
+    prep, pipe = cfg['data_prep'], cfg['pipeline']
+    paths = [os.path.join(work_dir, fn) for fn in prep.get('priority_datasets_ordered', [])]
+    paths += sorted(glob.glob(os.path.join(work_dir, 'care_*.jsonl')))
+    rows, seen = [], set()
+    for p in paths:
+        if not os.path.isfile(p) or p in seen:
+            continue
+        seen.add(p)
+        op = gzip.open if p.endswith('.gz') else open
+        with op(p, 'rt', encoding='utf-8') as f:
+            for ln in f:
+                if not ln.strip():
+                    continue
+                try:
+                    r = json.loads(ln)
+                except json.JSONDecodeError:
+                    continue
+                sl = (r.get('src_lang') or r.get('sl') or '').strip()
+                tl = (r.get('tgt_lang') or r.get('tl') or '').strip()
+                s = (r.get('source') or r.get('src') or '').strip()
+                t = (r.get('target') or r.get('tgt') or '').strip()
+                if (sl, tl) in _DIRS4 and s and t:
+                    rows.append({'src_lang': sl, 'tgt_lang': tl, 'source': s, 'target': t})
+    return rows
+
+
+def _distill_pick_sources(work_dir: str, cfg: dict, max_sources: int, seed: int):
+    """誤訳採取に使う学習用の原文を選ぶ（規則に関わる原文・正解訳が規則を満たす・ベンチと重複しない・方向を均等に）。"""
+    import collections, random
+    pipe = cfg['pipeline']
+    bench = _distill_bench_index(work_dir, pipe)
+    bench_sets = {k: set(v) for k, v in bench.items()}
+    sem_rules = cfg.get('semantic_weakness_rules', [])
+    pool, skipped_bench = [], 0
+    for r in _distill_source_rows(work_dir, cfg):
+        if not _distill_relevant(r, sem_rules) or _distill_target_issue(r['src_lang'], r['tgt_lang'], r['source'], r['target'], cfg):
+            continue
+        if _distill_norm(r['source']) in bench_sets.get(r['src_lang'], ()):
+            skipped_bench += 1
+            continue
+        pool.append(r)
+    uniq = {(r['src_lang'], r['tgt_lang'], r['source']): r for r in pool}
+    pool = list(uniq.values())
+    random.Random(seed).shuffle(pool)
+    # 方向がかたよらないよう、方向ごとに均等に取る
+    by_dir = collections.defaultdict(list)
+    for r in pool:
+        by_dir[(r['src_lang'], r['tgt_lang'])].append(r)
+    picked = []
+    while len(picked) < max_sources and any(by_dir.values()):
+        for k in list(by_dir):
+            if by_dir[k] and len(picked) < max_sources:
+                picked.append(by_dir[k].pop())
+    return picked, len(pool), skipped_bench
+
+
+def _distill_select_requests(picked, preds, cfg, max_requests: int, adapter_name: str = ''):
+    """誤った訳だけを依頼にする。種類ごとに順番に取り、同じ種類ばかりにしない。"""
+    import collections
+    reqs, kinds = [], collections.Counter()
+    for r, p in zip(picked, preds):
+        p = (p or '').strip()
+        if not _is_model_output_erroneous(r['src_lang'], r['tgt_lang'], r['source'], r['target'], p, cfg):
+            continue
+        rs = _distill_error_reasons(r['src_lang'], r['tgt_lang'], r['source'], p, cfg, ref=r['target'])
+        kinds[rs[0].split(':')[0]] += 1
+        reqs.append({'sl': r['src_lang'], 'tl': r['tgt_lang'], 'src': r['source'], 'ref': r['target'],
+                     'model_out': p, 'reasons': rs, 'adapter': adapter_name})
+    # 同じ種類ばかりにならないよう、種類ごとに順番に取る
+    by_kind = collections.defaultdict(list)
+    for q in reqs:
+        by_kind[q['reasons'][0].split(':')[0]].append(q)
+    out = []
+    while len(out) < max_requests and any(by_kind.values()):
+        for k in list(by_kind):
+            if by_kind[k] and len(out) < max_requests:
+                out.append(by_kind[k].pop(0))
+    return out, reqs, kinds
+
+
+def _sample_translations(model, tokenizer, prompts, stop_ids, k: int = 8, temperature: float = 0.8,
+                         max_new_toks: int = 192, top_p: float = 0.95):
+    """1 つの原文につき k 通りの訳をサンプリングする（自己蒸留用）。パディングの影響を避けるため 1 文ずつ。"""
+    import re, torch
+    outs = []
+    model.eval()
+    with torch.inference_mode():
+        for pr in prompts:
+            inp = tokenizer(pr, return_tensors='pt').to(model.device)
+            o = model.generate(**inp, max_new_tokens=max_new_toks, do_sample=True, temperature=temperature, top_p=top_p,
+                               num_return_sequences=k, eos_token_id=stop_ids, pad_token_id=tokenizer.pad_token_id,
+                               use_cache=bool(getattr(model.config, 'use_cache', False)))
+            p_len = inp['input_ids'].shape[1]
+            outs.append([re.split(r'<\|plamo:|\n', tokenizer.decode(x[p_len:], skip_special_tokens=True).strip())[0].strip()
+                         for x in o])
+    return outs
+
+
+def _self_distill_candidates(sl, tl, src, ref, greedy, samples, cfg) -> list:
+    """サンプルのうち、規則・数字の検査を通り、正解訳と比べて誤りの無いもの（重複・貪欲訳と同じものは除く）。"""
+    seen, out = set(), []
+    for s in samples:
+        s = (s or '').strip()
+        if not s or s == (greedy or '').strip() or s in seen:
+            continue
+        seen.add(s)
+        if _distill_target_issue(sl, tl, src, s, cfg):
+            continue
+        if _is_model_output_erroneous(sl, tl, src, ref, s, cfg):
+            continue
+        out.append(s)
+    return out
+
+
+def _self_distill_pick(src: str, cands: list, back: dict, ref_back: str, chrf_fn, min_chrf: float = 30.0, margin: float = 10.0):
+    """逆翻訳が原文にいちばん近い候補を選ぶ。原文の数字が逆翻訳に残らないもの、近さが足りないものは採らない。"""
+    import re
+    dmap = str.maketrans('०१२३४५६७८९０１２３４５６７８９', '01234567890123456789')
+    src_nums = sorted(re.findall(r'\d+', src.translate(dmap)))
+    floor = min_chrf
+    if ref_back:
+        floor = max(min_chrf, chrf_fn(ref_back, src) - margin)
+    best, best_sc = None, -1.0
+    for c in cands:
+        bt = back.get(c, '')
+        if src_nums and sorted(re.findall(r'\d+', bt.translate(dmap))) != src_nums:
+            continue
+        sc = chrf_fn(bt, src)
+        if sc >= floor and sc > best_sc:
+            best, best_sc = c, sc
+    return best, best_sc
+
+
+def mine_distill_requests(work_dir: str = DEFAULT_WORK_DIR, out_dir: str = DEFAULT_OUT_DIR, adapter_name: str = None,
+                          max_sources: int = None, max_requests: int = None, seed: int = 2026121901):
+    """[蒸留 1/2] 学習用の原文（Dev/Blind/外部ベンチは使わない）で、いまのモデルの誤訳を集める（GPU 推奨）。
+      (3) 自信のない文を優先: 比較用アダプター（現行本番）と訳が割れる文、サンプリングで訳がばらつく文を先に扱う
+      (2) 自己蒸留: 誤った文はモデル自身に k 通り訳させ、89 ルール・数字・逆翻訳で正しい訳を選べたら CPO ペアにする
+      それでも直せなかった文は distill_requests.jsonl に記録だけする"""
+    _install_plamo_kv_fix()
+    import gc, json, os, time, torch
+    from transformers import AutoTokenizer, AutoModelForCausalLM
+    from peft import PeftModel
+    cfg = _load_rules_cfg(work_dir)
+    pipe = cfg['pipeline']
+    dcfg = cfg.get('distill') or {}
+    scfg = dcfg.get('self_distill') or {}
+    max_sources = int(max_sources or dcfg.get('mine_max_sources', 1000))
+    max_requests = int(max_requests or dcfg.get('max_requests', 40))
+    if adapter_name is None:
+        adapter_name = next((a for a in (pipe['output_adapter_name'], 'adapter_production_current')
+                             if os.path.isfile(os.path.join(work_dir, a, 'adapter_config.json'))), None)
+    assert adapter_name, '❌ 誤訳を集めるアダプターがありません'
+    cmp_name = dcfg.get('compare_adapter', 'adapter_production_current')
+    if not cmp_name or cmp_name == adapter_name or not os.path.isfile(os.path.join(work_dir, cmp_name, 'adapter_config.json')):
+        cmp_name = None
+    picked, n_pool, skipped_bench = _distill_pick_sources(work_dir, cfg, max_sources, seed)
+    print(f'⛏️ [蒸留:採取] 候補 {n_pool} 行（ベンチ一致で除外 {skipped_bench}）から {len(picked)} 行を {adapter_name} で訳します'
+          + (f'（{cmp_name} とも比べて、訳が割れる文を優先）' if cmp_name else ''))
+    rt = _configure_runtime_resources(torch)
+    has_cuda, use_bf16 = rt['has_cuda'], rt['use_bf16']
+    bs = int(rt.get('inf_bs', 24))
+    tok = AutoTokenizer.from_pretrained(pipe['model_id'], trust_remote_code=True)
+    if tok.pad_token is None:
+        tok.pad_token = tok.eos_token
+    tag = tok.convert_tokens_to_ids('<|plamo:tag|>')
+    stop = list({t for t in [tok.eos_token_id, tag] if t is not None and t >= 0})
+    base = AutoModelForCausalLM.from_pretrained(pipe['model_id'], trust_remote_code=True,
+                                                dtype=(torch.bfloat16 if use_bf16 else torch.float32),
+                                                device_map=({'': 0} if has_cuda else 'cpu'))
+    t0 = time.time()
+    prompts = [_build_pfml3_prefix({'src_lang': r['src_lang'], 'tgt_lang': r['tgt_lang'], 'source': r['source']}) for r in picked]
+    cmp_preds = None
+    if cmp_name:
+        mc = PeftModel.from_pretrained(base, _stage_adapter_from_drive(work_dir, out_dir, cmp_name, local_prefix='distill_stage_'))
+        mc.eval()
+        cmp_preds = _translate_batched_safe(mc, tok, prompts, stop, init_bs=bs, max_new_toks=192,
+                                            label=f'蒸留:比較({cmp_name})', log_every=max(1, len(prompts) // 4))
+        base = mc.unload()
+        if hasattr(base, 'peft_config'):
+            try:
+                delattr(base, 'peft_config')
+            except Exception:
+                pass
+        del mc
+    md = PeftModel.from_pretrained(base, _stage_adapter_from_drive(work_dir, out_dir, adapter_name, local_prefix='distill_stage_'))
+    md.eval()
+    preds = _translate_batched_safe(md, tok, prompts, stop, init_bs=bs, max_new_toks=192,
+                                    label='蒸留:採取', log_every=max(1, len(prompts) // 4))
+    _, errs, kinds = _distill_select_requests(picked, preds, cfg, 10 ** 9, adapter_name)
+    src_idx = {(r['src_lang'], r['tgt_lang'], r['source']): i for i, r in enumerate(picked)}
+    for q in errs:
+        i = src_idx[(q['sl'], q['tl'], q['src'])]
+        q['disagree'] = bool(cmp_preds is not None and (cmp_preds[i] or '').strip() != (preds[i] or '').strip())
+        q['diversity'] = 0.0
+    n_dis = sum(1 for q in errs if q['disagree'])
+    # (2) 自己蒸留（訳が割れる文から先に）
+    self_pairs, fixed = [], set()
+    if scfg.get('enabled', True) and errs:
+        k = int(scfg.get('samples', 8))
+        todo = sorted(errs, key=lambda q: (not q['disagree']))[:int(scfg.get('max_sources', 200))]
+        s_prompts = [_build_pfml3_prefix({'src_lang': q['sl'], 'tgt_lang': q['tl'], 'source': q['src']}) for q in todo]
+        try:
+            samples = _sample_translations(md, tok, s_prompts, stop, k=k, temperature=float(scfg.get('temperature', 0.8)))
+        except (torch.cuda.OutOfMemoryError, RuntimeError) as e:
+            print(f'⚠️ [蒸留:自己] サンプリングを省略: {type(e).__name__}: {str(e)[:160]}')
+            samples = [[] for _ in todo]
+        cand_by_q = []
+        bt_jobs = []
+        for q, ss in zip(todo, samples):
+            q['diversity'] = round(len(set(s.strip() for s in ss if s.strip())) / max(1, k), 3)
+            cands = _self_distill_candidates(q['sl'], q['tl'], q['src'], q['ref'], q['model_out'], ss, cfg)
+            cand_by_q.append(cands)
+            for c in cands + [q['ref']]:
+                bt_jobs.append((q['tl'], q['sl'], c))
+        bt_jobs = list(dict.fromkeys(bt_jobs))
+        back = {}
+        if bt_jobs:
+            bt_out = _translate_batched_safe(md, tok, [_build_pfml3_prefix({'src_lang': a, 'tgt_lang': b, 'source': c})
+                                                       for a, b, c in bt_jobs], stop, init_bs=bs, max_new_toks=192,
+                                             label='蒸留:逆翻訳', log_every=max(1, len(bt_jobs) // 4))
+            back = {(a, b, c): o for (a, b, c), o in zip(bt_jobs, bt_out)}
+        sb = _import_sacrebleu()
+
+        def _chrf(h, r):
+            return sb.sentence_chrf(h or '', [r], word_order=2).score
+        for q, cands in zip(todo, cand_by_q):
+            if not cands:
+                continue
+            bmap = {c: back.get((q['tl'], q['sl'], c), '') for c in cands}
+            best, sc = _self_distill_pick(q['src'], cands, bmap, back.get((q['tl'], q['sl'], q['ref']), ''), _chrf,
+                                          min_chrf=float(scfg.get('bt_min_chrf', 30.0)), margin=float(scfg.get('bt_margin', 10.0)))
+            if best:
+                fixed.add((q['sl'], q['tl'], q['src']))
+                dom = 'selfdistill_' + q['reasons'][0].split(':')[0]
+                self_pairs.append({'src_lang': q['sl'], 'tgt_lang': q['tl'], 'direction': f"{q['sl']}->{q['tl']}",
+                                   'source': q['src'], 'chosen': best, 'rejected': q['model_out'], 'tag': dom,
+                                   'origin': 'self_distill', 'bt_chrf': round(sc, 1), 'date': time.strftime('%Y%m%d', time.gmtime())})
+    del md, base
+    gc.collect()
+    if has_cuda:
+        torch.cuda.empty_cache()
+    # 自己蒸留の CPO ペアを追記（既存と重複しないもの・ベンチと似ていないもの）
+    added_self = 0
+    if self_pairs:
+        bench = _distill_bench_index(work_dir, pipe)
+        have = _distill_existing_cpo_keys(work_dir, cfg)
+        with open(os.path.join(work_dir, DISTILL_CPO_FILE), 'a', encoding='utf-8') as f:
+            for r in self_pairs[:int(scfg.get('max_new_cpo_per_run', 150))]:
+                kk = (r['src_lang'], _distill_norm(r['source']))
+                if kk in have or _distill_too_similar(r['src_lang'], r['source'], bench) or _distill_too_similar(r['tgt_lang'], r['chosen'], bench):
+                    continue
+                have.add(kk)
+                f.write(json.dumps(r, ensure_ascii=False) + '\n')
+                added_self += 1
+    # (3) 直せなかった文を、訳が割れる・ばらつく順に記録（次の判断材料）
+    rest = [q for q in errs if (q['sl'], q['tl'], q['src']) not in fixed]
+    out = _distill_order_requests(rest, max_requests)
+    path = os.path.join(work_dir, DISTILL_REQ_FILE)
+    with open(path, 'w', encoding='utf-8') as f:
+        for q in out:
+            f.write(json.dumps(q, ensure_ascii=False) + '\n')
+    rep = {'sources': len(picked), 'errors': len(errs), 'disagree': n_dis, 'self_fixed': len(fixed),
+           'self_cpo_added': added_self, 'requests': len(out), 'kinds': dict(kinds), 'compare_adapter': cmp_name, 'file': path}
+    with open(os.path.join(work_dir, 'distill_mine_report.json'), 'w', encoding='utf-8') as f:
+        json.dump(rep, f, ensure_ascii=False, indent=2)
+    print(f"⛏️ [蒸留:採取] 誤訳 {len(errs)}/{len(picked)} 件（うち現行本番と訳が割れる {n_dis}）| 自己蒸留で直せた {len(fixed)} 件 → CPO +{added_self} | "
+          f"直せなかった文 {len(out)} 件: {path}（{time.time() - t0:.0f}s）")
+    return rep
+
+
+def _distill_order_requests(errs: list, max_requests: int) -> list:
+    """自信のない順（現行本番と訳が割れる → サンプルがばらつく）に並べ、種類ごとに順番に取る。"""
+    import collections
+    errs = sorted(errs, key=lambda q: (not q.get('disagree', False), -float(q.get('diversity', 0.0))))
+    by_kind = collections.OrderedDict()
+    for q in errs:
+        by_kind.setdefault(q['reasons'][0].split(':')[0], []).append(q)
+    out = []
+    while len(out) < max_requests and any(by_kind.values()):
+        for kk in list(by_kind):
+            if by_kind[kk] and len(out) < max_requests:
+                out.append(by_kind[kk].pop(0))
+    return out
+
+
+def _distill_existing_cpo_keys(work_dir: str, cfg: dict) -> set:
+    import json, os
+    keys = set()
+    for fn in (cfg['pipeline'].get('cpo_pairs_file') or '', DISTILL_CPO_FILE):
+        p = os.path.join(work_dir, fn) if fn else ''
+        if p and os.path.isfile(p):
+            with open(p, encoding='utf-8') as f:
+                for ln in f:
+                    if ln.strip():
+                        r = json.loads(ln)
+                        keys.add((r.get('src_lang'), _distill_norm(r.get('source', ''))))
+    return keys
 
 
 def run_flores_only(
@@ -3069,7 +5306,7 @@ def run_flores_only(
 
     def _score(adp_name):
         key = f'{adp_name}|{_adapter_sig(work_dir, adp_name)}|{sig}|{MODEL_ID}'
-        if key in cache:
+        if key in cache and cache[key].get('preds'):
             print(f"♻️ [FLORES-200] {adp_name}: 前回の結果を再利用 overall chrF++={cache[key]['overall']:.2f}")
             return cache[key]
         t0 = time.time()
@@ -3080,7 +5317,7 @@ def run_flores_only(
         md.eval()
         preds = _translate_batched_safe(md, tokenizer, prompts, STOP_IDS, init_bs=init_bs, max_new_toks=256,
                                         label=f'FLORES:{adp_name}', log_every=max(1, len(prompts) // 8))
-        sc = {'overall': round(sacrebleu.corpus_chrf(preds, [refs], word_order=2).score, 3)}
+        sc = {'overall': round(sacrebleu.corpus_chrf(preds, [refs], word_order=2).score, 3), 'preds': list(preds)}
         for d in DIRS:
             dp = [preds[i] for i, x in enumerate(f_items) if f"{x['sl']}->{x['tl']}" == d]
             dr = [refs[i] for i, x in enumerate(f_items) if f"{x['sl']}->{x['tl']}" == d]
@@ -3097,12 +5334,17 @@ def run_flores_only(
     fc = _score(cand_name)
     fb = _score(base_name)
     delta = round(fc['overall'] - fb['overall'], 3)
+    boot = _bootstrap_by_dir(sacrebleu, [f"{x['sl']}->{x['tl']}" for x in f_items], fc['preds'], fb['preds'], refs, DIRS,
+                             n_boot=int(stat_cfg.get('bootstrap_samples', 1000)))
+    fc = {k: v for k, v in fc.items() if k != 'preds'}
+    fb = {k: v for k, v in fb.items() if k != 'preds'}
     rep = {
         'candidate_name': cand_name, 'baseline_name': base_name, 'n': len(f_items), 'n_by_dir': counts,
         'file': os.path.basename(path), 'candidate': fc, 'baseline': fb, 'delta_overall': delta,
         'delta_by_dir': {d: (round(fc[d] - fb[d], 3) if fc.get(d) is not None and fb.get(d) is not None else None) for d in DIRS},
         'guard_ok': delta >= float(gate.get('flores_min_delta_guard', -0.10)),
         'promote_delta_reached': delta >= float(gate.get('flores_promote_delta_ge', 0.30)),
+        'bootstrap': boot,
         'note': 'FLORES のみの評価。昇格判定はしない（Blind ゲートは別）',
     }
     tag = cand_name.replace('adapter_', '')
@@ -3116,6 +5358,7 @@ def run_flores_only(
         lines.append(f"| {d} | {fc[d] if fc[d] is None else f'{fc[d]:.2f}'} | {fb[d] if fb[d] is None else f'{fb[d]:.2f}'} | {dd if dd is None else f'{dd:+.2f}'} |")
     lines.append(f"\n- 劣化ガード(≥{gate.get('flores_min_delta_guard', -0.10)}): {'OK' if rep['guard_ok'] else 'NG'} / "
                  f"昇格水準(≥+{gate.get('flores_promote_delta_ge', 0.30)}): {'到達' if rep['promote_delta_reached'] else '未達'}（参考。昇格はしない）")
+    lines.extend(['', '対応ありブートストラップ検定（参考）'] + _bootstrap_md(boot, DIRS))
     with open(os.path.join(work_dir, f'flores_eval_{tag}.md'), 'w', encoding='utf-8') as f:
         f.write('\n'.join(lines) + '\n')
     print('\n'.join(lines))

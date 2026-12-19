@@ -1,15 +1,44 @@
 # Kaggle ノートブックの状態と実行ログ（末尾）を表示する。読み取りのみ
+# upload_drop: Drive のファイルを Claude から暗号化して受け取り magi-store に取り込む（ユーザーの同期ノートブックの代わり）
+#   鍵の組はこの実行の中で作り、秘密鍵はランナーの外に出さない。公開リポジトリには暗号文だけが一時的に載り、取り込み後に消す
 name: Kaggle の状態確認
 on:
   workflow_dispatch:
+    inputs:
+      show_files:
+        description: 'magi-store から中身を表示するファイル名（スペース区切り・部分一致）。空なら表示しない'
+        required: false
+        default: ''
+      rescore:
+        description: '保存済みの訳（gen_cache）をいまの rules.json で採点し直して表示する（推論なし・store は変えない）'
+        type: boolean
+        required: false
+        default: false
+      show_log:
+        description: '実行ログ全体（いま動いているもの＋保管場所 logs/ の最近の実行）から警告・異常の行だけを表示する'
+        type: boolean
+        required: false
+        default: false
+      upload_drop:
+        description: '（Claude 用）Drive のファイルを暗号化して受け取り magi-store に取り込む（鍵はこの実行の中だけ）'
+        type: boolean
+        required: false
+        default: false
+      then_prepare:
+        description: 'upload_drop のあとデータ準備（CPU）を起動する'
+        type: boolean
+        required: false
+        default: false
 env:
   KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
   KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
 jobs:
   status:
+    if: ${{ !inputs.upload_drop }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -24,5 +53,96 @@ jobs:
           # 進捗バー(\r)を行に分けて、学習ステップと最新の出力だけを表示
           tr '\r' '\n' < /tmp/log.txt | grep -v '^\s*$' > /tmp/log2.txt
           echo "--- 学習ステップ（最新） ---"; grep -E '[0-9]+/[0-9]+ \[[0-9:]+<' /tmp/log2.txt | grep -v 'examples/s' | tail -n 5
-          echo "--- loss など ---"; grep -E "loss|Phase|⏱|✅|❌|Error|error|MAGI|番犬|versions|fp16" /tmp/log2.txt | tail -n 30
+          echo "--- loss など ---"; grep -E "loss|Phase|⏱|✅|❌|Error|error|MAGI|番犬|versions|fp16|GPU:|DDP|枚" /tmp/log2.txt | tail -n 30
           echo "--- 末尾 ---"; tail -n 15 /tmp/log2.txt
+      - name: magi-store のファイルを表示（読み取りのみ）
+        if: ${{ inputs.show_files != '' }}
+        env:
+          SHOW_FILES: ${{ inputs.show_files }}
+        run: |
+          mkdir -p /tmp/st && cd /tmp/st
+          kaggle datasets download "$KAGGLE_USERNAME/magi-store" -f store.pack -p . -o -q || true
+          for z in *.zip; do [ -f "$z" ] && unzip -qo "$z"; done
+          python3 - <<'PY'
+          import os, tarfile
+          pats = os.environ['SHOW_FILES'].split()
+          with tarfile.open('store.pack') as t:
+              for m in t.getmembers():
+                  if m.isfile() and any(p in m.name for p in pats) and m.size >= 3_000_000:
+                      import time as _t
+                      print(f'----- {m.name} ({m.size} B, {_t.strftime("%Y-%m-%d %H:%M", _t.gmtime(m.mtime))} UTC) 大きいので一覧のみ -----')
+                  if m.isfile() and any(p in m.name for p in pats) and m.size < 3_000_000:
+                      print(f'===== {m.name} ({m.size} B) =====')
+                      print(t.extractfile(m).read().decode('utf-8', 'replace'))
+          PY
+      - name: 実行ログの警告・異常だけを表示（読み取りのみ）
+        if: ${{ inputs.show_log }}
+        run: |
+          K="$KAGGLE_USERNAME/magi-reboot-v1-gpu"
+          mkdir -p /tmp/lg && cd /tmp/lg
+          cp /tmp/log.txt current.raw 2>/dev/null || true  # 上の状態確認で取得済みのログ（kernels logs -f）
+          [ -f /tmp/st/store.pack ] && cp /tmp/st/store.pack . || kaggle datasets download "$KAGGLE_USERNAME/magi-store" -f store.pack -p . -o -q || true
+          for z in *.zip; do [ -f "$z" ] && unzip -qo "$z"; done
+          [ -f store.pack ] && tar -xf store.pack --wildcards 'logs/*' 2>/dev/null || true
+          python3 "$GITHUB_WORKSPACE/runner/log_scan.py" current.raw $(ls -1t logs/*.txt 2>/dev/null | head -6)
+      - name: 保存済みの訳をいまのルールで採点し直す（読み取りのみ）
+        if: ${{ inputs.rescore }}
+        run: |
+          mkdir -p /tmp/rs && cd /tmp/rs
+          [ -f /tmp/st/store.pack ] && cp /tmp/st/store.pack . || kaggle datasets download "$KAGGLE_USERNAME/magi-store" -f store.pack -p . -o -q
+          for z in *.zip; do [ -f "$z" ] && unzip -qo "$z"; done
+          mkdir -p w && tar -xf store.pack -C w --wildcards '*gen_cache/*' '*prod_eval_cache/*' '*eval_benchmark_*.json' 2>/dev/null || tar -xf store.pack -C w
+          W=$(dirname "$(find w -name 'eval_benchmark_2000.json' | head -1)")
+          cp "$GITHUB_WORKSPACE/pipeline/reboot_v2_rules.json" "$W/"
+          cd "$GITHUB_WORKSPACE" && python3 -c "import sys; sys.path.insert(0, 'pipeline'); import reboot_v2_pipeline as P; P.rescore_gate_from_cache('/tmp/rs/$W')"
+  upload_drop:
+    if: ${{ inputs.upload_drop }}
+    permissions:
+      contents: write  # 受け渡し用ブランチ data-drop の削除
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -q -U kaggle six cryptography
+      - name: 鍵の組を作り、公開鍵を表示
+        run: |
+          umask 077
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 -out "$RUNNER_TEMP/drop.key" 2>/dev/null
+          openssl pkey -in "$RUNNER_TEMP/drop.key" -pubout -out "$RUNNER_TEMP/drop.pub"
+          # 公開鍵だけを受け渡し用ブランチ data-drop に置く（実行中のログは API で読めないため）
+          git config user.name magi-drop; git config user.email magi-drop@users.noreply.github.com
+          git checkout -q --orphan data-drop-tmp && git rm -rqf . && mkdir -p drop
+          cp "$RUNNER_TEMP/drop.pub" "drop/${{ github.run_id }}.pub"
+          git add drop && git commit -qm "公開鍵 ${{ github.run_id }}" && git push -qf origin HEAD:data-drop
+          git checkout -q "${{ github.sha }}"
+      - name: 暗号文を待つ（ブランチ data-drop の drop/<実行ID>.bin）
+        run: |
+          F="drop/${{ github.run_id }}.bin"
+          for i in $(seq 1 $(( 90 * 2 ))); do
+            if git fetch -q --depth 1 origin data-drop 2>/dev/null && git cat-file -e "FETCH_HEAD:$F" 2>/dev/null; then
+              git show "FETCH_HEAD:$F" > "$RUNNER_TEMP/drop.bin"; echo "届きました: $(stat -c %s "$RUNNER_TEMP/drop.bin") バイト"; exit 0
+            fi
+            sleep 30
+          done
+          echo "❌ 暗号文が届きませんでした"; exit 1
+      - name: 復号して magi-store に取り込む
+        run: |
+          mkdir -p /tmp/drop
+          python tools/drop_decrypt.py "$RUNNER_TEMP/drop.bin" "$RUNNER_TEMP/drop.key" /tmp/drop
+          rm -f "$RUNNER_TEMP/drop.key"
+          ls -la /tmp/drop
+          python -c "import sys; sys.path.insert(0, 'runner'); import store; print(store.sync_from_folder('/tmp/drop', apply=True, work='/tmp/magi_sync/apply', remove_missing=False))" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: 受け渡し用の暗号文ブランチを消す
+        if: always()
+        run: git push -q origin --delete data-drop 2>/dev/null || true
+      - name: データ準備（CPU）を起動
+        if: ${{ inputs.then_prepare }}
+        run: |
+          gh api -X POST "repos/${{ github.repository }}/actions/workflows/prepare.yml/dispatches" -f ref="${{ github.ref_name }}" -f 'inputs[then_train]=false'
+          echo "🚀 データ準備（CPU）を起動しました" | tee -a "$GITHUB_STEP_SUMMARY"

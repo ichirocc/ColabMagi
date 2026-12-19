@@ -17,6 +17,7 @@ import glob
 import importlib
 import os
 import shutil
+import time
 import sys
 import zipfile
 
@@ -24,7 +25,143 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import store  # noqa: E402
 
-GPU_STAGES = {'train', 'loop', 'gate', 'flores'}
+GPU_STAGES = {'train', 'cpo', 'loop', 'gate', 'flores', 'mine'}
+# prepare が使った元データ。train/loop/gate の前に「同じ中身か」を確かめる（途中で取り込みが走ると混ざるため）
+INPUT_FILES = ('reboot_v2_care_core.jsonl', 'reboot_v2_cpo_pairs.jsonl', 'reboot_v2_legacy_cleaned.jsonl.gz',
+               'eval_benchmark_2000.json', 'eval_benchmark_159.json')
+MANIFEST = 'inputs_manifest.json'
+
+
+def _tune_runtime() -> None:
+    """[ColabMagi 2026-12-18] ユーザーの Colab Cell 1 の設定を取り込む（torch/CUDA 初期化前に呼ぶ）。既に設定済みの値は変えない。"""
+    n = os.cpu_count() or 4
+    os.environ.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')  # 断片化による OOM を減らす
+    os.environ.setdefault('TOKENIZERS_PARALLELISM', 'true')
+    os.environ.setdefault('RAYON_NUM_THREADS', str(n))
+    os.environ.setdefault('OMP_NUM_THREADS', str(max(1, n // 2)))
+    os.environ.setdefault('MKL_NUM_THREADS', str(max(1, n // 2)))
+
+
+def _enable_tf32_if_supported() -> None:
+    """TF32 は Ampere 以降（A100/L4 など）だけ。T4 では何もしない。"""
+    try:
+        import torch
+        if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8:
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+            torch.set_float32_matmul_precision('high')
+            print('⚡ TF32 を有効化しました')
+    except Exception as e:  # noqa: BLE001
+        print(f'ℹ️ TF32 設定をスキップ: {e}')
+
+
+def _file_sig(path: str) -> dict:
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for b in iter(lambda: f.read(1 << 20), b''):
+            h.update(b)
+    return {'bytes': os.path.getsize(path), 'sha256': h.hexdigest()[:16]}
+
+
+def _input_sigs(work_dir: str) -> dict:
+    return {fn: _file_sig(os.path.join(work_dir, fn)) for fn in INPUT_FILES if os.path.isfile(os.path.join(work_dir, fn))}
+
+
+def _write_manifest(work_dir: str, build: str) -> None:
+    import json
+    sigs = _input_sigs(work_dir)
+    with open(os.path.join(build, MANIFEST), 'w', encoding='utf-8') as f:
+        json.dump(sigs, f, ensure_ascii=False, indent=1)
+    print('📦 元データの指紋を記録:', ', '.join(f"{k} {v['bytes']:,}B {v['sha256']}" for k, v in sigs.items()))
+
+
+def _preflight_audit(work_dir: str) -> None:
+    """[ColabMagi 2026-12-18] ユーザー Colab Cell 2 と同じ学習前の表記監査（ja->ne の訳にデーヴァナーガリー数字・小数点カンマが無いこと）。"""
+    import collections, json, re
+    dev_re = re.compile(r'[०-९]')
+    dec_comma_re = re.compile(r'(?<!\d)(\d{1,3}),(\d{1,2})(?!\d)')
+
+    def _rows(fn):
+        p = os.path.join(work_dir, fn)
+        return [json.loads(x) for x in open(p, encoding='utf-8') if x.strip()] if os.path.isfile(p) else []
+    core, cpo = _rows('reboot_v2_care_core.jsonl'), _rows('reboot_v2_cpo_pairs.jsonl')
+    if not core:
+        print('ℹ️ care_core が無いので表記監査は省略')
+        return
+    bad_dev = sum(1 for r in core if r.get('src_lang') == 'ja' and r.get('tgt_lang') == 'ne' and dev_re.search(r.get('target', '')))
+    bad_dc = sum(1 for r in core if dec_comma_re.search(r.get('target', '')))
+    bad_dp = sum(1 for r in cpo if dec_comma_re.search(r.get('chosen', '')))
+    print('=== 学習前データ品質監査 ===')
+    print('care_core 方向別:', dict(collections.Counter(f"{r.get('src_lang')}->{r.get('tgt_lang')}" for r in core)))
+    print('cpo_pairs 方向別:', dict(collections.Counter(f"{r.get('src_lang')}->{r.get('tgt_lang')}" for r in cpo)))
+    print(f'表記チェック: ja->ne Devanagari訳={bad_dev} | 小数点カンマ core={bad_dc}, cpo={bad_dp}')
+    if bad_dev or bad_dc or bad_dp:
+        raise RuntimeError('❌ 表記不整合が残っています（Drive のデータを直して取り込み直してください）')
+    print('✅ 学習前プリフライト合格')
+
+
+def _print_loop_summary(work_dir: str) -> None:
+    """ユーザー Colab Cell 4 と同じラウンド表。"""
+    import json
+    p = os.path.join(work_dir, 'loop_report_reboot_v2.json')
+    if not os.path.isfile(p):
+        return
+    r = json.load(open(p, encoding='utf-8'))
+    print(f"\n=== ラウンド思考サマリー === 最良ラウンド: Round {r.get('best_round')}")
+    print('| Round | 戦略 | 形式NG | 文脈NG | val_loss | 判定 |')
+    print('|---:|---|---:|---:|---:|---|')
+    for h in r.get('history', []):
+        st = '✅ 採用' if h.get('accepted') else ('⏭ スキップ' if h.get('skipped_eval') else '⏪ 却下')
+        vl = h.get('val_loss')
+        print(f"| {h.get('round')} | {h.get('decision_in')} | {h.get('form_fail')} | {h.get('lora_ctx_fail')} | "
+              f"{vl:.4f} | {st} |" if isinstance(vl, (int, float)) else f"| {h.get('round')} | ... | {st} |")
+    ctx = (r.get('error_triage') or {}).get('lora_context') or []
+    print(f'残余 LoRA 文脈課題: {len(ctx)}件' if ctx else '🎯 Dev 159 の LoRA 文脈課題 0件')
+
+
+def _print_gate_summary(rep: dict) -> None:
+    """ユーザー Colab Cell 5 と同じ方向別表・エラー内訳・次の手の自動診断。"""
+    if not rep:
+        return
+    print('\n=== Dual-Gate 昇格判定 ===')
+    print('promoted:', rep.get('promoted'), '| reason:', rep.get('promotion_reason'))
+    cb, bb = rep.get('candidate_blind') or {}, rep.get('baseline_blind') or {}
+    if cb and bb:
+        print(f"Blind: 候補={cb['pass_rate']:.2f}% ({cb['pass']}/{cb['n']}) vs 現行={bb['pass_rate']:.2f}% ({bb['pass']}/{bb['n']})")
+        md = rep.get('mcnemar_blind_by_direction') or {}
+        print('| 方向 | 候補 | 現行 | 改善/退行 | p値 |')
+        print('|---|---:|---:|---:|---:|')
+        for d in ('ja->ne', 'ne->ja', 'ja->vi', 'vi->ja'):
+            c, b, m = cb.get('by_direction', {}).get(d, {}), bb.get('by_direction', {}).get(d, {}), md.get(d, {})
+            print(f"| {d} | {c.get('pass_rate', 0):.2f}% | {b.get('pass_rate', 0):.2f}% | +{m.get('c_improved', 0)} / -{m.get('b_regressed', 0)} | {m.get('p_exact', 1.0)} |")
+    ce, be = rep.get('candidate_error_counts') or {}, rep.get('baseline_error_counts') or {}
+    print('エラー内訳 (候補):', ce, '| ドメイン:', rep.get('candidate_semantic_domains'))
+    print('エラー内訳 (現行):', be, '| ドメイン:', rep.get('baseline_semantic_domains'))
+    pf, nm = int(ce.get('prohibition_flip_ne', 0)), int(ce.get('num_miss', 0))
+    print('=== 次の最優先アクション（自動診断）===')
+    print(f'1. 【最優先・安全】prohibition_flip_ne={pf}件 → 禁止同義語(मिल्दैन/पाइँदैन等)の検知漏れか実反転かを切り分け'
+          if pf else '1. ✅ prohibition_flip_ne=0件')
+    print(f'2. 【精度】num_miss={nm}件 → 残る単位換算・数詞の傾向を補強' if nm else '2. ✅ num_miss=0件')
+
+
+def _check_manifest(work_dir: str, build: str, stage: str) -> None:
+    """prepare 時と元データが違えば、train は止める（混ざった学習を防ぐ）。loop/gate は大きく警告する。"""
+    import json
+    mp = os.path.join(build, MANIFEST)
+    if not os.path.isfile(mp):
+        print(f'ℹ️ {MANIFEST} なし（古い prepare）→ 元データの照合は省略')
+        return
+    old = json.load(open(mp, encoding='utf-8'))
+    now = _input_sigs(work_dir)
+    diff = sorted(k for k in set(old) | set(now) if old.get(k) != now.get(k))
+    if not diff:
+        print(f'✅ 元データの整合性OK（prepare 時と同じ {len(now)} ファイル）')
+        return
+    msg = f'元データが prepare 時から変わっています: {diff}（取り込みが途中で走った可能性）'
+    if stage == 'train':
+        raise RuntimeError(f'❌ {msg} → prepare からやり直してください')
+    print('⚠️⚠️ ' + msg + f' → {stage} はそのまま続けますが、結果の解釈に注意')
 
 
 def _load_pipeline(code_dir: str, ver: str):
@@ -65,6 +202,7 @@ def main() -> int:
     a = ap.parse_args()
 
     stages = [s.strip() for s in a.stage.split(',') if s.strip()]
+    _tune_runtime()
     for d in (a.work_dir, a.out_dir, a.extract_dir):
         os.makedirs(d, exist_ok=True)
     rules = f'reboot_{a.pipeline}_rules.json'
@@ -78,9 +216,14 @@ def main() -> int:
     result = {'stages': stages, 'promoted': False}
     if sync:
         store.pull(a.work_dir)
+        # 保管場所には Drive から取り込んだ古い rules.json も入っており、pull で上書きされる。
+        # Kaggle ノートブック内（--no-sync）と同じく、いつもコードの rules.json を使う
+        shutil.copy2(os.path.join(a.code_dir, rules), os.path.join(a.work_dir, rules))
+        print(f'📏 設定はコードの {rules} を使います（保管場所の古い写しは使わない）', flush=True)
     _extract_zips(a.work_dir, a.extract_dir)
     if GPU_STAGES & set(stages):
         P.check_environment(work_dir=a.work_dir, extract_dir=a.extract_dir)  # GPU確認込み
+        _enable_tf32_if_supported()
 
     build = os.path.join(a.work_dir, 'build')
 
@@ -101,38 +244,111 @@ def main() -> int:
             return 3
         result.setdefault('done', []).append(st)
         _save_result()
+        if st == 'cpo' and not result.get('cpo_adopted'):
+            print('🛑 [強化ラウンド] CPO が採否チェックで不採用（重みは元のまま）→ このラウンドの loop・gate は行わず、自動の強化を止めます')
+            result['round_stop'] = 'cpo_rejected'
+            _save_result()
+            break
     return 0
+
+
+ROUNDS_FILE = 'distill_rounds.json'  # 強化ラウンドの回数と履歴（distill_* なので保管場所に残る）
+
+
+def _read_rounds(work_dir: str) -> dict:
+    import json
+    p = os.path.join(work_dir, ROUNDS_FILE)
+    try:
+        with open(p, encoding='utf-8') as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {'rounds': 0, 'history': []}
+
+
+def _write_rounds(work_dir: str, rd: dict) -> None:
+    import json
+    with open(os.path.join(work_dir, ROUNDS_FILE), 'w', encoding='utf-8') as f:
+        json.dump(rd, f, ensure_ascii=False, indent=2)
+
+
+def _want_next_round(cfg: dict, rd: dict, mine: dict, promoted: bool) -> bool:
+    """gate→採取のあと、次の強化ラウンド（cpo→loop→gate）を自動で始めるか。
+    ゲート合格（承認待ち）なら止める / 上限回数に達したら止める / 自己蒸留の新しい CPO が少なければ止める"""
+    rc = ((cfg.get('distill') or {}).get('rounds') or {})
+    if not rc.get('enabled', False) or promoted or not mine:
+        return False
+    if int(rd.get('rounds', 0)) >= int(rc.get('max_rounds', 3)):
+        print(f"ℹ️ [強化ラウンド] 上限 {rc.get('max_rounds', 3)} 回に達したので止めます")
+        return False
+    if int(mine.get('self_cpo_added', 0)) < int(rc.get('min_new_cpo', 30)):
+        print(f"ℹ️ [強化ラウンド] 自己蒸留の新しい CPO が {mine.get('self_cpo_added', 0)} 件（{rc.get('min_new_cpo', 30)} 件未満）なので止めます")
+        return False
+    print(f"🔁 [強化ラウンド] 自己蒸留の CPO +{mine.get('self_cpo_added', 0)} 件 → 次のラウンド（cpo→loop→gate）を自動で始めます")
+    return True
 
 
 def _run_one(P, a, st, build, result, sync):
     if st == 'prepare':
+        _preflight_audit(a.work_dir)
         P.prepare_reboot_v1_data(work_dir=a.work_dir, extract_dir=a.extract_dir, out_dir=a.out_dir)
         os.makedirs(build, exist_ok=True)
         for fn in _train_files(P, a.work_dir):
             shutil.copy2(os.path.join(a.out_dir, fn), os.path.join(build, fn))
+        _write_manifest(a.work_dir, build)
         if sync:
             store.push(a.work_dir, f'prepare({a.pipeline}): 学習データを更新')
     elif st == 'train':
+        _check_manifest(a.work_dir, build, st)
         for fn in _train_files(P, a.work_dir):
             src = os.path.join(build, fn)
             if not os.path.isfile(src):
                 raise RuntimeError(f'{fn} がありません。先に prepare を実行してください')
             shutil.copy2(src, os.path.join(a.out_dir, fn))
         P.train_reboot_v1(work_dir=a.work_dir, out_dir=a.out_dir)
+        _write_rounds(a.work_dir, {'rounds': 0, 'history': []})  # 一から学習したら強化ラウンドの回数を数え直す
         if sync:
             store.push(a.work_dir, f'train({a.pipeline}): アダプターを更新')
+    elif st == 'cpo':  # 強化ラウンド: いまの候補から Phase 3 CPO だけをやり直す（自己蒸留ペア・オンポリシー誤訳）
+        _check_manifest(a.work_dir, build, 'train')
+        for fn in _train_files(P, a.work_dir):
+            src = os.path.join(build, fn)
+            if not os.path.isfile(src):
+                raise RuntimeError(f'{fn} がありません。先に prepare を実行してください')
+            shutil.copy2(src, os.path.join(a.out_dir, fn))
+        rd = _read_rounds(a.work_dir)
+        rd['rounds'] = int(rd.get('rounds', 0)) + 1
+        rep = P.train_reboot_v1(work_dir=a.work_dir, out_dir=a.out_dir, cpo_only=True) or {}
+        result['cpo_adopted'] = bool(rep.get('phase3_cpo_adopted'))
+        result['cpo_round'] = rd['rounds']
+        rd.setdefault('history', []).append({'round': rd['rounds'], 'cpo_status': rep.get('phase3_cpo_status'),
+                                             'cpo_pairs': rep.get('cpo_pairs'), 'ts': time.strftime('%Y-%m-%dT%H:%MZ', time.gmtime())})
+        _write_rounds(a.work_dir, rd)
+        if sync:
+            store.push(a.work_dir, f"cpo: 強化ラウンド {rd['rounds']}（{rep.get('phase3_cpo_status')}）")
     elif st == 'loop':
+        _check_manifest(a.work_dir, build, st)
         for fn in _train_files(P, a.work_dir):  # Smart Loop も phase1/val を読む
             src = os.path.join(build, fn)
             if os.path.isfile(src) and not os.path.isfile(os.path.join(a.out_dir, fn)):
                 shutil.copy2(src, os.path.join(a.out_dir, fn))
         P.run_smart_loop_and_triage(work_dir=a.work_dir, out_dir=a.out_dir)
+        _print_loop_summary(a.work_dir)
         if sync:
             store.push(a.work_dir, 'loop: 候補GGUF・ループ報告を更新')
     elif st == 'gate':
+        _check_manifest(a.work_dir, build, st)
         rep = P.run_blind_statistical_gate_2000(work_dir=a.work_dir, out_dir=a.out_dir)
+        _print_gate_summary(rep)
         promoted = bool(rep and rep.get('promoted'))
         result['promoted'] = promoted
+        if hasattr(P, 'mine_distill_requests') and (P._load_rules_cfg(a.work_dir).get('distill') or {}).get('mine_after_gate', False):
+            rd = _read_rounds(a.work_dir)
+            try:  # 蒸留用の誤訳採取（学習用の原文のみ・数分）。失敗してもゲートの結果には影響させない
+                result['distill_mine'] = P.mine_distill_requests(work_dir=a.work_dir, out_dir=a.out_dir,
+                                                                 seed=2026121901 + 7919 * int(rd.get('rounds', 0)))
+            except Exception as e:
+                print(f'⚠️ 蒸留用の誤訳採取を省略: {type(e).__name__}: {e}')
+            result['next_round'] = _want_next_round(P._load_rules_cfg(a.work_dir), rd, result.get('distill_mine'), promoted)
         if sync:
             store.push(a.work_dir, f"gate: {'合格' if promoted else '見送り'}", allow_promote=a.allow_promote,
                        pending=promoted and not a.allow_promote)
@@ -143,6 +359,10 @@ def _run_one(P, a, st, build, result, sync):
         result['flores'] = {k: rep[k] for k in ('delta_overall', 'delta_by_dir', 'guard_ok', 'promote_delta_reached', 'n')}
         if sync:
             store.push(a.work_dir, f"flores: chrF++ 差分 {rep['delta_overall']:+.2f}")
+    elif st == 'mine':  # 蒸留 1/2: 学習用の原文からモデルの誤訳を集める（GPU 推奨）
+        result['distill_mine'] = P.mine_distill_requests(work_dir=a.work_dir, out_dir=a.out_dir)
+        if sync:
+            store.push(a.work_dir, f"mine: 蒸留の依頼 {result['distill_mine']['requests']} 件")
     else:
         raise SystemExit(f'不明なステージ: {st}')
 

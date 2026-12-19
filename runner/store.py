@@ -31,6 +31,7 @@ SLUG = 'magi-store'
 PULL_PATTERNS = [
     'eval_benchmark_159.json',
     'eval_benchmark_2000.json',
+    'eval_benchmark_care_ref_*.jsonl',  # 介護の正解訳つき難問 CareRef-200（ゲートの参考指標・学習から隔離）
     'care_*.jsonl',                  # priority_datasets_ordered + fix_bank_files + cpo_pairs_file + glob(care_*.jsonl)
     'reboot_v2_*.jsonl',             # v2: care_core / cpo_pairs
     '*.jsonl.gz',                    # v2: legacy_cleaned / external_bench_*（FLORES-200 など。CPO のリーク隔離にも使う）
@@ -39,6 +40,8 @@ PULL_PATTERNS = [
     'adapter_stage10_v7/*',
     'adapter_reboot_v1/*',           # セル4/5 がセル3の出力を読む
     'adapter_reboot_v2/*',
+    'adapter_reboot_v2_phase1/*',    # 前回の Phase 1（データと設定がほぼ同じなら使い回して約 2 時間短縮）
+    'phase1_cache.json',
     'adapter_production_current/*',  # セル5の比較対象（昇格後に作られる）
     'progress.json',
     'stage_scoreboard.tsv',
@@ -51,12 +54,15 @@ PULL_PATTERNS = [
     'magi_flags/*',                  # fp16 が不安定だった印（NO_FP16）など
     'flores_cache.json',             # v2 ゲート: 同じアダプターの FLORES-200 スコアを再利用
     'gen_cache/*',                   # v2 ゲート: 同じアダプターの 2000問の訳を再利用（本番ぶんの推論を省く）
+    'distill_*',                     # アクティブ蒸留: 依頼(distill_requests)・合格分(distill_sft/cpo_gemini)・報告。Drive 同期では消さない
 ]
 
 # パイプラインが work_dir に書くもの
 PUSH_PATTERNS = [
     'adapter_reboot_v1/*',
     'adapter_reboot_v2/*',
+    'adapter_reboot_v2_phase1/*',
+    'phase1_cache.json',
     'adapter_production_current/*',
     'personal_lora*.gguf',
     'progress.json',
@@ -72,6 +78,11 @@ PUSH_PATTERNS = [
     'gen_cache/*',
     'flores_eval_reboot_v*.json',
     'flores_eval_reboot_v*.md',
+    'distill_*',
+    'care_ref_cache.json',           # CareRef-200 の訳（同じアダプターなら再利用）
+    'stat_eval_care_ref_outputs_*.json',
+    'stat_eval_rescore*',
+    'logs/*',                        # Kaggle の実行ログ全体（Actions には末尾しか出ないため）
 ]
 
 # 本番に効くファイル。allow_promote=False のときは前のバージョンのまま
@@ -245,7 +256,7 @@ def create_from_folder(src: str, message: str = 'Drive から移行') -> None:
     print(f'✅ 作成: https://www.kaggle.com/datasets/{_dataset()}')
 
 
-SOURCE_PATTERNS = ['care_*.jsonl', 'reboot_v2_*.jsonl', '*.jsonl.gz', 'eval_benchmark_159.json', 'eval_benchmark_2000.json',
+SOURCE_PATTERNS = ['care_*.jsonl', 'eval_benchmark_care_ref_*.jsonl', 'reboot_v2_*.jsonl', '*.jsonl.gz', 'eval_benchmark_159.json', 'eval_benchmark_2000.json',
                    '*.zip', 'adapter_production_current/*']
 # Drive の現行本番アダプター。ゲートの比較相手（Colab と同じ条件にする）。本番ファイル扱いだが Drive の写しなのでそのまま取り込む
 MIRROR_PREFIXES = ('adapter_production_current/',)
@@ -260,17 +271,18 @@ def _sha(p: str) -> str:
     return h.hexdigest()
 
 
-def sync_from_folder(src: str, apply: bool = False, work: str = '/tmp/magi_sync/work') -> dict:
+def sync_from_folder(src: str, apply: bool = False, work: str = '/tmp/magi_sync/work', remove_missing: bool = True) -> dict:
     """Drive の元データ（care_*.jsonl・ベンチマーク・zip）を magi-store と比べ、違いがあれば取り込む。
     apply=False なら違いを表示するだけ。取り込むときは学習データ（build/）と再開データ（resume/）も消す
-    （元データが変わったので prepare からやり直す必要があるため）。Drive は読むだけ。"""
+    （元データが変わったので prepare からやり直す必要があるため）。Drive は読むだけ。
+    remove_missing=False: src に無いファイルは消さない（一部のファイルだけを届けるとき。kaggle-status.yml upload_drop）"""
     pull(work)
     have = {r: p for r, p in _walk(work) if _match(r, SOURCE_PATTERNS)}
     drive = {r: p for r, p in _walk(src) if _match(r, SOURCE_PATTERNS)
              and ('/' not in r or r.startswith(MIRROR_PREFIXES)) and not _match(r, ['*OLD_DELETE_*'])}
     diff = {'changed': sorted(r for r in drive if r in have and _sha(drive[r]) != _sha(have[r])),
             'added': sorted(r for r in drive if r not in have),
-            'removed': sorted(r for r in have if r not in drive)}
+            'removed': sorted(r for r in have if r not in drive) if remove_missing else []}
     for k, v in diff.items():
         print(f'{k}: {len(v)}', *[f'\n  {x}' for x in v])
     if not apply or not any(diff.values()):

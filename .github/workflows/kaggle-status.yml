@@ -80,7 +80,7 @@ jobs:
         run: |
           K="$KAGGLE_USERNAME/magi-reboot-v1-gpu"
           mkdir -p /tmp/lg && cd /tmp/lg
-          timeout 240 kaggle kernels logs "$K" > current.raw 2>&1 || true
+          cp /tmp/log.txt current.raw 2>/dev/null || true  # 上の状態確認で取得済みのログ（kernels logs -f）
           [ -f /tmp/st/store.pack ] && cp /tmp/st/store.pack . || kaggle datasets download "$KAGGLE_USERNAME/magi-store" -f store.pack -p . -o -q || true
           for z in *.zip; do [ -f "$z" ] && unzip -qo "$z"; done
           [ -f store.pack ] && tar -xf store.pack --wildcards 'logs/*' 2>/dev/null || true

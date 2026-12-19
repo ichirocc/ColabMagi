@@ -77,6 +77,7 @@ def test_round_score_counts_semantic():
 
 def test_sparsemax():
     """COMET の層混合に使う sparsemax。"""
-    import torch
+    import pytest
+    torch = pytest.importorskip('torch')
     assert torch.allclose(SE._sparsemax(torch.tensor([1.0, 1.0])), torch.tensor([0.5, 0.5]))
     assert torch.allclose(SE._sparsemax(torch.tensor([3.0, 0.0, -1.0])), torch.tensor([1.0, 0.0, 0.0]))

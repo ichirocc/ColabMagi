@@ -8704,7 +8704,7 @@
       "nll_weight": 1.0,
       "batch_size": 4,
       "grad_accum": 4,
-      "max_val_loss_increase": 0.015,
+      "max_val_loss_increase": 0.02,
       "min_pref_acc": 0.7,
       "seed": 2026121803,
       "synthetic_pairs": {

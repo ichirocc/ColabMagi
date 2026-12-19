@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import time
 import shutil
 import sys
 import tarfile
@@ -168,6 +169,29 @@ def read_result(outdir: str) -> dict:
     return json.load(open(p, encoding='utf-8'))
 
 
+def _save_full_log(outdir: str, work: str, res: dict) -> None:
+    """Kaggle の実行ログ全体を保管場所（非公開）の logs/ に残す。Actions のログには末尾しか出ないため、
+    あとから警告・異常を見直せるようにする（kaggle-status.yml の show_log で警告だけを抜き出して表示）。"""
+    import glob, json, re
+    logs = sorted(glob.glob(os.path.join(outdir, '*.log')))
+    if not logs:
+        return
+    os.makedirs(os.path.join(work, 'logs'), exist_ok=True)
+    stages = res.get('stages') or []
+    tag = '-'.join(stages.split(',') if isinstance(stages, str) else stages) or 'run'
+    dst = os.path.join(work, 'logs', f"{time.strftime('%Y%m%d_%H%M', time.gmtime())}_{tag}_{res.get('nonce', '')}.txt")
+    out = []
+    raw = open(logs[0], encoding='utf-8', errors='replace').read()
+    for m in re.finditer(r'"data":"((?:[^"\\]|\\.)*)"', raw):  # Kaggle のログは JSON 断片の並び → 本文だけにする
+        try:
+            out.append(json.loads('"' + m.group(1) + '"'))
+        except ValueError:
+            pass
+    with open(dst, 'w', encoding='utf-8') as f:
+        f.write(''.join(out) if out else raw)
+    print(f'📝 実行ログ全体を保存: logs/{os.path.basename(dst)}（{os.path.getsize(dst):,} B）')
+
+
 def collect(outdir: str, work: str, allow_promote: bool) -> int:
     """戻り値: 0=完了 / 3=一時停止（続きあり） / 5=異常終了・1回だけやり直す / 1=失敗 / 4=同じところで止まり続けている
 
@@ -206,6 +230,7 @@ def collect(outdir: str, work: str, allow_promote: bool) -> int:
     if nonce:
         with open(mark, 'w') as f:
             f.write(nonce)
+    _save_full_log(outdir, work, res)
     # 番犬の打ち切り（固まり・非常ブレーキ）が、新しく終わったステージなしで続いた回数。2回続いたら自動続行しない
     streak_p = os.path.join(flags, 'stall_streak')
     streak = int(open(streak_p).read() or 0) if os.path.isfile(streak_p) else 0

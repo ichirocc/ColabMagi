@@ -78,6 +78,7 @@ PUSH_PATTERNS = [
     'care_ref_cache.json',           # CareRef-200 の訳（同じアダプターなら再利用）
     'stat_eval_care_ref_outputs_*.json',
     'stat_eval_rescore*',
+    'logs/*',                        # Kaggle の実行ログ全体（Actions には末尾しか出ないため）
 ]
 
 # 本番に効くファイル。allow_promote=False のときは前のバージョンのまま

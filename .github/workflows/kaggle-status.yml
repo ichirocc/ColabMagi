@@ -14,6 +14,11 @@ on:
         type: boolean
         required: false
         default: false
+      show_log:
+        description: '実行ログ全体（いま動いているもの＋保管場所 logs/ の最近の実行）から警告・異常の行だけを表示する'
+        type: boolean
+        required: false
+        default: false
       upload_drop:
         description: '（Claude 用）Drive のファイルを暗号化して受け取り magi-store に取り込む（鍵はこの実行の中だけ）'
         type: boolean
@@ -70,6 +75,16 @@ jobs:
                       print(f'===== {m.name} ({m.size} B) =====')
                       print(t.extractfile(m).read().decode('utf-8', 'replace'))
           PY
+      - name: 実行ログの警告・異常だけを表示（読み取りのみ）
+        if: ${{ inputs.show_log }}
+        run: |
+          K="$KAGGLE_USERNAME/magi-reboot-v1-gpu"
+          mkdir -p /tmp/lg && cd /tmp/lg
+          timeout 240 kaggle kernels logs "$K" > current.raw 2>&1 || true
+          [ -f /tmp/st/store.pack ] && cp /tmp/st/store.pack . || kaggle datasets download "$KAGGLE_USERNAME/magi-store" -f store.pack -p . -o -q || true
+          for z in *.zip; do [ -f "$z" ] && unzip -qo "$z"; done
+          [ -f store.pack ] && tar -xf store.pack --wildcards 'logs/*' 2>/dev/null || true
+          python3 "$GITHUB_WORKSPACE/runner/log_scan.py" current.raw $(ls -1t logs/*.txt 2>/dev/null | head -6)
       - name: 保存済みの訳をいまのルールで採点し直す（読み取りのみ）
         if: ${{ inputs.rescore }}
         run: |

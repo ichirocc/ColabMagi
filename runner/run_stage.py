@@ -244,8 +244,8 @@ def main() -> int:
             return 3
         result.setdefault('done', []).append(st)
         _save_result()
-        if st == 'cpo' and not result.get('cpo_adopted'):
-            print('🛑 [強化ラウンド] CPO が採否チェックで不採用（重みは元のまま）→ このラウンドの loop・gate は行わず、自動の強化を止めます')
+        if st == 'cpo' and not result.get('cpo_adopted') and not result.get('opsd_adopted'):
+            print('🛑 [強化ラウンド] CPO も自己蒸留（OPSD）も採否チェックで不採用（重みは元のまま）→ このラウンドの loop・gate は行わず、自動の強化を止めます')
             result['round_stop'] = 'cpo_rejected'
             _save_result()
             break
@@ -271,17 +271,63 @@ def _write_rounds(work_dir: str, rd: dict) -> None:
         json.dump(rd, f, ensure_ascii=False, indent=2)
 
 
-def _want_next_round(cfg: dict, rd: dict, mine: dict, promoted: bool) -> bool:
+BEST_ADAPTER = 'adapter_reboot_v2_best'  # 強化ラウンドで判定がいちばん良かった候補（悪くなったら次のラウンドの前にここへ戻す）
+
+
+def _track_best(work_dir: str, rd: dict, score, P=None) -> None:
+    """判定の良さ（P.gate_round_score）が最良を更新したら、いまの候補アダプターを BEST_ADAPTER に写す。"""
+    if score is None:
+        return
+    label = f"ラウンド {rd.get('rounds', 0)}" if rd.get('rounds') else '学習直後'
+    best = rd.get('best')
+    if best is None or list(score) > list(best.get('score') or []):
+        src = os.path.join(work_dir, 'adapter_reboot_v2')
+        if os.path.isfile(os.path.join(src, 'adapter_config.json')):
+            dst = os.path.join(work_dir, BEST_ADAPTER)
+            shutil.rmtree(dst, ignore_errors=True)
+            shutil.copytree(src, dst)
+        rd['best'] = {'score': list(score), 'round': int(rd.get('rounds', 0)), 'label': label}
+        rd['no_improve'] = 0
+        rd['last_is_best'] = True
+        print(f'🏅 [強化ラウンド] 判定の良さ {list(score)} が最良（{label}）→ この候補を残します')
+    else:
+        rd['no_improve'] = int(rd.get('no_improve', 0)) + 1
+        rd['last_is_best'] = False
+        print(f"📉 [強化ラウンド] 判定の良さ {list(score)} は最良 {best.get('score')}（{best.get('label')}）に届かず"
+              f"（{rd['no_improve']} 回目）→ 次のラウンドは最良の候補から始めます")
+
+
+def _restore_best_if_worse(work_dir: str, rd: dict) -> None:
+    """前のラウンドの判定が最良より悪ければ、最良の候補アダプターに戻してから次のラウンドを始める。"""
+    if rd.get('last_is_best', True) or not rd.get('best'):
+        return
+    src = os.path.join(work_dir, BEST_ADAPTER)
+    if not os.path.isfile(os.path.join(src, 'adapter_config.json')):
+        return
+    dst = os.path.join(work_dir, 'adapter_reboot_v2')
+    shutil.rmtree(dst, ignore_errors=True)
+    shutil.copytree(src, dst)
+    print(f"↩️ [強化ラウンド] 前のラウンドは最良より悪かったので、最良の候補（{rd['best'].get('label')}）から始めます")
+
+
+def _want_next_round(cfg: dict, rd: dict, mine: dict, promoted: bool, plan: dict = None) -> bool:
     """gate→採取のあと、次の強化ラウンド（cpo→loop→gate）を自動で始めるか。
-    ゲート合格（承認待ち）なら止める / 上限回数に達したら止める / 自己蒸留の新しい CPO が少なければ止める"""
+    ゲート合格（承認待ち）なら止める / 上限回数に達したら止める / 2 回続けて良くならなければ止める /
+    判定の落ち方から重点（錨・分野）が立てば続ける / それも無く自己蒸留の新しい CPO が少なければ止める"""
     rc = ((cfg.get('distill') or {}).get('rounds') or {})
-    if not rc.get('enabled', False) or promoted or not mine:
+    if not rc.get('enabled', False) or promoted:
         return False
     if int(rd.get('rounds', 0)) >= int(rc.get('max_rounds', 3)):
-        print(f"ℹ️ [強化ラウンド] 上限 {rc.get('max_rounds', 3)} 回に達したので止めます")
+        print(f"ℹ️ [強化ラウンド] 上限 {rc.get('max_rounds', 3)} 回に達したので止めます（最良は {rd.get('best', {}).get('label')}）")
         return False
-    if int(mine.get('self_cpo_added', 0)) < int(rc.get('min_new_cpo', 30)):
-        print(f"ℹ️ [強化ラウンド] 自己蒸留の新しい CPO が {mine.get('self_cpo_added', 0)} 件（{rc.get('min_new_cpo', 30)} 件未満）なので止めます")
+    if int(rd.get('no_improve', 0)) >= int(rc.get('max_no_improve', 2)):
+        print(f"ℹ️ [強化ラウンド] {rd.get('no_improve')} 回続けて判定が良くならないので止めます（最良は {rd.get('best', {}).get('label')}）")
+        return False
+    if plan and (plan.get('anchor_dirs') or plan.get('focus_domains')):
+        print(f"🔁 [強化ラウンド] 判定の落ち方から重点を立てたので次のラウンドへ: {' / '.join(plan.get('reasons') or [])}")
+        return True
+    if not mine or int(mine.get('self_cpo_added', 0)) < int(rc.get('min_new_cpo', 30)):
+        print(f"ℹ️ [強化ラウンド] 自己蒸留の新しい CPO が {(mine or {}).get('self_cpo_added', 0)} 件（{rc.get('min_new_cpo', 30)} 件未満）で重点も無いので止めます")
         return False
     print(f"🔁 [強化ラウンド] 自己蒸留の CPO +{mine.get('self_cpo_added', 0)} 件 → 次のラウンド（cpo→loop→gate）を自動で始めます")
     return True
@@ -316,11 +362,14 @@ def _run_one(P, a, st, build, result, sync):
                 raise RuntimeError(f'{fn} がありません。先に prepare を実行してください')
             shutil.copy2(src, os.path.join(a.out_dir, fn))
         rd = _read_rounds(a.work_dir)
+        _restore_best_if_worse(a.work_dir, rd)
         rd['rounds'] = int(rd.get('rounds', 0)) + 1
         rep = P.train_reboot_v1(work_dir=a.work_dir, out_dir=a.out_dir, cpo_only=True) or {}
         result['cpo_adopted'] = bool(rep.get('phase3_cpo_adopted'))
+        result['opsd_adopted'] = bool(rep.get('phase3_opsd_adopted'))
         result['cpo_round'] = rd['rounds']
         rd.setdefault('history', []).append({'round': rd['rounds'], 'cpo_status': rep.get('phase3_cpo_status'),
+                                             'opsd': (rep.get('opsd') or {}).get('status'),
                                              'cpo_pairs': rep.get('cpo_pairs'), 'ts': time.strftime('%Y-%m-%dT%H:%MZ', time.gmtime())})
         _write_rounds(a.work_dir, rd)
         if sync:
@@ -348,7 +397,16 @@ def _run_one(P, a, st, build, result, sync):
                                                                  seed=2026121901 + 7919 * int(rd.get('rounds', 0)))
             except Exception as e:
                 print(f'⚠️ 蒸留用の誤訳採取を省略: {type(e).__name__}: {e}')
-            result['next_round'] = _want_next_round(P._load_rules_cfg(a.work_dir), rd, result.get('distill_mine'), promoted)
+            plan = None
+            if hasattr(P, 'plan_next_distill_round') and not promoted:
+                try:
+                    plan = P.plan_next_distill_round(work_dir=a.work_dir, rep=rep)
+                    result['plan'] = {k: plan.get(k) for k in ('reasons', 'score', 'focus_domains', 'anchor_dirs', 'anchor_n')}
+                    _track_best(a.work_dir, rd, plan.get('score'), P)
+                    _write_rounds(a.work_dir, rd)
+                except Exception as e:
+                    print(f'⚠️ 次のラウンドの作戦づくりを省略: {type(e).__name__}: {e}')
+            result['next_round'] = _want_next_round(P._load_rules_cfg(a.work_dir), rd, result.get('distill_mine'), promoted, plan)
         if sync:
             store.push(a.work_dir, f"gate: {'合格' if promoted else '見送り'}", allow_promote=a.allow_promote,
                        pending=promoted and not a.allow_promote)

@@ -102,3 +102,20 @@ def test_opsd_anchor_rejects_when_general_chrf_drops(monkeypatch, tmp_path):
     _, adopted, info = P._run_phase3_opsd(model, tok, rows, cfg, 200, lambda: 1.0, 1.0, False, False, [1], 4, rows[:4],
                                           anchor_rows=gen, anchor_adapter=str(tmp_path / 'prod'))
     assert not adopted and '一般文' in info['reason']
+
+
+def test_opsd_focus_rows_take_half(monkeypatch):
+    model, tok = _tiny()
+    rows = [{'src_lang': 'ja', 'tgt_lang': 'ne', 'source': f'あいう{i}', 'target': f'abc {i}.'} for i in range(12)]
+    focus = [{'src_lang': 'ne', 'tgt_lang': 'ja', 'source': f'xyz {i}', 'target': f'かきく{i}。'} for i in range(12)]
+    seen = []
+
+    def fake(m, t, prompts, *a, label='', **k):
+        if label == 'OPSD:生徒':
+            seen.extend(prompts)
+        return ['abd 1.' if 'ne' in p[-40:] else 'かきけ1。' for p in prompts]
+    monkeypatch.setattr(P, '_translate_batched_safe', fake)
+    cfg = {'enabled': True, 'n_sources': 8, 'top_k': 4, 'batch_size': 2, 'grad_accum': 2, 'learning_rate': 1e-2,
+           'nll_weight': 0.5, 'max_val_loss_increase': 1.0, 'val_chrf_items': 4, 'min_chrf_gain': -100.0, 'focus_share': 0.5}
+    P._run_phase3_opsd(model, tok, rows, cfg, 200, lambda: 1.0, 1.0, False, False, [1], 4, rows[:4], focus_rows=focus)
+    assert sum('xyz' in p for p in seen) == 4 and len(seen) == 8

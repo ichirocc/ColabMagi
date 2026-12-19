@@ -2684,7 +2684,7 @@ def _run_phase4_annealing(model, ann_path: str, ann_cfg: dict, tok_fn, collator,
 def _run_phase3_opsd(model, tokenizer, src_rows: list, opsd_cfg: dict, max_seq_len: int, eval_fn, base_loss: float,
                      use_bf16: bool, has_cuda: bool, stop_ids, inf_bs: int, val_rows: list, cfg: dict = None,
                      prohib_num_eval_items: list = None, exclude_keys=None, anchor_rows: list = None,
-                     anchor_adapter: str = None):
+                     anchor_adapter: str = None, focus_rows: list = None):
     """[ColabMagi 2026-12-19] オンポリシー自己蒸留（OPSD, arXiv 2601.18734 の翻訳版）＋先生の上位候補の事前保存（オフライン蒸留）。
     1) いまのモデルが普段のプロンプトで訳す（生徒の訳 = オンポリシー）
     2) 同じモデルに正解訳を用語集として見せたプロンプト（先生役）で、生徒の訳の各位置の上位 k 候補の確率を 1 回だけ計算して保存
@@ -2717,9 +2717,14 @@ def _run_phase3_opsd(model, tokenizer, src_rows: list, opsd_cfg: dict, max_seq_l
     tag_ids = tokenizer('<|plamo:tag|>', add_special_tokens=False).input_ids or [tokenizer.eos_token_id]
     pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
 
-    rows = _opsd_pick_sources(src_rows, n_src, seed, exclude_keys)
+    # 重点ラウンド: 前回の判定で落ちた分野（学習データのうち、その分野のルールが当てはまる原文）を半分まで混ぜる
+    f_rows = _opsd_pick_sources(focus_rows, int(n_src * float(opsd_cfg.get('focus_share', 0.5))), seed + 3, exclude_keys) if focus_rows else []
+    _fk = {(r.get('src_lang'), r.get('tgt_lang'), (r.get('source') or '').strip()) for r in f_rows}
+    rows = f_rows + _opsd_pick_sources(src_rows, n_src - len(f_rows), seed, set(exclude_keys or set()) | _fk)
     if not rows:
         return base_loss, False, info
+    if f_rows:
+        print(f'🎯 [Phase3:OPSD] 前回の判定で弱かった分野の文 {len(f_rows)} 件を重点に混ぜます（全 {len(rows)} 件）')
     anc_cfg = opsd_cfg.get('anchor') or {}
     a_rows, a_val = [], []
     if anchor_rows and anchor_adapter and anc_cfg.get('enabled', False) and os.path.isfile(os.path.join(anchor_adapter, 'adapter_config.json')):
@@ -3536,11 +3541,22 @@ def train_reboot_v1(
                                             and not _r.get('glossary'):
                                         _anc_rows.append(_r)
                     _anc_ad = os.path.join(work_dir, (opsd_cfg.get('anchor') or {}).get('teacher_adapter', 'adapter_production_current'))
+                    _focus_rows, _plan = [], (_read_json_safe(os.path.join(work_dir, DISTILL_FOCUS_FILE)) if cpo_only else {}) or {}
+                    if _plan:  # 強化ラウンド: 前回の判定から立てた重点（錨の量・弱い方向・落ちた分野）を反映
+                        opsd_cfg = dict(opsd_cfg, anchor=dict(opsd_cfg.get('anchor') or {}, n_sources=int(_plan.get('anchor_n', 400))))
+                        if _plan.get('anchor_dirs'):
+                            _ad = set(_plan['anchor_dirs'])
+                            _anc_w = [r for r in _anc_rows if f"{r.get('src_lang')}->{r.get('tgt_lang')}" in _ad]
+                            _anc_rows = _anc_w + [r for r in _anc_rows if f"{r.get('src_lang')}->{r.get('tgt_lang')}" not in _ad][:len(_anc_w) // 2]
+                        _focus_rows = _focus_rows_for_domains(_opsd_src + [r for r in _anc_rows], cfg, _plan.get('focus_domains') or [])
+                        print(f"🧭 [強化ラウンド] 重点: 錨 {_plan.get('anchor_n')} 文（弱い方向 {_plan.get('anchor_dirs')}）"
+                              f"・分野 {_plan.get('focus_domains')} → 学習データから {len(_focus_rows)} 文")
                     _opsd_base = _eval_val_loss_for_cpo()
                     final_loss, _opsd_ok, _opsd_info = _run_phase3_opsd(
                         model, tokenizer, _opsd_src, opsd_cfg, int(tr_cfg['max_seq_len']), _eval_val_loss_for_cpo, _opsd_base,
                         use_bf16, has_cuda, _stop2, int(rt.get('inf_bs', 24)), _opsd_val, cfg=cfg,
-                        prohib_num_eval_items=locals().get('_pn_eval_items') or [], anchor_rows=_anc_rows, anchor_adapter=_anc_ad)
+                        prohib_num_eval_items=locals().get('_pn_eval_items') or [], anchor_rows=_anc_rows, anchor_adapter=_anc_ad,
+                        focus_rows=_focus_rows)
                     del _anc_rows
                     cpo_info['opsd'] = _opsd_info
                     del _opsd_src, _opsd_val
@@ -3617,7 +3633,8 @@ def train_reboot_v1(
     print('👉 次にセル4を実行して、Dev 159問 Smart Auto-Loop（3層トリアージ＋候補GGUF生成）を行ってください。')
     return {'base_pre_loss': pre_p1, 'phase1_loss': post_p1, 'phase2_loss': post_p2, 'phase3_cpo_loss': final_loss,
             'phase3_cpo_pref_acc': cpo_pref_acc, 'phase3_cpo_adopted': cpo_adopted, 'phase3_cpo_status': cpo_status,
-            'cpo_only': bool(cpo_only), 'cpo_pairs': int(cpo_info.get('used', 0))}
+            'cpo_only': bool(cpo_only), 'cpo_pairs': int(cpo_info.get('used', 0)),
+            'phase3_opsd_adopted': (cpo_info.get('opsd') or {}).get('status') == 'adopted', 'opsd': cpo_info.get('opsd')}
 
 
 def run_smart_loop_and_triage(
@@ -4462,6 +4479,100 @@ def _glossary50_rows(work_dir: str, pipe: dict | None = None) -> list:
         return []
     with open(p, encoding='utf-8') as f:
         return [json.loads(ln) for ln in f if ln.strip()]
+
+
+DISTILL_FOCUS_FILE = 'distill_focus.json'
+
+
+def _rule_src_applies(rule: dict, sl: str, tl: str, s: str) -> bool:
+    """判定ルールがこの原文に当てはまるか（訳は見ない）。重点ラウンドで「その分野の文」を学習データから選ぶのに使う。"""
+    if (rule.get('sl') and rule['sl'] != sl) or (rule.get('tl') and rule['tl'] != tl):
+        return False
+    if rule.get('check') == 'ne_number_words':
+        return bool(_ne_numword_missing(s, ''))
+    hit = False
+    if rule.get('src_any'):
+        if not any(_src_word_hit(w, s, rule.get('src_word_boundary', False)) for w in rule['src_any']):
+            return False
+        hit = True
+    if rule.get('src_regex'):
+        if not re.search(rule['src_regex'], s):
+            return False
+        hit = True
+    return hit
+
+
+def _focus_rows_for_domains(rows: list, cfg: dict, domains: list) -> list:
+    """学習データ（rows）のうち、domains の判定ルールが当てはまる原文の行。ベンチの文そのものは使わない（分野単位の重点化）。"""
+    if not domains:
+        return []
+    rules = [r for r in (cfg.get('semantic_weakness_rules') or []) if r.get('domain') in set(domains)]
+    out, seen = [], set()
+    for r in rows:
+        k = (r.get('src_lang'), r.get('tgt_lang'), (r.get('source') or '').strip())
+        if not k[2] or k in seen or not (r.get('target') or '').strip():
+            continue
+        if any(_rule_src_applies(ru, k[0], k[1], k[2]) for ru in rules):
+            seen.add(k)
+            out.append(r)
+    return out
+
+
+def gate_round_score(rep: dict) -> list:
+    """判定結果の良さ（大きいほど良い。辞書順で比べる）: 満たせなかった条件の少なさ・致命エラーの差・Blind 純増・
+    FLORES・CareRef の差・FieldReg の差。強化ラウンドで「前より良くなったか」を決め、悪くなったら最良の重みへ戻すのに使う。"""
+    reason = (rep or {}).get('promotion_reason') or ''
+    n_fail = 0 if (rep or {}).get('promoted') else max(1, len([x for x in reason.split('昇格見送り:')[-1].split('→')[0].split(' / ') if x.strip()]))
+    cb, bb = (rep or {}).get('candidate_blind') or {}, (rep or {}).get('baseline_blind') or {}
+    crit = int(bb.get('critical_errs', 0) or 0) - int(cb.get('critical_errs', 0) or 0)
+    net = int(((rep or {}).get('mcnemar_blind') or {}).get('net_gain', 0) or 0)
+    fl = float(((rep or {}).get('flores_200_devtest') or {}).get('delta_overall') or 0.0)
+    cr = float(((rep or {}).get('care_ref_200') or {}).get('delta_overall') or 0.0)
+    fr = (rep or {}).get('field_regression_48') or {}
+    frd = int(fr.get('delta_hits') or 0)
+    return [-n_fail, crit, net + frd, round(fl + cr, 3)]
+
+
+def plan_next_distill_round(work_dir: str = DEFAULT_WORK_DIR, rep: dict = None) -> dict:
+    """[ColabMagi 2026-12-20] 判定に落ちた理由から、次の強化ラウンドの重点を決めて distill_focus.json に書く。
+    - FLORES（一般文）が本番より低い → 本番を先生にした錨の文を増やし、下がった方向を優先
+    - Blind で落ちた分野（判定ルールの domain）→ その分野のルールが当てはまる学習データの文を OPSD の半分まで混ぜる
+    - FieldReg-48 で落ちた分類・Glossary-50 の取りこぼしは記録（分類の文は学習データに少ないので数だけ残す）
+    ベンチの文そのものは学習に使わない（分野・方向という粒度でだけ重点化する）。"""
+    import collections, json, os, time
+    cfg = _load_rules_cfg(work_dir)
+    pipe = cfg['pipeline']
+    if rep is None:
+        rep = _read_json_safe(os.path.join(work_dir, pipe['stat_eval_report_json'])) or {}
+    fails = _read_json_safe(os.path.join(work_dir, pipe['stat_eval_report_json'].replace('.json', '_failures.json'))) or {}
+    dom = collections.Counter()
+    for r in fails.get('rows') or []:
+        if r.get('set') == 'blind' and r.get('change') in ('regressed', 'both_fail'):
+            for e in r.get('cand_errs') or []:
+                if str(e).startswith('sem:'):
+                    dom[e[4:]] += 2 if r['change'] == 'regressed' else 1
+    known = {x.get('domain') for x in cfg.get('semantic_weakness_rules') or []}
+    focus = [d for d, _ in dom.most_common() if d in known][:4]
+    reasons = []
+    fl = rep.get('flores_200_devtest') or {}
+    weak_dirs = sorted(d for d, v in (fl.get('delta_by_dir') or {}).items() if v is not None and v < 0)
+    anchor_n = 400
+    if fl and float(fl.get('delta_overall') or 0) < 0:
+        anchor_n = 800
+        reasons.append(f"一般文 FLORES {float(fl['delta_overall']):+.2f} → 本番を先生にした錨を {anchor_n} 文に（弱い方向 {weak_dirs}）")
+    if focus:
+        reasons.append(f'Blind で落ちた分野 {dict((d, dom[d]) for d in focus)} → その分野の学習データの文を重点に')
+    fr = rep.get('field_regression_48') or {}
+    if fr and not fr.get('guard_ok', True):
+        reasons.append(f"FieldReg-48 {fr.get('hits')}/{fr.get('n')}（現行 {fr.get('baseline_hits')}）: 落ちた分類 "
+                       + str(sorted({f.get('category') for f in fr.get('failures') or []})))
+    plan = {'ts': time.strftime('%Y-%m-%dT%H:%MZ', time.gmtime()), 'anchor_n': anchor_n,
+            'anchor_dirs': weak_dirs if anchor_n > 400 else [], 'focus_domains': focus,
+            'reasons': reasons, 'score': gate_round_score(rep), 'promotion_reason': rep.get('promotion_reason')}
+    with open(os.path.join(work_dir, DISTILL_FOCUS_FILE), 'w', encoding='utf-8') as f:
+        json.dump(plan, f, ensure_ascii=False, indent=2)
+    print('🧭 [強化ラウンドの作戦] ' + (' / '.join(reasons) if reasons else '特に重点なし（自己蒸留のみ）') + f" | 判定の良さ {plan['score']}")
+    return plan
 
 
 def _non_inferiority_check(mc: dict, reg_rate: float, gate: dict, ni: dict, cand_crit: int, base_crit: int,

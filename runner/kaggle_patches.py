@@ -174,6 +174,65 @@ def _ddp_train(trainer, saved: str):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+GEN2_MIN_PROMPTS = 300  # これより少ない翻訳は、2 枚目でモデルを読み込む手間の方が大きいので 1 枚で
+
+
+def _make_translate_2gpu(orig):
+    """翻訳（生成）を 2 枚の GPU で分担する。前半は親（1 枚目）、後半は子プロセス（2 枚目, runner/gen_child.py）で同時に訳す。
+    子が失敗したら後半も親が訳す（結果は同じ）。以降の翻訳も 1 枚に戻す。"""
+    def _translate(cur_model, tokenizer, prompts, stop_ids, init_bs, max_new_toks=192, pad_cache=None, label='', log_every=0):
+        import pickle, subprocess, sys, tempfile
+        devs = _ddp_devices()
+        prompts = list(prompts)
+        if len(devs) < 2 or len(prompts) < GEN2_MIN_PROMPTS or _PIPE['mod'] is None or os.environ.get('MAGI_GEN2_OFF') == '1':
+            return orig(cur_model, tokenizer, prompts, stop_ids, init_bs, max_new_toks=max_new_toks, pad_cache=pad_cache,
+                        label=label, log_every=log_every)
+        k = len(prompts) // 2
+        tmp = tempfile.mkdtemp(prefix='magi_gen2_')
+        proc = None
+        try:
+            adp = None
+            if hasattr(cur_model, 'peft_config'):
+                adp = os.path.join(tmp, 'adapter')
+                cur_model.save_pretrained(adp)
+                pc = cur_model.peft_config[getattr(cur_model, 'active_adapter', 'default')]
+                base_name = pc.base_model_name_or_path
+            else:
+                base_name = getattr(cur_model.config, '_name_or_path', '')
+            mod = _PIPE['mod']
+            spec = {'pipe_dir': os.path.dirname(os.path.abspath(mod.__file__)), 'pipe_mod': mod.__name__, 'base': base_name,
+                    'dtype': str(next(cur_model.parameters()).dtype).replace('torch.', ''), 'adapter': adp,
+                    'prompts': prompts[k:], 'stop_ids': list(stop_ids), 'init_bs': init_bs, 'max_new_toks': max_new_toks,
+                    'label': f'{label}:2枚目' if label else '2枚目', 'out': os.path.join(tmp, 'preds.json'), 'cpu': devs[0] == 'cpu'}
+            spec_p = os.path.join(tmp, 'spec.pkl')
+            with open(spec_p, 'wb') as f:
+                pickle.dump(spec, f)
+            env = dict(os.environ, MAGI_DDP_CHILD='1')
+            if not spec['cpu']:
+                env['CUDA_VISIBLE_DEVICES'] = devs[1]
+            print(f'🧮 [MAGI] 翻訳を 2 枚の GPU で分担: {label or ""} {len(prompts)} 問（1枚目 {k} / 2枚目 {len(prompts) - k}）', flush=True)
+            proc = subprocess.Popen([sys.executable, '-u', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'gen_child.py'), spec_p], env=env)
+            first = list(orig(cur_model, tokenizer, prompts[:k], stop_ids, init_bs, max_new_toks=max_new_toks, pad_cache=pad_cache,
+                              label=label, log_every=log_every))
+            while proc.poll() is None:
+                _beat()
+                time.sleep(5)
+            rc = proc.returncode
+            second = json.load(open(spec['out'], encoding='utf-8')) if rc == 0 and os.path.isfile(spec['out']) else None
+            if second is None or len(second) != len(prompts) - k:
+                os.environ['MAGI_GEN2_OFF'] = '1'
+                print(f'⚠️ [MAGI] 2 枚目の翻訳に失敗（終了コード {rc}）→ 後半も 1 枚目で訳します（以降の翻訳も 1 枚）', flush=True)
+                second = list(orig(cur_model, tokenizer, prompts[k:], stop_ids, init_bs, max_new_toks=max_new_toks,
+                                   pad_cache=pad_cache, label=label, log_every=log_every))
+            return first + list(second)
+        finally:
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+            shutil.rmtree(tmp, ignore_errors=True)
+    _translate._magi_gen2 = True
+    return _translate
+
+
 def _beat() -> None:
     hb = os.environ.get('MAGI_HEARTBEAT')
     if hb:
@@ -352,6 +411,11 @@ def apply(pipeline_module=None) -> dict:
                 return _orig(*a, **kw)
         _translate_fp16._magi_patched = True
         pipeline_module._translate_batched_safe = _translate_fp16
+
+    # --- 翻訳（loop/gate）を 2 枚の GPU で分担（T4x2・MAGI_DDP_DEVICES があるときだけ） ---
+    if pipeline_module is not None and _ddp_devices() and hasattr(pipeline_module, '_translate_batched_safe') \
+            and not getattr(pipeline_module._translate_batched_safe, '_magi_gen2', False):
+        pipeline_module._translate_batched_safe = _make_translate_2gpu(pipeline_module._translate_batched_safe)
 
     print(f"🔧 [MAGI] Kaggle 補助: fp16={use_fp16} / モデル版={model_rev.split('@')[-1][:7] or '最新'} / 時間上限={'あり' if deadline else 'なし'}"
           f"（残り {max(0, deadline - time.time()) / 3600:.1f} 時間） / 再開={'あり' if resume_dir else 'なし'}", flush=True)

@@ -1435,6 +1435,19 @@ def prepare_reboot_v1_data(
         seen_basenames.add(DISTILL_SFT_FILE)
         print(f'🧑‍🏫 アクティブ蒸留の対訳を学習に合流: {DISTILL_SFT_FILE}')
 
+    # [ColabMagi 2026-12-19] Phase 2 に指定したファイルは、除外接頭辞（care_ など）に当たっても必ず読む。
+    # 以前は care_user_fix_20261219.jsonl が 'care_' 除外に当たり、黙って 0 行になっていた
+    for fn in list(prep.get('phase2_polish_files', [])) + list(prep.get('phase2_guaranteed_files', [])):
+        if fn in seen_basenames:
+            continue
+        p = os.path.join(work_dir, fn)
+        if os.path.isfile(p):
+            ordered_paths.append((p, fn))
+            seen_basenames.add(fn)
+            print(f'📌 Phase 2 指定ファイルを学習に合流: {fn}')
+        else:
+            print(f'⚠️⚠️ Phase 2 指定ファイルが見つかりません: {fn}（この分は学習に入りません）')
+
     extra_candidates = sorted(glob.glob(f'{work_dir}/care_*.jsonl')) + sorted(
         glob.glob(f'{extract_dir}/**/care_*.jsonl', recursive=True)
     )

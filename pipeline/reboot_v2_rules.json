@@ -60,7 +60,8 @@
     ],
     "phase2_polish_files": [
       "reboot_v2_care_core.jsonl",
-      "care_user_fix_20261219.jsonl"
+      "care_user_fix_20261219.jsonl",
+      "care_gov_kaigo_nihongo_20261219.jsonl"
     ],
     "phase2_replay_ratio": 1.0,
     "exclude_file_prefixes": [
@@ -7430,7 +7431,8 @@
     "phase2_max_per_direction": 700,
     "phase2_guaranteed_files": [
       "reboot_v2_care_core.jsonl",
-      "care_user_fix_20261219.jsonl"
+      "care_user_fix_20261219.jsonl",
+      "care_gov_kaigo_nihongo_20261219.jsonl"
     ],
     "phase2_faithfulness_oversample": 3,
     "faithfulness_filter": {

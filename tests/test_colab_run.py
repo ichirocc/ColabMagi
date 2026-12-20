@@ -18,10 +18,14 @@ def test_lock_is_held_only_until_expiry():
 
 
 def test_resume_queue_continues_same_request_only(tmp_path):
-    assert C.resume_queue('cpo,loop,gate', {}) == ['cpo', 'loop', 'gate']
-    assert C.resume_queue('cpo,loop,gate', {'requested': 'cpo,loop,gate', 'rest': ['loop', 'gate']}) == ['loop', 'gate']
-    assert C.resume_queue('gate', {'requested': 'cpo,loop,gate', 'rest': ['loop', 'gate']}) == ['gate']
-    assert C.resume_queue('cpo,loop,gate', {'requested': 'cpo,loop,gate', 'rest': []}) == ['cpo', 'loop', 'gate']
+    now = 1_000_000.0
+    m = {'requested': 'cpo,loop,gate', 'rest': ['loop', 'gate'], 'ts': now - 3600}
+    assert C.resume_queue('cpo,loop,gate', {}, now) == ['cpo', 'loop', 'gate']
+    assert C.resume_queue('cpo,loop,gate', m, now) == ['loop', 'gate']
+    assert C.resume_queue('gate', m, now) == ['gate']
+    assert C.resume_queue('cpo,loop,gate', dict(m, rest=[]), now) == ['cpo', 'loop', 'gate']
+    assert C.resume_queue('cpo,loop,gate', dict(m, ts=now - 25 * 3600), now) == ['cpo', 'loop', 'gate']  # 古い印では再開しない
+    assert C.resume_queue('cpo,loop,gate', {'requested': 'cpo,loop,gate', 'rest': ['gate']}, now) == ['cpo', 'loop', 'gate']
     C.write_mark(str(tmp_path), {'requested': 'gate', 'rest': []})
     assert C.read_mark(str(tmp_path))['requested'] == 'gate' and C.read_mark(str(tmp_path / 'none')) == {}
 

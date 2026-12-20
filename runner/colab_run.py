@@ -19,6 +19,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -39,6 +40,7 @@ def next_stages(stages: list, res: dict, rc: int) -> str:
 
 
 MARK = os.path.join('magi_flags', 'colab_chain.json')
+MARK_MAX_AGE_S = 24 * 3600  # 古い印では再開しない（その間に Kaggle 側で別の実行が進んでいるかもしれない）
 
 
 def read_mark(work: str) -> dict:
@@ -53,10 +55,11 @@ def write_mark(work: str, mark: dict) -> None:
     json.dump(mark, open(os.path.join(work, MARK), 'w', encoding='utf-8'), ensure_ascii=False)
 
 
-def resume_queue(requested: str, mark: dict) -> list:
+def resume_queue(requested: str, mark: dict, now: float | None = None) -> list:
     """前回、同じ依頼の途中で切れていたら残りのステージ。そうでなければ依頼どおり。"""
     rest = [s for s in (mark.get('rest') or []) if s]
-    if mark.get('requested') == requested and rest:
+    fresh = (now if now is not None else time.time()) - float(mark.get('ts') or 0) < MARK_MAX_AGE_S
+    if mark.get('requested') == requested and rest and fresh:
         return rest
     return [s for s in requested.split(',') if s]
 
@@ -100,14 +103,28 @@ def main() -> int:
         print('❌ GPU がありません。Colab のメニュー「ランタイム → ランタイムのタイプを変更」で GPU（T4 など）を選んでください')
         return 2
     if not a.skip_pip:  # Kaggle と同じ: 1 回の pip でまとめて入れる（Colab 標準の kaggle は古いので一緒に更新）
-        subprocess.check_call([sys.executable, '-m', 'pip', 'install', '-q', '-U', 'kaggle', *PIP])
+        subprocess.check_call([sys.executable, '-m', 'pip', 'install', '-q', '-U', 'kaggle', 'six', *PIP])
     busy = _kaggle_busy()
     if busy:
         print(f'⛔ Kaggle 側で翻訳の学習が動いています（{busy}）。同時には動かしません。終わってからもう一度実行してください')
         return colab_lock.BUSY_RC
     stages = [s.strip() for s in a.stages.split(',') if s.strip()]
     holder = f'colab-{int(t0)}'
+    prev = colab_lock.read()
+    if colab_lock.is_held(prev):
+        print(f"⚠️ 前の Colab の札が残っています（{prev.get('stages')}・期限 {prev.get('until_utc')}）。切れた実行の続きなら問題ありません。"
+              '別の Colab がいま動いているなら、このセルを止めてください', flush=True)
     colab_lock.write(colab_lock.make(holder, ','.join(stages)))
+    state = {'stages': ','.join(stages), 'stop': False}
+
+    def _beat():  # 長いステージ（一から学習・判定）でも札が切れないよう、動いている間は期限を延ばし続ける
+        while not state['stop']:
+            for _ in range(colab_lock.BEAT_S // 5):
+                if state['stop']:
+                    return
+                time.sleep(5)
+            colab_lock.write(colab_lock.make(holder, state['stages']))
+    threading.Thread(target=_beat, daemon=True).start()
     work, logs = f'{a.root}/work', f'{a.root}/logs'
     for d in (work, logs):
         os.makedirs(d, exist_ok=True)
@@ -129,7 +146,7 @@ def main() -> int:
             st = queue[0]
             res_json = f'{a.root}/result_{hop}.json'
             # 1 ステージずつ動かす。ステージが終わると保管場所に保存され、そのとき「残り」の印も一緒に保存される
-            env['MAGI_CHAIN_MARK'] = json.dumps({'requested': requested, 'rest': queue[1:], 'holder': holder})
+            env['MAGI_CHAIN_MARK'] = json.dumps({'requested': requested, 'rest': queue[1:], 'holder': holder, 'ts': int(time.time())})
             rc = _tee([sys.executable, '-u', f'{HERE}/run_stage.py', '--stage', st, '--work-dir', work,
                        '--out-dir', f'{a.root}/out', '--extract-dir', f'{a.root}/data', '--result-json', res_json], full_log, env)
             res = json.load(open(res_json, encoding='utf-8')) if os.path.isfile(res_json) else {}
@@ -150,19 +167,19 @@ def main() -> int:
                     print(f'⏹️ {a.max_hours} 時間を過ぎたので、次（{nxt}）は始めません。もう一度このセルを実行すると次のラウンドを始めます')
                 elif nxt:
                     requested, queue = nxt, nxt.split(',')
-            if queue:
-                colab_lock.write(colab_lock.make(holder, ','.join(queue)))  # 期限を延ばす
+            state['stages'] = ','.join(queue)
         try:  # ログ全体を保管場所に残す（Kaggle の実行と同じ logs/）。最後まで終わっていれば「残り」の印も消す
             store.pull(work)
             if os.path.isfile(full_log):
                 os.makedirs(f'{work}/logs', exist_ok=True)
                 shutil.copy2(full_log, f'{work}/logs/{os.path.basename(full_log)}')
             if not queue:
-                write_mark(work, {'requested': requested, 'rest': [], 'holder': holder})
+                write_mark(work, {'requested': requested, 'rest': [], 'holder': holder, 'ts': int(time.time())})
             store.push(work, f"colab {','.join(done_all) or '-'}: 実行ログ")
         except Exception as e:  # noqa: BLE001
             print(f'⚠️ ログの保存を省略: {type(e).__name__}: {str(e)[:200]}')
     finally:
+        state['stop'] = True
         colab_lock.write(colab_lock.make(holder, '', held=False))
     return rc
 

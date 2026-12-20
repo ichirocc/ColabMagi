@@ -183,6 +183,9 @@ class CometScorer:
 
 
 # ---------------------------------------------------------------- 判定役 LLM
+JUDGE_MIN_GIB = 17  # Qwen2.5-7B fp16（約 15.2GiB）＋作業分
+
+
 class Judge:
     def __init__(self, model_id: str = JUDGE_MODEL):
         import torch
@@ -201,6 +204,10 @@ class Judge:
             free, _tot = torch.cuda.mem_get_info(d)
             mm[d] = f'{max(1, int(free / 2**30 - 1.5))}GiB'
         mm['cpu'] = '0GiB'
+        _tot = sum(int(v[:-3]) for v in mm.values())
+        if _tot < JUDGE_MIN_GIB and 'qwen2.5-7b' in model_id.lower():
+            # 7B の fp16 は約 15GiB。足りないときは 15GB のダウンロードを始める前にやめる（Colab の T4 1 枚など）→ 未測定
+            raise RuntimeError(f'判定役 LLM に GPU メモリが足りません（空き合計 {_tot}GiB < {JUDGE_MIN_GIB}GiB）')
         self.m = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.float16, device_map='auto', max_memory=mm).eval()
         self.a = self.tok.encode('A', add_special_tokens=False)[0]
         self.b = self.tok.encode('B', add_special_tokens=False)[0]

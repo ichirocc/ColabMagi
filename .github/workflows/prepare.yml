@@ -34,6 +34,8 @@ jobs:
         with:
           python-version: '3.11'
       - run: pip install -q -U kaggle six  # kaggle 2.2.5 は six を依存に書き忘れている
+      - name: Colab が保管場所を使っていないことを確かめる（使用中なら止める）
+        run: python runner/colab_lock.py check
       - name: Drive の元データの取り込みを待つ（最大約4時間）
         if: inputs.wait_since != ''
         run: |

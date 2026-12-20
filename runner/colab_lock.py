@@ -1,8 +1,8 @@
 """Kaggle（Actions から起動）と Colab（手で起動）が同じ保管場所 magi-store を同時に書き換えないための札。
 
 札は Kaggle の小さな非公開データセット <ユーザー>/magi-colab-lock の lock.json。Colab は開始時に札を立て、
-ステージの区切りごとに期限を延ばし、終了時に下ろす。Actions（kaggle-gpu.yml）は起動前に札を見て、立っていれば起動しない。
-Colab が突然切れても、期限（既定 3 時間・区切りごとに延長）を過ぎれば札は無効になる。
+動いている間は期限を延ばし続け、終了時に下ろす。Actions（kaggle-gpu.yml）は起動前に札を見て、立っていれば起動しない。
+Colab が突然切れても、期限（90 分。動いている間は 20 分ごとに延長）を過ぎれば札は無効になる。
 
   python runner/colab_lock.py check     # 0=空き / 6=Colab が使用中
 """
@@ -22,7 +22,8 @@ import store  # noqa: E402
 
 LOCK_SLUG = 'magi-colab-lock'
 LOCK_FILE = 'lock.json'
-TTL_S = 3 * 3600
+TTL_S = 90 * 60
+BEAT_S = 20 * 60  # Colab は動いている間この間隔で期限を延ばす
 BUSY_RC = 6
 
 
@@ -44,6 +45,14 @@ def make(holder: str, stages: str, now: float | None = None, ttl_s: int = TTL_S,
 
 def read() -> dict | None:
     """いまの札。データセットがまだ無い・読めないときは None（札なし）。"""
+    for _ in range(6):  # 書かれた直後の版は処理中で読めないことがある → 少し待つ（データセットが無ければすぐ抜ける）
+        try:
+            st = store._kaggle('datasets', 'status', _ds()).lower()
+        except RuntimeError:
+            return None
+        if 'ready' in st or 'error' in st:
+            break
+        time.sleep(10)
     d = tempfile.mkdtemp(prefix='magi_lock_')
     try:
         try:

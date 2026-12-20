@@ -110,6 +110,8 @@ jobs:
         with:
           python-version: '3.11'
       - run: pip install -q -U kaggle six cryptography
+      - name: Colab が保管場所を使っていないことを確かめる（使用中なら止める）
+        run: python runner/colab_lock.py check
       - name: 鍵の組を作り、公開鍵を表示
         run: |
           umask 077

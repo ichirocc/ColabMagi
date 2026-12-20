@@ -42,6 +42,8 @@ def test_unmeasured_semantic_blocks_only_when_required(monkeypatch):
 
 
 def test_translate_restores_padding_side_on_error():
+    import pytest
+    pytest.importorskip("torch")
     class Tok:
         padding_side = 'right'
         seen = []

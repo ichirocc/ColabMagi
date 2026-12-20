@@ -23,8 +23,20 @@ jobs:
           echo "== magi-asr-store"; kaggle datasets files "$KAGGLE_USERNAME/magi-asr-store" 2>&1 | tail -4 || true
           K="$KAGGLE_USERNAME/magi-asr-ne-gpu"
           timeout 240 kaggle kernels logs -f "$K" > /tmp/log.txt 2>&1 || true
-          tr '\r' '\n' < /tmp/log.txt | grep -v '^\s*$' | cut -c1-400 > /tmp/log2.txt
+          # Kaggle のログは UTF-8 が latin-1 として二重に符号化されて届くことがある → 戻せる行だけ戻す
+          python - <<'PY'
+          import re
+          out = []
+          for line in open('/tmp/log.txt', encoding='utf-8', errors='replace').read().replace('\r', '\n').split('\n'):
+              try:
+                  line = line.encode('latin-1').decode('utf-8')
+              except (UnicodeEncodeError, UnicodeDecodeError):
+                  pass
+              if line.strip():
+                  out.append(line[:400])
+          open('/tmp/log2.txt', 'w', encoding='utf-8').write('\n'.join(out) + '\n')
+          PY
           echo "--- log: $(wc -l < /tmp/log2.txt) 行 ---"
           echo "--- 要点 ---"
-          grep -E "VRAM|📈|🔎|⭐|⚠️|🛑|💥|🧊|⏸️|⏯️|✅|↩️|📦|❌|RESULT|学習プロセス|固定|nemo |Traceback|Error|データ|件|GPU" /tmp/log2.txt | grep -v "nemo_logging" | tail -n 60
-          echo "--- 末尾 ---"; tail -n 25 /tmp/log2.txt
+          grep -E "VRAM|📈|🔎|⭐|⚠️|🛑|💥|🧊|⏸️|⏯️|✅|↩️|📦|❌|RESULT|学習プロセス|固定|nemo |Traceback|Error|データ|件|GPU" /tmp/log2.txt | grep -v "nemo_logging\|wer:3" | tail -n 60
+          echo "--- 末尾 ---"; grep -v "wer:3\|Numba\|warn(" /tmp/log2.txt | tail -n 15

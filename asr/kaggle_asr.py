@@ -188,6 +188,8 @@ try:
     ngpu = int(subprocess.run([sys.executable, '-c', 'import torch;print(torch.cuda.device_count())'], capture_output=True, text=True).stdout.strip() or 0)
     flags = f'{STATE}/FLAGS.json'
     fl = json.load(open(flags)) if os.path.exists(flags) else {}
+    if fl.get('sha') != SHA:  # 「1 枚で続ける」「NaN の回数」は同じコードの間だけ引き継ぐ（直した後の実行は 2 枚からやり直す。
+        fl = {'sha': SHA}       # 12-20: 別の不具合で落ちた実行の no_ddp が残り、直した後も 1 枚で動いた）
     devices = 1 if fl.get('no_ddp') else max(1, ngpu)
     hb = '/tmp/asr_heartbeat'
     deadline = T_START + (BUDGET_H - 0.45) * 3600  # 最後の約27分は評価ゲート用に残す

@@ -41,6 +41,26 @@ def build_model(base_nemo: str, tokenizer_dir: str, spec_aug_strength: float = 1
         def _reduce(losses, target_lengths):
             return losses.sum() / target_lengths.sum().clamp(min=1)
         ctc.reduce = _reduce
+    # TDT 損失側も同じ（losses.sum() / target_lengths.sum()）。こちらも分母を 1 以上にする。
+    # さらに、結合ネットワーク（fuse_loss_wer）は計算中だけ loss.reduction を None にして後で戻すが、途中で例外（OOM など）が
+    # 出ると None のまま残り、以後の損失がスカラーにならない（12-20 の GPU 実行が VRAM 測定の OOM 後にこれで停止）。
+    # reduce を reduction に依存しない形に固定して、この壊れ方を無くす
+    tl = model.loss
+    red = getattr(tl, 'reduction', None)
+    if red in ('mean_batch', 'mean', 'sum', 'mean_volume'):
+        def _reduce_t(losses, target_lengths):
+            if isinstance(losses, (list, tuple)):
+                losses = torch.cat(list(losses), 0)
+                target_lengths = torch.cat(list(target_lengths), 0)
+            if red == 'mean_batch':
+                return losses.mean()
+            if red == 'mean':
+                return torch.div(losses, target_lengths.clamp(min=1)).mean()
+            if red == 'sum':
+                return losses.sum()
+            return losses.sum() / target_lengths.sum().clamp(min=1)
+        tl.reduce = _reduce_t
+    model._asr_loss_reduction = red
     # SpecAugment を強めに（§3.2-4: TTS への過学習防止）。マスクの数を増やす
     sa = getattr(model.spec_augmentation, 'spec_augment', None)
     if sa is not None and spec_aug_strength > 1:

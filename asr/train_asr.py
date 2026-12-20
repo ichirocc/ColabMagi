@@ -79,6 +79,11 @@ def probe_batch_sec(model, enc_top, head, tok_vocab: int, candidates, vram_frac:
                 return float(sec)
         except torch.cuda.OutOfMemoryError:
             log(f'VRAM 測定: {sec:.0f} 秒/バッチ → OOM')
+        finally:  # OOM が結合ネットワークの途中で出ると loss.reduction が None のまま残る → 必ず戻す
+            for obj in (model.loss, getattr(model.joint, 'loss', None)):
+                if obj is not None and getattr(model, '_asr_loss_reduction', None) is not None:
+                    obj.reduction = model._asr_loss_reduction
+        loss = X = Y = None
         opt.zero_grad(set_to_none=True)
         torch.cuda.empty_cache()
     return float(candidates[-1])

@@ -31,6 +31,7 @@ LOCK_SLUG = 'magi-colab-lock'
 LOCK_FILE = 'lock.json'
 LOG_FILE = 'colab_log.txt'
 TTL_S = 90 * 60
+STALE_S = 35 * 60
 BEAT_S = 10 * 60  # Colab は動いている間この間隔で期限を延ばし、ログの写しを置く
 BUSY_RC = 6
 LOG_MAX_BYTES = 1_500_000
@@ -56,7 +57,11 @@ def _k(*args: str) -> str:
 def is_held(lock: dict | None, now: float | None = None) -> bool:
     """札が有効か（立っていて、期限内）。"""
     now = time.time() if now is None else now
-    return bool(lock) and bool(lock.get('held')) and float(lock.get('until') or 0) > now
+    if not (bool(lock) and bool(lock.get('held')) and float(lock.get('until') or 0) > now):
+        return False
+    # 札は 10 分ごとに書き直される。3 回分（35 分）更新が無ければ Colab は切れたとみなし、期限を待たずに空きとする
+    w = float(lock.get('written') or 0)
+    return not (w and now - w > STALE_S)
 
 
 def make(holder: str, stages: str, now: float | None = None, ttl_s: int = TTL_S, held: bool = True) -> dict:

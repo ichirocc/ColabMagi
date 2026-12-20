@@ -39,3 +39,27 @@ def test_unmeasured_semantic_blocks_only_when_required(monkeypatch):
     assert P._semantic_guards(res, gate)['ok']                 # Kaggle: 未測定は止めない（従来どおり）
     monkeypatch.setenv('MAGI_SEMANTIC_REQUIRED', '1')
     assert not P._semantic_guards(res, gate)['ok']             # Colab: 未測定なら合格にしない
+
+
+def test_translate_restores_padding_side_on_error():
+    class Tok:
+        padding_side = 'right'
+        seen = []
+
+        def __call__(self, *a, **k):
+            self.seen.append(self.padding_side)
+            raise RuntimeError('CUDA out of memory')
+
+    class Model:
+        device = 'cpu'
+        config = type('C', (), {})()
+
+        def eval(self):
+            return self
+
+    tok = Tok()
+    try:
+        P._translate_batched_safe(Model(), tok, ['x'], [0], init_bs=1)
+    except RuntimeError:
+        pass
+    assert tok.seen == ['left'] and tok.padding_side == 'right'

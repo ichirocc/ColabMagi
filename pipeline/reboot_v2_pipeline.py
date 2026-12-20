@@ -879,6 +879,17 @@ def _configure_runtime_resources(torch_mod):
 
 def _translate_batched_safe(cur_model, tokenizer, prompts, stop_ids, init_bs: int, max_new_toks: int = 192,
                             pad_cache: dict = None, label: str = '', log_every: int = 0):
+    # [ColabMagi 2026-12-20] 途中で例外（メモリ不足など）になっても、トークナイザーの padding_side を必ず元に戻す。
+    # 戻さないと、例外を受けて先へ進む呼び出し元（学習前の誤訳採取など）で、以降の学習が左詰めのまま進んでしまう
+    _pad0 = getattr(tokenizer, 'padding_side', 'right')
+    try:
+        return _translate_batched_safe_impl(cur_model, tokenizer, prompts, stop_ids, init_bs, max_new_toks, pad_cache, label, log_every)
+    finally:
+        tokenizer.padding_side = _pad0
+
+
+def _translate_batched_safe_impl(cur_model, tokenizer, prompts, stop_ids, init_bs: int, max_new_toks: int = 192,
+                                 pad_cache: dict = None, label: str = '', log_every: int = 0):
     import collections, gc, re, time, torch
     has_cuda = torch.cuda.is_available()
     cur_model.eval()

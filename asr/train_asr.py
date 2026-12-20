@@ -180,6 +180,7 @@ def main():
             rank = self.trainer.global_rank if self.trainer else 0
             ds = am.ShardAudio(entries, shard_root, tok, train=True, seed=a.seed)
             self.sampler = am.DurationBatchSampler([e['dur'] for e in entries], batch_sec, seed=a.seed, rank=rank, world=world)
+            self.sampler.epoch_fn = lambda: self.trainer.current_epoch if self.trainer else 0
             self.ds = ds
             return torch.utils.data.DataLoader(ds, batch_sampler=self.sampler, collate_fn=am.collate,
                                                num_workers=workers, persistent_workers=False, pin_memory=cuda,
@@ -235,7 +236,6 @@ def main():
             self.best = st.get('best_val')
 
         def on_train_epoch_start(self, trainer, pl_module):
-            dm.ds.epoch = trainer.current_epoch
             self.t_end = None
 
         def on_train_batch_start(self, trainer, pl_module, batch, batch_idx):

@@ -164,11 +164,15 @@ class ShardAudio(torch.utils.data.Dataset):
             x = augment.trim_silence(x)
         return x
 
-    def __getitem__(self, i: int):
+    def __getitem__(self, k: int):
+        # サンプラーは「epoch × 件数 + 番号」を渡してくる（DataLoader のワーカーは epoch の変化を知らないため、
+        # 番号に epoch を埋め込んで、epoch ごとに違う現場音・環境音にする。再開しても同じ乱数になる）
+        ep, i = divmod(int(k), len(self.e))
+        self.epoch = ep
         e = self.e[i]
         x = self.audio(i)
         if self.train and 'silence' not in e:
-            rng = np.random.default_rng([self.seed, self.epoch, i])
+            rng = np.random.default_rng([self.seed, ep, i])
             p = self.p_tts if e.get('src', '').startswith('tts') else self.p_real
             if rng.random() < p:
                 x = augment.simulate(x, rng, self.cfg)
@@ -201,6 +205,7 @@ class DurationBatchSampler(torch.utils.data.Sampler):
         self.rank, self.world = rank, world
         self.pf, self.pa = pad_factor, pad_add  # 話速変化（最大 1/0.88 倍）と前後の余白のぶんの見込み
         self.epoch, self.skip = 0, 0
+        self.epoch_fn = None  # 学習側が trainer.current_epoch を返す関数を入れる（epoch ごとに並びを変える）
 
     def batches(self, epoch: int) -> list[list[int]]:
         rng = random.Random(self.seed * 100003 + epoch)
@@ -225,9 +230,12 @@ class DurationBatchSampler(torch.utils.data.Sampler):
         return out[:n][self.rank::self.world]
 
     def __iter__(self):
+        if self.epoch_fn is not None:
+            self.epoch = int(self.epoch_fn())
         b = self.batches(self.epoch)
         skip, self.skip = self.skip, 0
-        return iter(b[skip:])
+        off = self.epoch * len(self.d)  # データセット側で epoch を復元できるように番号に埋め込む
+        return iter([[off + i for i in bb] for bb in b[skip:]])
 
     def __len__(self):
         return len(self.batches(self.epoch))

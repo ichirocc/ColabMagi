@@ -1,0 +1,244 @@
+"""parakeet_ne のモデル組み立て・データ読み込み・推論の共通部品（学習・評価の両方で使う）。
+
+  build_model(base_nemo, tokenizer_dir)  日本語 Parakeet を読み、語彙をネパール語 BPE に差し替える
+  apply_freeze(model, n_train_layers)    エンコーダ下位を凍結（BatchNorm の統計も固定）し、学習対象を返す
+  load_trainable(model, path)            学習済み部分（凍結していない層）だけを読み込む
+  ShardAudio / DurationBatchSampler      shards/*.bin（FLAC の塊）からの読み込みと、長さ別バッチ
+  transcribe(model, arrays)              TDT の貪欲デコードで文字起こし
+"""
+from __future__ import annotations
+
+import io
+import json
+import math
+import os
+import random
+import sys
+
+import numpy as np
+import soundfile as sf
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from asr import augment  # noqa: E402
+
+SR = 16000
+BASE_URL = ('https://huggingface.co/nvidia/parakeet-tdt_ctc-0.6b-ja/resolve/'
+            '44edb27eea9317daf89333e75eb830db4b1cc298/parakeet-tdt_ctc-0.6b-ja.nemo')  # 固定版（2025-02-18）
+
+
+# ------------------------------------------------------------------ モデル
+
+def build_model(base_nemo: str, tokenizer_dir: str, spec_aug_strength: float = 1.5):
+    import nemo.collections.asr as nemo_asr
+    from omegaconf import open_dict
+    model = nemo_asr.models.ASRModel.restore_from(base_nemo, map_location='cpu')
+    with open_dict(model.cfg):
+        model.cfg.use_cer = True  # 指標は文字誤り率（CER）
+    model.change_vocabulary(new_tokenizer_dir=tokenizer_dir, new_tokenizer_type='bpe')
+    # SpecAugment を強めに（§3.2-4: TTS への過学習防止）。マスクの数を増やす
+    sa = getattr(model.spec_augmentation, 'spec_augment', None)
+    if sa is not None and spec_aug_strength > 1:
+        for attr in ('freq_masks', 'time_masks'):
+            if hasattr(sa, attr) and getattr(sa, attr):
+                setattr(sa, attr, int(math.ceil(getattr(sa, attr) * spec_aug_strength)))
+    return model
+
+
+def apply_freeze(model, n_train_layers: int = 6):
+    """エンコーダ全層のうち上位 n_train_layers 層＋decoder＋joint＋ctc_decoder だけを学習する。
+    凍結部分は eval のまま（BatchNorm の統計・Dropout を固定）。model.train() されても凍結部分は eval に戻す。
+    戻り値: (上位エンコーダ層のパラメータ, 出力側のパラメータ, 学習するモジュール名の接頭辞)"""
+    layers = model.encoder.layers
+    n = len(layers)
+    k = n - n_train_layers
+    for p in model.parameters():
+        p.requires_grad_(False)
+    enc_top, head, prefixes = [], [], []
+    for i in range(k, n):
+        for p in layers[i].parameters():
+            p.requires_grad_(True)
+            enc_top.append(p)
+        prefixes.append(f'encoder.layers.{i}.')
+    for name in ('decoder', 'joint', 'ctc_decoder'):
+        mod = getattr(model, name)
+        for p in mod.parameters():
+            p.requires_grad_(True)
+            head.append(p)
+        prefixes.append(name + '.')
+    frozen = [model.preprocessor, model.encoder.pre_encode] + [layers[i] for i in range(k)]
+    if hasattr(model.encoder, 'pos_enc'):
+        frozen.append(model.encoder.pos_enc)
+    cls_train = type(model).train
+
+    def train(mode: bool = True):
+        cls_train(model, mode)
+        if mode:
+            for m in frozen:
+                m.eval()
+        return model
+
+    model.train = train
+    model._asr_trainable_prefixes = tuple(prefixes)
+    return enc_top, head, tuple(prefixes)
+
+
+def trainable_state(model) -> dict:
+    pre = model._asr_trainable_prefixes
+    return {k: v.detach().cpu() for k, v in model.state_dict().items() if k.startswith(pre)}
+
+
+def load_trainable(model, state: dict) -> None:
+    missing, unexpected = model.load_state_dict(state, strict=False)
+    pre = getattr(model, '_asr_trainable_prefixes', None)
+    if unexpected:
+        raise RuntimeError(f'余計なキー: {unexpected[:5]}')
+    if pre:
+        bad = [k for k in missing if k.startswith(pre)]
+        if bad:
+            raise RuntimeError(f'学習済みの重みが足りません: {bad[:5]}')
+
+
+# ------------------------------------------------------------------ データ
+
+def read_manifest(path: str) -> list[dict]:
+    if not os.path.exists(path):
+        return []
+    with open(path, encoding='utf-8') as f:
+        return [json.loads(x) for x in f if x.strip()]
+
+
+class ShardAudio(torch.utils.data.Dataset):
+    """エントリ: {shard, off, len, dur, text, trim} または {silence: seed, dur}（その場で環境音を作る・正解は空）。"""
+
+    def __init__(self, entries: list[dict], shard_root: str, tokenizer, train: bool, aug_cfg=None,
+                 p_aug_real: float = 0.5, p_aug_tts: float = 0.9, seed: int = 0):
+        self.e, self.root, self.tok, self.train = entries, shard_root, tokenizer, train
+        self.cfg = aug_cfg or augment.AugConfig()
+        self.p_real, self.p_tts, self.seed = p_aug_real, p_aug_tts, seed
+        self.epoch = 0
+        self._fh = {}
+
+    def __len__(self):
+        return len(self.e)
+
+    def _bytes(self, e):
+        f = self._fh.get(e['shard'])
+        if f is None:
+            f = self._fh[e['shard']] = open(os.path.join(self.root, e['shard']), 'rb')
+        f.seek(e['off'])
+        return f.read(e['len'])
+
+    def audio(self, i: int) -> np.ndarray:
+        e = self.e[i]
+        if 'silence' in e:
+            rng = np.random.default_rng([int(e['silence']), self.epoch])
+            return augment.silence_chunk(rng, e['dur'])
+        x, sr = sf.read(io.BytesIO(self._bytes(e)), dtype='float32')
+        if x.ndim > 1:
+            x = x.mean(axis=1)
+        if e.get('trim'):
+            x = augment.trim_silence(x)
+        return x
+
+    def __getitem__(self, i: int):
+        e = self.e[i]
+        x = self.audio(i)
+        if self.train and 'silence' not in e:
+            rng = np.random.default_rng([self.seed, self.epoch, i])
+            p = self.p_tts if e.get('src', '').startswith('tts') else self.p_real
+            if rng.random() < p:
+                x = augment.simulate(x, rng, self.cfg)
+        x = x[: int(augment.AugConfig().max_seconds * SR)]
+        ids = self.tok.text_to_ids(e['text']) if e.get('text') else []
+        return torch.from_numpy(np.ascontiguousarray(x, dtype=np.float32)), torch.tensor(ids, dtype=torch.long)
+
+
+def collate(batch):
+    xs, ys = zip(*batch)
+    xl = torch.tensor([len(x) for x in xs], dtype=torch.long)
+    yl = torch.tensor([len(y) for y in ys], dtype=torch.long)
+    X = torch.zeros(len(xs), int(xl.max()))
+    Y = torch.zeros(len(ys), max(1, int(yl.max())), dtype=torch.long)
+    for i, (x, y) in enumerate(zip(xs, ys)):
+        X[i, :len(x)] = x
+        Y[i, :len(y)] = y
+    return X, xl, Y, yl
+
+
+class DurationBatchSampler(torch.utils.data.Sampler):
+    """長さの近い発話をまとめ（パディングの無駄を減らす）、バッチの順番はばらばらにする（短い語句と長文を混ぜる）。
+    1 バッチ = (最長の長さ × 件数) が max_sec 以下。DDP では各 rank に同じ数のバッチを配る。
+    skip: 再開時、この epoch で済んだバッチ数を飛ばす（同じデータを二度見ない）。"""
+
+    def __init__(self, durations: list[float], max_sec: float, max_items: int = 256, seed: int = 0,
+                 rank: int = 0, world: int = 1, pad_factor: float = 1.14, pad_add: float = 0.9):
+        self.d = durations
+        self.max_sec, self.max_items, self.seed = max_sec, max_items, seed
+        self.rank, self.world = rank, world
+        self.pf, self.pa = pad_factor, pad_add  # 話速変化（最大 1/0.88 倍）と前後の余白のぶんの見込み
+        self.epoch, self.skip = 0, 0
+
+    def batches(self, epoch: int) -> list[list[int]]:
+        rng = random.Random(self.seed * 100003 + epoch)
+        idx = list(range(len(self.d)))
+        rng.shuffle(idx)
+        pool = 4096
+        out = []
+        for s in range(0, len(idx), pool):
+            chunk = sorted(idx[s:s + pool], key=lambda i: self.d[i])
+            cur, mx = [], 0.0
+            for i in chunk:
+                L = min(12.0, self.d[i] * self.pf + self.pa)
+                if cur and (max(mx, L) * (len(cur) + 1) > self.max_sec or len(cur) >= self.max_items):
+                    out.append(cur)
+                    cur, mx = [], 0.0
+                cur.append(i)
+                mx = max(mx, L)
+            if cur:
+                out.append(cur)
+        rng.shuffle(out)
+        n = len(out) - len(out) % self.world
+        return out[:n][self.rank::self.world]
+
+    def __iter__(self):
+        b = self.batches(self.epoch)
+        skip, self.skip = self.skip, 0
+        return iter(b[skip:])
+
+    def __len__(self):
+        return len(self.batches(self.epoch))
+
+
+# ------------------------------------------------------------------ 推論
+
+@torch.no_grad()
+def transcribe(model, arrays: list[np.ndarray], batch_sec: float = 240.0, device: str | None = None) -> list[str]:
+    """TDT（RNNT 側）の貪欲デコード。長さ順に並べて batch_sec 分ずつ流す。"""
+    device = device or ('cuda' if torch.cuda.is_available() else 'cpu')
+    model.eval()
+    order = sorted(range(len(arrays)), key=lambda i: len(arrays[i]))
+    out = [''] * len(arrays)
+    i = 0
+    while i < len(order):
+        L = len(arrays[order[min(len(order) - 1, i)]])
+        j = i
+        while j < len(order) and (j - i + 1) * max(L, len(arrays[order[j]])) <= batch_sec * SR:
+            j += 1
+        j = max(j, i + 1)
+        ids = order[i:j]
+        xs = [torch.from_numpy(np.asarray(arrays[k], dtype=np.float32)) for k in ids]
+        xl = torch.tensor([max(1, len(x)) for x in xs], dtype=torch.long)
+        X = torch.zeros(len(xs), int(xl.max()))
+        for n, x in enumerate(xs):
+            X[n, :len(x)] = x
+        with torch.autocast(device_type='cuda', dtype=torch.float16, enabled=(device == 'cuda')):
+            enc, enc_len = model.forward(input_signal=X.to(device), input_signal_length=xl.to(device))
+        hyps = model.decoding.rnnt_decoder_predictions_tensor(encoder_output=enc.float(), encoded_lengths=enc_len,
+                                                               return_hypotheses=False)
+        if isinstance(hyps, tuple):
+            hyps = hyps[0]
+        for n, h in zip(ids, hyps):
+            out[n] = h.text if hasattr(h, 'text') else str(h)
+        i = j
+    return out

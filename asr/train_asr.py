@@ -1,0 +1,306 @@
+"""parakeet_ne の学習（Stage 1: 実音声＋介護 TTS＋無音チャンクの土台学習）。Kaggle T4 で動かす。
+
+止まる前提の作り:
+  - 学習するのは上位層と出力側だけなので、チェックポイントもその部分＋オプティマイザだけ（約1GB）。
+    --ckpt-dir に「last.ckpt（再開用）」「best.ckpt（探索セットで一番良い）」を、N ステップごと・検証ごとに書く
+  - 締切（--deadline の UNIX 時刻）を過ぎたら、その場で保存して終了コード 0・PAUSED 印を残す（次回は last.ckpt から続き）
+  - 再開時は、その epoch で済んだバッチを飛ばす（同じデータを二度見ない・学習率の予定もそのまま）
+  - 学習前に「一番長い発話で埋めたバッチ」で実際に1ステップ回して VRAM の上限を測り、バッチの大きさを決める
+    （VRAM はユーザー選択で T4 の約15GBまで使う。上限 --vram-frac）。OOM したら終了コード 76（親が半分で再開）
+  - heartbeat ファイルを毎ステップ更新（番犬が「固まった」と誤判定しないため）
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import sys
+import time
+
+import numpy as np
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from asr import asr_model as am  # noqa: E402
+
+EXIT_OOM = 76
+
+
+def log(*a):
+    print(time.strftime('%H:%M:%S'), *a, flush=True)
+
+
+def build_entries(data: str, silence_frac: float, tts_frac: float, seed: int, limit: int | None):
+    real = am.read_manifest(f'{data}/manifests/train_real.jsonl')
+    tts = am.read_manifest(f'{data}/manifests/train_tts.jsonl')
+    rng = np.random.default_rng(seed)
+    if limit:
+        real = [real[i] for i in rng.permutation(len(real))[:limit]]
+        tts = [tts[i] for i in rng.permutation(len(tts))[:max(1, limit // 4)]] if tts else []
+    # TTS が多すぎると機械音に寄るので、全体の tts_frac までに抑える（足りなければそのまま）
+    max_tts = int(len(real) * tts_frac / max(1e-6, 1 - tts_frac))
+    if len(tts) > max_tts:
+        tts = [tts[i] for i in rng.permutation(len(tts))[:max_tts]]
+    n_sil = int((len(real) + len(tts)) * silence_frac / max(1e-6, 1 - silence_frac))
+    sil = [{'silence': int(s), 'dur': float(d), 'text': '', 'src': 'silence'}
+           for s, d in zip(rng.integers(0, 2**31 - 1, n_sil), rng.uniform(0.6, 8.0, n_sil))]
+    return real + tts + sil, {'real': len(real), 'tts': len(tts), 'silence': n_sil}
+
+
+def probe_batch_sec(model, enc_top, head, tok_vocab: int, candidates, vram_frac: float, lr_enc, lr_head) -> float:
+    """一番長い発話（12秒）で埋めたバッチで 1 ステップ（順伝播・逆伝播・8bit AdamW）を回し、ピーク VRAM が
+    vram_frac × 全容量 に収まる最大の「バッチ秒数」を返す。"""
+    dev = torch.device('cuda')
+    total = torch.cuda.get_device_properties(0).total_memory
+    model.to(dev)
+    model.train()
+    opt = make_optimizer(enc_top, head, lr_enc, lr_head)
+    for sec in candidates:
+        n = max(1, int(sec // 12))
+        try:
+            torch.cuda.empty_cache()
+            torch.cuda.reset_peak_memory_stats()
+            X = torch.randn(n, 12 * am.SR, device=dev) * 0.05
+            xl = torch.full((n,), 12 * am.SR, device=dev, dtype=torch.long)
+            Y = torch.randint(1, tok_vocab, (n, 120), device=dev)
+            yl = torch.full((n,), 120, device=dev, dtype=torch.long)
+            with torch.autocast('cuda', dtype=torch.float16):
+                out = model.training_step((X, xl, Y, yl), 0)
+            loss = out['loss'] if isinstance(out, dict) else out
+            loss.backward()
+            opt.step()
+            opt.zero_grad(set_to_none=True)
+            peak = torch.cuda.max_memory_allocated()
+            log(f'VRAM 測定: {sec:.0f} 秒/バッチ（{n} 件×12秒）→ ピーク {peak / 2**30:.2f} GiB / {total / 2**30:.1f} GiB')
+            if peak <= vram_frac * total:
+                del X, Y, out, loss
+                torch.cuda.empty_cache()
+                return float(sec)
+        except torch.cuda.OutOfMemoryError:
+            log(f'VRAM 測定: {sec:.0f} 秒/バッチ → OOM')
+        opt.zero_grad(set_to_none=True)
+        torch.cuda.empty_cache()
+    return float(candidates[-1])
+
+
+def make_optimizer(enc_top, head, lr_enc, lr_head, wd=1e-3):
+    groups = [{'params': head, 'lr': lr_head, 'name': 'head'}, {'params': enc_top, 'lr': lr_enc, 'name': 'enc_top'}]
+    if torch.cuda.is_available():
+        try:
+            import bitsandbytes as bnb
+            return bnb.optim.AdamW8bit(groups, betas=(0.9, 0.98), weight_decay=wd)
+        except Exception as e:  # noqa: BLE001
+            log('⚠️ bitsandbytes が使えないので通常の AdamW:', repr(e)[:200])
+    return torch.optim.AdamW(groups, betas=(0.9, 0.98), weight_decay=wd)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--data', required=True, help='prep_data.py の出力（shards/ manifests/ tokenizer/）')
+    ap.add_argument('--base', required=True, help='parakeet-tdt_ctc-0.6b-ja.nemo')
+    ap.add_argument('--ckpt-dir', required=True)
+    ap.add_argument('--deadline', type=float, default=0, help='この UNIX 時刻を過ぎたら保存して止める')
+    ap.add_argument('--epochs', type=int, default=6)
+    ap.add_argument('--train-layers', type=int, default=6)
+    ap.add_argument('--lr-head', type=float, default=3e-4)
+    ap.add_argument('--lr-enc', type=float, default=3e-5)
+    ap.add_argument('--warmup', type=int, default=500)
+    ap.add_argument('--accum', type=int, default=1)
+    ap.add_argument('--batch-sec', type=float, default=0, help='0 なら VRAM を測って決める')
+    ap.add_argument('--vram-frac', type=float, default=0.80, help='測定ピークの上限（実学習は音声長のばらつきで少し増える）')
+    ap.add_argument('--devices', type=int, default=1)
+    ap.add_argument('--silence-frac', type=float, default=0.10)
+    ap.add_argument('--tts-frac', type=float, default=0.20)
+    ap.add_argument('--val-every', type=int, default=500)
+    ap.add_argument('--save-every', type=int, default=250)
+    ap.add_argument('--val-limit', type=int, default=0)
+    ap.add_argument('--limit', type=int, default=0, help='試験用: 実音声の件数を絞る')
+    ap.add_argument('--max-steps', type=int, default=0, help='試験用')
+    ap.add_argument('--workers', type=int, default=3)
+    ap.add_argument('--seed', type=int, default=20261220)
+    ap.add_argument('--heartbeat', default=os.environ.get('MAGI_HEARTBEAT', ''))
+    a = ap.parse_args()
+
+    import lightning.pytorch as pl
+    from lightning.pytorch.callbacks import Callback
+
+    os.makedirs(a.ckpt_dir, exist_ok=True)
+    cuda = torch.cuda.is_available()
+    pl.seed_everything(a.seed, workers=True)
+    model = am.build_model(a.base, f'{a.data}/tokenizer')
+    enc_top, head, prefixes = am.apply_freeze(model, a.train_layers)
+    n_train = sum(p.numel() for p in enc_top + head)
+    log(f'学習するパラメータ {n_train / 1e6:.1f}M / 全体 {sum(p.numel() for p in model.parameters()) / 1e6:.1f}M'
+        f'（エンコーダ上位 {a.train_layers} 層＋decoder＋joint＋ctc）')
+
+    state_path = os.path.join(a.ckpt_dir, 'train_state.json')
+    st = json.load(open(state_path)) if os.path.exists(state_path) else {}
+    batch_sec = a.batch_sec or st.get('batch_sec') or 0
+    if not batch_sec:
+        if cuda:
+            batch_sec = probe_batch_sec(model, enc_top, head, model.tokenizer.vocab_size,
+                                        [960, 720, 600, 480, 360, 240, 180, 120, 60], a.vram_frac, a.lr_enc, a.lr_head)
+            model.cpu()
+            torch.cuda.empty_cache()
+        else:
+            batch_sec = 60
+    if os.environ.get('ASR_BATCH_SEC_SCALE'):  # OOM からの再開: 親が半分を指示
+        batch_sec = max(24.0, batch_sec * float(os.environ['ASR_BATCH_SEC_SCALE']))
+    st['batch_sec'] = batch_sec
+    json.dump(st, open(state_path, 'w'))
+    log(f'バッチ: 1 枚あたり最大 {batch_sec:.0f} 秒ぶんの音声 × GPU {a.devices} 枚 × 累積 {a.accum}')
+
+    entries, mix = build_entries(a.data, a.silence_frac, a.tts_frac, a.seed, a.limit or None)
+    log('学習データ:', mix, f'合計 {sum(e["dur"] for e in entries) / 3600:.1f} 時間')
+    val = am.read_manifest(f'{a.data}/manifests/eval_explore.jsonl')
+    if a.val_limit:
+        val = val[:a.val_limit]
+    shard_root = f'{a.data}/shards'
+    tok = model.tokenizer
+
+    world = a.devices if cuda else 1
+
+    class DM(pl.LightningDataModule):
+        def train_dataloader(self):
+            rank = self.trainer.global_rank if self.trainer else 0
+            ds = am.ShardAudio(entries, shard_root, tok, train=True, seed=a.seed)
+            self.sampler = am.DurationBatchSampler([e['dur'] for e in entries], batch_sec, seed=a.seed, rank=rank, world=world)
+            self.ds = ds
+            return torch.utils.data.DataLoader(ds, batch_sampler=self.sampler, collate_fn=am.collate,
+                                               num_workers=a.workers, persistent_workers=False, pin_memory=cuda,
+                                               worker_init_fn=None, prefetch_factor=4 if a.workers else None)
+
+        def val_dataloader(self):
+            rank = self.trainer.global_rank if self.trainer else 0
+            ds = am.ShardAudio(val, shard_root, tok, train=False)
+            smp = am.DurationBatchSampler([min(12.0, e['dur']) for e in val], 240, seed=1, rank=rank, world=world,
+                                          pad_factor=1.0, pad_add=0.0)
+            return torch.utils.data.DataLoader(ds, batch_sampler=smp, collate_fn=am.collate, num_workers=1)
+
+    dm = DM()
+    steps_per_epoch = None
+
+    def total_steps():
+        nonlocal steps_per_epoch
+        if steps_per_epoch is None:
+            s = am.DurationBatchSampler([e['dur'] for e in entries], batch_sec, seed=a.seed, rank=0, world=world)
+            steps_per_epoch = max(1, len(s) // a.accum)
+        return a.max_steps or steps_per_epoch * a.epochs
+
+    def configure_optimizers():
+        opt = make_optimizer(enc_top, head, a.lr_enc, a.lr_head)
+        T = total_steps()
+        W = min(a.warmup, max(1, T // 10))
+
+        def f(step):  # ウォームアップ → コサインで 5% まで（decoder/joint は作り直したばかりなので最初は小さく）
+            if step < W:
+                return (step + 1) / W
+            p = min(1.0, (step - W) / max(1, T - W))
+            return 0.05 + 0.95 * 0.5 * (1 + math.cos(math.pi * p))
+
+        sch = torch.optim.lr_scheduler.LambdaLR(opt, f)
+        return {'optimizer': opt, 'lr_scheduler': {'scheduler': sch, 'interval': 'step'}}
+
+    model.configure_optimizers = configure_optimizers
+    model.strict_loading = False
+
+    def on_save_checkpoint(checkpoint):  # 凍結部分（変わらない約4.6億パラメータ）は保存しない
+        checkpoint['state_dict'] = {k: v for k, v in checkpoint['state_dict'].items() if k.startswith(prefixes)}
+        checkpoint['asr_meta'] = {'tokenizer_vocab': tok.vocab_size, 'train_layers': a.train_layers, 'batch_sec': batch_sec}
+
+    model.on_save_checkpoint = on_save_checkpoint
+
+    class Guard(Callback):
+        """締切・heartbeat・定期保存・再開時のバッチ飛ばし・速度と VRAM のログ。"""
+
+        def __init__(self):
+            self.t0 = time.time()
+            self.last_log = 0
+            self.best = st.get('best_val')
+
+        def on_train_epoch_start(self, trainer, pl_module):
+            dm.ds.epoch = trainer.current_epoch
+
+        def on_train_start(self, trainer, pl_module):
+            bp = trainer.fit_loop.epoch_loop.batch_progress.current
+            done = int(getattr(bp, 'completed', 0) or 0)
+            if done:
+                dm.sampler.skip = done
+                log(f'⏯️ 再開: epoch {trainer.current_epoch} のバッチ {done} 個目から（global_step {trainer.global_step}）')
+
+        def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):
+            if a.heartbeat:
+                try:
+                    with open(a.heartbeat, 'w') as f:
+                        f.write(str(time.time()))
+                except OSError:
+                    pass
+            gs = trainer.global_step
+            if trainer.is_global_zero and time.time() - self.last_log > 120:
+                self.last_log = time.time()
+                mem = torch.cuda.max_memory_allocated() / 2**30 if cuda else 0
+                loss = outputs['loss'].item() if isinstance(outputs, dict) and 'loss' in outputs else float('nan')
+                sp = steps_per_epoch or 1
+                el = (time.time() - self.t0) / 3600
+                log(f'📈 epoch {trainer.current_epoch} step {gs}/{total_steps()}（1周 {sp}）loss {loss:.3f} '
+                    f'VRAMピーク {mem:.1f}GiB 経過 {el:.2f}h')
+            if a.save_every and gs and gs % a.save_every == 0 and batch_idx % a.accum == a.accum - 1:
+                trainer.save_checkpoint(os.path.join(a.ckpt_dir, 'last.ckpt'))
+            if a.deadline and time.time() > a.deadline:
+                log('⏸️ 締切が来たので保存して止めます（次回はここから続き）')
+                trainer.save_checkpoint(os.path.join(a.ckpt_dir, 'last.ckpt'))
+                if trainer.is_global_zero:
+                    open(os.path.join(a.ckpt_dir, 'PAUSED'), 'w').write(str(gs))
+                trainer.should_stop = True
+
+        def on_validation_end(self, trainer, pl_module):
+            if trainer.sanity_checking:
+                return
+            m = trainer.callback_metrics
+            v = m.get('val_wer')
+            if v is None:
+                return
+            v = float(v)
+            log(f'🔎 探索セット（FLEURS dev）CER {v * 100:.2f}%  step {trainer.global_step}')
+            trainer.save_checkpoint(os.path.join(a.ckpt_dir, 'last.ckpt'))
+            if self.best is None or v < self.best:
+                self.best = v
+                trainer.save_checkpoint(os.path.join(a.ckpt_dir, 'best.ckpt'))
+                if trainer.is_global_zero:
+                    st['best_val'], st['best_step'] = v, trainer.global_step
+                    json.dump(st, open(state_path, 'w'))
+                    log(f'⭐ 最良を更新 CER {v * 100:.2f}%')
+
+    trainer = pl.Trainer(
+        accelerator='gpu' if cuda else 'cpu', devices=world if cuda else 1,
+        strategy='ddp' if (cuda and world > 1) else 'auto',
+        precision='16-mixed' if cuda else '32-true',
+        max_epochs=a.epochs, max_steps=a.max_steps or -1,
+        accumulate_grad_batches=a.accum, gradient_clip_val=1.0,
+        val_check_interval=a.val_every * a.accum if a.val_every else 1.0, check_val_every_n_epoch=None if a.val_every else 1,
+        num_sanity_val_steps=0, logger=False, enable_checkpointing=False, enable_progress_bar=False,
+        use_distributed_sampler=False, callbacks=[Guard()], log_every_n_steps=50,
+    )
+    if os.path.exists(os.path.join(a.ckpt_dir, 'PAUSED')):
+        os.remove(os.path.join(a.ckpt_dir, 'PAUSED'))
+    ckpt = os.path.join(a.ckpt_dir, 'last.ckpt')
+    try:
+        trainer.fit(model, datamodule=dm, ckpt_path=ckpt if os.path.exists(ckpt) else None)
+    except torch.cuda.OutOfMemoryError:
+        log('💥 OOM: バッチを半分にして続きから再開してもらいます')
+        sys.exit(EXIT_OOM)
+    except RuntimeError as e:
+        if 'out of memory' in str(e).lower():
+            log('💥 OOM（RuntimeError）: バッチを半分にして続きから再開してもらいます')
+            sys.exit(EXIT_OOM)
+        raise
+    if trainer.is_global_zero:
+        paused = os.path.exists(os.path.join(a.ckpt_dir, 'PAUSED'))
+        if not paused:
+            open(os.path.join(a.ckpt_dir, 'DONE'), 'w').write(str(trainer.global_step))
+        log('✅ 学習終了' if not paused else '⏸️ 一時停止', f'global_step {trainer.global_step}')
+
+
+if __name__ == '__main__':
+    main()

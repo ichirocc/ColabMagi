@@ -34,6 +34,11 @@ def build_model(base_nemo: str, tokenizer_dir: str, spec_aug_strength: float = 1
     with open_dict(model.cfg):
         model.cfg.use_cer = True  # 指標は文字誤り率（CER）
     model.change_vocabulary(new_tokenizer_dir=tokenizer_dir, new_tokenizer_type='bpe')
+    # change_vocabulary は WER の設定を古い値（use_cer=False）で作り直す → ここで文字誤り率に切り替える
+    # （12-20 の実行は「CER」と表示しつつ実際は単語誤り率 WER を出していた）
+    for name in ('wer', 'ctc_wer'):
+        if getattr(model, name, None) is not None:
+            getattr(model, name).use_cer = True
     # CTC 損失の mean_volume（合計 ÷ 正解トークン総数）は、無音チャンク（正解が空）だけのバッチで 0 除算 → inf になる。
     # 分母を 1 以上にする（それ以外は元のレシピのまま）
     ctc = model.ctc_loss

@@ -289,7 +289,7 @@ def main():
         def __init__(self):
             self.t0 = time.time()
             self.last_log = 0
-            self.best = st.get('best_val')
+            self.best = st.get('best_val') if st.get('metric') == 'cer' else None  # 以前の記録は WER だった → 比べない
 
         def on_train_epoch_start(self, trainer, pl_module):
             self.t_end = None
@@ -378,6 +378,7 @@ def main():
                 self.best = v
                 if safe_save(trainer, 'best.ckpt') and trainer.is_global_zero:
                     st['best_val'], st['best_step'] = v, trainer.global_step
+                    st['metric'] = 'cer'
                     json.dump(st, open(state_path, 'w'))
                     log(f'⭐ 最良を更新 CER {v * 100:.2f}%')
 

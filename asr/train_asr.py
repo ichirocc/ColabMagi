@@ -247,7 +247,9 @@ def main():
                     f'VRAMピーク {mem:.1f}GiB 経過 {el:.2f}h')
             if a.save_every and gs and gs % a.save_every == 0 and batch_idx % a.accum == a.accum - 1:
                 trainer.save_checkpoint(os.path.join(a.ckpt_dir, 'last.ckpt'))
-            if a.deadline and time.time() > a.deadline:
+            # 締切の判定は rank 0 の時計で決めて全 rank に配る（rank ごとにずれると片方だけ止まって相互待ちで固まる）
+            late = bool(a.deadline) and batch_idx % 20 == 0 and trainer.strategy.broadcast(time.time() > a.deadline, src=0)
+            if late:
                 log('⏸️ 締切が来たので保存して止めます（次回はここから続き）')
                 trainer.save_checkpoint(os.path.join(a.ckpt_dir, 'last.ckpt'))
                 if trainer.is_global_zero:
@@ -261,7 +263,7 @@ def main():
             v = m.get('val_wer')
             if v is None:
                 return
-            v = float(v)
+            v = float(trainer.strategy.broadcast(float(v), src=0))  # 最良かどうかを全 rank で同じに判断する
             log(f'🔎 探索セット（FLEURS dev）CER {v * 100:.2f}%  step {trainer.global_step}')
             trainer.save_checkpoint(os.path.join(a.ckpt_dir, 'last.ckpt'))
             if self.best is None or v < self.best:

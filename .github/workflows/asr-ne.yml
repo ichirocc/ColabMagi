@@ -1,0 +1,121 @@
+# ネパール語 ASR（parakeet_ne）を Kaggle の無料枠で動かす。翻訳（kaggle-gpu.yml）とは別のノートブック・別の保管場所・別の順番待ち。
+#   data  : CPU ノートブック magi-asr-ne-data でデータ準備（OpenSLR54/43・FLEURS・Piper TTS・評価セット・比較用 IndicConformer）。GPU 枠は使わない
+#   train : GPU ノートブック magi-asr-ne-gpu で学習→評価ゲート。結果を private データセット magi-asr-store の新バージョンに保存
+#   attach-data / attach-train : 実行中のノートブックを待つだけ（Actions の6時間上限をまたぐため）
+# 止まる前提: 学習は締切（約10.8時間）で保存して終わる → 自動で train を続けて起動（hop 12 回まで）。本番アプリへの反映はしない。
+# 起動: workflow_dispatch、または asr/RUN に段名（data / train）を書いてこのブランチに push
+name: ASR ネパール語（Kaggle）
+on:
+  push:
+    paths: ['asr/RUN']
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: 段
+        type: choice
+        default: data
+        options: ["data", "train", "attach-data", "attach-train"]
+      auto_next:
+        description: 一時停止したら続きを自動で起動する
+        type: boolean
+        default: true
+      hop:
+        description: 自動続行の回数（暴走防止。12回で止まる）
+        type: string
+        default: "0"
+concurrency: magi-asr
+permissions:
+  contents: read
+  actions: write
+env:
+  KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+  KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+  GH_TOKEN: ${{ github.token }}
+jobs:
+  kaggle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -q -U kaggle six
+      - name: 段を決める
+        id: s
+        run: |
+          ST="${{ inputs.stage }}"
+          if [ -z "$ST" ]; then ST=$(head -n1 asr/RUN | tr -d '[:space:]'); fi
+          case "$ST" in data|train|attach-data|attach-train) ;; *) echo "不明な段: $ST"; exit 1;; esac
+          KIND=${ST#attach-}
+          if [ "$KIND" = data ]; then K="$KAGGLE_USERNAME/magi-asr-ne-data"; else K="$KAGGLE_USERNAME/magi-asr-ne-gpu"; fi
+          echo "stage=$ST" >> "$GITHUB_OUTPUT"; echo "kind=$KIND" >> "$GITHUB_OUTPUT"; echo "K=$K" >> "$GITHUB_OUTPUT"
+          echo "段: $ST / ノートブック: $K / hop ${{ inputs.hop || '0' }}" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Kaggle ノートブックを起動（実行中なら起動せずにそれを待つ）
+        run: |
+          K="${{ steps.s.outputs.K }}"
+          S=$(kaggle kernels status "$K" 2>&1 || true); echo "今の状態: $S"
+          if echo "$S" | grep -qiE 'running|queued'; then
+            echo "▶️ 実行中なので、新しく起動せずに待ちます" | tee -a "$GITHUB_STEP_SUMMARY"; exit 0
+          fi
+          case "${{ steps.s.outputs.stage }}" in attach-*) echo "attach: 起動しません"; exit 0;; esac
+          if [ "${{ steps.s.outputs.kind }}" = data ]; then
+            python asr/kaggle_asr.py data-kernel /tmp/k --sha "${{ github.sha }}"
+          else
+            WS=""
+            if kaggle datasets status "$KAGGLE_USERNAME/magi-asr-store" 2>&1 | grep -qi ready; then WS="--with-store"; fi
+            for i in $(seq 1 30); do  # 直前に保存した新バージョンが使えるようになるまで待つ
+              [ -z "$WS" ] && break
+              D=$(kaggle datasets status "$KAGGLE_USERNAME/magi-asr-store" 2>&1 || true); echo "magi-asr-store: $D"
+              echo "$D" | grep -qi ready && break; sleep 20
+            done
+            python asr/kaggle_asr.py gpu-kernel /tmp/k --sha "${{ github.sha }}" $WS
+          fi
+          kaggle kernels push -p /tmp/k
+          echo "🚀 起動しました" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: 終了を待つ（最大約5.3時間）
+        id: wait
+        run: |
+          K="${{ steps.s.outputs.K }}"
+          for i in $(seq 1 160); do
+            sleep 120
+            S=$(kaggle kernels status "$K" 2>&1 || true); echo "$(date -u +%H:%M) $S"
+            if echo "$S" | grep -qiE 'complete|error|cancel'; then echo "state=done" >> "$GITHUB_OUTPUT"; exit 0; fi
+          done
+          echo "state=running" >> "$GITHUB_OUTPUT"
+      - name: まだ実行中なら、待ち続ける実行を予約
+        if: steps.wait.outputs.state == 'running' && fromJSON(inputs.hop || '0') < 12
+        run: |
+          gh workflow run asr-ne.yml --ref "${{ github.ref_name }}" -f stage=attach-${{ steps.s.outputs.kind }} \
+            -f auto_next=${{ inputs.auto_next == false && 'false' || 'true' }} -f hop=$(( ${{ inputs.hop || '0' }} + 1 ))
+          echo "🔁 引き続き待つ実行を予約しました" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: 結果を回収（データ準備は Kaggle 上に置いたまま。学習は magi-asr-store に保存）
+        id: collect
+        if: steps.wait.outputs.state == 'done'
+        run: |
+          K="${{ steps.s.outputs.K }}"
+          mkdir -p /tmp/out
+          if [ "${{ steps.s.outputs.kind }}" = data ]; then
+            kaggle kernels output "$K" -p /tmp/out -o --file-pattern '(\.log|result\.json|prep_report\.json|baseline_indicconformer_ne\.json)$'
+            tail -n 80 /tmp/out/*.log 2>/dev/null || true
+            python asr/kaggle_asr.py summarize-data /tmp/out | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            kaggle kernels output "$K" -p /tmp/out -o
+            tail -n 80 /tmp/out/*.log 2>/dev/null || true
+            python asr/kaggle_asr.py collect /tmp/out /tmp/store | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: 保管場所 magi-asr-store に新バージョンとして保存
+        if: steps.collect.outputs.store_ready == '1'
+        run: |
+          if kaggle datasets status "$KAGGLE_USERNAME/magi-asr-store" 2>&1 | grep -qiE 'ready|pending'; then
+            kaggle datasets version -p /tmp/store -m "asr ${{ github.run_id }}" -q -d  # 古い版は消す（共有の保存容量を守る。新版は前回の中身を全部含む）
+          else
+            kaggle datasets create -p /tmp/store -q
+          fi
+          echo "💾 magi-asr-store を更新しました" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: 一時停止なら続きを自動で起動
+        if: steps.collect.outputs.next != '' && inputs.auto_next != false && fromJSON(inputs.hop || '0') < 12
+        run: |
+          gh workflow run asr-ne.yml --ref "${{ github.ref_name }}" -f stage=${{ steps.collect.outputs.next }} -f auto_next=true \
+            -f hop=$(( ${{ inputs.hop || '0' }} + 1 ))
+          echo "⏭️ 続きを予約: ${{ steps.collect.outputs.next }}" | tee -a "$GITHUB_STEP_SUMMARY"

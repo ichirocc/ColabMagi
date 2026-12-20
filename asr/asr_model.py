@@ -23,8 +23,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from asr import augment  # noqa: E402
 
 SR = 16000
-BASE_URL = ('https://huggingface.co/nvidia/parakeet-tdt_ctc-0.6b-ja/resolve/'
-            '44edb27eea9317daf89333e75eb830db4b1cc298/parakeet-tdt_ctc-0.6b-ja.nemo')  # 固定版（2025-02-18）
 
 
 # ------------------------------------------------------------------ モデル

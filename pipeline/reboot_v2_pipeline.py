@@ -4724,6 +4724,10 @@ def _semantic_guards(res: dict, gate: dict) -> dict:
         notes.append('判定役 LLM 未測定')
     elif sem.get('judge_guard', True) and not _se.judge_guard(j, alpha):
         fails.append(f"判定役 LLM で本番が有意に優勢(候補{j['wins']}勝/本番{j['losses']}勝, p={j['p_sign']})")
+    import os
+    if notes and os.environ.get('MAGI_SEMANTIC_REQUIRED') == '1':
+        # Colab（GPU 1 枚で判定役が載らない等）: 測れていない条件があるなら合格にしない → Kaggle での再判定に回す
+        fails.append('未測定の条件あり（' + '・'.join(notes) + '）→ この環境では合格にしない')
     return {'ok': not fails, 'fails': fails, 'notes': notes}
 
 
@@ -5376,6 +5380,9 @@ def run_blind_statistical_gate_2000(
                     import traceback as _tb
                     _tb.print_exc()
                     print(f'⚠️ COMET・判定役の評価を省略（未測定・判定は止めない）: {type(_sme).__name__}: {_sme}')
+                    if os.environ.get('MAGI_SEMANTIC_REQUIRED') == '1':
+                        semantic_ok = False
+                        print('⛔ この環境（Colab）では未測定のまま合格にしません → Kaggle での再判定に回します')
 
             # [ColabMagi 2026-12-20] 非劣性ゲート（rules non_inferiority.enabled）: Blind は両者 99% 台で「有意な改善」が出にくいので、
             # 「どの物差しでも有意に悪くない」＋「どこかで勝つ」でも昇格候補にする。昇格そのものは今までどおり人の承認が要る

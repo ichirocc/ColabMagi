@@ -52,6 +52,9 @@ jobs:
             echo "▶️ 実行中のノートブックがあるので、新しく起動せずにそれを待ちます（途中で止めない）" | tee -a "$GITHUB_STEP_SUMMARY"; exit 0
           fi
           if [ "${{ inputs.stages }}" = "attach" ]; then echo "attach: 新しくは起動しません"; exit 0; fi
+          # Colab が同じ保管場所を使っている間は起動しない（runner/colab_lock.py。同時に書き換えると片方の結果が消えるため）
+          set +e; python runner/colab_lock.py check | tee -a "$GITHUB_STEP_SUMMARY"; LRC=${PIPESTATUS[0]}; set -e
+          if [ "$LRC" = "6" ]; then echo "blocked=true" >> "$GITHUB_OUTPUT"; exit 0; fi
           # GPU 枠の共有台帳（ASR スレッドと共通・runner/gpu_ledger.py）: 起動前に見込み時間を予約。枠が無ければ起動しない
           case "${{ inputs.stages }}" in
             train|train,loop,gate) H=4.0 ;; cpo,loop,gate) H=2.5 ;; gate|loop,gate) H=1.6 ;; *) H=0.8 ;;

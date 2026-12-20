@@ -17,7 +17,8 @@ Google Drive も Hugging Face も使わずに、GitHub Actions（＋Kaggle の�
 | prepare（セル2） | 学習コーパス構築（v2: Val 600・厳格 OPUS） | Actions「データ準備（CPU）」 |
 | train / loop / gate（セル3〜5） | 学習・Smart Loop・GGUF・ゲート（v2: Blind 1,841問 McNemar ＋ FLORES-200 chrF++） | Actions「GPUステージ（Kaggle 無料GPU）」→ Kaggle T4（週約30時間・1回12時間まで）。待ちきれなかったら「Kaggle 結果の回収」 |
 | 本番反映 | ゲート合格分の personal_lora.gguf を反映 | Actions「本番反映（承認）」 |
-| 手動 | セル1〜5 | `notebooks/reboot_v1_colab.ipynb`（Colab） |
+| 手動 | セル1〜5 | `notebooks/reboot_v1_colab.ipynb`（Colab・v1 のまま） |
+| Colab（Kaggle と共存） | 1 セル | `notebooks/magi_colab_run.ipynb` → `runner/colab_run.py`（同じ magi-store・札 `runner/colab_lock.py` で同時実行を防ぐ） |
 
 ### Kaggle（T4・1回12時間）での自動運転
 

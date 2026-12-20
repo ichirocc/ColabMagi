@@ -220,6 +220,10 @@ def main() -> int:
         # Kaggle ノートブック内（--no-sync）と同じく、いつもコードの rules.json を使う
         shutil.copy2(os.path.join(a.code_dir, rules), os.path.join(a.work_dir, rules))
         print(f'📏 設定はコードの {rules} を使います（保管場所の古い写しは使わない）', flush=True)
+    if os.environ.get('MAGI_CHAIN_MARK'):  # Colab: このステージが終わったあとの「残り」。ステージの保存と一緒に保管場所へ入る
+        os.makedirs(os.path.join(a.work_dir, 'magi_flags'), exist_ok=True)
+        with open(os.path.join(a.work_dir, 'magi_flags', 'colab_chain.json'), 'w', encoding='utf-8') as f:
+            f.write(os.environ['MAGI_CHAIN_MARK'])
     _extract_zips(a.work_dir, a.extract_dir)
     if GPU_STAGES & set(stages):
         P.check_environment(work_dir=a.work_dir, extract_dir=a.extract_dir)  # GPU確認込み

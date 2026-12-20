@@ -306,6 +306,9 @@ SOURCE_PATTERNS = ['care_*.jsonl', 'eval_benchmark_care_ref_*.jsonl', 'eval_benc
                    '*.zip', 'adapter_production_current/*']
 # Drive の現行本番アダプター。ゲートの比較相手（Colab と同じ条件にする）。本番ファイル扱いだが Drive の写しなのでそのまま取り込む
 MIRROR_PREFIXES = ('adapter_production_current/',)
+# 学習データ（build/）を作り直さなくてよい追加ファイル。Phase 3 が実行時に直接読む（Claude 作成の強化学習ペア）。
+# SOURCE_PATTERNS に無い名前は取り込み時に黙って捨てられるので、届けるファイルは必ずどちらかに載せる
+SIDE_PATTERNS = ['distill_cpo_claude.jsonl']
 
 
 def _sha(p: str) -> str:
@@ -323,8 +326,12 @@ def sync_from_folder(src: str, apply: bool = False, work: str = '/tmp/magi_sync/
     （元データが変わったので prepare からやり直す必要があるため）。Drive は読むだけ。
     remove_missing=False: src に無いファイルは消さない（一部のファイルだけを届けるとき。kaggle-status.yml upload_drop）"""
     pull(work)
-    have = {r: p for r, p in _walk(work) if _match(r, SOURCE_PATTERNS)}
-    drive = {r: p for r, p in _walk(src) if _match(r, SOURCE_PATTERNS)
+    _pats = SOURCE_PATTERNS + SIDE_PATTERNS
+    have = {r: p for r, p in _walk(work) if _match(r, _pats)}
+    ignored = sorted(r for r, _ in _walk(src) if not _match(r, _pats))
+    if ignored:
+        print(f'⚠️ 取り込み対象外の名前（無視）: {len(ignored)}', *[f'\n  {x}' for x in ignored])
+    drive = {r: p for r, p in _walk(src) if _match(r, _pats)
              and ('/' not in r or r.startswith(MIRROR_PREFIXES)) and not _match(r, ['*OLD_DELETE_*'])}
     diff = {'changed': sorted(r for r in drive if r in have and _sha(drive[r]) != _sha(have[r])),
             'added': sorted(r for r in drive if r not in have),
@@ -339,9 +346,14 @@ def sync_from_folder(src: str, apply: bool = False, work: str = '/tmp/magi_sync/
         shutil.copy2(drive[r], os.path.join(work, r))  # mtime も Drive のまま
     for r in diff['removed']:
         os.remove(have[r])
+    n = len(diff['changed']) + len(diff['added']) + len(diff['removed'])
+    if all(_match(r, SIDE_PATTERNS) for v in diff.values() for r in v):
+        # 追加ファイルだけ: 学習データも再開データもそのまま（prepare のやり直し不要）
+        push(work, f'追加ファイルを取り込み（{n} ファイル）', drop_prefixes=tuple(diff['removed']),
+             mirror_prefixes=MIRROR_PREFIXES)
+        return diff
     for d in ('build', 'resume'):
         shutil.rmtree(os.path.join(work, d), ignore_errors=True)
-    n = len(diff['changed']) + len(diff['added']) + len(diff['removed'])
     push(work, f'Drive の元データを取り込み（{n} ファイル）。prepare からやり直し',
          drop_prefixes=tuple(diff['removed']) + ('build/', 'resume/'), mirror_prefixes=MIRROR_PREFIXES)
     return diff

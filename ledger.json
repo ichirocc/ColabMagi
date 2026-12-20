@@ -1,0 +1,33 @@
+{
+ "policy": {
+  "week_hours": 30.0,
+  "margin_hours": 2.0,
+  "caps": {
+   "translation": 12.0,
+   "asr": 16.0
+  },
+  "borrow": true,
+  "borrow_from_weekday": 3
+ },
+ "entries": [
+  {
+   "owner": "translation",
+   "run": "seed:before ledger (approx)",
+   "kernel": "",
+   "hours": 25.0,
+   "start": "2026-12-19T00:00:00+00:00",
+   "expires": "2026-12-19T00:00:00+00:00",
+   "used": 25.0
+  },
+  {
+   "owner": "translation",
+   "run": "seed:adjust:kaggle-ui-20261220-1502",
+   "kernel": "",
+   "hours": -2.68,
+   "start": "2026-12-19T00:00:00+00:00",
+   "expires": "2026-12-19T00:00:00+00:00",
+   "used": -2.68,
+   "end": "2026-12-20T10:02:19.837615+00:00"
+  }
+ ]
+}

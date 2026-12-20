@@ -4470,7 +4470,8 @@ def _score_field_regression_item(item: dict, pred: str):
     return (len(reasons) == 0), reasons
 
 
-def _field_reg_score(items: list, cand: list, base: list | None, min_rate: float, forbid_reg: bool = True) -> dict:
+def _field_reg_score(items: list, cand: list, base: list | None, min_rate: float, forbid_reg: bool = True,
+                     relative_to_baseline: bool = False) -> dict:
     by_cat, by_dir, fails, hits = {}, {}, [], 0
     for it, pr in zip(items, cand):
         ok, rsn = _score_field_regression_item(it, pr)
@@ -4486,6 +4487,10 @@ def _field_reg_score(items: list, cand: list, base: list | None, min_rate: float
     b_hits = sum(int(_score_field_regression_item(it, pr)[0]) for it, pr in zip(items, base)) if base is not None else None
     rate = hits / max(1, n)
     no_reg = b_hits is None or not forbid_reg or hits >= b_hits
+    # [ColabMagi 2026-12-20 ユーザー「基準を緩める」] 本番自身が 90% に届かない（36/48=75%）ので、
+    # 合格ラインは「90% か本番の合格率の低いほう」＋本番から減らない、にする
+    if relative_to_baseline and b_hits is not None:
+        min_rate = min(float(min_rate), b_hits / max(1, n))
     return {'n': n, 'hits': hits, 'pass_rate': round(rate, 4), 'baseline_hits': b_hits,
             'baseline_pass_rate': (round(b_hits / max(1, n), 4) if b_hits is not None else None),
             'delta_hits': (hits - b_hits) if b_hits is not None else None, 'min_required': min_rate,
@@ -5326,7 +5331,8 @@ def run_blind_statistical_gate_2000(
                     if has_cuda:
                         torch.cuda.empty_cache()
                     field_regression_summary = _field_reg_score(_fr_items, _frc, _frb, float(gate.get('field_regression_min_pass_rate', 0.90)),
-                                                                bool(gate.get('field_regression_forbid_baseline_regression', True)))
+                                                                bool(gate.get('field_regression_forbid_baseline_regression', True)),
+                                                                bool(gate.get('field_regression_min_relative_to_baseline', True)))
                     field_reg_guard_ok = field_regression_summary['guard_ok']
                     print(f"🩺 [Penta-Gate FieldReg-48] 候補 {field_regression_summary['hits']}/{field_regression_summary['n']} "
                           f"({field_regression_summary['pass_rate'] * 100:.1f}%, 基準 {field_regression_summary['min_required'] * 100:.0f}%・現行から減らない, guard_ok={field_reg_guard_ok})"

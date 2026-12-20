@@ -38,3 +38,15 @@ def test_guard_needs_rate_and_no_regression():
     assert s['guard_ok'] and s['hits'] == 2 and s['delta_hits'] == 0
     s = P._field_reg_score(ITEMS, ['फुरुता 128 76', 'सकियो।'], ['फुरुता 128 76', 'सकियो?'], 0.4)
     assert not s['guard_ok'] and s['delta_hits'] == -1  # 率は満たしても現行より減れば不可
+
+
+def test_relative_threshold_when_production_is_below_90():
+    items = [dict(ITEMS[1], id=f'X{i}') for i in range(48)]
+    good, bad = '終わりましたか?', '終わりましたか？'
+    base = [good] * 36 + [bad] * 12           # 本番 36/48
+    cand = [good] * 37 + [bad] * 11           # 候補 37/48
+    assert not P._field_reg_score(items, cand, base, 0.9)['guard_ok']
+    r = P._field_reg_score(items, cand, base, 0.9, True, True)
+    assert r['guard_ok'] and abs(r['min_required'] - 0.75) < 1e-9
+    worse = [good] * 35 + [bad] * 13          # 本番より減るのは不可
+    assert not P._field_reg_score(items, worse, base, 0.9, True, True)['guard_ok']

@@ -9011,7 +9011,9 @@
         "judge_margin": 0.1,
         "bootstrap_samples": 1000,
         "timeout_s": 3600
-      }
+      },
+      "field_regression_min_relative_to_baseline": true,
+      "_comment_field_regression_min_relative_to_baseline": "ユーザー 2026-12-20「基準を緩める」: FieldReg-48 の合格ラインは 90% か本番の合格率の低いほう（本番 36/48=75%）。本番から減らないことは引き続き必須"
     },
     "flores_per_dir": 5000
   },

@@ -66,15 +66,14 @@ def probe_batch_sec(model, enc_top, head, tok_vocab: int, candidates, vram_frac:
             Y = torch.randint(1, tok_vocab, (n, 120), device=dev)
             yl = torch.full((n,), 120, device=dev, dtype=torch.long)
             with torch.autocast('cuda', dtype=torch.float16):
-                out = model.training_step((X, xl, Y, yl), 0)
-            loss = out['loss'] if isinstance(out, dict) else out
+                loss = am.loss_fn(model, (X, xl, Y, yl))
             loss.backward()
             opt.step()
             opt.zero_grad(set_to_none=True)
             peak = torch.cuda.max_memory_allocated()
             log(f'VRAM 測定: {sec:.0f} 秒/バッチ（{n} 件×12秒）→ ピーク {peak / 2**30:.2f} GiB / {total / 2**30:.1f} GiB')
             if peak <= vram_frac * total:
-                del X, Y, out, loss
+                del X, Y, loss
                 torch.cuda.empty_cache()
                 return float(sec)
         except torch.cuda.OutOfMemoryError:
@@ -200,6 +199,7 @@ def main():
             return 0.05 + 0.95 * 0.5 * (1 + math.cos(math.pi * p))
 
         sch = torch.optim.lr_scheduler.LambdaLR(opt, f)
+        model._optimizer, model._scheduler = opt, sch  # NeMo の training_step が学習率のログに参照する
         return {'optimizer': opt, 'lr_scheduler': {'scheduler': sch, 'interval': 'step'}}
 
     model.configure_optimizers = configure_optimizers

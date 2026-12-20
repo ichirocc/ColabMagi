@@ -464,6 +464,7 @@ def main():
     ap.add_argument('--extra-text-dir', action='append', default=[])
     ap.add_argument('--vocab-size', type=int, default=1024)
     ap.add_argument('--limit-zips', type=int, default=None, help='試験用: OpenSLR54 の zip 数を絞る')
+    ap.add_argument('--max-sents', type=int, default=0, help='試験用: 介護原稿の文数を絞る')
     ap.add_argument('--skip', default='', help='試験用: openslr54,openslr43,fleurs,tts を飛ばす')
     a = ap.parse_args()
     os.makedirs(a.tmp, exist_ok=True)
@@ -489,6 +490,8 @@ def main():
 
     tts_train, care_eval = [], []
     sents, terms = care_texts(a.store_pack, a.extra_text_dir, report)
+    if a.max_sents:
+        sents, terms = sents[:a.max_sents], terms[:max(1, a.max_sents // 4)]
     heldout = {s for s in sents if h01('care:' + s) < 0.10}
     if 'tts' not in skip:
         tts_train, care_raw = synth_care(a.tmp, sw, sents, terms, heldout, fleurs_eval_texts, report)

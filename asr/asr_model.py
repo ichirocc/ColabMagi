@@ -36,6 +36,13 @@ def build_model(base_nemo: str, tokenizer_dir: str, spec_aug_strength: float = 1
     with open_dict(model.cfg):
         model.cfg.use_cer = True  # 指標は文字誤り率（CER）
     model.change_vocabulary(new_tokenizer_dir=tokenizer_dir, new_tokenizer_type='bpe')
+    # CTC 損失の mean_volume（合計 ÷ 正解トークン総数）は、無音チャンク（正解が空）だけのバッチで 0 除算 → inf になる。
+    # 分母を 1 以上にする（それ以外は元のレシピのまま）
+    ctc = model.ctc_loss
+    if getattr(ctc, 'config_reduction', '') == 'mean_volume':
+        def _reduce(losses, target_lengths):
+            return losses.sum() / target_lengths.sum().clamp(min=1)
+        ctc.reduce = _reduce
     # SpecAugment を強めに（§3.2-4: TTS への過学習防止）。マスクの数を増やす
     sa = getattr(model.spec_augmentation, 'spec_augment', None)
     if sa is not None and spec_aug_strength > 1:
@@ -99,6 +106,24 @@ def load_trainable(model, state: dict) -> None:
             raise RuntimeError(f'学習済みの重みが足りません: {bad[:5]}')
 
 
+def loss_fn(model, batch):
+    """NeMo の training_step と同じ損失（TDT ＋ ctc_loss_weight × CTC）を、Trainer なしで計算する（VRAM 測定・試験用）。"""
+    signal, signal_len, transcript, transcript_len = batch
+    encoded, encoded_len = model.forward(input_signal=signal, input_signal_length=signal_len)
+    decoder, target_length, _ = model.decoder(targets=transcript, target_length=transcript_len)
+    if not model.joint.fuse_loss_wer:
+        joint = model.joint(encoder_outputs=encoded, decoder_outputs=decoder)
+        loss = model.loss(log_probs=joint, targets=transcript, input_lengths=encoded_len, target_lengths=target_length)
+    else:
+        loss, *_ = model.joint(encoder_outputs=encoded, decoder_outputs=decoder, encoder_lengths=encoded_len,
+                               transcripts=transcript, transcript_lengths=transcript_len, compute_wer=False)
+    if model.ctc_loss_weight > 0:
+        lp = model.ctc_decoder(encoder_output=encoded)
+        ctc = model.ctc_loss(log_probs=lp, targets=transcript, input_lengths=encoded_len, target_lengths=transcript_len)
+        loss = (1 - model.ctc_loss_weight) * loss + model.ctc_loss_weight * ctc
+    return loss
+
+
 # ------------------------------------------------------------------ データ
 
 def read_manifest(path: str) -> list[dict]:
@@ -159,7 +184,7 @@ def collate(batch):
     xl = torch.tensor([len(x) for x in xs], dtype=torch.long)
     yl = torch.tensor([len(y) for y in ys], dtype=torch.long)
     X = torch.zeros(len(xs), int(xl.max()))
-    Y = torch.zeros(len(ys), max(1, int(yl.max())), dtype=torch.long)
+    Y = torch.zeros(len(ys), int(yl.max()), dtype=torch.long)  # 全部が無音（正解が空）なら幅 0（NeMo と同じ）
     for i, (x, y) in enumerate(zip(xs, ys)):
         X[i, :len(x)] = x
         Y[i, :len(y)] = y

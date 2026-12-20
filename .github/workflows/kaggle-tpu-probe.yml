@@ -3,8 +3,13 @@
 name: TPU お試し（Kaggle）
 on:
   workflow_dispatch:
+    inputs:
+      collect_only:
+        description: 起動せず、前回のお試しの結果だけ回収する
+        type: boolean
+        default: false
   push:  # 既定ブランチ以外では workflow_dispatch だけだと登録されないため。このファイルか tpu_probe.py を変えた push で動く
-    paths: ['runner/tpu_probe.py', '.github/workflows/kaggle-tpu-probe.yml']
+    paths: ['runner/tpu_probe.py']
 concurrency: magi-tpu
 permissions:
   contents: read
@@ -25,6 +30,7 @@ jobs:
       - name: 今週の GPU・TPU の枠（Kaggle から）
         run: kaggle quota | tee -a "$GITHUB_STEP_SUMMARY" || true
       - name: TPU ノートブックを起動
+        if: ${{ !inputs.collect_only }}
         run: |
           mkdir -p /tmp/k && cp runner/tpu_probe.py /tmp/k/tpu_probe.py
           python - <<'PY'
@@ -37,14 +43,16 @@ jobs:
           PY
           kaggle kernels push -p /tmp/k
       - name: 終了を待つ（最大 100 分）
+        if: ${{ !inputs.collect_only }}
         run: |
           for i in $(seq 1 100); do
             sleep 60
             S=$(kaggle kernels status "$K" 2>&1 || true); echo "$(date -u +%H:%M) $S"
-            if echo "$S" | grep -qiE 'complete|error|cancel'; then break; fi
+            if echo "$S" | grep -qiE 'complete|error|cancel|fail'; then break; fi
           done
       - name: 結果
         run: |
+          kaggle kernels status "$K" || true
           kaggle kernels output "$K" -p /tmp/out -o || true
           ls -la /tmp/out || true
           cat /tmp/out/tpu_probe.json 2>/dev/null | tee -a "$GITHUB_STEP_SUMMARY" || echo "tpu_probe.json なし"

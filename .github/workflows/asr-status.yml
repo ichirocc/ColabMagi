@@ -1,0 +1,30 @@
+# ASR の Kaggle ノートブックの状態と実行中のログ（要点と末尾）を表示する。読み取りのみ（GPU 枠も使わない）
+# 起動: workflow_dispatch、または asr/STATUS を書き換えてこのブランチに push
+name: ASR の状態確認（Kaggle）
+on:
+  push:
+    paths: ['asr/STATUS']
+  workflow_dispatch:
+env:
+  KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+  KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+jobs:
+  status:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -q -U kaggle six
+      - run: |
+          for K in magi-asr-ne-gpu magi-asr-ne-data; do echo "== $K"; kaggle kernels status "$KAGGLE_USERNAME/$K" 2>&1 || true; done
+          echo "== quota"; kaggle quota 2>&1 || true
+          echo "== magi-asr-store"; kaggle datasets files "$KAGGLE_USERNAME/magi-asr-store" 2>&1 | tail -4 || true
+          K="$KAGGLE_USERNAME/magi-asr-ne-gpu"
+          timeout 240 kaggle kernels logs -f "$K" > /tmp/log.txt 2>&1 || true
+          tr '\r' '\n' < /tmp/log.txt | grep -v '^\s*$' | cut -c1-400 > /tmp/log2.txt
+          echo "--- log: $(wc -l < /tmp/log2.txt) 行 ---"
+          echo "--- 要点 ---"
+          grep -E "VRAM|📈|🔎|⭐|⚠️|🛑|💥|🧊|⏸️|⏯️|✅|↩️|📦|❌|RESULT|学習プロセス|固定|nemo |Traceback|Error|データ|件|GPU" /tmp/log2.txt | grep -v "nemo_logging" | tail -n 60
+          echo "--- 末尾 ---"; tail -n 25 /tmp/log2.txt

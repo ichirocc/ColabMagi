@@ -74,11 +74,10 @@ jobs:
               echo "$D" | grep -qi ready && break; sleep 20
             done
             # 翻訳と GPU 枠を取り合わない: 共有台帳で今週の残りを確かめて予約してから起動する（足りなければ起動しない）
-            ADJ="${{ inputs.ledger_adjust }}"
-            if [ -n "$ADJ" ] && [ "${{ inputs.hop || '0' }}" = 0 ]; then
-              IFS=: read -r AO AH AN <<< "$ADJ"
-              python runner/gpu_ledger.py seed --owner "$AO" --used "$AH" --note "adjust:${AN}" | tee -a "$GITHUB_STEP_SUMMARY"
-            fi
+            # 台帳の補正（Kaggle 画面の実績との差）。入力または asr/LEDGER_ADJUST の各行「持ち主:時間:メモ」。同じメモは 1 回だけ記録
+            { echo "${{ inputs.ledger_adjust }}"; cat asr/LEDGER_ADJUST 2>/dev/null || true; } | grep -v '^\s*\(#\|$\)' | while IFS=: read -r AO AH AN; do
+              python runner/gpu_ledger.py seed --once --owner "$AO" --used "$AH" --note "adjust:${AN}" | tee -a "$GITHUB_STEP_SUMMARY"
+            done
             set +e
             python runner/gpu_ledger.py reserve --owner asr --hours 11.3 --min-hours 2.5 --run "${{ github.run_id }}" \
               --kernel "$K" | tee /tmp/ledger.txt

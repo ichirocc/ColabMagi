@@ -2117,6 +2117,11 @@ def _load_cpo_pairs(work_dir: str, pipe: dict):
     if os.path.isfile(_dcp):  # [ColabMagi 2026-12-19] アクティブ蒸留の合格分（同じ除外を通す）
         _cpo_paths.append(_dcp)
         info['distill_file'] = DISTILL_CPO_FILE
+    _ccp = os.path.join(work_dir, CLAUDE_CPO_FILE)
+    if os.path.isfile(_ccp):  # [ColabMagi 2026-12-21] ログの誤訳から Claude が作ったペア（同じ除外を通す）
+        _cpo_paths.append(_ccp)
+        info['claude_file'] = CLAUDE_CPO_FILE
+    _origin_counts = {}
     for _cp in _cpo_paths:
         with open(_cp, encoding='utf-8') as f:
             for line in f:
@@ -2140,12 +2145,30 @@ def _load_cpo_pairs(work_dir: str, pipe: dict):
                 if (sl, tl, _norm(s)) in leak or (tl, sl, _norm(ch)) in leak:
                     info['leak_excluded'] += 1
                     continue
-                rows.append({
+                _row = {
                     'src_lang': sl, 'tgt_lang': tl, 'source': s, 'chosen': ch, 'rejected': rj,
                     'glossary': r.get('glossary') or [], 'domain': r.get('domain') or r.get('tag') or '',
-                })
+                }
+                # 出どころ（origin）を落とさない。落とすと「正解側がモデルや Claude の作った訳」のペアを数えられず、
+                # 実対訳 1 : 作った訳 4 の上限（崩壊防止）が効かない（2026-12-21 まで常に「自己蒸留 0 件」と数えていた）
+                _og = str(r.get('origin') or '').strip()
+                if _og:
+                    _row['origin'] = _og
+                    if r.get('bt_chrf') is not None:
+                        _row['bt_chrf'] = r.get('bt_chrf')
+                    _origin_counts[_og] = _origin_counts.get(_og, 0) + 1
+                rows.append(_row)
     info['used'] = len(rows)
+    if _origin_counts:
+        info['origins'] = _origin_counts
     return rows, info
+
+
+_SYNTHETIC_CHOSEN_ORIGINS = ('self_distill', 'claude_authored')  # 正解側が人手の対訳ではないペア（崩壊防止の上限の対象）
+
+
+def _is_synthetic_chosen(row: dict) -> bool:
+    return str(row.get('origin', '')).startswith(_SYNTHETIC_CHOSEN_ORIGINS)
 
 
 _FAITH_DOMAIN_KEYS = ('prohib', 'num', 'digit', 'onpolicy', 't1_', 't3_')
@@ -3049,6 +3072,100 @@ def _phase1_cache_check(cache: dict, fp: str, cur_keys: set, val_keys, max_diff_
     return True, f'Phase 1 のデータ差 減 {removed} / 増 {added} 行（許容 {int(lim)} 行）'
 
 
+ROUND_CKPT_DIR = 'round_ckpt'  # 強化ラウンド（cpo ステージ）の途中保存。ステージが最後まで終われば消す
+_MID_SAVE = None  # run_stage が入れる関数（Colab など保管場所と直接やり取りできる環境）: 途中保存を保管場所へ送る。None なら途中保存しない
+
+
+class _RoundCkpt:
+    """強化ラウンドの途中保存と再開。
+    Colab は画面を閉じると 90 分ほどで切れることがあり、cpo ステージは 1 枚の T4 で約 80 分かかる（2026-12-21 に
+    CPO 2 回ぶんの学習が保存前に消えた）。CPO の各回・自己蒸留が終わるたびに重みと進み具合を残し、次の実行は続きから始める。
+    別のラウンド・別のデータ・別の設定の途中保存は、指紋が合わないので使わない。保存や読込に失敗しても学習は止めない。"""
+    WEIGHTS, STATE = 'weights.safetensors', 'state.json'
+
+    def __init__(self, work_dir: str, fingerprint: str, enabled: bool):
+        import os
+        self.dir = os.path.join(work_dir, ROUND_CKPT_DIR)
+        self.fp, self.enabled, self.state = fingerprint, bool(enabled), {}
+
+    @staticmethod
+    def fingerprint(work_dir: str, files: list, cfg_parts: dict, round_no: int) -> str:
+        import hashlib, json, os
+        h = hashlib.sha256()
+        h.update(json.dumps(cfg_parts, sort_keys=True, ensure_ascii=False, default=str).encode('utf-8'))
+        h.update(f'|round={round_no}|'.encode())
+        for fn in files:
+            fp = fn if os.path.isabs(fn) else os.path.join(work_dir, fn)
+            h.update(os.path.basename(fp).encode('utf-8'))
+            if os.path.isfile(fp):
+                with open(fp, 'rb') as f:
+                    for b in iter(lambda: f.read(1 << 20), b''):
+                        h.update(b)
+            else:
+                h.update(b'<none>')
+        return h.hexdigest()[:20]
+
+    def load(self, model) -> dict:
+        """指紋が合う途中保存があれば重みを model に入れ、進み具合を返す。無ければ {}。"""
+        if not self.enabled:
+            return {}
+        import json, os
+        try:
+            sp, wp = os.path.join(self.dir, self.STATE), os.path.join(self.dir, self.WEIGHTS)
+            if not (os.path.isfile(sp) and os.path.isfile(wp)):
+                return {}
+            st = json.load(open(sp, encoding='utf-8'))
+            if st.get('fingerprint') != self.fp:
+                print('ℹ️ [途中保存] 別のラウンド・データ・設定のものなので使いません（最初からやり直します）')
+                return {}
+            from peft import get_peft_model_state_dict, set_peft_model_state_dict
+            from safetensors.torch import load_file
+            sd = load_file(wp)
+            cur = get_peft_model_state_dict(model)
+            if set(sd) != set(cur) or any(tuple(sd[k].shape) != tuple(cur[k].shape) for k in sd):
+                print('⚠️ [途中保存] 重みの形が合わないので使いません（最初からやり直します）')
+                return {}
+            set_peft_model_state_dict(model, {k: v.to(cur[k].dtype) for k, v in sd.items()})
+            self.state = st
+            print(f"⏯️ [途中保存] 前回の続きから再開します（済み: {st.get('done')}・CPO 採用 {st.get('cpo_passes', 0)} 回・保存 {st.get('saved_at')}）", flush=True)
+            return st
+        except Exception as e:  # noqa: BLE001
+            print(f'⚠️ [途中保存] 読み込めないので最初からやり直します: {type(e).__name__}: {str(e)[:160]}')
+            self.state = {}
+            return {}
+
+    def save(self, model, done: list, **state) -> bool:
+        """いまの重みと進み具合を残す（保管場所へ送る関数があるときだけ）。"""
+        if not self.enabled or _MID_SAVE is None:
+            return False
+        import json, os, time
+        try:
+            from peft import get_peft_model_state_dict
+            from safetensors.torch import save_file
+            os.makedirs(self.dir, exist_ok=True)
+            sp = os.path.join(self.dir, self.STATE)
+            if os.path.isfile(sp):
+                os.remove(sp)  # 重みを書き終えるまでは「途中保存なし」に見えるようにする
+            save_file({k: v.detach().cpu().contiguous() for k, v in get_peft_model_state_dict(model).items()},
+                      os.path.join(self.dir, self.WEIGHTS))
+            self.state = dict(self.state, **state, done=list(done), fingerprint=self.fp,
+                              saved_at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))
+            with open(sp + '.tmp', 'w', encoding='utf-8') as f:
+                json.dump(self.state, f, ensure_ascii=False, default=str)
+            os.replace(sp + '.tmp', sp)
+            t0 = time.time()
+            _MID_SAVE(f"cpo 途中保存（済み: {','.join(done)}）")
+            print(f'💾 [途中保存] {done} まで保存しました（{time.time() - t0:.0f} 秒）。ここで切れても、次の実行はこの続きから始まります', flush=True)
+            return True
+        except Exception as e:  # noqa: BLE001
+            print(f'⚠️ [途中保存] 保存を省略（学習は続けます）: {type(e).__name__}: {str(e)[:200]}', flush=True)
+            return False
+
+    def clear(self) -> None:
+        import shutil
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
 def train_reboot_v1(
     work_dir: str = DEFAULT_WORK_DIR,
     out_dir: str = DEFAULT_OUT_DIR,
@@ -3345,14 +3462,26 @@ def train_reboot_v1(
     cpo_cfg = tr_cfg.get('phase3_cpo', {}) or {}
     cpo_status = 'skipped_disabled'
     cpo_info = {}
+    _ck, _ck_state, _ck_done = None, {}, set()
     if cpo_cfg.get('enabled', False):
+        if cpo_only:  # 強化ラウンド: 前回の実行が途中で切れていれば、保存済みのところから続ける
+            _adp_dir = os.path.join(work_dir, pipe['output_adapter_name'])
+            _ck_files = [os.path.join(_adp_dir, _f) for _f in sorted(os.listdir(_adp_dir)) if _f.startswith('adapter_model')]
+            _ck_files += [pipe.get('cpo_pairs_file') or '-', DISTILL_CPO_FILE, CLAUDE_CPO_FILE, DISTILL_FOCUS_FILE, P2_JSONL, VAL_JSONL]
+            _ck = _RoundCkpt(work_dir, _RoundCkpt.fingerprint(
+                work_dir, _ck_files,
+                {'cpo': cpo_cfg, 'opsd': tr_cfg.get('phase3_opsd'), 'annealing': tr_cfg.get('phase4_annealing'),
+                 'lora': lora_cfg, 'model': MODEL_ID},
+                int((_read_json_safe(os.path.join(work_dir, 'distill_rounds.json')) or {}).get('rounds', 0))), enabled=True)
+            _ck_state = _ck.load(model)
+            _ck_done = set(_ck_state.get('done') or [])
         cpo_rows, cpo_info = _load_cpo_pairs(work_dir, pipe)
         print(
             f"📥 [Phase3:CPO] ペア読込: {cpo_info.get('file')} | 読込{cpo_info['read']} / 使用{cpo_info['used']} "
             f"/ 不正{cpo_info['bad']} / ベンチ一致除外{cpo_info['leak_excluded']}"
         )
         # [Drive 12-19 準拠] CPO ファイルのペアの rejected を、いまのモデルが実際に出す誤訳に差し替える（誤っていないものはそのまま）
-        if cpo_rows and cpo_cfg.get('on_policy_rejected', True):
+        if cpo_rows and cpo_cfg.get('on_policy_rejected', True) and 'cpo' not in _ck_done:  # 再開で CPO が済みなら作り直さない
             try:
                 cpo_rows, _opr = _build_on_policy_cpo_rows(model, tokenizer, cpo_rows, cfg,
                                                           init_bs=int(rt.get('inf_bs', 24)), max_new_toks=128)
@@ -3381,7 +3510,7 @@ def train_reboot_v1(
             cpo_info['synthetic'] = _syn_counts
             print(f"🧪 [Phase3:CPO] 数字・禁止の対照ペアを追加: {_syn_counts}（合計 {len(_syn_rows)} 件）→ CPO 全 {len(cpo_rows)} 件")
         op_cfg = cpo_cfg.get('onpolicy_negatives') or {}
-        if op_cfg.get('enabled', True):
+        if op_cfg.get('enabled', True) and 'cpo' not in _ck_done:
             try:
                 _op_src = []
                 for _jp in (P2_JSONL, P1_JSONL):
@@ -3433,7 +3562,7 @@ def train_reboot_v1(
                     seed=int(cpo_cfg.get('seed', 2026121803)) + 31, exclude_keys=_have_rp)
                 _have_rp |= {(r['src_lang'], r['tgt_lang'], r['source']) for r in _rs_rows}
                 _ro_rows, _ro_info = [], {'sources': 0, 'failed': 0, 'kinds': {}}
-                if rep_cfg.get('onpolicy', True):
+                if rep_cfg.get('onpolicy', True) and 'cpo' not in _ck_done:
                     _tag_id2 = tokenizer.convert_tokens_to_ids('<|plamo:tag|>')
                     _stop2 = list({t for t in [tokenizer.eos_token_id, _tag_id2] if t is not None and t >= 0})
                     _ro_rows, _ro_info = _build_repetition_onpolicy_pairs(
@@ -3453,16 +3582,17 @@ def train_reboot_v1(
                     torch.cuda.empty_cache()
         # [ColabMagi 2026-12-20] 崩壊防止: 正解側がモデル自身の訳（自己蒸留）のペアは、正解側が実対訳のペアの 4 倍まで
         _syn_ratio = float(cpo_cfg.get('max_synthetic_chosen_ratio', 4.0))
-        _is_syn = [str(r.get('origin', '')).startswith('self_distill') for r in cpo_rows]
+        _is_syn = [_is_synthetic_chosen(r) for r in cpo_rows]
         _n_real = sum(1 for x in _is_syn if not x)
         _n_syn = len(cpo_rows) - _n_real
         if _n_syn > _syn_ratio * _n_real:
             _keep = int(_syn_ratio * _n_real)
             _syn = sorted([r for r, x in zip(cpo_rows, _is_syn) if x], key=lambda r: -float(r.get('bt_chrf') or 0))[:_keep]
             cpo_rows = [r for r, x in zip(cpo_rows, _is_syn) if not x] + _syn
-            print(f'⚖️ [Phase3:CPO] 自己蒸留の正解側 {_n_syn} 件 > 実対訳 {_n_real} 件 × {_syn_ratio:g} → {_keep} 件に制限')
+            print(f'⚖️ [Phase3:CPO] 作った訳が正解側のペア {_n_syn} 件 > 実対訳 {_n_real} 件 × {_syn_ratio:g} → {_keep} 件に制限')
         cpo_info['real_vs_synthetic_chosen'] = [_n_real, min(_n_syn, int(_syn_ratio * _n_real))]
-        print(f"⚖️ [Phase3:CPO] 正解側の内訳: 実対訳 {_n_real} 件 : 自己蒸留 {cpo_info['real_vs_synthetic_chosen'][1]} 件（上限 1:{_syn_ratio:g}）")
+        print(f"⚖️ [Phase3:CPO] 正解側の内訳: 実対訳 {_n_real} 件 : 作った訳（自己蒸留・Claude 作成） {cpo_info['real_vs_synthetic_chosen'][1]} 件"
+              f"（上限 1:{_syn_ratio:g}）| 出どころ {cpo_info.get('origins') or {}}")
         if not cpo_rows:
             cpo_status = 'skipped_no_pairs'
             print('⚠️ [Phase3:CPO] 有効だが使えるペアが0件 → スキップ（Phase 2 の結果を最終とします）')
@@ -3505,7 +3635,10 @@ def train_reboot_v1(
                         if has_cuda:
                             torch.cuda.empty_cache()
 
-            p2_ref_loss = _eval_val_loss_for_cpo()
+            if _ck_state.get('p2_ref_loss') is not None:
+                p2_ref_loss = float(_ck_state['p2_ref_loss'])  # 再開: 基準はこのラウンドの最初に測った値（いまの重みは途中まで進んでいる）
+            else:
+                p2_ref_loss = _eval_val_loss_for_cpo()
             if cpo_only:
                 pre_p2 = post_p2 = p2_ref_loss
             print(f'📏 [Phase3:CPO] 基準 eval_loss（Phase 2 後・同条件再測定）: {p2_ref_loss:.4f}（Phase 2 記録値 {post_p2:.4f}）')
@@ -3531,7 +3664,14 @@ def train_reboot_v1(
                 _max_cpo_rounds = max(1, min(2, int(cpo_cfg.get('max_cpo_rounds', 1))))
                 _cur_ref_loss = p2_ref_loss
                 final_loss, cpo_pref_acc, cpo_adopted = post_p2, 0.0, False
-                for _cpo_rd in range(1, _max_cpo_rounds + 1):
+                _cpo_first, _ck_base = 1, {'p2_ref_loss': p2_ref_loss}
+                _n_prev = int(_ck_state.get('cpo_passes') or 0)
+                if _n_prev > 0:  # 再開: 採用済みの回までの結果を引き継ぐ
+                    final_loss, cpo_pref_acc, cpo_adopted = float(_ck_state['cpo_loss']), float(_ck_state.get('cpo_pref_acc') or 0.0), True
+                    _cur_ref_loss = final_loss
+                    cpo_info['rounds_adopted'] = _n_prev
+                    _cpo_first = _n_prev + 1
+                for _cpo_rd in (range(_cpo_first, _max_cpo_rounds + 1) if 'cpo' not in _ck_done else ()):
                     _rd_loss, _rd_acc, _rd_adopted = _run_phase3_cpo(
                         model=model,
                         tokenizer=tokenizer,
@@ -3553,19 +3693,33 @@ def train_reboot_v1(
                     final_loss, cpo_pref_acc, cpo_adopted = _rd_loss, _rd_acc, True
                     _cur_ref_loss = _rd_loss
                     cpo_info['rounds_adopted'] = _cpo_rd
+                    if _ck is not None and _cpo_rd < _max_cpo_rounds:  # 次の回の前に残す（最後の回は下でまとめて残す）
+                        _ck.save(model, [f'cpo{_cpo_rd}'], cpo_passes=_cpo_rd, cpo_loss=_rd_loss, cpo_pref_acc=_rd_acc, **_ck_base)
                 cpo_status = 'adopted' if cpo_adopted else 'rejected_by_gate'
                 if not cpo_adopted:
                     final_loss = post_p2
+                if _ck is not None and 'cpo' not in _ck_done:  # CPO はここまで（不採用でも「済み」。やり直しても同じ結果になるため）
+                    _ck.save(model, ['cpo'], cpo_passes=int(cpo_info.get('rounds_adopted') or 0), cpo_loss=final_loss,
+                             cpo_pref_acc=cpo_pref_acc, **_ck_base)
             except (torch.cuda.OutOfMemoryError, RuntimeError) as cpo_e:
                 cpo_err = f'{type(cpo_e).__name__}: {str(cpo_e)[:200]}'
             if cpo_err is not None:
                 set_peft_model_state_dict(model, p2_backup_sd)
-                final_loss, cpo_pref_acc, cpo_adopted = post_p2, 0.0, False
-                cpo_status = 'error'
-                print(f'⚠️ [Phase3:CPO] 実行時エラーのためスキップし Phase 2 の重みに戻しました: {cpo_err}')
+                if int(_ck_state.get('cpo_passes') or 0) > 0:  # 再開後のエラー: 戻した重みは「採用済みの回まで」のもの
+                    final_loss, cpo_pref_acc, cpo_adopted = float(_ck_state['cpo_loss']), float(_ck_state.get('cpo_pref_acc') or 0.0), True
+                    cpo_info['rounds_adopted'] = int(_ck_state['cpo_passes'])
+                    cpo_status = 'adopted'
+                else:
+                    final_loss, cpo_pref_acc, cpo_adopted = post_p2, 0.0, False
+                    cpo_status = 'error'
+                print(f'⚠️ [Phase3:CPO] 実行時エラーのためスキップし、CPO の前の重みに戻しました: {cpo_err}')
             # [ColabMagi 2026-12-19] オンポリシー自己蒸留（OPSD）: CPO のあとに足し、採否の基準を満たしたときだけ残す
             opsd_cfg = tr_cfg.get('phase3_opsd') or {}
-            if opsd_cfg.get('enabled', False):
+            if 'opsd' in _ck_done:  # 再開: 自己蒸留は前回の実行で済んでいる（重みは途中保存から読み込み済み）
+                cpo_info['opsd'] = _ck_state.get('opsd')
+                final_loss = float(_ck_state.get('final_loss', final_loss))
+                print(f"⏯️ [Phase3:OPSD] 前回の実行で済み（{(cpo_info.get('opsd') or {}).get('status')}）→ 仕上げへ")
+            elif opsd_cfg.get('enabled', False):
                 _opsd_backup = {k: v.detach().cpu().clone() for k, v in get_peft_model_state_dict(model).items()}
                 try:
                     with open(P2_JSONL, encoding='utf-8') as _f:
@@ -3605,6 +3759,8 @@ def train_reboot_v1(
                     del _anc_rows
                     cpo_info['opsd'] = _opsd_info
                     del _opsd_src, _opsd_val
+                    if _ck is not None:
+                        _ck.save(model, ['cpo', 'opsd'], opsd=_opsd_info, final_loss=final_loss)
                 except (torch.cuda.OutOfMemoryError, RuntimeError) as _opsd_e:
                     set_peft_model_state_dict(model, _opsd_backup)
                     cpo_info['opsd'] = {'status': 'error', 'reason': f'{type(_opsd_e).__name__}: {str(_opsd_e)[:160]}'}
@@ -3643,6 +3799,8 @@ def train_reboot_v1(
     if os.path.exists(drive_adapter):
         shutil.rmtree(drive_adapter)
     shutil.copytree(local_adapter, drive_adapter)
+    if _ck is not None:
+        _ck.clear()  # 最後まで終わった → 途中保存は不要（ステージの保存で保管場所からも消す）
 
     state_file = os.path.join(work_dir, pipe['progress_file'])
     state = json.load(open(state_file, encoding='utf-8')) if os.path.exists(state_file) else {}
@@ -5699,6 +5857,7 @@ def rescore_gate_from_cache(work_dir: str = DEFAULT_WORK_DIR, out_name: str = 's
 # ===========================================================================
 DISTILL_SFT_FILE = 'distill_sft.jsonl'  # 今は作る処理なし（あれば学習に合流）
 DISTILL_CPO_FILE = 'distill_cpo.jsonl'
+CLAUDE_CPO_FILE = 'distill_cpo_claude.jsonl'  # ログの誤訳から Claude が作った選好ペア（2026-12-21 ユーザー指示。保管場所だけに置く）
 DISTILL_REQ_FILE = 'distill_requests.jsonl'
 _DIRS4 = (('ja', 'ne'), ('ne', 'ja'), ('ja', 'vi'), ('vi', 'ja'))
 
@@ -6184,7 +6343,7 @@ def _distill_order_requests(errs: list, max_requests: int) -> list:
 def _distill_existing_cpo_keys(work_dir: str, cfg: dict) -> set:
     import json, os
     keys = set()
-    for fn in (cfg['pipeline'].get('cpo_pairs_file') or '', DISTILL_CPO_FILE):
+    for fn in (cfg['pipeline'].get('cpo_pairs_file') or '', DISTILL_CPO_FILE, CLAUDE_CPO_FILE):
         p = os.path.join(work_dir, fn) if fn else ''
         if p and os.path.isfile(p):
             with open(p, encoding='utf-8') as f:

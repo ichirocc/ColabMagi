@@ -261,7 +261,7 @@ def collect(outdir: str, work: str, allow_promote: bool) -> int:
     msg = f"kaggle {','.join(done) or '-'}" + (f' / {paused} 一時停止({res.get("reason", "")})' if paused else '') + \
         (' / 失敗・途中経過を保存' if not paused and not rc_ok else '') + \
         f" @{str(res.get('sha', ''))[:7]}" + (' / gate合格' if promoted else '')
-    drop = ('resume/',) if ('train' in done or 'cpo' in done) else ()  # 学習が終わったら再開データは消す
+    drop = ('resume/', 'round_ckpt/') if ('train' in done or 'cpo' in done) else ()  # 学習が終わったら再開データ・途中保存は消す
     drop += ('magi_flags/colab_chain.json',)  # Colab の「続き」の印は、Kaggle 側で実行が進んだら無効（古い続きから再開させない）
     store.push(work, msg, allow_promote=allow_promote, pending=promoted and not allow_promote, drop_prefixes=drop,
                replace_prefixes=('resume/',) if has_resume else ())

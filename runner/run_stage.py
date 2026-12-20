@@ -220,10 +220,6 @@ def main() -> int:
         # Kaggle ノートブック内（--no-sync）と同じく、いつもコードの rules.json を使う
         shutil.copy2(os.path.join(a.code_dir, rules), os.path.join(a.work_dir, rules))
         print(f'📏 設定はコードの {rules} を使います（保管場所の古い写しは使わない）', flush=True)
-    if os.environ.get('MAGI_CHAIN_MARK'):  # Colab: このステージが終わったあとの「残り」。ステージの保存と一緒に保管場所へ入る
-        os.makedirs(os.path.join(a.work_dir, 'magi_flags'), exist_ok=True)
-        with open(os.path.join(a.work_dir, 'magi_flags', 'colab_chain.json'), 'w', encoding='utf-8') as f:
-            f.write(os.environ['MAGI_CHAIN_MARK'])
     _extract_zips(a.work_dir, a.extract_dir)
     if GPU_STAGES & set(stages):
         P.check_environment(work_dir=a.work_dir, extract_dir=a.extract_dir)  # GPU確認込み
@@ -254,6 +250,26 @@ def main() -> int:
             _save_result()
             break
     return 0
+
+
+def _write_chain_mark(work_dir: str) -> None:
+    """Colab: このステージが終わったあとの「残り」の印。ステージが最後まで終わった保存の直前にだけ書く。
+    ステージの最初に書くと、途中保存（cpo の CPO 各回のあとなど）と一緒に保管場所へ入り、
+    切れたあとの再実行が「このステージは済み」と誤解して学習を飛ばしてしまう。"""
+    if os.environ.get('MAGI_CHAIN_MARK'):
+        os.makedirs(os.path.join(work_dir, 'magi_flags'), exist_ok=True)
+        with open(os.path.join(work_dir, 'magi_flags', 'colab_chain.json'), 'w', encoding='utf-8') as f:
+            f.write(os.environ['MAGI_CHAIN_MARK'])
+
+
+def _push_done(work_dir: str, message: str, **kw) -> None:
+    """ステージが終わったときの保存。"""
+    _write_chain_mark(work_dir)
+    store.push(work_dir, message, **kw)
+
+
+ROUND_CKPT_PREFIX = 'round_ckpt/'  # 強化ラウンドの途中保存（pipeline の ROUND_CKPT_DIR）。学習が終わったら保管場所からも消す
+MID_SAVE_TIMEOUT_S = 20 * 60        # 途中保存の送信がこれ以上かかったら諦めて学習を続ける（次の途中保存でまた送る）
 
 
 def round_changed_weights(result: dict) -> bool:
@@ -400,7 +416,7 @@ def _run_one(P, a, st, build, result, sync):
             shutil.copy2(os.path.join(a.out_dir, fn), os.path.join(build, fn))
         _write_manifest(a.work_dir, build)
         if sync:
-            store.push(a.work_dir, f'prepare({a.pipeline}): 学習データを更新')
+            _push_done(a.work_dir, f'prepare({a.pipeline}): 学習データを更新')
     elif st == 'train':
         _check_manifest(a.work_dir, build, st)
         for fn in _train_files(P, a.work_dir):
@@ -410,8 +426,9 @@ def _run_one(P, a, st, build, result, sync):
             shutil.copy2(src, os.path.join(a.out_dir, fn))
         P.train_reboot_v1(work_dir=a.work_dir, out_dir=a.out_dir)
         _write_rounds(a.work_dir, {'rounds': 0, 'history': []})  # 一から学習したら強化ラウンドの回数を数え直す
+        shutil.rmtree(os.path.join(a.work_dir, ROUND_CKPT_PREFIX.rstrip('/')), ignore_errors=True)
         if sync:
-            store.push(a.work_dir, f'train({a.pipeline}): アダプターを更新')
+            _push_done(a.work_dir, f'train({a.pipeline}): アダプターを更新', drop_prefixes=(ROUND_CKPT_PREFIX,))
     elif st == 'cpo':  # 強化ラウンド: いまの候補から Phase 3 CPO だけをやり直す（自己蒸留ペア・オンポリシー誤訳）
         _check_manifest(a.work_dir, build, 'train')
         for fn in _train_files(P, a.work_dir):
@@ -423,7 +440,12 @@ def _run_one(P, a, st, build, result, sync):
         _restore_best_if_worse(a.work_dir, rd)
         _maybe_start_from_production(a.work_dir, rd, P._load_rules_cfg(a.work_dir))
         rd['rounds'] = int(rd.get('rounds', 0)) + 1
+        if sync and hasattr(P, '_RoundCkpt'):
+            # 保管場所と直接やり取りできる環境（Colab）: CPO の各回・自己蒸留のあとに途中保存を送る。
+            # 切れても、次の実行は保存済みのところから続ける（Kaggle のノートブック内は --no-sync なので送らない）
+            P._MID_SAVE = lambda msg: store.push(a.work_dir, msg, timeout=MID_SAVE_TIMEOUT_S)
         rep = P.train_reboot_v1(work_dir=a.work_dir, out_dir=a.out_dir, cpo_only=True) or {}
+        P._MID_SAVE = None
         result['cpo_adopted'] = bool(rep.get('phase3_cpo_adopted'))
         result['opsd_adopted'] = bool(rep.get('phase3_opsd_adopted'))
         result['annealing_adopted'] = bool(rep.get('phase4_annealing_adopted'))
@@ -433,7 +455,7 @@ def _run_one(P, a, st, build, result, sync):
                                              'cpo_pairs': rep.get('cpo_pairs'), 'ts': time.strftime('%Y-%m-%dT%H:%MZ', time.gmtime())})
         _write_rounds(a.work_dir, rd)
         if sync:
-            store.push(a.work_dir, f"cpo: 強化ラウンド {rd['rounds']}（{rep.get('phase3_cpo_status')}）")
+            _push_done(a.work_dir, f"cpo: 強化ラウンド {rd['rounds']}（{rep.get('phase3_cpo_status')}）", drop_prefixes=(ROUND_CKPT_PREFIX,))
     elif st == 'loop':
         _check_manifest(a.work_dir, build, st)
         for fn in _train_files(P, a.work_dir):  # Smart Loop も phase1/val を読む
@@ -443,7 +465,7 @@ def _run_one(P, a, st, build, result, sync):
         P.run_smart_loop_and_triage(work_dir=a.work_dir, out_dir=a.out_dir)
         _print_loop_summary(a.work_dir)
         if sync:
-            store.push(a.work_dir, 'loop: 候補GGUF・ループ報告を更新')
+            _push_done(a.work_dir, 'loop: 候補GGUF・ループ報告を更新')
     elif st == 'gate':
         _check_manifest(a.work_dir, build, st)
         rep = P.run_blind_statistical_gate_2000(work_dir=a.work_dir, out_dir=a.out_dir)
@@ -470,7 +492,7 @@ def _run_one(P, a, st, build, result, sync):
             _write_rounds(a.work_dir, rd)
             result['next_round'] = _want_next_round(P._load_rules_cfg(a.work_dir), rd, result.get('distill_mine'), promoted, plan)
         if sync:
-            store.push(a.work_dir, f"gate: {'合格' if promoted else '見送り'}", allow_promote=a.allow_promote,
+            _push_done(a.work_dir, f"gate: {'合格' if promoted else '見送り'}", allow_promote=a.allow_promote,
                        pending=promoted and not a.allow_promote)
     elif st == 'flores':  # v2: 外部 FLORES-200 だけを評価（Blind はやり直さない・本番は変えない）
         if not hasattr(P, 'run_flores_only'):
@@ -478,11 +500,11 @@ def _run_one(P, a, st, build, result, sync):
         rep = P.run_flores_only(work_dir=a.work_dir, out_dir=a.out_dir)
         result['flores'] = {k: rep[k] for k in ('delta_overall', 'delta_by_dir', 'guard_ok', 'promote_delta_reached', 'n')}
         if sync:
-            store.push(a.work_dir, f"flores: chrF++ 差分 {rep['delta_overall']:+.2f}")
+            _push_done(a.work_dir, f"flores: chrF++ 差分 {rep['delta_overall']:+.2f}")
     elif st == 'mine':  # 蒸留 1/2: 学習用の原文からモデルの誤訳を集める（GPU 推奨）
         result['distill_mine'] = P.mine_distill_requests(work_dir=a.work_dir, out_dir=a.out_dir)
         if sync:
-            store.push(a.work_dir, f"mine: 蒸留の依頼 {result['distill_mine']['requests']} 件")
+            _push_done(a.work_dir, f"mine: 蒸留の依頼 {result['distill_mine']['requests']} 件")
     else:
         raise SystemExit(f'不明なステージ: {st}')
 

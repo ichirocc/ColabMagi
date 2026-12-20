@@ -58,6 +58,7 @@ PULL_PATTERNS = [
     'personal_lora_pre_reboot_v1_backup.gguf',
     'build/*',                       # prepare(CPU)→train(GPU) の受け渡し用
     'resume/*',                      # Kaggle の時間上限で一時停止した学習のチェックポイント（次回再開用）
+    'round_ckpt/*',                  # 強化ラウンド（cpo）の途中保存。Colab が途中で切れても続きから再開するため
     'magi_flags/*',                  # fp16 が不安定だった印（NO_FP16）など
     'flores_cache.json',             # v2 ゲート: 同じアダプターの FLORES-200 スコアを再利用
     'gen_cache/*',                   # v2 ゲート: 同じアダプターの 2000問の訳を再利用（本番ぶんの推論を省く）
@@ -81,6 +82,7 @@ PUSH_PATTERNS = [
     'stat_eval_2000_reboot_v*.md',
     'build/*',
     'resume/*',
+    'round_ckpt/*',
     'magi_flags/*',
     'flores_cache.json',
     'gen_cache/*',
@@ -238,8 +240,9 @@ def _build_pack(work: str, prev_pack: str | None, out_pack: str, allow_promote: 
 
 
 def push(work: str, message: str, allow_promote: bool = False, pending: bool = False, drop_prefixes=(),
-         replace_prefixes=(), mirror_prefixes=()) -> None:
-    """work → magi-store の新しいバージョン。"""
+         replace_prefixes=(), mirror_prefixes=(), timeout: float | None = None) -> None:
+    """work → magi-store の新しいバージョン。timeout（秒）を渡すと、送信がそれ以上かかったら RuntimeError にする
+    （学習の途中保存用: 送信が固まっても学習を止めない）。"""
     side = _side(work)
     dist = os.path.join(side, 'dist')
     shutil.rmtree(dist, ignore_errors=True)
@@ -252,7 +255,7 @@ def push(work: str, message: str, allow_promote: bool = False, pending: bool = F
         wait_ready()
     except RuntimeError as e:
         print(f'ℹ️ {e} → そのまま保存を試します')
-    _kaggle('datasets', 'version', '-p', dist, '-m', message[:200], '-q')
+    _kaggle('datasets', 'version', '-p', dist, '-m', message[:200], '-q', **({'timeout': timeout} if timeout else {}))
     shutil.copy2(os.path.join(dist, PACK), os.path.join(side, PACK))  # 次の push の基準
     if not allow_promote:
         print('🛡️ 本番ファイル(personal_lora.gguf 等)は前のバージョンのまま（allow_promote=False）')

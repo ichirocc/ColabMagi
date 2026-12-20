@@ -20,6 +20,7 @@ Google Drive も Hugging Face も使わずに、GitHub Actions（＋Kaggle の�
 | 手動 | セル1〜5 | `notebooks/reboot_v1_colab.ipynb`（Colab・v1 のまま） |
 | Colab（Kaggle と共存） | 1 セル | `notebooks/magi_colab_run.ipynb` → `runner/colab_run.py`（同じ magi-store・札 `runner/colab_lock.py` で同時実行を防ぐ） |
 | ログのファイル渡し | — | Colab は実行ログの写しを 10 分ごとに非公開データセット `magi-colab-lock` に置く。読む側は `tools/fetch_client.py`（「Kaggle の状態確認」の `fetch_key`。公開鍵で暗号化して受け取り、本文は公開の場所に出ない） |
+| 強化ラウンドの途中保存 | — | Colab の `cpo` ステージは、CPO の各回・自己蒸留が終わるたびに重みと進み具合を magi-store の `round_ckpt/` に送る（Colab は画面を閉じると 90 分ほどで切れる）。次の実行は続きから始まり、ステージが最後まで終わると消える。別のラウンド・データ・設定の途中保存は指紋が合わず使わない（`_RoundCkpt`・試験 `tests/test_round_resume_flow.py`）。Claude がログから作った強化学習ペアは `distill_cpo_claude.jsonl`（origin で区別・正解側が作った訳のペアは実対訳の 4 倍まで） |
 
 ### Kaggle（T4・1回12時間）での自動運転
 

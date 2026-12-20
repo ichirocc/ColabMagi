@@ -25,6 +25,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from asr import asr_model as am  # noqa: E402
 
 EXIT_OOM = 76
+EXIT_NAN = 77  # 学習が NaN/inf で壊れた（最後の正常な保存から続ける）
 
 
 def log(*a):
@@ -227,6 +228,21 @@ def main():
 
     model.on_save_checkpoint = on_save_checkpoint
 
+    def weights_finite() -> bool:
+        ps = [p for p in model.parameters() if p.requires_grad]
+        return bool(torch.stack([torch.isfinite(p).all() for p in ps]).all()) if ps else True
+
+    def safe_save(trainer, name: str) -> bool:
+        """学習中の重みが有限のときだけ保存する（壊れた重みで正常な last/best を上書きしない）"""
+        if not weights_finite():
+            log(f'🛑 重みに NaN/inf → {name} は保存しません（前回の正常な保存を残す）。学習を止めます')
+            if trainer.is_global_zero:
+                open(os.path.join(a.ckpt_dir, 'NAN'), 'w').write(str(trainer.global_step))
+            trainer.should_stop = True
+            return False
+        trainer.save_checkpoint(os.path.join(a.ckpt_dir, name))
+        return True
+
     class Guard(Callback):
         """締切・heartbeat・定期保存・再開時のバッチ飛ばし・速度と VRAM のログ。"""
 
@@ -237,6 +253,29 @@ def main():
 
         def on_train_epoch_start(self, trainer, pl_module):
             self.t_end = None
+
+        def on_before_optimizer_step(self, trainer, pl_module, optimizer):
+            # NaN/inf 対策: 勾配に非有限値があればこの更新を丸ごと飛ばす（grad=None の重みはオプティマイザが触らない）。
+            # 1 回の inf 損失（例: 正解が空だけのバッチ）で学習中の全重みが NaN になり、そのまま保存・再開される事故を防ぐ。
+            # DDP では勾配は全 rank で平均済み＝同じなので、判断も全 rank で一致する。16-mixed の GradScaler の
+            # 桁あふれ（最初の数回は正常）もここで数えるが、続けて 50 回なら本物の異常として止める
+            ps = [p for g in optimizer.param_groups for p in g['params'] if p.grad is not None]
+            ok = bool(torch.stack([torch.isfinite(p.grad).all() for p in ps]).all()) if ps else True  # 同期は 1 回
+            if ok:
+                self.bad_run = 0
+                return
+            self.skipped = getattr(self, 'skipped', 0) + 1
+            self.bad_run = getattr(self, 'bad_run', 0) + 1
+            for p in ps:
+                p.grad = None
+            if trainer.is_global_zero and (self.skipped <= 5 or self.skipped % 100 == 0):
+                log(f'⚠️ 勾配が NaN/inf → この更新を飛ばしました（累計 {self.skipped} 回・連続 {self.bad_run} 回, step {trainer.global_step}）')
+            if self.bad_run >= 50:
+                log('🛑 50 回続けて NaN/inf → 学習を止めます（最後の正常な last.ckpt から再開）')
+                if trainer.is_global_zero:
+                    open(os.path.join(a.ckpt_dir, 'NAN'), 'w').write(str(trainer.global_step))
+                self.broken = True
+                trainer.should_stop = True
 
         def on_train_batch_start(self, trainer, pl_module, batch, batch_idx):
             now = time.time()
@@ -275,13 +314,12 @@ def main():
                     + ('  ← CPU（音声の読み込み・加工）が追いついていない' if wait_pct > 30 else ''))
                 self.wait = self.busy = 0.0
             if a.save_every and gs and gs % a.save_every == 0 and batch_idx % a.accum == a.accum - 1:
-                trainer.save_checkpoint(os.path.join(a.ckpt_dir, 'last.ckpt'))
+                safe_save(trainer, 'last.ckpt')
             # 締切の判定は rank 0 の時計で決めて全 rank に配る（rank ごとにずれると片方だけ止まって相互待ちで固まる）
             late = bool(a.deadline) and batch_idx % 20 == 0 and trainer.strategy.broadcast(time.time() > a.deadline, src=0)
             if late:
                 log('⏸️ 締切が来たので保存して止めます（次回はここから続き）')
-                trainer.save_checkpoint(os.path.join(a.ckpt_dir, 'last.ckpt'))
-                if trainer.is_global_zero:
+                if safe_save(trainer, 'last.ckpt') and trainer.is_global_zero:
                     open(os.path.join(a.ckpt_dir, 'PAUSED'), 'w').write(str(gs))
                 trainer.should_stop = True
 
@@ -294,11 +332,11 @@ def main():
                 return
             v = float(trainer.strategy.broadcast(float(v), src=0))  # 最良かどうかを全 rank で同じに判断する
             log(f'🔎 探索セット（FLEURS dev）CER {v * 100:.2f}%  step {trainer.global_step}')
-            trainer.save_checkpoint(os.path.join(a.ckpt_dir, 'last.ckpt'))
+            if not math.isfinite(v) or not safe_save(trainer, 'last.ckpt'):
+                return
             if self.best is None or v < self.best:
                 self.best = v
-                trainer.save_checkpoint(os.path.join(a.ckpt_dir, 'best.ckpt'))
-                if trainer.is_global_zero:
+                if safe_save(trainer, 'best.ckpt') and trainer.is_global_zero:
                     st['best_val'], st['best_step'] = v, trainer.global_step
                     json.dump(st, open(state_path, 'w'))
                     log(f'⭐ 最良を更新 CER {v * 100:.2f}%')
@@ -313,7 +351,7 @@ def main():
         num_sanity_val_steps=0, logger=False, enable_checkpointing=False, enable_progress_bar=False,
         use_distributed_sampler=False, callbacks=[Guard()], log_every_n_steps=50,
     )
-    for mark in ('PAUSED', 'OOM'):
+    for mark in ('PAUSED', 'OOM', 'NAN'):
         if os.path.exists(os.path.join(a.ckpt_dir, mark)) and int(os.environ.get('LOCAL_RANK', '0')) == 0:
             os.remove(os.path.join(a.ckpt_dir, mark))
     ckpt = os.path.join(a.ckpt_dir, 'last.ckpt')
@@ -337,6 +375,9 @@ def main():
         raise
     if trainer.is_global_zero:
         paused = os.path.exists(os.path.join(a.ckpt_dir, 'PAUSED'))
+        if os.path.exists(os.path.join(a.ckpt_dir, 'NAN')):
+            log('🛑 NaN/inf で止めました（DONE にしない）', f'global_step {trainer.global_step}')
+            sys.exit(EXIT_NAN)
         if not paused:
             open(os.path.join(a.ckpt_dir, 'DONE'), 'w').write(str(trainer.global_step))
         log('✅ 学習終了' if not paused else '⏸️ 一時停止', f'global_step {trainer.global_step}')

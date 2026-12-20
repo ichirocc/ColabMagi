@@ -210,6 +210,13 @@ try:
             json.dump(st, open(f'{STATE}/train_state.json', 'w'))
             print('💥 OOM → 1 枚あたり', st['batch_sec'], '秒に縮めて再開', flush=True)
             continue
+        if rc == 77 or os.path.exists(f'{STATE}/NAN'):  # NaN/inf で止めた → 最後の正常な last.ckpt から 1 回だけやり直す
+            nan_n = fl.get('nan_restarts', 0) + 1
+            fl['nan_restarts'] = nan_n; json.dump(fl, open(flags, 'w'))
+            print(f'🛑 学習が NaN/inf で止まりました（{nan_n} 回目）', flush=True)
+            if nan_n <= 2 and time.time() < deadline:
+                continue
+            status = 'failed'; break
         if (why == 'freeze' or attempt >= 1) and devices > 1:  # 2 枚の同期で固まった・原因不明で続けて落ちた → 1 枚で続ける
             fl['no_ddp'] = True; json.dump(fl, open(flags, 'w')); devices = 1
             print('🧊 2 枚の学習が固まったので 1 枚に切り替えて続きから', flush=True)
@@ -237,6 +244,37 @@ try:
             else:
                 print('↩️ 不採用（前回の採用モデルのまま）:', ev['decision']['reason'], flush=True)
             status = 'evaluated'
+    # 採用モデルを sherpa-onnx 形式（公開 parakeet_ja の ONNX と同じ入出力）に書き出す。採用が変わったときだけ。
+    # 書き出し用の部品は学習の環境と混ぜない（--target の別フォルダに --no-deps で入れ、書き出しの子プロセスだけが見る）
+    ad_ck = f'{ADOPTED}/model.ckpt'
+    onnx_dir = f'{ADOPTED}/onnx_ne'
+    if os.path.exists(ad_ck) and time.time() < T_START + (BUDGET_H - 0.15) * 3600:
+        stamp = f'{os.path.getsize(ad_ck)}:{int(os.path.getmtime(ad_ck))}'
+        stamp_f = f'{onnx_dir}/STAMP'
+        if not (os.path.exists(stamp_f) and open(stamp_f).read() == stamp):
+            try:
+                lib = '/tmp/exportlib'
+                sh([sys.executable, '-m', 'pip', 'install', '-q', '--no-deps', '--target', lib,
+                    'onnx', 'onnxruntime', 'sherpa-onnx', 'sherpa-onnx-core', 'onnxscript', 'onnx-ir',
+                    'flatbuffers', 'coloredlogs', 'humanfriendly'], tries=2)
+                tmp_dir = '/tmp/onnx_ne_new'
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                env_x = dict(env, PYTHONPATH=lib + os.pathsep + env.get('PYTHONPATH', ''), CUDA_VISIBLE_DEVICES='')
+                rc, why = supervise([sys.executable, '-u', f'{W}/code/asr/export_onnx.py', '--base', base,
+                                     '--tok', f'{ADOPTED}/tokenizer', '--ckpt', ad_ck, '--out', tmp_dir,
+                                     '--verify-data', data, '--verify-n', '30'],
+                                    wall_ts=T_START + BUDGET_H * 3600, env=env_x)
+                if rc == 0 and os.path.exists(f'{tmp_dir}/encoder.int8.onnx'):
+                    shutil.rmtree(onnx_dir, ignore_errors=True)
+                    shutil.move(tmp_dir, onnx_dir)
+                    open(stamp_f, 'w').write(stamp)
+                    rep = json.load(open(f'{onnx_dir}/export_report.json'))
+                    res['onnx'] = {'dir': 'adopted/onnx_ne', 'verify': {k: v for k, v in rep.get('verify', {}).items() if k != 'rows'}}
+                    print('📦 ONNX 書き出し完了（adopted/onnx_ne。本番アプリへの反映はしない）', res['onnx'], flush=True)
+                else:
+                    print(f'⚠️ ONNX 書き出し失敗 rc={rc} {why}（学習結果には影響なし。次回また試す）', flush=True)
+            except Exception as e:
+                print('⚠️ ONNX 書き出しで例外（学習結果には影響なし）:', repr(e)[:300], flush=True)
     res['status'] = status
     hist = f'{STORE_OUT}/history.jsonl'
     with open(hist, 'a') as f:

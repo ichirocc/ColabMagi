@@ -214,7 +214,12 @@ def main():
         T = total_steps()
         W = min(a.warmup, max(1, T // 10))
 
+        g0, p0 = st.get('sched', [0, 0.0])
+
         def f(step):  # ウォームアップ → コサインで 5% まで（decoder/joint は作り直したばかりなので最初は小さく）
+            # 進み具合は「全体のうちどこまで来たか」で数える。途中で 1 周のステップ数が変わっても（GPU の枚数・
+            # バッチの大きさが変わった再開）、学習率の位置がずれない
+            step = (p0 + (step - g0) / T) * T
             if step < W:
                 return (step + 1) / W
             p = min(1.0, (step - W) / max(1, T - W))
@@ -223,6 +228,36 @@ def main():
         sch = torch.optim.lr_scheduler.LambdaLR(opt, f)
         model._optimizer, model._scheduler = opt, sch  # NeMo の training_step が学習率のログに参照する
         return {'optimizer': opt, 'lr_scheduler': {'scheduler': sch, 'interval': 'step'}}
+
+    # 再開時に 1 周のステップ数が前回と違う場合（GPU 1 枚 → 2 枚、OOM でバッチ半分）: 途中まで進んだ epoch の位置と
+    # 学習率の位置を新しい数え方に換算する（換算しないと、epoch の残りを飛ばしたり学習率が一気に下がったりする）
+    total_steps()
+    spe = steps_per_epoch
+    ckpt0 = os.path.join(a.ckpt_dir, 'last.ckpt')
+    if os.path.exists(ckpt0) and int(os.environ.get('LOCAL_RANK', '0')) == 0:
+        old_spe = st.get('spe')
+        if not old_spe:  # 記録が無い保存（12-20 の最初の実行）は GPU 1 枚・その時のバッチ秒数
+            ck_meta = torch.load(ckpt0, map_location='cpu', weights_only=False).get('asr_meta', {})
+            s0 = am.DurationBatchSampler([e['dur'] for e in entries], ck_meta.get('batch_sec', batch_sec), seed=a.seed)
+            old_spe = max(1, len(s0) // a.accum)
+        if old_spe != spe:
+            ck = torch.load(ckpt0, map_location='cpu', weights_only=False)
+            gs = int(ck.get('global_step', 0))
+            g0, p0 = st.get('sched', [0, 0.0])
+            p_now = p0 + (gs - g0) / (old_spe * a.epochs)
+            st['sched'] = [gs, p_now]
+            try:
+                cur = ck['loops']['fit_loop']['epoch_loop.batch_progress']['current']
+                for k in list(cur):
+                    cur[k] = int(cur[k] * spe / old_spe)
+            except (KeyError, TypeError) as e:
+                log('⚠️ 再開位置の換算ができませんでした（epoch の頭からやり直します）:', repr(e))
+            torch.save(ck, ckpt0 + '.tmp'); os.replace(ckpt0 + '.tmp', ckpt0)
+            log(f'🔁 1 周のステップ数が {old_spe} → {spe} に変わったので、再開位置と学習率の位置を換算しました'
+                f'（全体の {p_now * 100:.1f}% 地点, global_step {gs}）')
+    if int(os.environ.get('LOCAL_RANK', '0')) == 0:
+        st['spe'] = spe
+        json.dump(st, open(state_path, 'w'))
 
     model.configure_optimizers = configure_optimizers
     model.strict_loading = False

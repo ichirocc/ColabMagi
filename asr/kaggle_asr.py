@@ -137,6 +137,17 @@ try:
     data = [os.path.dirname(os.path.dirname(p)) for p in glob.glob('/kaggle/input/**/manifests/train_real.jsonl', recursive=True)]
     assert data, 'データ準備の出力（magi-asr-ne-data）が添付されていません'
     data = data[0]
+    # 音声（shards/）は添付データセット（ネットワーク越しのマウント）から、ノートブックのローカルディスクへ展開して読む（§2 ローカルドライブ展開）
+    need = sum(os.path.getsize(p) for p in glob.glob(f'{data}/**', recursive=True) if os.path.isfile(p))
+    free = shutil.disk_usage('/tmp').free
+    print(f'データ {need / 1e9:.1f}GB / ローカルディスク空き {free / 1e9:.1f}GB', flush=True)
+    if free > need + 8e9:
+        t0 = time.time()
+        shutil.copytree(data, '/tmp/asr_data', dirs_exist_ok=True)
+        data = '/tmp/asr_data'
+        print(f'📦 ローカルディスクへ展開しました（{time.time() - t0:.0f} 秒）', flush=True)
+    else:
+        print('⚠️ ローカルディスクが足りないので、添付データセットから直接読みます', flush=True)
     rep = json.load(open(f'{data}/prep_report.json'))
     data_id = rep.get('finished', '')
     old_id = open(f'{STATE}/DATA_ID').read().strip() if os.path.exists(f'{STATE}/DATA_ID') else ''

@@ -231,7 +231,9 @@ def test_fetch_drop_encrypts_only_for_the_requester(tmp_path, monkeypatch):
     priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     pub_pem = priv.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
     priv_pem = priv.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
-    key_b64 = base64.b64encode(pub_pem).decode()
+    pub_der = priv.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    key_b64 = base64.urlsafe_b64encode(pub_der).decode().rstrip('=')
+    assert F.key_to_pem(key_b64) == pub_pem
     monkeypatch.setenv('FETCH_KEY', key_b64)
     monkeypatch.setenv('FETCH_FILES', 'logs/ stat_eval')
     out = tmp_path / 'drop.bin'

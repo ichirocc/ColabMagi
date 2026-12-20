@@ -32,7 +32,7 @@ on:
         required: false
         default: false
       fetch_key:
-        description: '（Claude 用）ファイル渡し: 受け取る側の公開鍵（PEM を base64 にした 1 行）。入れると暗号化して取り出すだけを行う'
+        description: '（Claude 用）ファイル渡し: 受け取る側の公開鍵（DER を URL 用 base64 にした 1 行）。入れると暗号化して取り出すだけを行う'
         required: false
         default: ''
       fetch_files:

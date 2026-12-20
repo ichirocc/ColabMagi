@@ -41,9 +41,10 @@ def main() -> int:
     ap.add_argument('--wait-min', type=float, default=12.0)
     a = ap.parse_args()
     priv = rsa.generate_private_key(public_exponent=65537, key_size=3072)
-    pub_pem = priv.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+    pub_der = priv.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
     priv_pem = priv.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
-    key_b64 = base64.b64encode(pub_pem).decode('ascii')
+    # DER の URL 用 base64（= なし）。PEM の base64 を入力にすると Actions の実行が始まらなかった（tools/fetch_drop.py の説明）
+    key_b64 = base64.urlsafe_b64encode(pub_der).decode('ascii').rstrip('=')
     branch = branch_for(key_b64)
     r = _run('gh', 'api', '-X', 'POST', f'repos/{a.repo}/actions/workflows/kaggle-status.yml/dispatches', '-f', f'ref={a.ref}',
              '-f', f'inputs[fetch_key]={key_b64}', '-f', f'inputs[fetch_files]={a.files}', check=False)

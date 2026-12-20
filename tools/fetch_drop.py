@@ -5,7 +5,9 @@ kaggle-status.yml の fetch_key から使う（Actions の中で動く）。uplo
 - 復号できるのは、対になる秘密鍵を持つ依頼者だけ（鍵の組は依頼のたびに作り、秘密鍵は依頼者の手元から出さない）。
 - 暗号の形式は tools/drop_decrypt.py と同じ（RSA-OAEP で包んだ鍵 + AES-256-GCM）。
 
-  FETCH_KEY   : 公開鍵（PEM を base64 にした 1 行）
+  FETCH_KEY   : 公開鍵（DER を URL 用 base64 にした 1 行・末尾の = なし）
+                PEM をそのまま base64 にした値は使わない: その値を入力に入れると Actions の実行が「待機中」のまま
+                始まらなかった（2026-12-21 に確認。原因は GitHub 側で不明）
   FETCH_FILES : magi-store から取り出すファイル名（スペース区切り・部分一致）。空なら Colab の札とログの写しだけ
   python tools/fetch_drop.py <出力する暗号文のパス>
 """
@@ -35,6 +37,18 @@ LISTING = '_listing.tsv'
 def branch_for(key_b64: str) -> str:
     """受け渡し用ブランチの名前（公開鍵から決まるので、依頼者は実行 ID を知らなくても取りに行ける）。"""
     return 'log-drop-' + hashlib.sha256(key_b64.strip().encode('ascii')).hexdigest()[:16]
+
+
+def key_to_pem(key_b64: str) -> bytes:
+    """入力の公開鍵（DER の URL 用 base64）を PEM にする。公開鍵として読めなければ止める。"""
+    from cryptography.hazmat.primitives import serialization
+    k = key_b64.strip()
+    try:
+        der = base64.urlsafe_b64decode(k + '=' * (-len(k) % 4))
+        pub = serialization.load_der_public_key(der)
+    except Exception as e:  # noqa: BLE001
+        raise SystemExit(f'FETCH_KEY を公開鍵として読めません（DER を URL 用 base64 にした値にしてください）: {type(e).__name__}') from None
+    return pub.public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
 
 
 def pick_members(members: list, patterns: list, max_total: int = MAX_TOTAL):
@@ -115,9 +129,7 @@ def main() -> int:
     from drop_decrypt import encrypt
     out = sys.argv[1]
     key_b64 = (os.environ.get('FETCH_KEY') or '').strip()
-    pub = base64.b64decode(key_b64)
-    if b'PUBLIC KEY' not in pub:
-        raise SystemExit('FETCH_KEY は公開鍵（PEM を base64 にしたもの）にしてください')
+    pub = key_to_pem(key_b64)
     patterns = (os.environ.get('FETCH_FILES') or '').split()
     tmp = tempfile.mkdtemp(prefix='magi_fetch_')
     try:

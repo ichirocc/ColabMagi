@@ -4461,7 +4461,13 @@ def _score_field_regression_item(item: dict, pred: str):
         reasons.append(f'missing_any({must_any[:3]})')
     for bad in (item.get('must_not_contain') or []):
         _nb = unicodedata.normalize('NFKC', bad)
-        hit = (bad in raw) if _nb != bad else ((bad in raw) or (_nb.lower() in low_pred))
+        if _nb != bad:
+            hit = (bad in raw)
+        elif re.fullmatch(r'[A-Za-z\u00C0-\u024F\u1E00-\u1EFF ]+', _nb):
+            # [Drive v4 12-20 準拠] ラテン文字の禁止語は単語単位で見る（cụ が cục・cụm に当たらないように）
+            hit = bool(re.search(r'(?<!\w)' + re.escape(_nb.lower()) + r'(?!\w)', low_pred))
+        else:
+            hit = (bad in raw) or (_nb.lower() in low_pred)
         if hit:
             reasons.append(f'forbidden({bad})')
     for dig in (item.get('require_digits') or []):

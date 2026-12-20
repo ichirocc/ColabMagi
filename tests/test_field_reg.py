@@ -50,3 +50,13 @@ def test_relative_threshold_when_production_is_below_90():
     assert r['guard_ok'] and abs(r['min_required'] - 0.75) < 1e-9
     worse = [good] * 35 + [bad] * 13          # 本番より減るのは不可
     assert not P._field_reg_score(items, worse, base, 0.9, True, True)['guard_ok']
+
+
+def test_latin_forbidden_terms_match_whole_words_only():
+    it = {'must_contain_any': [], 'must_not_contain': ['cụ', 'Cụ'], 'require_digits': []}
+    assert P._score_field_regression_item(it, 'Vào phòng lấy cục sạc giúp nhé.')[0]      # cục は別の語
+    assert P._score_field_regression_item(it, 'Cụm trò chơi mới.')[0]
+    assert not P._score_field_regression_item(it, 'Cụ hiểu rồi đúng không?')[0]
+    assert not P._score_field_regression_item(it, 'Tôi gặp cụ.')[0]
+    it2 = {'must_contain_any': [], 'must_not_contain': ['không thay đổi'], 'require_digits': []}
+    assert not P._score_field_regression_item(it2, 'Tôi không thay đổi.')[0]

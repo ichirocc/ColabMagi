@@ -314,7 +314,13 @@ def _build_on_policy_cpo_rows(model, tokenizer, cpo_rows: list, cfg: dict, init_
     replaced = 0
     for r, pred in zip(cpo_rows, preds):
         nr = dict(r)
-        if _is_model_output_erroneous(r['src_lang'], r['tgt_lang'], r['source'], r['chosen'], pred, cfg):
+        _err = _is_model_output_erroneous(r['src_lang'], r['tgt_lang'], r['source'], r['chosen'], pred, cfg)
+        if not _err and r.get('expect') and (pred or '').strip() and pred.strip() != r['chosen'].strip():
+            try:  # [ColabMagi 2026-12-21] 正しい訳に必ず入る表現（例: 3時45分・水曜）が訳に無ければ誤り
+                _err = not any(re.search(x, pred) for x in r['expect'])
+            except re.error:
+                _err = False
+        if _err:
             nr['rejected'] = pred.strip()
             nr['on_policy'] = True
             replaced += 1
@@ -2122,6 +2128,20 @@ def _load_cpo_pairs(work_dir: str, pipe: dict):
         _cpo_paths.append(_ccp)
         info['claude_file'] = CLAUDE_CPO_FILE
     _origin_counts = {}
+    # [ColabMagi 2026-12-21] Claude 作成ファイルは自己蒸留ファイルより優先する: 同じ原文の自己蒸留ペアは Claude 側で置き換え、
+    #   drop 印の付いた原文の自己蒸留ペアは使わない（正解側が誤っていた・差が無かったペアの監査結果）。ユーザーの CPO ファイルには触れない
+    _cl_keys, _cl_drop = set(), set()
+    if os.path.isfile(_ccp):
+        with open(_ccp, encoding='utf-8') as f:
+            for line in f:
+                try:
+                    r = json.loads(line) if line.strip() else None
+                except json.JSONDecodeError:
+                    r = None
+                if isinstance(r, dict) and r.get('source'):
+                    _k = (str(r.get('src_lang') or '').strip(), str(r.get('tgt_lang') or '').strip(), _norm(str(r['source'])))
+                    (_cl_drop if r.get('drop') else _cl_keys).add(_k)
+    info['claude_replaced'], info['claude_dropped'] = 0, 0
     for _cp in _cpo_paths:
         with open(_cp, encoding='utf-8') as f:
             for line in f:
@@ -2139,6 +2159,14 @@ def _load_cpo_pairs(work_dir: str, pipe: dict):
                 s = (r.get('source') or '').strip()
                 ch = (r.get('chosen') or '').strip()
                 rj = (r.get('rejected') or '').strip()
+                if isinstance(r, dict) and r.get('drop'):
+                    continue
+                if _cp == _dcp and (sl, tl, _norm(s)) in _cl_drop:
+                    info['claude_dropped'] += 1
+                    continue
+                if _cp == _dcp and (sl, tl, _norm(s)) in _cl_keys:
+                    info['claude_replaced'] += 1
+                    continue
                 if (sl, tl) not in (('ja', 'ne'), ('ne', 'ja'), ('ja', 'vi'), ('vi', 'ja')) or not (s and ch and rj) or ch == rj:
                     info['bad'] += 1
                     continue
@@ -2157,6 +2185,10 @@ def _load_cpo_pairs(work_dir: str, pipe: dict):
                     if r.get('bt_chrf') is not None:
                         _row['bt_chrf'] = r.get('bt_chrf')
                     _origin_counts[_og] = _origin_counts.get(_og, 0) + 1
+                if r.get('pool'):  # 候補集: 学習の直前に、いまのモデルが間違える文を選んで使う（_select_cpo_pool）
+                    _row['pool'] = str(r['pool'])
+                if isinstance(r.get('expect'), list):  # 正しい訳に必ず入る表現（正規表現のどれか）
+                    _row['expect'] = [str(x) for x in r['expect']]
                 rows.append(_row)
     info['used'] = len(rows)
     if _origin_counts:
@@ -2164,7 +2196,30 @@ def _load_cpo_pairs(work_dir: str, pipe: dict):
     return rows, info
 
 
-_SYNTHETIC_CHOSEN_ORIGINS = ('self_distill', 'claude_authored')  # 正解側が人手の対訳ではないペア（崩壊防止の上限の対象）
+def _select_cpo_pool(rows: list, pcfg: dict, seed: int):
+    """[ColabMagi 2026-12-21] 候補集（pool の付いたペア）から、いまのモデルが間違えた文（on_policy=True）をすべて採り、
+    間違えなかった文は同数（下限 min_easy）だけ採る。全体は max_total まで。候補集でないペアはそのまま。"""
+    import random
+    pool = [r for r in rows if r.get('pool')]
+    if not pool:
+        return rows, None
+    rng = random.Random(seed)
+    hard = [r for r in pool if r.get('on_policy')]
+    easy = [r for r in pool if not r.get('on_policy')]
+    rng.shuffle(hard)
+    rng.shuffle(easy)
+    max_total = int(pcfg.get('max_total', 600))
+    hard = hard[:max_total]
+    n_easy = max(int(pcfg.get('min_easy', 120)), int(len(hard) * float(pcfg.get('easy_per_hard', 1.0))))
+    easy = easy[:max(0, min(n_easy, max_total - len(hard)))]
+    keep = {id(r) for r in hard + easy}
+    kinds = {}
+    for r in hard:
+        kinds[r['pool']] = kinds.get(r['pool'], 0) + 1
+    return [r for r in rows if not r.get('pool') or id(r) in keep], {'pool': len(pool), 'hard': len(hard), 'easy': len(easy), 'hard_by_kind': kinds}
+
+
+_SYNTHETIC_CHOSEN_ORIGINS = ('self_distill', 'claude_authored', 'claude_slot')  # 正解側が人手の対訳ではないペア（崩壊防止の上限の対象）
 
 
 def _is_synthetic_chosen(row: dict) -> bool:
@@ -3488,10 +3543,22 @@ def train_reboot_v1(
                 model.config.use_cache = False
                 cpo_info['on_policy_rejected'] = _opr
                 print(f"🧠 [Phase3:CPO] On-policy誤訳差し替え: {_opr['replaced']}/{_opr['total']}件（既存rejected維持: {_opr['kept_curated']}件）")
+                cpo_rows, _pool_info = _select_cpo_pool(cpo_rows, cpo_cfg.get('claude_pool') or {}, int(cpo_cfg.get('seed', 2026121803)) + 53)
+                if _pool_info:
+                    cpo_info['claude_pool'] = _pool_info
+                    print(f"🎯 [Phase3:CPO] 候補集 {_pool_info['pool']} 件から、いまのモデルが間違えた {_pool_info['hard']} 件 {_pool_info['hard_by_kind']} と"
+                          f"間違えなかった {_pool_info['easy']} 件を使用 → CPO 全 {len(cpo_rows)} 件")
             except (torch.cuda.OutOfMemoryError, RuntimeError) as _opr_e:
                 print(f'⚠️ [Phase3:CPO] rejected の差し替えを省略: {type(_opr_e).__name__}: {str(_opr_e)[:160]}')
                 if has_cuda:
                     torch.cuda.empty_cache()
+        if any(r.get('pool') and 'on_policy' not in r for r in cpo_rows):  # 差し替えを省略・再開したとき: 候補集は決まった数だけ使う
+            _pc = cpo_cfg.get('claude_pool') or {}
+            import random as _prnd
+            _pl = [r for r in cpo_rows if r.get('pool')]
+            _prnd.Random(int(cpo_cfg.get('seed', 2026121803)) + 53).shuffle(_pl)
+            _pk = {id(r) for r in _pl[:int(_pc.get('fallback_total', 300))]}
+            cpo_rows = [r for r in cpo_rows if not r.get('pool') or id(r) in _pk]
         # [ColabMagi 2026-12-18] 数字・禁止の対照ペアを学習データ（リーク・VAL 除外済み）から作って足す
         syn_cfg = cpo_cfg.get('synthetic_pairs') or {}
         if syn_cfg.get('enabled', True):

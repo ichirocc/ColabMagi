@@ -21,6 +21,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -64,6 +65,14 @@ def resume_queue(requested: str, mark: dict, now: float | None = None) -> list:
     return [s for s in requested.split(',') if s]
 
 
+def _code_sha() -> str:
+    """いま動いているコードの版（どの修正が入った実行かをログから分かるように）。"""
+    try:
+        return subprocess.run(['git', '-C', HERE, 'rev-parse', '--short', 'HEAD'], capture_output=True, text=True).stdout.strip() or '?'
+    except OSError:
+        return '?'
+
+
 def _gpu_count() -> int:
     try:
         out = subprocess.run(['nvidia-smi', '-L'], capture_output=True, text=True).stdout
@@ -81,13 +90,38 @@ def _kaggle_busy() -> str:
     return s.strip() if any(w in s.lower() for w in ('running', 'queued')) else ''
 
 
-def _tee(cmd: list, log_path: str, env: dict) -> int:
-    with open(log_path, 'a', encoding='utf-8') as lf:
-        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace', env=env)
-        for ln in p.stdout:
-            sys.stdout.write(ln); sys.stdout.flush()
-            lf.write(ln)
-        return p.wait()
+class _Tee:
+    """画面とログファイルの両方に書く。1 行ごとに書き出すので、10 分ごとの写し（ファイル渡し）が途中の行まで読める。"""
+
+    def __init__(self, stream, path: str):
+        self._s, self._f = stream, open(path, 'a', encoding='utf-8')
+
+    def write(self, x: str) -> int:
+        self._s.write(x)
+        try:
+            self._f.write(x)
+        except (OSError, ValueError):
+            pass
+        return len(x)
+
+    def flush(self) -> None:
+        self._s.flush()
+        try:
+            self._f.flush()
+        except (OSError, ValueError):
+            pass
+
+    def __getattr__(self, k):
+        return getattr(self._s, k)
+
+
+def _tee(cmd: list, env: dict) -> int:
+    """子プロセスの出力を 1 行ずつ sys.stdout（= 画面とログ）へ流す。"""
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace', env=env)
+    for ln in p.stdout:
+        sys.stdout.write(ln)
+        sys.stdout.flush()
+    return p.wait()
 
 
 def main() -> int:
@@ -114,27 +148,42 @@ def main() -> int:
     if colab_lock.is_held(prev):
         print(f"⚠️ 前の Colab の札が残っています（{prev.get('stages')}・期限 {prev.get('until_utc')}）。切れた実行の続きなら問題ありません。"
               '別の Colab がいま動いているなら、このセルを止めてください', flush=True)
-    colab_lock.write(colab_lock.make(holder, ','.join(stages)))
-    state = {'stages': ','.join(stages), 'stop': False}
-
-    def _beat():  # 長いステージ（一から学習・判定）でも札が切れないよう、動いている間は期限を延ばし続ける
-        while not state['stop']:
-            for _ in range(colab_lock.BEAT_S // 5):
-                if state['stop']:
-                    return
-                time.sleep(5)
-            colab_lock.write(colab_lock.make(holder, state['stages']))
-    threading.Thread(target=_beat, daemon=True).start()
     work, logs = f'{a.root}/work', f'{a.root}/logs'
     for d in (work, logs):
         os.makedirs(d, exist_ok=True)
+    full_log = f"{logs}/{time.strftime('%Y%m%d_%H%M', time.gmtime())}_colab-{'-'.join(stages)}_{holder}.txt"
+    real_stdout = sys.stdout
+    sys.stdout = _Tee(real_stdout, full_log)  # ここから先の表示（このスクリプト自身の案内も）はログにも残す
+    print(f"🕒 開始 {time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime())} UTC / {holder} / コード {_code_sha()}", flush=True)
+    state = {'stages': ','.join(stages), 'now': '', 'done': [], 'stop': False}
+    kick = threading.Event()
+
+    def _publish(held: bool = True) -> None:
+        """札を書く（期限の延長）。実行ログの写しも同じ場所に置く = 画面を見られない側へのファイル渡し。"""
+        lock = colab_lock.make(holder, state['stages'], held=held)
+        lock.update(stage_now=state['now'], done=list(state['done']), started=int(t0), log_name=os.path.basename(full_log))
+        colab_lock.write(lock, log_path=full_log)
+
+    _publish()
+
+    def _beat():  # 長いステージ（一から学習・判定）でも札が切れないよう、動いている間は期限を延ばし続ける
+        while not state['stop']:
+            kick.wait(colab_lock.BEAT_S)  # 10 分ごと。ステージの変わり目は kick ですぐ
+            kick.clear()
+            if state['stop']:
+                return
+            try:
+                _publish()
+            except Exception as e:  # noqa: BLE001  札の更新の失敗で学習を止めない
+                print(f'⚠️ 札の更新を省略: {type(e).__name__}: {str(e)[:160]}', flush=True)
+    threading.Thread(target=_beat, daemon=True).start()
     env = dict(os.environ, PYTHONUNBUFFERED='1', MAGI_FP16='0', MAGI_FLAG_DIR=f'{work}/magi_flags',
                MAGI_MODEL_REVISION=kaggle_gpu.MODEL_REVISION, MAGI_SEMANTIC_REQUIRED='1')
     env.setdefault('CUDA_VISIBLE_DEVICES', '0')
     if n_gpu >= 2:
         env['MAGI_DDP_DEVICES'] = ','.join(str(i) for i in range(n_gpu))
     print(f'GPU: {n_gpu} 枚 / ステージ: {stages} / 新しいラウンドを始めるのは開始から {a.max_hours} 時間まで', flush=True)
-    rc, hop, full_log = 0, 0, f"{logs}/{time.strftime('%Y%m%d_%H%M', time.gmtime())}_colab-{'-'.join(stages)}_{holder}.txt"
+    rc, hop = 0, 0
     requested, queue, done_all = ','.join(stages), list(stages), []
     try:
         store.pull(work)
@@ -147,14 +196,18 @@ def main() -> int:
             res_json = f'{a.root}/result_{hop}.json'
             # 1 ステージずつ動かす。ステージが終わると保管場所に保存され、そのとき「残り」の印も一緒に保存される
             env['MAGI_CHAIN_MARK'] = json.dumps({'requested': requested, 'rest': queue[1:], 'holder': holder, 'ts': int(time.time())})
+            state['now'] = st
+            kick.set()
+            print(f"▶️ ステージ {st} 開始 {time.strftime('%H:%M:%S', time.gmtime())} UTC（開始から {(time.time() - t0) / 60:.0f} 分）", flush=True)
             rc = _tee([sys.executable, '-u', f'{HERE}/run_stage.py', '--stage', st, '--work-dir', work,
-                       '--out-dir', f'{a.root}/out', '--extract-dir', f'{a.root}/data', '--result-json', res_json], full_log, env)
+                       '--out-dir', f'{a.root}/out', '--extract-dir', f'{a.root}/data', '--result-json', res_json], env)
             res = json.load(open(res_json, encoding='utf-8')) if os.path.isfile(res_json) else {}
             print('RESULT', json.dumps(dict(res, returncode=rc, where='colab'), ensure_ascii=False), flush=True)
             if rc != 0 or st not in (res.get('done') or []):
                 print(f'❌ {st} が終わりませんでした（終了コード {rc}）。もう一度このセルを実行すると、このステージからやり直します')
                 break
             done_all.append(st)
+            state['done'] = list(done_all)
             queue = queue[1:]
             if res.get('promoted'):
                 print('✅ ゲート合格。本番には反映していません（承認待ち）')
@@ -178,9 +231,19 @@ def main() -> int:
             store.push(work, f"colab {','.join(done_all) or '-'}: 実行ログ")
         except Exception as e:  # noqa: BLE001
             print(f'⚠️ ログの保存を省略: {type(e).__name__}: {str(e)[:200]}')
+    except BaseException as e:  # 止めた（■）・例外で終わるときも、理由をログの写しに残す
+        print(f"⏹️ 中断: {type(e).__name__}: {str(e)[:300]}\n{traceback.format_exc()[-1500:]}", flush=True)
+        raise
     finally:
-        state['stop'] = True
-        colab_lock.write(colab_lock.make(holder, '', held=False))
+        print(f"🕒 終了 {time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime())} UTC（{(time.time() - t0) / 60:.0f} 分）/ 済み {done_all} / 終了コード {rc}", flush=True)
+        state['stop'], state['now'], state['stages'] = True, '', ''
+        kick.set()
+        try:
+            _publish(held=False)  # 札を下ろす。最後までのログの写しも置く
+        except Exception as e:  # noqa: BLE001
+            print(f'⚠️ 札を下ろせませんでした（90 分で自動的に無効になります）: {type(e).__name__}: {str(e)[:160]}')
+        sys.stdout.flush()
+        sys.stdout = real_stdout
     return rc
 
 

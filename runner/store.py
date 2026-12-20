@@ -135,7 +135,7 @@ def _dataset() -> str:
     return f'{user}/{SLUG}'
 
 
-def _kaggle(*args: str) -> str:
+def _kaggle(*args: str, timeout: float | None = None) -> str:
     if not os.environ.get('KAGGLE_API_TOKEN'):
         try:  # Colab: シークレットから読む（画面には出さない）
             from google.colab import userdata  # type: ignore
@@ -144,7 +144,10 @@ def _kaggle(*args: str) -> str:
             pass
     if not os.environ.get('KAGGLE_API_TOKEN') and not os.environ.get('KAGGLE_KEY'):
         raise RuntimeError('KAGGLE_API_TOKEN がありません（Colab: 🔑シークレットに登録し「ノートブックからのアクセス」をON）')
-    r = subprocess.run(['kaggle', *args], capture_output=True, text=True)
+    try:
+        r = subprocess.run(['kaggle', *args], capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f'kaggle {args[0]} {args[1] if len(args) > 1 else ""} が {timeout:g} 秒で終わりませんでした') from None
     if r.returncode != 0:
         raise RuntimeError(f'kaggle {args[0]} {args[1] if len(args) > 1 else ""} 失敗: {r.stdout[-800:]} {r.stderr[-800:]}')
     return r.stdout

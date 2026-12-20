@@ -3,6 +3,8 @@
 name: TPU お試し（Kaggle）
 on:
   workflow_dispatch:
+  push:  # 既定ブランチ以外では workflow_dispatch だけだと登録されないため。このファイルか tpu_probe.py を変えた push で動く
+    paths: ['runner/tpu_probe.py', '.github/workflows/kaggle-tpu-probe.yml']
 concurrency: magi-tpu
 permissions:
   contents: read

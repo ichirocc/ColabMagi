@@ -125,6 +125,30 @@ def allowance(doc: dict, owner: str, now: dt.datetime) -> tuple[float, str]:
     return max(0.0, min(left_week, mine)), why
 
 
+KAGGLE_MARGIN_H = 0.5  # Kaggle の実残りから引く安全幅（終了処理・保存の時間ぶん）
+
+
+def kaggle_remaining() -> tuple[float, str] | None:
+    """Kaggle から今週の GPU 残り時間を直接読む（kaggle CLI 2.2.5 以上の quota_view）。
+    読めなければ None（台帳だけで判断する）。実行中のノートブックの予約時間（time_reserved）も引く。"""
+    if os.environ.get('LEDGER_NO_KAGGLE'):
+        return None
+    try:
+        from kaggle.api.kaggle_api_extended import KaggleApi
+        api = KaggleApi(); api.authenticate()
+        q = api.quota_view().gpu_quota
+        if q is None or q.total_time_allowed is None:
+            return None
+        total = q.total_time_allowed.total_seconds() / 3600
+        used = (q.time_used.total_seconds() if q.time_used else 0) / 3600
+        resv = (q.time_reserved.total_seconds() if q.time_reserved else 0) / 3600
+        rem = max(0.0, total - used - resv)
+        return rem, f'Kaggle 実績 使用 {used:.2f}h・実行中予約 {resv:.2f}h / {total:.0f}h → 残り {rem:.2f}h'
+    except Exception as ex:  # 古い CLI・認証なし・通信失敗は台帳だけで続ける
+        print(f'ℹ️ Kaggle の残り時間は読めませんでした（台帳だけで判断）: {type(ex).__name__}: {str(ex)[:120]}')
+        return None
+
+
 def reserve(owner: str, hours: float, run: str, kernel: str = '', min_hours: float | None = None) -> int:
     """hours を予約する。min_hours を渡すと、枠が足りないときは「使える分（min_hours 以上なら）」で予約する。
     取れた時間は標準出力の最後の行 GRANTED=<h> と、GITHUB_OUTPUT の granted=<h> に出す。"""
@@ -143,6 +167,13 @@ def reserve(owner: str, hours: float, run: str, kernel: str = '', min_hours: flo
             _granted(next(e['hours'] for e in doc['entries'] if e.get('run') == run and e['owner'] == owner))
             return 0
         can, why = allowance(doc, owner, now)
+        if attempt == 0:
+            kr = kaggle_remaining()
+        if kr is not None:
+            print(f'ℹ️ {kr[1]}')
+            if kr[0] - KAGGLE_MARGIN_H < can:
+                can = max(0.0, kr[0] - KAGGLE_MARGIN_H)
+                why += f'；Kaggle の実際の残りで上限 {can:.1f}h'
         want = hours
         if want > can:
             if min_hours is not None and can >= min_hours:
@@ -205,6 +236,9 @@ def status() -> int:
     for e in doc.get('entries', []):
         if _active(e, now):
             print(f'  実行中の予約: {e["owner"]} run {e["run"]} {e["hours"]}h 期限 {e["expires"]}')
+    kr = kaggle_remaining()
+    if kr is not None:
+        print(kr[1])
     return 0
 
 

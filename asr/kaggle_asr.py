@@ -155,10 +155,10 @@ try:
     else:
         print('⚠️ ローカルディスクが足りないので、添付データセットから直接読みます', flush=True)
     rep = json.load(open(f'{data}/prep_report.json'))
-    data_id = rep.get('finished', '')
+    data_id = rep.get('finished', '') + '|base=' + __BASE_NAME__  # 元モデルが変わっても途中の ckpt は使わない
     old_id = open(f'{STATE}/DATA_ID').read().strip() if os.path.exists(f'{STATE}/DATA_ID') else ''
     if old_id and old_id != data_id:
-        print('ℹ️ データが作り直されたので、途中のチェックポイントは使いません（採用モデルは残す）')
+        print('ℹ️ データか元モデルが変わったので、途中のチェックポイントは使いません（採用モデルは残す）', old_id, '->', data_id)
         shutil.rmtree(STATE); os.makedirs(STATE)
     open(f'{STATE}/DATA_ID', 'w').write(data_id)
     open(f'{STORE_OUT}/STORE_ID', 'w').write('magi-asr-store')
@@ -244,10 +244,10 @@ try:
             else:
                 print('↩️ 不採用（前回の採用モデルのまま）:', ev['decision']['reason'], flush=True)
             status = 'evaluated'
-    # 採用モデルを sherpa-onnx 形式（公開 parakeet_ja の ONNX と同じ入出力）に書き出す。採用が変わったときだけ。
+    # 採用モデルを MagiTranslator アプリの Parakeet と同じ形式（Parakeet_ja_v4 と同じファイル構成）に書き出す。採用が変わったときだけ。
     # 書き出し用の部品は学習の環境と混ぜない（--target の別フォルダに --no-deps で入れ、書き出しの子プロセスだけが見る）
     ad_ck = f'{ADOPTED}/model.ckpt'
-    onnx_dir = f'{ADOPTED}/onnx_ne'
+    onnx_dir = f'{ADOPTED}/Parakeet_ne'
     if os.path.exists(ad_ck) and time.time() < T_START + (BUDGET_H - 0.15) * 3600:
         stamp = f'{os.path.getsize(ad_ck)}:{int(os.path.getmtime(ad_ck))}'
         stamp_f = f'{onnx_dir}/STAMP'
@@ -255,13 +255,14 @@ try:
             try:
                 lib = '/tmp/exportlib'
                 sh([sys.executable, '-m', 'pip', 'install', '-q', '--no-deps', '--target', lib,
-                    'onnx', 'onnxruntime', 'sherpa-onnx', 'sherpa-onnx-core', 'onnxscript', 'onnx-ir',
+                    'onnx', 'onnxruntime', 'onnxscript', 'onnx-ir',
                     'flatbuffers', 'coloredlogs', 'humanfriendly'], tries=2)
                 tmp_dir = '/tmp/onnx_ne_new'
                 shutil.rmtree(tmp_dir, ignore_errors=True)
                 env_x = dict(env, PYTHONPATH=lib + os.pathsep + env.get('PYTHONPATH', ''), CUDA_VISIBLE_DEVICES='')
                 rc, why = supervise([sys.executable, '-u', f'{W}/code/asr/export_onnx.py', '--base', base,
                                      '--tok', f'{ADOPTED}/tokenizer', '--ckpt', ad_ck, '--out', tmp_dir,
+                                     '--source', __BASE_SOURCE__ + ' (CC BY 4.0) fine-tuned for Nepali (parakeet_ne)',
                                      '--verify-data', data, '--verify-n', '30'],
                                     wall_ts=T_START + BUDGET_H * 3600, env=env_x)
                 if rc == 0 and os.path.exists(f'{tmp_dir}/encoder.int8.onnx'):
@@ -269,8 +270,8 @@ try:
                     shutil.move(tmp_dir, onnx_dir)
                     open(stamp_f, 'w').write(stamp)
                     rep = json.load(open(f'{onnx_dir}/export_report.json'))
-                    res['onnx'] = {'dir': 'adopted/onnx_ne', 'verify': {k: v for k, v in rep.get('verify', {}).items() if k != 'rows'}}
-                    print('📦 ONNX 書き出し完了（adopted/onnx_ne。本番アプリへの反映はしない）', res['onnx'], flush=True)
+                    res['onnx'] = {'dir': 'adopted/Parakeet_ne', 'verify': {k: v for k, v in rep.get('verify', {}).items() if k != 'rows'}}
+                    print('📦 アプリ形式の ONNX 書き出し完了（adopted/Parakeet_ne。本番アプリへの反映はしない）', res['onnx'], flush=True)
                 else:
                     print(f'⚠️ ONNX 書き出し失敗 rc={rc} {why}（学習結果には影響なし。次回また試す）', flush=True)
             except Exception as e:
@@ -294,9 +295,27 @@ sys.exit(0)
 '''
 
 NEMO_VERSION = '3.0.0'
-# 日本語 Parakeet（CC BY 4.0, 公開・ログイン不要）。版を固定（2025-02-18 のコミット）
-BASE_URL = ('https://huggingface.co/nvidia/parakeet-tdt_ctc-0.6b-ja/resolve/'
-            '44edb27eea9317daf89333e75eb830db4b1cc298/parakeet-tdt_ctc-0.6b-ja.nemo')
+# 学習の元にする日本語 Parakeet（どちらも CC BY 4.0, 公開・ログイン不要）。版を固定。asr/BASE の 1 語で選ぶ
+BASES = {
+    # 仕様書の元モデル（2025-02-18 のコミット）
+    'nvidia': ('https://huggingface.co/nvidia/parakeet-tdt_ctc-0.6b-ja/resolve/'
+               '44edb27eea9317daf89333e75eb830db4b1cc298/parakeet-tdt_ctc-0.6b-ja.nemo'),
+    # MagiTranslator アプリの parakeet_ja の中身（nvidia 版を雑音と話し言葉に強く追加学習したもの）
+    'dena': ('https://huggingface.co/dena-ai/parakeet-tdt_ctc-0.6b-ja-dialogue/resolve/'
+             '839ce2508439c6865394a18f0e0899eec925fe3d/parakeet-tdt_ctc-0.6b-ja-dialogue.nemo'),
+}
+BASE_SOURCES = {'nvidia': 'nvidia/parakeet-tdt_ctc-0.6b-ja', 'dena': 'dena-ai/parakeet-tdt_ctc-0.6b-ja-dialogue'}
+
+
+def base_name() -> str:
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'BASE')
+    name = open(p).read().split()[0] if os.path.exists(p) else 'nvidia'
+    if name not in BASES:
+        raise SystemExit(f'asr/BASE が不明: {name}（{list(BASES)}）')
+    return name
+
+
+BASE_URL = BASES['nvidia']  # 互換（手元試験用）
 # Stage 1 の学習設定（仕様書 §2 の表どおり。VRAM はユーザー選択で T4 の約15GBまで＝測定で自動決定）
 TRAIN_ARGS = ['--epochs', '6', '--train-layers', '6', '--lr-head', '3e-4', '--lr-enc', '3e-5', '--vram-frac', '0.80',
               '--silence-frac', '0.10', '--tts-frac', '0.20', '--val-every', '600', '--save-every', '300', '--workers', '-1']
@@ -331,7 +350,8 @@ def gpu_kernel(kdir: str, sha: str, with_store: bool, budget_h: float = 10.8):
     u = _user()
     code = (GPU_ENTRY.replace('__SHA__', repr(sha)).replace('__REPO__', repr(REPO_URL))
             .replace('__BUDGET_H__', repr(float(budget_h))).replace('__NEMO__', NEMO_VERSION)
-            .replace('__BASE_URL__', repr(_base_url())).replace('__TRAIN_ARGS__', repr(TRAIN_ARGS)))
+            .replace('__BASE_URL__', repr(_base_url())).replace('__BASE_NAME__', repr(base_name()))
+            .replace('__BASE_SOURCE__', repr(BASE_SOURCES[base_name()])).replace('__TRAIN_ARGS__', repr(TRAIN_ARGS)))
     _write(kdir, code, {
         'id': f'{u}/{GPU_SLUG}', 'title': GPU_SLUG, 'code_file': 'entry.py', 'language': 'python',
         'kernel_type': 'script', 'is_private': True, 'enable_gpu': True, 'enable_internet': True,
@@ -342,7 +362,7 @@ def gpu_kernel(kdir: str, sha: str, with_store: bool, budget_h: float = 10.8):
 
 
 def _base_url() -> str:
-    return BASE_URL
+    return BASES[base_name()]
 
 
 def collect(outdir: str, store_dir: str) -> dict:

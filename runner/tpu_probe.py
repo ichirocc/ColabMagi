@@ -1,3 +1,4 @@
+# v2: 別名 magi-tpu-test2 で再登録（2026-12-20）
 """Kaggle の TPU（TpuV5E8・週 20 時間の別枠）で PLaMo-3 0.8B の LoRA 学習と翻訳が動くか・どれくらい速いかを測る小さなテスト。
 ユーザー 2026-12-20「TPU を活用する」。GPU の週枠（ASR と共有）を使わずに翻訳の学習を進められるかを決めるための材料。
 結果は /kaggle/working/tpu_probe.json（Actions の kaggle-tpu-probe.yml が回収して表示する）。本番・magi-store には一切触れない。"""

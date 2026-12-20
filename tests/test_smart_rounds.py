@@ -87,3 +87,12 @@ def test_first_round_from_production(tmp_path):
     rd['rounds'] = 1
     R._maybe_start_from_production(str(tmp_path), rd, cfg)  # 2 回目以降は何もしない
     assert (tmp_path / 'adapter_reboot_v2' / 'adapter_config.json').read_text() == 'R1'
+
+
+def test_round_with_only_annealing_adopted_still_goes_to_gate():
+    import importlib, os, sys
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'runner'))
+    rs = importlib.import_module('run_stage')
+    assert not rs.round_changed_weights({'cpo_adopted': False, 'opsd_adopted': False})
+    assert rs.round_changed_weights({'cpo_adopted': False, 'opsd_adopted': False, 'annealing_adopted': True})
+    assert rs.round_changed_weights({'opsd_adopted': True})

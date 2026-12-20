@@ -244,12 +244,18 @@ def main() -> int:
             return 3
         result.setdefault('done', []).append(st)
         _save_result()
-        if st == 'cpo' and not result.get('cpo_adopted') and not result.get('opsd_adopted'):
-            print('🛑 [強化ラウンド] CPO も自己蒸留（OPSD）も採否チェックで不採用（重みは元のまま）→ このラウンドの loop・gate は行わず、自動の強化を止めます')
+        if st == 'cpo' and not round_changed_weights(result):
+            print('🛑 [強化ラウンド] CPO も自己蒸留（OPSD）も仕上げ（Annealing）も採否チェックで不採用（重みは元のまま）→ このラウンドの loop・gate は行わず、自動の強化を止めます')
             result['round_stop'] = 'cpo_rejected'
             _save_result()
             break
     return 0
+
+
+def round_changed_weights(result: dict) -> bool:
+    """強化ラウンドで重みが変わったか（CPO・OPSD・仕上げ Annealing のどれかが採用）。変わっていれば loop・gate で判定する。
+    2026-12-20: 本番から始めたラウンドで CPO/OPSD は不採用・Annealing だけ採用（eval_loss 0.7089→0.6997）なのに判定せず止まっていた。"""
+    return bool(result.get('cpo_adopted') or result.get('opsd_adopted') or result.get('annealing_adopted'))
 
 
 ROUNDS_FILE = 'distill_rounds.json'  # 強化ラウンドの回数と履歴（distill_* なので保管場所に残る）
@@ -416,6 +422,7 @@ def _run_one(P, a, st, build, result, sync):
         rep = P.train_reboot_v1(work_dir=a.work_dir, out_dir=a.out_dir, cpo_only=True) or {}
         result['cpo_adopted'] = bool(rep.get('phase3_cpo_adopted'))
         result['opsd_adopted'] = bool(rep.get('phase3_opsd_adopted'))
+        result['annealing_adopted'] = bool(rep.get('phase4_annealing_adopted'))
         result['cpo_round'] = rd['rounds']
         rd.setdefault('history', []).append({'round': rd['rounds'], 'cpo_status': rep.get('phase3_cpo_status'),
                                              'opsd': (rep.get('opsd') or {}).get('status'),

@@ -3663,7 +3663,8 @@ def train_reboot_v1(
     return {'base_pre_loss': pre_p1, 'phase1_loss': post_p1, 'phase2_loss': post_p2, 'phase3_cpo_loss': final_loss,
             'phase3_cpo_pref_acc': cpo_pref_acc, 'phase3_cpo_adopted': cpo_adopted, 'phase3_cpo_status': cpo_status,
             'cpo_only': bool(cpo_only), 'cpo_pairs': int(cpo_info.get('used', 0)),
-            'phase3_opsd_adopted': (cpo_info.get('opsd') or {}).get('status') == 'adopted', 'opsd': cpo_info.get('opsd')}
+            'phase3_opsd_adopted': (cpo_info.get('opsd') or {}).get('status') == 'adopted', 'opsd': cpo_info.get('opsd'),
+            'phase4_annealing_adopted': bool((cpo_info.get('annealing') or {}).get('adopted'))}
 
 
 def run_smart_loop_and_triage(

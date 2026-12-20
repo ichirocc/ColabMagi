@@ -123,6 +123,8 @@ def main():
 
     import lightning.pytorch as pl
     from lightning.pytorch.callbacks import Callback
+    from lightning.pytorch.strategies import DDPStrategy
+    from datetime import timedelta
 
     os.makedirs(a.ckpt_dir, exist_ok=True)
     cuda = torch.cuda.is_available()
@@ -303,7 +305,7 @@ def main():
 
     trainer = pl.Trainer(
         accelerator='gpu' if cuda else 'cpu', devices=world if cuda else 1,
-        strategy='ddp' if (cuda and world > 1) else 'auto',
+        strategy=DDPStrategy(timeout=timedelta(minutes=15)) if (cuda and world > 1) else 'auto',  # 相手が落ちたら15分で諦める
         precision='16-mixed' if cuda else '32-true',
         max_epochs=a.epochs, max_steps=a.max_steps or -1,
         accumulate_grad_batches=a.accum, gradient_clip_val=1.0,
@@ -311,18 +313,27 @@ def main():
         num_sanity_val_steps=0, logger=False, enable_checkpointing=False, enable_progress_bar=False,
         use_distributed_sampler=False, callbacks=[Guard()], log_every_n_steps=50,
     )
-    if os.path.exists(os.path.join(a.ckpt_dir, 'PAUSED')):
-        os.remove(os.path.join(a.ckpt_dir, 'PAUSED'))
+    for mark in ('PAUSED', 'OOM'):
+        if os.path.exists(os.path.join(a.ckpt_dir, mark)) and int(os.environ.get('LOCAL_RANK', '0')) == 0:
+            os.remove(os.path.join(a.ckpt_dir, mark))
     ckpt = os.path.join(a.ckpt_dir, 'last.ckpt')
+    def oom_exit(msg):
+        # どの rank で起きても印を残す（DDP では片方の rank だけが落ち、もう片方は終了コードを返さないことがあるため、
+        # 親は終了コードではなくこの印で OOM を判断する）
+        try:
+            open(os.path.join(a.ckpt_dir, 'OOM'), 'w').write(msg)
+        except OSError:
+            pass
+        log('💥 OOM: バッチを半分にして続きから再開してもらいます', msg)
+        os._exit(EXIT_OOM)  # DDP の相手を待たずに即終了（相手は NCCL のタイムアウトで終わる）
+
     try:
         trainer.fit(model, datamodule=dm, ckpt_path=ckpt if os.path.exists(ckpt) else None)
-    except torch.cuda.OutOfMemoryError:
-        log('💥 OOM: バッチを半分にして続きから再開してもらいます')
-        sys.exit(EXIT_OOM)
+    except torch.cuda.OutOfMemoryError as e:
+        oom_exit(repr(e)[:200])
     except RuntimeError as e:
         if 'out of memory' in str(e).lower():
-            log('💥 OOM（RuntimeError）: バッチを半分にして続きから再開してもらいます')
-            sys.exit(EXIT_OOM)
+            oom_exit(repr(e)[:200])
         raise
     if trainer.is_global_zero:
         paused = os.path.exists(os.path.join(a.ckpt_dir, 'PAUSED'))

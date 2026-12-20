@@ -25,7 +25,7 @@ on:
         default: "0"
 concurrency: magi-asr
 permissions:
-  contents: read
+  contents: write  # GPU 枠の共有台帳（ブランチ kaggle-ledger の ledger.json）を書くため。コードのブランチには書かない
   actions: write
 env:
   KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
@@ -69,12 +69,23 @@ jobs:
               D=$(kaggle datasets status "$KAGGLE_USERNAME/magi-asr-store" 2>&1 || true); echo "magi-asr-store: $D"
               echo "$D" | grep -qi ready && break; sleep 20
             done
-            python asr/kaggle_asr.py gpu-kernel /tmp/k --sha "${{ github.sha }}" $WS
+            # 翻訳と GPU 枠を取り合わない: 共有台帳で今週の残りを確かめて予約してから起動する（足りなければ起動しない）
+            set +e
+            python runner/gpu_ledger.py reserve --owner asr --hours 11.3 --min-hours 2.5 --run "${{ github.run_id }}" \
+              --kernel "$K" | tee /tmp/ledger.txt
+            RC=${PIPESTATUS[0]}; set -e
+            cat /tmp/ledger.txt >> "$GITHUB_STEP_SUMMARY"
+            if [ "$RC" != 0 ]; then echo "⏸️ GPU 枠が無いので起動しません（翻訳の枠を守る）" | tee -a "$GITHUB_STEP_SUMMARY"; echo "skip=1" >> "$GITHUB_ENV"; exit 0; fi
+            G=$(grep -oP '^GRANTED=\K[0-9.]+' /tmp/ledger.txt | tail -1)
+            B=$(python -c "print(round(min(11.0, float('$G') - 0.3), 2))")
+            echo "予約 ${G}h → ノートブックの持ち時間 ${B}h" | tee -a "$GITHUB_STEP_SUMMARY"
+            python asr/kaggle_asr.py gpu-kernel /tmp/k --sha "${{ github.sha }}" $WS --budget-h "$B"
           fi
           kaggle kernels push -p /tmp/k
           echo "🚀 起動しました" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: 終了を待つ（最大約5.3時間）
         id: wait
+        if: env.skip != '1'
         run: |
           K="${{ steps.s.outputs.K }}"
           for i in $(seq 1 160); do
@@ -103,6 +114,9 @@ jobs:
             kaggle kernels output "$K" -p /tmp/out -o
             tail -n 80 /tmp/out/*.log 2>/dev/null || true
             python asr/kaggle_asr.py collect /tmp/out /tmp/store | tee -a "$GITHUB_STEP_SUMMARY"
+            U=$(python -c "import json;print(json.load(open('/tmp/out/result.json')).get('elapsed_h',''))" 2>/dev/null || true)
+            # 台帳を実績で確定（結果が無ければ予約からの経過時間）。attach で回収した場合も持ち主単位で確定する
+            python runner/gpu_ledger.py release --owner asr ${U:+--used $(python -c "print(round($U + 0.15, 2))")} | tee -a "$GITHUB_STEP_SUMMARY"
           fi
       - name: 保管場所 magi-asr-store に新バージョンとして保存
         if: steps.collect.outputs.store_ready == '1'

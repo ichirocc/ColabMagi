@@ -79,7 +79,13 @@ def supervise(cmd, wall_ts, hb='', hb_stale_s=2700, idle_s=3600, env=None):
         except Exception:
             os.killpg(p.pid, signal.SIGKILL)
         break
-    return p.wait(), reason
+    rc = p.wait()
+    try:  # 子が残していった孫プロセス（DDP の相手の rank など）も片付ける（GPU メモリを握ったまま次に進まない）
+        import signal
+        os.killpg(p.pid, signal.SIGKILL)
+    except Exception:
+        pass
+    return rc, reason
 '''
 
 DATA_ENTRY = COMMON + r'''
@@ -166,10 +172,17 @@ try:
             pass
     open('/tmp/constraints.txt', 'w').write('\n'.join(pins) + '\n')
     print('固定:', pins)
-    sh([sys.executable, '-m', 'pip', 'install', '-q', '-c', '/tmp/constraints.txt',
-        'nemo_toolkit[asr]==__NEMO__', 'bitsandbytes', 'soundfile', 'scipy'])
-    subprocess.check_call([sys.executable, '-c', 'import nemo.collections.asr, bitsandbytes, torch; '
-                           'print("nemo", __import__("nemo").__version__, "torch", torch.__version__, "cuda", torch.cuda.is_available(), torch.cuda.device_count())'])
+    check = [sys.executable, '-c', 'import nemo.collections.asr, bitsandbytes, torch, lightning; assert torch.cuda.is_available(); '
+             'print("nemo", __import__("nemo").__version__, "torch", torch.__version__, "GPU", torch.cuda.device_count())']
+    try:  # 1) Kaggle の torch のまま NeMo を入れる（速い）
+        sh([sys.executable, '-m', 'pip', 'install', '-q', '-c', '/tmp/constraints.txt',
+            'nemo_toolkit[asr]==__NEMO__', 'bitsandbytes', 'soundfile', 'scipy'], tries=2)
+        subprocess.check_call(check)
+    except Exception as e:  # 2) 合わなければ、手元（CPU）で NeMo __NEMO__ の動作を確かめた torch 2.9 系にそろえて入れ直す（1 回の pip で）
+        print('⚠️ Kaggle の torch では NeMo が動かないので torch 2.9 系で入れ直します:', repr(e)[:200], flush=True)
+        sh([sys.executable, '-m', 'pip', 'install', '-q', 'torch==2.9.*', 'torchaudio==2.9.*', 'torchvision==0.24.*',
+            'nemo_toolkit[asr]==__NEMO__', 'bitsandbytes', 'soundfile', 'scipy'], tries=2)
+        subprocess.check_call(check)
     base = '/tmp/parakeet_ja.nemo'
     sh(['curl', '-sSL', '--fail', '-o', base, __BASE_URL__])
     ngpu = int(subprocess.run([sys.executable, '-c', 'import torch;print(torch.cuda.device_count())'], capture_output=True, text=True).stdout.strip() or 0)
@@ -177,7 +190,7 @@ try:
     fl = json.load(open(flags)) if os.path.exists(flags) else {}
     devices = 1 if fl.get('no_ddp') else max(1, ngpu)
     hb = '/tmp/asr_heartbeat'
-    deadline = T_START + BUDGET_H * 3600
+    deadline = T_START + (BUDGET_H - 0.45) * 3600  # 最後の約27分は評価ゲート用に残す
     env = dict(os.environ, PYTORCH_CUDA_ALLOC_CONF='expandable_segments:True', PYTHONUNBUFFERED='1')
     status = 'failed'
     for attempt in range(4):
@@ -185,19 +198,19 @@ try:
             status = 'trained'; break
         cmd = [sys.executable, '-u', f'{W}/code/asr/train_asr.py', '--data', data, '--base', base, '--ckpt-dir', STATE,
                '--deadline', str(deadline), '--devices', str(devices), '--heartbeat', hb] + __TRAIN_ARGS__
-        rc, why = supervise(cmd, wall_ts=deadline + 0.5 * 3600, hb=hb, env=env)
+        rc, why = supervise(cmd, wall_ts=deadline + 0.25 * 3600, hb=hb, env=env)
         print(f'学習プロセス終了 rc={rc} 理由={why}（{attempt + 1} 回目）', flush=True)
         if os.path.exists(f'{STATE}/DONE'):
             status = 'trained'; break
         if os.path.exists(f'{STATE}/PAUSED') or why == 'wall':
             status = 'paused'; break
-        if rc == 76:  # OOM → バッチを半分にして続きから
+        if rc == 76 or os.path.exists(f'{STATE}/OOM'):  # OOM → バッチを半分にして続きから（2 枚のまま）
             st = json.load(open(f'{STATE}/train_state.json'))
             st['batch_sec'] = max(24.0, st.get('batch_sec', 240) / 2)
             json.dump(st, open(f'{STATE}/train_state.json', 'w'))
             print('💥 OOM → 1 枚あたり', st['batch_sec'], '秒に縮めて再開', flush=True)
             continue
-        if why == 'freeze' and devices > 1:  # 2 枚の同期で固まった → 1 枚に落として続ける
+        if (why == 'freeze' or attempt >= 1) and devices > 1:  # 2 枚の同期で固まった・原因不明で続けて落ちた → 1 枚で続ける
             fl['no_ddp'] = True; json.dump(fl, open(flags, 'w')); devices = 1
             print('🧊 2 枚の学習が固まったので 1 枚に切り替えて続きから', flush=True)
             continue
@@ -206,12 +219,12 @@ try:
         if attempt >= 1:
             break  # 2 回続けて原因不明の失敗 → 止める（ログを見て直す）
     res['train_status'] = status
-    if status == 'trained' and os.path.exists(f'{STATE}/best.ckpt') and time.time() < T_START + 11.2 * 3600:
+    if status == 'trained' and os.path.exists(f'{STATE}/best.ckpt') and time.time() < T_START + (BUDGET_H - 0.3) * 3600:
         prev_eval = f'{ADOPTED}/eval.json'
         cand_eval = f'{STORE_OUT}/eval_candidate.json'
         rc, why = supervise([sys.executable, '-u', f'{W}/code/asr/eval_asr.py', '--data', data, '--base', base,
                              '--model', f'nemo:{STATE}/best.ckpt', '--out', cand_eval, '--prev', prev_eval],
-                            wall_ts=T_START + 11.7 * 3600, env=env)
+                            wall_ts=T_START + BUDGET_H * 3600, env=env)
         if rc == 0 and os.path.exists(cand_eval):
             ev = json.load(open(cand_eval))
             res['decision'] = ev['decision']
@@ -345,6 +358,8 @@ def main():
         nxt = ''
         if res.get('status') == 'paused' or res.get('train_status') == 'paused':
             nxt = 'train'
+        elif res.get('train_status') == 'trained' and res.get('status') != 'evaluated':
+            nxt = 'train'  # 学習は終わったが評価の時間が足りなかった → 次の実行で評価だけ行う（DONE があるので学習はしない）
         gh = os.environ.get('GITHUB_OUTPUT')
         if gh:
             with open(gh, 'a') as f:

@@ -248,7 +248,7 @@ BASE_URL = ('https://huggingface.co/nvidia/parakeet-tdt_ctc-0.6b-ja/resolve/'
             '44edb27eea9317daf89333e75eb830db4b1cc298/parakeet-tdt_ctc-0.6b-ja.nemo')
 # Stage 1 の学習設定（仕様書 §2 の表どおり。VRAM はユーザー選択で T4 の約15GBまで＝測定で自動決定）
 TRAIN_ARGS = ['--epochs', '6', '--train-layers', '6', '--lr-head', '3e-4', '--lr-enc', '3e-5', '--vram-frac', '0.80',
-              '--silence-frac', '0.10', '--tts-frac', '0.20', '--val-every', '600', '--save-every', '300', '--workers', '2']
+              '--silence-frac', '0.10', '--tts-frac', '0.20', '--val-every', '600', '--save-every', '300', '--workers', '-1']
 
 
 def _user() -> str:

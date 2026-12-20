@@ -116,7 +116,7 @@ def main():
     ap.add_argument('--val-limit', type=int, default=0)
     ap.add_argument('--limit', type=int, default=0, help='試験用: 実音声の件数を絞る')
     ap.add_argument('--max-steps', type=int, default=0, help='試験用')
-    ap.add_argument('--workers', type=int, default=3)
+    ap.add_argument('--workers', type=int, default=-1, help='-1 = CPU 数 ÷ GPU 数（Kaggle T4×2 は 4 CPU → 1 GPU あたり 2）')
     ap.add_argument('--seed', type=int, default=20261220)
     ap.add_argument('--heartbeat', default=os.environ.get('MAGI_HEARTBEAT', ''))
     a = ap.parse_args()
@@ -159,6 +159,19 @@ def main():
     tok = model.tokenizer
 
     world = a.devices if cuda else 1
+    ncpu = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else (os.cpu_count() or 2)
+    workers = a.workers if a.workers >= 0 else max(1, ncpu // world)
+    log(f'CPU {ncpu} コア → 1 GPU あたり読み込み・音響加工の並列プロセス {workers}（各 1 スレッド。取り合いを防ぐ）')
+
+    def worker_init(_):
+        # 音響シミュレーター（numpy/scipy）は 1 プロセス 1 スレッドで並列にする（スレッドを重ねると逆に遅くなる）
+        os.environ['OMP_NUM_THREADS'] = os.environ['OPENBLAS_NUM_THREADS'] = os.environ['MKL_NUM_THREADS'] = '1'
+        torch.set_num_threads(1)
+        try:
+            from threadpoolctl import threadpool_limits
+            threadpool_limits(1)
+        except Exception:  # noqa: BLE001
+            pass
 
     class DM(pl.LightningDataModule):
         def train_dataloader(self):
@@ -167,8 +180,8 @@ def main():
             self.sampler = am.DurationBatchSampler([e['dur'] for e in entries], batch_sec, seed=a.seed, rank=rank, world=world)
             self.ds = ds
             return torch.utils.data.DataLoader(ds, batch_sampler=self.sampler, collate_fn=am.collate,
-                                               num_workers=a.workers, persistent_workers=False, pin_memory=cuda,
-                                               worker_init_fn=None, prefetch_factor=4 if a.workers else None)
+                                               num_workers=workers, persistent_workers=False, pin_memory=cuda,
+                                               worker_init_fn=worker_init, prefetch_factor=6 if workers else None)
 
         def val_dataloader(self):
             rank = self.trainer.global_rank if self.trainer else 0
@@ -221,6 +234,13 @@ def main():
 
         def on_train_epoch_start(self, trainer, pl_module):
             dm.ds.epoch = trainer.current_epoch
+            self.t_end = None
+
+        def on_train_batch_start(self, trainer, pl_module, batch, batch_idx):
+            now = time.time()
+            if getattr(self, 't_end', None) is not None:
+                self.wait = getattr(self, 'wait', 0.0) + (now - self.t_end)  # GPU がデータを待っていた時間
+            self.t_start = now
 
         def on_train_start(self, trainer, pl_module):
             bp = trainer.fit_loop.epoch_loop.batch_progress.current
@@ -230,6 +250,9 @@ def main():
                 log(f'⏯️ 再開: epoch {trainer.current_epoch} のバッチ {done} 個目から（global_step {trainer.global_step}）')
 
         def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):
+            now = time.time()
+            self.busy = getattr(self, 'busy', 0.0) + (now - getattr(self, 't_start', now))
+            self.t_end = now
             if a.heartbeat:
                 try:
                     with open(a.heartbeat, 'w') as f:
@@ -243,8 +266,12 @@ def main():
                 loss = outputs['loss'].item() if isinstance(outputs, dict) and 'loss' in outputs else float('nan')
                 sp = steps_per_epoch or 1
                 el = (time.time() - self.t0) / 3600
+                w, b = getattr(self, 'wait', 0.0), getattr(self, 'busy', 0.0)
+                wait_pct = 100 * w / max(1e-6, w + b)
                 log(f'📈 epoch {trainer.current_epoch} step {gs}/{total_steps()}（1周 {sp}）loss {loss:.3f} '
-                    f'VRAMピーク {mem:.1f}GiB 経過 {el:.2f}h')
+                    f'VRAMピーク {mem:.1f}GiB データ待ち {wait_pct:.0f}% 経過 {el:.2f}h'
+                    + ('  ← CPU（音声の読み込み・加工）が追いついていない' if wait_pct > 30 else ''))
+                self.wait = self.busy = 0.0
             if a.save_every and gs and gs % a.save_every == 0 and batch_idx % a.accum == a.accum - 1:
                 trainer.save_checkpoint(os.path.join(a.ckpt_dir, 'last.ckpt'))
             # 締切の判定は rank 0 の時計で決めて全 rank に配る（rank ごとにずれると片方だけ止まって相互待ちで固まる）

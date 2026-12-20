@@ -1,5 +1,6 @@
 """追加ファイル（Claude 作成の強化学習ペア）が upload で黙って捨てられないこと、学習データを消さないこと。"""
-import os
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from runner import store
 
 

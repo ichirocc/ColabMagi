@@ -54,6 +54,35 @@ def build_entries(data: str, silence_frac: float, tts_frac: float, seed: int, li
     return real + tts + sil, {'real': len(real), 'tts': len(tts), 'silence': n_sil, 'tts_dropped_voice': n_tts0 - len(tts) if drop_voices else 0}
 
 
+def build_entries_rl(data: str, rl_data: str, seed: int, replay_frac: float = 0.5, neg_frac: float = 0.15,
+                     silence_frac: float = 0.05, limit: int | None = None):
+    """Stage 3（仕上げ）の混ぜ方。新しい文（rl_pos: 介護の文と用語の合成音声）だけで学習すると、実音声の精度が落ちる
+    （分野への寄りすぎ）。そこで Stage 1 の実音声を replay_frac ぶん混ぜ続ける（合成は実音声の 1 倍以下 ＝ 上限 4 倍の内側）。
+      rl_pos  全部
+      rl_neg  「何も書かないのが正しい」音（日本語・雑音）。全体の neg_frac まで
+      real    Stage 1 の実音声から無作為に（全体の replay_frac）
+      silence その場で作る環境音（全体の silence_frac）"""
+    rng = np.random.default_rng(seed)
+    root = f'{rl_data}/shards'
+    pos = am.read_manifest(f'{rl_data}/manifests/rl_pos.jsonl', root=root)
+    neg = am.read_manifest(f'{rl_data}/manifests/rl_neg.jsonl', root=root)
+    real = am.read_manifest(f'{data}/manifests/train_real.jsonl')
+    if not pos:
+        raise SystemExit(f'Stage 3 のデータがありません: {rl_data}/manifests/rl_pos.jsonl')
+    if limit:
+        pos = [pos[i] for i in rng.permutation(len(pos))[:limit]]
+    rest = max(1e-6, 1 - replay_frac - neg_frac - silence_frac)
+    total = len(pos) / rest
+    n_neg, n_real, n_sil = int(total * neg_frac), int(total * replay_frac), int(total * silence_frac)
+    if len(neg) > n_neg:
+        neg = [neg[i] for i in rng.permutation(len(neg))[:n_neg]]
+    if len(real) > n_real:
+        real = [real[i] for i in rng.permutation(len(real))[:n_real]]
+    sil = [{'silence': int(s), 'dur': float(d), 'text': '', 'src': 'silence'}
+           for s, d in zip(rng.integers(0, 2**31 - 1, n_sil), rng.uniform(0.6, 8.0, n_sil))]
+    return pos + neg + real + sil, {'rl_pos': len(pos), 'rl_neg': len(neg), 'real_replay': len(real), 'silence': n_sil}
+
+
 def probe_batch_sec(model, enc_top, head, tok_vocab: int, candidates, vram_frac: float, lr_enc, lr_head) -> float:
     """一番長い発話（12秒）で埋めたバッチで 1 ステップ（順伝播・逆伝播・8bit AdamW）を回し、ピーク VRAM が
     vram_frac × 全容量 に収まる最大の「バッチ秒数」を返す。"""
@@ -123,6 +152,10 @@ def main():
     ap.add_argument('--silence-frac', type=float, default=0.10)
     ap.add_argument('--tts-frac', type=float, default=0.20)
     ap.add_argument('--drop-voice', default='', help='学習から外す合成の声（カンマ区切り。例 google-x_low）')
+    ap.add_argument('--rl-data', default='', help='Stage 3: rl_data.py の出力。指定すると混ぜ方が Stage 3 用になる')
+    ap.add_argument('--rl-replay-frac', type=float, default=0.5, help='Stage 3: 実音声（Stage 1 のデータ）を混ぜ続ける割合')
+    ap.add_argument('--rl-neg-frac', type=float, default=0.15, help='Stage 3: 何も書かないのが正しい音の割合')
+    ap.add_argument('--init-from', default='', help='学習の出発点にする保存（Stage 3 は Stage 1 の採用モデル）。続きがあれば使わない')
     ap.add_argument('--val-every', type=int, default=500)
     ap.add_argument('--save-every', type=int, default=250)
     ap.add_argument('--val-limit', type=int, default=0)
@@ -143,6 +176,11 @@ def main():
     pl.seed_everything(a.seed, workers=True)
     model = am.build_model(a.base, f'{a.data}/tokenizer')
     enc_top, head, prefixes = am.apply_freeze(model, a.train_layers)
+    if a.init_from and not os.path.exists(os.path.join(a.ckpt_dir, 'last.ckpt')):
+        ck_i = torch.load(a.init_from, map_location='cpu', weights_only=False)
+        am.load_trainable(model, ck_i.get('state_dict', ck_i))
+        log(f'出発点: {a.init_from}（global_step {ck_i.get("global_step", "?")}）')
+        del ck_i
     n_train = sum(p.numel() for p in enc_top + head)
     log(f'学習するパラメータ {n_train / 1e6:.1f}M / 全体 {sum(p.numel() for p in model.parameters()) / 1e6:.1f}M'
         f'（エンコーダ上位 {a.train_layers} 層＋decoder＋joint＋ctc）')
@@ -172,8 +210,11 @@ def main():
     save_state()
     log(f'バッチ: 1 枚あたり最大 {batch_sec:.0f} 秒ぶんの音声 × GPU {a.devices} 枚 × 累積 {a.accum}')
 
-    entries, mix = build_entries(a.data, a.silence_frac, a.tts_frac, a.seed, a.limit or None,
-                                 drop_voices=set(a.drop_voice.split(',')) - {''})
+    if a.rl_data:
+        entries, mix = build_entries_rl(a.data, a.rl_data, a.seed, a.rl_replay_frac, a.rl_neg_frac, limit=a.limit or None)
+    else:
+        entries, mix = build_entries(a.data, a.silence_frac, a.tts_frac, a.seed, a.limit or None,
+                                     drop_voices=set(a.drop_voice.split(',')) - {''})
     log('学習データ:', mix, f'合計 {sum(e["dur"] for e in entries) / 3600:.1f} 時間')
     val = am.read_manifest(f'{a.data}/manifests/eval_explore.jsonl')
     if a.val_limit:
@@ -255,7 +296,7 @@ def main():
         old_spe = st.get('spe')
         if not old_spe:  # 記録が無い保存（12-20 の最初の実行）は GPU 1 枚・その時のバッチ秒数・その時のデータ（声を外す前）
             ck_meta = torch.load(ckpt0, map_location='cpu', weights_only=False).get('asr_meta', {})
-            ent0, _ = build_entries(a.data, a.silence_frac, a.tts_frac, a.seed, a.limit or None)
+            ent0 = entries if a.rl_data else build_entries(a.data, a.silence_frac, a.tts_frac, a.seed, a.limit or None)[0]
             s0 = am.DurationBatchSampler([e['dur'] for e in ent0], ck_meta.get('batch_sec', batch_sec), seed=a.seed)
             old_spe = max(1, len(s0) // a.accum)
         if old_spe != spe:

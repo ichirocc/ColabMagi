@@ -69,3 +69,17 @@ def test_translate_restores_padding_side_on_error():
     except RuntimeError:
         pass
     assert tok.seen == ['left'] and tok.padding_side == 'right'
+
+
+def test_pull_waits_until_new_version_is_ready(monkeypatch):
+    import store as S
+    seq = iter(['pending', 'Pending', 'ready'])
+    calls = []
+    monkeypatch.setenv('KAGGLE_USERNAME', 'u')
+    monkeypatch.setattr(S, '_kaggle', lambda *a: (calls.append(a), next(seq))[1])
+    assert S.wait_ready(sleep=lambda s: None) is True and len(calls) == 3
+
+    def boom(*a):
+        raise RuntimeError('x')
+    monkeypatch.setattr(S, '_kaggle', boom)
+    assert S.wait_ready(sleep=lambda s: None) is False   # 状態が読めないときは止めない

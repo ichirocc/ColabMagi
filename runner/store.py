@@ -154,11 +154,35 @@ def _side(work: str) -> str:
     return os.path.join(os.path.dirname(os.path.abspath(work)), '_store')
 
 
+def wait_ready(max_s: int = 900, sleep=None) -> bool:
+    """直前に保存した新しいバージョンが使えるようになるまで待つ。
+    待たずに取ると 1 つ前のバージョンが届き、直前のステージの成果（学習した重みなど）を古い中身で上書きしてしまう
+    （2026-12-20 Colab の連続実行で発生: cpo の結果が loop の取得で消えた）。状態が読めないときは待たずに進む。"""
+    import time
+    sleep = sleep or time.sleep
+    t0 = time.time()
+    while True:
+        try:
+            st = _kaggle('datasets', 'status', _dataset()).strip().lower()
+        except RuntimeError as e:
+            print(f'ℹ️ 保管場所の状態を読めません（待たずに進みます）: {str(e)[:120]}')
+            return False
+        if 'ready' in st:
+            return True
+        if not st:  # 状態が空（読めない）→ 待たずに進む
+            return False
+        if time.time() - t0 > max_s:
+            raise RuntimeError(f'保管場所の新しいバージョンが {max_s} 秒たっても使えません（状態: {st[:80]}）。少し待ってからやり直してください')
+        print(f'⏳ 保管場所の新しいバージョンの準備待ち（{st[:40]}）', flush=True)
+        sleep(15)
+
+
 def pull(work: str) -> None:
     """magi-store の最新バージョン → work。"""
     side = _side(work)
     shutil.rmtree(side, ignore_errors=True)
     os.makedirs(side, exist_ok=True)
+    wait_ready()
     # データセット全体の zip ダウンロードは新しいバージョン直後に 404 になることがあるため、ファイル単位で取る
     _kaggle('datasets', 'download', _dataset(), '-f', PACK, '-p', side, '-o', '-q')
     pack = os.path.join(side, PACK)
@@ -221,6 +245,10 @@ def push(work: str, message: str, allow_promote: bool = False, pending: bool = F
                 replace_prefixes, mirror_prefixes)
     with open(os.path.join(dist, 'dataset-metadata.json'), 'w', encoding='utf-8') as f:
         json.dump({'title': SLUG, 'id': _dataset(), 'licenses': [{'name': 'other'}]}, f)
+    try:  # 直前のバージョンが処理中だと新しいバージョンを受け付けないことがある → 準備完了を待ってから保存
+        wait_ready()
+    except RuntimeError as e:
+        print(f'ℹ️ {e} → そのまま保存を試します')
     _kaggle('datasets', 'version', '-p', dist, '-m', message[:200], '-q')
     shutil.copy2(os.path.join(dist, PACK), os.path.join(side, PACK))  # 次の push の基準
     if not allow_promote:

@@ -350,6 +350,12 @@ def main():
         data_kernel(a.dir, a.sha)
     elif a.cmd == 'summarize-data':
         summarize_data(a.outdir)
+        rp = os.path.join(a.outdir, 'result.json')
+        ok = os.path.exists(rp) and json.load(open(rp)).get('ok')
+        gh = os.environ.get('GITHUB_OUTPUT')
+        if gh:  # データ準備が成功したら、そのまま学習へ自動で進む（GPU 枠は学習側の起動前に台帳で確かめる）
+            with open(gh, 'a') as f:
+                f.write(f'next={"train" if ok else ""}\n')
     elif a.cmd == 'gpu-kernel':
         gpu_kernel(a.dir, a.sha, a.with_store, a.budget_h)
     else:

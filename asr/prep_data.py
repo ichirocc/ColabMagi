@@ -174,13 +174,11 @@ def openslr54(tmp: str, sw: ShardWriter, report: dict, limit_zips: int | None = 
                     continue
                 if sr != SR or x.ndim > 1:
                     x = to16k(x, sr)
-                    ent = sw.add_array(x)
-                else:
-                    ent = sw.add(raw)  # そのまま（再エンコードしない）
                 dur = len(x) / SR
                 if not (MIN_S <= dur <= MAX_S):
                     drop['short_long'] += 1
                     continue
+                ent = sw.add(raw) if (sr == SR and x.ndim == 1) else sw.add_array(x)  # 16kHz モノラルならそのまま
                 ent.update(dur=round(dur, 3), text=text, src='openslr54', spk=spk, trim=True)
                 (held if h01('spk:' + spk) < 0.02 else train).append(ent)
         os.remove(zp)  # ディスク節約
@@ -404,6 +402,7 @@ def build_eval_care(sw: ShardWriter, care_eval: list[dict], seed: int = 1234) ->
     """評価用の合成音声に現場音（残響・ピッ音・ノイズ）を固定乱数で足して保存し直す。"""
     rng = np.random.default_rng(seed)
     out = []
+    sw.f.flush()  # 書きかけの塊から読み戻すので、先にディスクへ書き出す（バッファに残った分を読むと壊れた音になる）
     for e in care_eval:
         x, _ = sf.read(io.BytesIO(read_entry_bytes(sw.root, e)), dtype='float32')
         y = augment.simulate(x, rng)

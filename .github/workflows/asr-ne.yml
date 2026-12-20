@@ -27,6 +27,14 @@ on:
         description: 台帳の補正（持ち主:時間:メモ。Kaggle 画面の実績との差を記録。例 translation:-2.68:kaggle-ui）
         type: string
         default: ""
+      new_store:
+        description: 保管場所 magi-asr-store が無い状態から始める（最初の 1 回だけ。普段は false のまま。true でも、保管場所があればそれを使う）
+        type: boolean
+        default: false
+      force_data:
+        description: 学習の途中経過があってもデータ準備をやり直す（やり直すと途中のチェックポイントは使えなくなる。普段は false）
+        type: boolean
+        default: false
 concurrency: magi-asr
 permissions:
   contents: write  # GPU 枠の共有台帳（ブランチ kaggle-ledger の ledger.json）を書くため。コードのブランチには書かない
@@ -63,16 +71,22 @@ jobs:
             echo "▶️ 実行中なので、新しく起動せずに待ちます" | tee -a "$GITHUB_STEP_SUMMARY"; exit 0
           fi
           case "${{ steps.s.outputs.stage }}" in attach-*) echo "attach: 起動しません"; exit 0;; esac
+          # 保管場所の状態を確かめる: ready（使える。処理中なら使えるようになるまで待つ）/ none（無い）/ unknown（確かめられない）
+          set +e; SS=$(python asr/kaggle_asr.py store-state | tail -n1); set -e
+          echo "保管場所 magi-asr-store: $SS" | tee -a "$GITHUB_STEP_SUMMARY"
           if [ "${{ steps.s.outputs.kind }}" = data ]; then
+            # データ準備をやり直すと出力（トークナイザ・音声）が入れ替わり、学習の途中経過が使えなくなる → 途中経過があるときは起動しない
+            if [ "$SS" != none ] && [ "${{ inputs.force_data }}" != "true" ]; then
+              echo "🛑 学習の途中経過（保管場所）があるので、データ準備はやり直しません（やり直すなら force_data=true）" | tee -a "$GITHUB_STEP_SUMMARY"; exit 1
+            fi
             python asr/kaggle_asr.py data-kernel /tmp/k --sha "${{ github.sha }}"
           else
+            # 保管場所を確かめられないまま起動すると「最初から学習 → その結果で保管場所を上書き」になり、前回までの学習が消える → 起動しない
             WS=""
-            if kaggle datasets status "$KAGGLE_USERNAME/magi-asr-store" 2>&1 | grep -qi ready; then WS="--with-store"; fi
-            for i in $(seq 1 30); do  # 直前に保存した新バージョンが使えるようになるまで待つ
-              [ -z "$WS" ] && break
-              D=$(kaggle datasets status "$KAGGLE_USERNAME/magi-asr-store" 2>&1 || true); echo "magi-asr-store: $D"
-              echo "$D" | grep -qi ready && break; sleep 20
-            done
+            if [ "$SS" = ready ]; then WS="--with-store"
+            elif [ "$SS" = none ] && [ "${{ inputs.new_store }}" = "true" ]; then echo "保管場所なしで最初から始めます（new_store=true）"
+            else echo "🛑 保管場所を確かめられないので起動しません（状態: $SS。本当に最初から始めるなら new_store=true）" | tee -a "$GITHUB_STEP_SUMMARY"; exit 1
+            fi
             # 翻訳と GPU 枠を取り合わない: 共有台帳で今週の残りを確かめて予約してから起動する（足りなければ起動しない）
             # 台帳の補正（Kaggle 画面の実績との差）。入力または asr/LEDGER_ADJUST の各行「持ち主:時間:メモ」。同じメモは 1 回だけ記録
             { echo "${{ inputs.ledger_adjust }}"; cat asr/LEDGER_ADJUST 2>/dev/null || true; } | grep -v '^\s*\(#\|$\)' | while IFS=: read -r AO AH AN; do
@@ -121,11 +135,34 @@ jobs:
           else
             kaggle kernels output "$K" -p /tmp/out -o
             tail -n 80 /tmp/out/*.log 2>/dev/null || true
-            python asr/kaggle_asr.py collect /tmp/out /tmp/store | tee -a "$GITHUB_STEP_SUMMARY"
             U=$(python -c "import json;print(json.load(open('/tmp/out/result.json')).get('elapsed_h',''))" 2>/dev/null || true)
-            # 台帳を実績で確定（結果が無ければ予約からの経過時間）。attach で回収した場合も持ち主単位で確定する
+            # 台帳を実績で確定（結果が無ければ予約からの経過時間）。attach で回収した場合も持ち主単位で確定する。保存の成否より先に行う
             python runner/gpu_ledger.py release --owner asr ${U:+--used $(python -c "print(round($U + 0.15, 2))")} | tee -a "$GITHUB_STEP_SUMMARY"
+            # 今の保管場所を取ってきて、回収した結果が「その続き」であることを確かめてから置き換える（巻き戻り防止）
+            set +e; CUR=$(python asr/kaggle_asr.py fetch-store /tmp/cur | tail -n1); FR=$?; set -e
+            if [ "$FR" != 0 ]; then echo "🛑 今の保管場所を取ってこられないので、保存を見送ります（結果は Kaggle のノートブック出力に残っています）" | tee -a "$GITHUB_STEP_SUMMARY"; exit 1; fi
+            set +e
+            python asr/kaggle_asr.py collect /tmp/out /tmp/store --current "$CUR" --run-id "${{ github.run_id }}" > /tmp/collect.txt
+            CR=$?; set -e
+            python - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json, re
+          t = open('/tmp/collect.txt', encoding='utf-8').read()
+          try:
+              d = json.loads(t[t.index('{'):])
+              g = d.pop('store_guard', None)
+              print(json.dumps(d, ensure_ascii=False, indent=1)[:6000])
+              if g:
+                  print('保管場所の照合:', json.dumps({k: (v if k == 'refused' else (v or {}).get('progress', v) if isinstance(v, dict) and 'progress' in v else v) for k, v in g.items()}, ensure_ascii=False))
+          except Exception:
+              print(t[-6000:])
+          PY
+            if [ "$CR" != 0 ]; then echo "refused=1" >> "$GITHUB_OUTPUT"; fi
           fi
+      - name: 保管場所を守るために保存を見送った場合は、実行を失敗にして知らせる
+        if: steps.collect.outputs.refused == '1' || steps.collect.outputs.store_refused == '1'
+        run: |
+          echo "🛑 回収した結果は今の保管場所の続きではないので、保管場所を置き換えませんでした（前回までの学習は残っています）" | tee -a "$GITHUB_STEP_SUMMARY"
+          exit 1
       - name: 保管場所 magi-asr-store に新バージョンとして保存
         if: steps.collect.outputs.store_ready == '1'
         run: |

@@ -26,6 +26,7 @@ from asr import asr_model as am  # noqa: E402
 
 EXIT_OOM = 76
 EXIT_NAN = 77  # 学習が NaN/inf で壊れた（最後の正常な保存から続ける）
+METRIC = 'cer_full'  # 学習中の検証の物差し: 探索セットを切らずに聞かせた文字誤り率
 
 
 def log(*a):
@@ -155,7 +156,15 @@ def main():
     if os.environ.get('ASR_BATCH_SEC_SCALE'):  # OOM からの再開: 親が半分を指示
         batch_sec = max(24.0, batch_sec * float(os.environ['ASR_BATCH_SEC_SCALE']))
     st['batch_sec'] = batch_sec
-    json.dump(st, open(state_path, 'w'))
+    rank0 = int(os.environ.get('LOCAL_RANK', '0')) == 0  # DDP の 2 枚目（同じスクリプトをもう一度走らせる）は状態ファイルを書かない
+
+    def save_state():
+        if rank0:
+            tmp = state_path + '.tmp'
+            json.dump(st, open(tmp, 'w'))
+            os.replace(tmp, state_path)  # 書きかけを読まれないように入れ替えで保存
+
+    save_state()
     log(f'バッチ: 1 枚あたり最大 {batch_sec:.0f} 秒ぶんの音声 × GPU {a.devices} 枚 × 累積 {a.accum}')
 
     entries, mix = build_entries(a.data, a.silence_frac, a.tts_frac, a.seed, a.limit or None)
@@ -195,8 +204,10 @@ def main():
         def val_dataloader(self):
             rank = self.trainer.global_rank if self.trainer else 0
             ds = am.ShardAudio(val, shard_root, tok, train=False)
-            smp = am.DurationBatchSampler([min(12.0, e['dur']) for e in val], 240, seed=1, rank=rank, world=world,
-                                          pad_factor=1.0, pad_add=0.0)
+            # 検証は音声を切らずに全部聞かせる（12-20 までは 12 秒で切っていたので、長い文の後半が必ず脱落し、
+            # 誤り率が実力より悪く出ていた）。バッチも実際の長さで組む
+            smp = am.DurationBatchSampler([e['dur'] for e in val], 240, seed=1, rank=rank, world=world,
+                                          pad_factor=1.0, pad_add=0.0, cap=None)
             return torch.utils.data.DataLoader(ds, batch_sampler=smp, collate_fn=am.collate, num_workers=1)
 
     dm = DM()
@@ -255,9 +266,8 @@ def main():
             torch.save(ck, ckpt0 + '.tmp'); os.replace(ckpt0 + '.tmp', ckpt0)
             log(f'🔁 1 周のステップ数が {old_spe} → {spe} に変わったので、再開位置と学習率の位置を換算しました'
                 f'（全体の {p_now * 100:.1f}% 地点, global_step {gs}）')
-    if int(os.environ.get('LOCAL_RANK', '0')) == 0:
-        st['spe'] = spe
-        json.dump(st, open(state_path, 'w'))
+    st['spe'] = spe
+    save_state()
 
     model.configure_optimizers = configure_optimizers
     model.strict_loading = False
@@ -281,6 +291,9 @@ def main():
             trainer.should_stop = True
             return False
         trainer.save_checkpoint(os.path.join(a.ckpt_dir, name))
+        if name == 'last.ckpt' and trainer.is_global_zero:
+            st['gs'] = int(trainer.global_step)
+            save_state()
         return True
 
     class Guard(Callback):
@@ -289,7 +302,8 @@ def main():
         def __init__(self):
             self.t0 = time.time()
             self.last_log = 0
-            self.best = st.get('best_val') if st.get('metric') == 'cer' else None  # 以前の記録は WER だった → 比べない
+            # 以前の記録は別の物差し（12-20: WER、その後: 12 秒で切った CER）→ 比べない
+            self.best = st.get('best_val') if st.get('metric') == METRIC else None
 
         def on_train_epoch_start(self, trainer, pl_module):
             self.t_end = None
@@ -349,7 +363,9 @@ def main():
                 el = (time.time() - self.t0) / 3600
                 w, b = getattr(self, 'wait', 0.0), getattr(self, 'busy', 0.0)
                 wait_pct = 100 * w / max(1e-6, w + b)
-                log(f'📈 epoch {trainer.current_epoch} step {gs}/{total_steps()}（1周 {sp}）loss {loss:.3f} '
+                g0_, p0_ = st.get('sched', [0, 0.0])
+                pct = 100 * min(1.0, p0_ + (gs - g0_) / max(1, total_steps()))
+                log(f'📈 epoch {trainer.current_epoch} step {gs}（全体の {pct:.1f}%・1周 {sp}）loss {loss:.3f} '
                     f'VRAMピーク {mem:.1f}GiB データ待ち {wait_pct:.0f}% 経過 {el:.2f}h'
                     + ('  ← CPU（音声の読み込み・加工）が追いついていない' if wait_pct > 30 else ''))
                 self.wait = self.busy = 0.0
@@ -378,8 +394,8 @@ def main():
                 self.best = v
                 if safe_save(trainer, 'best.ckpt') and trainer.is_global_zero:
                     st['best_val'], st['best_step'] = v, trainer.global_step
-                    st['metric'] = 'cer'
-                    json.dump(st, open(state_path, 'w'))
+                    st['metric'] = METRIC
+                    save_state()
                     log(f'⭐ 最良を更新 CER {v * 100:.2f}%')
 
     trainer = pl.Trainer(

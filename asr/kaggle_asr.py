@@ -12,14 +12,45 @@ Kaggle ノートブックにはトークンを渡さない（出力は Actions �
 from __future__ import annotations
 
 import argparse
+import glob
+import inspect
 import json
 import os
 import shutil
+import subprocess
 import sys
+import time
 
 REPO_URL = 'https://github.com/ichirocc/ColabMagi.git'
+
+
+def progress_all(store_dir):
+    """保管場所の中の学習の進み具合（state* フォルダごと）。回収側が「巻き戻していないか」を確かめるのに使う。"""
+    out = {}
+    for sd in sorted(glob.glob(f'{store_dir}/state*')):
+        if not os.path.isdir(sd):
+            continue
+        p = {'gs': -1, 'status': '', 'data_id': '', 'has_ckpt': os.path.exists(f'{sd}/last.ckpt')}
+        try:
+            p['gs'] = int(json.load(open(f'{sd}/train_state.json')).get('gs', -1))
+        except Exception:
+            pass
+        for m in ('PAUSED', 'DONE'):
+            if os.path.exists(f'{sd}/{m}'):
+                p['status'] = m.lower()
+                try:
+                    p['gs'] = max(p['gs'], int(open(f'{sd}/{m}').read().strip() or -1))
+                except ValueError:
+                    pass
+        if os.path.exists(f'{sd}/DATA_ID'):
+            p['data_id'] = open(f'{sd}/DATA_ID').read().strip()
+        out[os.path.basename(sd)] = p
+    return out
+
+
 DATA_SLUG = 'magi-asr-ne-data'
 GPU_SLUG = 'magi-asr-ne-gpu'
+CPU_SLUG = 'magi-asr-ne-cpu'  # 誤りの書き出し（CPU。GPU 枠を使わない）
 STORE_SLUG = 'magi-asr-store'
 TRANSLATION_STORE = 'magi-store'  # 読み取り専用（介護文のネパール語側を TTS 原稿にする）
 INDIC_NE = 'https://huggingface.co/OpenVoiceOS-Model-Exports/ai4bharat-indicconformer-ne-onnx/resolve/main'
@@ -45,6 +76,9 @@ def clone():
     sh(['git', 'clone', '-q', __REPO__, f'{W}/code'])
     subprocess.check_call(['git', '-C', f'{W}/code', 'checkout', '-q', SHA])
     sys.path.insert(0, f'{W}/code')
+
+
+__PROGRESS_ALL__
 
 
 def supervise(cmd, wall_ts, hb='', hb_stale_s=2700, idle_s=3600, env=None):
@@ -88,6 +122,8 @@ def supervise(cmd, wall_ts, hb='', hb_stale_s=2700, idle_s=3600, env=None):
     return rc, reason
 '''
 
+COMMON = COMMON.replace('__PROGRESS_ALL__', inspect.getsource(progress_all).rstrip())
+
 DATA_ENTRY = COMMON + r'''
 try:
     os.makedirs(W, exist_ok=True)
@@ -125,6 +161,7 @@ sys.exit(0)
 
 GPU_ENTRY = COMMON + r'''
 BUDGET_H = __BUDGET_H__
+EXPECT_STORE = __EXPECT_STORE__     # True: 保管場所に前回の続きがあるはず（無ければ最初からやり直さずに止める）
 STORE_OUT = f'{OUT}/store'          # → Actions が magi-asr-store の新バージョンにする
 STATE = f'{STORE_OUT}/state'        # 再開用（last.ckpt / best.ckpt / train_state.json）
 ADOPTED = f'{STORE_OUT}/adopted'    # 採用モデル（学習済み部分＋評価結果）
@@ -135,11 +172,20 @@ try:
     clone()
     # 前回の保管場所の中身を引き継ぐ（無ければ最初から）
     prev = glob.glob('/kaggle/input/**/asr_store.pack', recursive=True)
+    if EXPECT_STORE and not prev:
+        # 保管場所があるのに読めないまま進むと「最初から学習 → その結果で保管場所を上書き」になり、前回までの学習が消える
+        raise RuntimeError('保管場所 magi-asr-store が添付されていません（前回の続きが読めないので、最初からやり直さずに止めます）')
     if prev:
         import tarfile
         with tarfile.open(prev[0]) as t:
             t.extractall(STORE_OUT, filter='fully_trusted')  # 自分の保管場所（private）
         print('⏯️ 前回の保管場所:', sorted(os.listdir(STORE_OUT)), '/ state:', sorted(os.listdir(STATE)) if os.path.isdir(STATE) else '-')
+    res['prev_progress'] = progress_all(STORE_OUT)  # 始めた時点の進み具合（回収側が今の保管場所と照合する）
+    gen0 = int(open(f'{STORE_OUT}/STORE_GEN').read().strip() or 0) if os.path.exists(f'{STORE_OUT}/STORE_GEN') else 0
+    res['prev_gen'] = gen0
+    json.dump({'gen': gen0, 'progress': res['prev_progress']}, open(f'{STORE_OUT}/PREV.json', 'w'))
+    open(f'{STORE_OUT}/STORE_GEN', 'w').write(str(gen0 + 1))
+    print('進み具合（開始時）:', json.dumps(res['prev_progress'], ensure_ascii=False), '/ 世代', gen0, flush=True)
     data = [os.path.dirname(os.path.dirname(p)) for p in glob.glob('/kaggle/input/**/manifests/train_real.jsonl', recursive=True)]
     assert data, 'データ準備の出力（magi-asr-ne-data）が添付されていません'
     data = data[0]
@@ -162,6 +208,8 @@ try:
         shutil.rmtree(STATE); os.makedirs(STATE)
     open(f'{STATE}/DATA_ID', 'w').write(data_id)
     open(f'{STORE_OUT}/STORE_ID', 'w').write('magi-asr-store')
+    # トークナイザも保管場所へ（データ準備の出力が失われても、途中のチェックポイントが読めるように。CPU の評価でも使う）
+    shutil.copytree(f'{data}/tokenizer', f'{STORE_OUT}/tokenizer', dirs_exist_ok=True)
     # Kaggle の torch / torchaudio はそのまま（GPU 版。上書きすると CUDA と合わなくなる）。NeMo はそれに合わせて入れる
     import importlib.metadata as md
     pins = []
@@ -291,8 +339,80 @@ finally:
     res['elapsed_h'] = round((time.time() - T_START) / 3600, 2)
     for f in ('PAUSED', 'DONE'):
         res[f.lower()] = os.path.exists(f'{STATE}/{f}')
+    try:
+        res['progress'] = progress_all(STORE_OUT)
+    except Exception as e:
+        res['progress_error'] = repr(e)[:200]
     json.dump(res, open(f'{OUT}/result.json', 'w'), ensure_ascii=False)
     print('RESULT', json.dumps(res, ensure_ascii=False), flush=True)
+sys.exit(0)
+'''
+
+CPU_ENTRY = COMMON + r'''
+MINE_ARGS = __MINE_ARGS__
+CKPT_NAME = __CKPT_NAME__
+try:
+    os.makedirs(W, exist_ok=True)
+    clone()
+    packs = glob.glob('/kaggle/input/**/asr_store.pack', recursive=True)
+    assert packs, '保管場所 magi-asr-store が添付されていません'
+    import tarfile
+    ST = '/tmp/asr_store'  # 読むだけ（このノートブックの出力には入れない＝保管場所を書き換えない）
+    with tarfile.open(packs[0]) as t:
+        t.extractall(ST, filter='fully_trusted')
+    res['progress'] = progress_all(ST)
+    print('保管場所:', sorted(os.listdir(ST)), json.dumps(res['progress'], ensure_ascii=False), flush=True)
+    data = [os.path.dirname(os.path.dirname(p)) for p in glob.glob('/kaggle/input/**/manifests/train_real.jsonl', recursive=True)]
+    assert data, 'データ準備の出力（magi-asr-ne-data）が添付されていません'
+    data = data[0]
+    import importlib.metadata as md
+    pins = []
+    for p in ('torch', 'torchaudio', 'torchvision'):
+        try:
+            pins.append(f'{p}=={md.version(p)}')
+        except md.PackageNotFoundError:
+            pass
+    open('/tmp/constraints.txt', 'w').write('\n'.join(pins) + '\n')
+    print('固定:', pins)
+    check = [sys.executable, '-c', 'import nemo.collections.asr, torch; print("nemo", __import__("nemo").__version__, "torch", torch.__version__)']
+    try:
+        sh([sys.executable, '-m', 'pip', 'install', '-q', '-c', '/tmp/constraints.txt',
+            'nemo_toolkit[asr]==__NEMO__', 'soundfile', 'scipy', 'onnx-asr', 'onnxruntime'], tries=2)
+        subprocess.check_call(check)
+    except Exception as e:
+        print('⚠️ Kaggle の torch では NeMo が動かないので torch 2.9 系で入れ直します:', repr(e)[:200], flush=True)
+        sh([sys.executable, '-m', 'pip', 'install', '-q', 'torch==2.9.*', 'torchaudio==2.9.*', 'torchvision==0.24.*',
+            'nemo_toolkit[asr]==__NEMO__', 'soundfile', 'scipy', 'onnx-asr', 'onnxruntime'], tries=2)
+        subprocess.check_call(check)
+    base = '/tmp/parakeet_ja.nemo'
+    sh(['curl', '-sSL', '--fail', '-o', base, __BASE_URL__])
+    second = []
+    try:  # 別系統のモデル（IndicConformer ネパール語, MIT）。学習データの抜き取りにだけかける（正解ラベルの怪しさを見る）
+        d = '/tmp/indic_ne'
+        os.makedirs(d, exist_ok=True)
+        for f in ('config.json', 'vocab.txt', 'model.int8.onnx'):
+            sh(['curl', '-sSL', '--fail', '-o', f'{d}/{f}', f'__INDIC__/{f}'])
+        second = ['--second', f'onnx-ctc:{d}']
+    except Exception as e:
+        print('⚠️ IndicConformer を取れませんでした（無しで進めます）:', repr(e)[:200], flush=True)
+    cands = {'last': f'{ST}/state/last.ckpt', 'best': f'{ST}/state/best.ckpt', 'adopted': f'{ST}/adopted/model.ckpt'}
+    ck = cands.get(CKPT_NAME, '')
+    assert ck and os.path.exists(ck), f'チェックポイントがありません: {CKPT_NAME} {ck}'
+    res['ckpt'] = CKPT_NAME
+    env = dict(os.environ, PYTHONUNBUFFERED='1')
+    rc, why = supervise([sys.executable, '-u', f'{W}/code/asr/mine_asr.py', '--data', data, '--base', base, '--ckpt', ck,
+                         '--out', f'{OUT}/mine'] + second + MINE_ARGS, wall_ts=T_START + 10.5 * 3600, idle_s=5400, env=env)
+    res['mine_rc'], res['mine_reason'] = rc, why
+    if os.path.exists(f'{OUT}/mine/summary.json'):
+        res['summary'] = json.load(open(f'{OUT}/mine/summary.json'))
+    res['ok'] = rc == 0
+except BaseException as e:
+    print('❌', repr(e), flush=True)
+    res['error'] = repr(e)[:500]
+finally:
+    res['elapsed_h'] = round((time.time() - T_START) / 3600, 2)
+    json.dump(res, open(f'{OUT}/result.json', 'w'), ensure_ascii=False)
+    print('RESULT', json.dumps(res, ensure_ascii=False)[:3000], flush=True)
 sys.exit(0)
 '''
 
@@ -348,10 +468,25 @@ def data_kernel(kdir: str, sha: str):
     })
 
 
+def cpu_kernel(kdir: str, sha: str, ckpt: str = 'last', mine_args: list[str] | None = None):
+    """誤りの書き出し（CPU）。保管場所とデータ準備の出力を読むだけで、どちらも書き換えない。"""
+    u = _user()
+    code = (CPU_ENTRY.replace('__SHA__', repr(sha)).replace('__REPO__', repr(REPO_URL)).replace('__NEMO__', NEMO_VERSION)
+            .replace('__BASE_URL__', repr(_base_url())).replace('__INDIC__', INDIC_NE)
+            .replace('__MINE_ARGS__', repr(list(mine_args or []))).replace('__CKPT_NAME__', repr(ckpt)))
+    _write(kdir, code, {
+        'id': f'{u}/{CPU_SLUG}', 'title': CPU_SLUG, 'code_file': 'entry.py', 'language': 'python',
+        'kernel_type': 'script', 'is_private': True, 'enable_gpu': False, 'enable_internet': True,
+        'dataset_sources': [f'{u}/{STORE_SLUG}'], 'competition_sources': [],
+        'kernel_sources': [f'{u}/{DATA_SLUG}'], 'model_sources': [],
+    })
+
+
 def gpu_kernel(kdir: str, sha: str, with_store: bool, budget_h: float = 10.8):
     u = _user()
     code = (GPU_ENTRY.replace('__SHA__', repr(sha)).replace('__REPO__', repr(REPO_URL))
             .replace('__BUDGET_H__', repr(float(budget_h))).replace('__NEMO__', NEMO_VERSION)
+            .replace('__EXPECT_STORE__', repr(bool(with_store)))
             .replace('__BASE_URL__', repr(_base_url())).replace('__BASE_NAME__', repr(base_name()))
             .replace('__BASE_SOURCE__', repr(BASE_SOURCES[base_name()])).replace('__TRAIN_ARGS__', repr(TRAIN_ARGS)))
     _write(kdir, code, {
@@ -367,13 +502,142 @@ def _base_url() -> str:
     return BASES[base_name()]
 
 
-def collect(outdir: str, store_dir: str) -> dict:
-    """GPU ノートブックの出力 → 保管場所の新しい中身。成果物が無ければ空のまま（保管場所を上書きしない）。"""
+def _kaggle(*args: str, tries: int = 3) -> tuple[int, str]:
+    out = ''
+    for i in range(tries):
+        r = subprocess.run(['kaggle', *args], capture_output=True, text=True)
+        out = (r.stdout or '') + (r.stderr or '')
+        if r.returncode == 0:
+            return 0, out
+        if '404' in out or 'not found' in out.lower():
+            return 404, out
+        time.sleep(15 * (i + 1))
+    return 1, out
+
+
+def store_state(wait_s: int = 900) -> str:
+    """保管場所 magi-asr-store の状態: 'ready'（使える）/ 'none'（まだ無い）/ 'unknown'（確かめられない）。
+    新しい版を作った直後は処理中なので、使えるようになるまで待つ。
+    確かめられないときに「無い」と見なすと、保管場所を付けずに最初から学習し、その結果で保管場所を上書きして
+    しまう（前回までの学習が消える）。だから 'unknown' のときは呼び出し側で止める。"""
+    ds = f'{_user()}/{STORE_SLUG}'
+    t0 = time.time()
+    last = ''
+    while True:
+        rc, out = _kaggle('datasets', 'status', ds)
+        last = out.strip()[-300:]
+        if rc == 404:
+            return 'none'
+        if rc == 0 and 'ready' in out.lower():
+            return 'ready'
+        if time.time() - t0 > wait_s:
+            print('保管場所の状態を確かめられません:', last, file=sys.stderr)
+            return 'unknown'
+        time.sleep(20)
+
+
+def fetch_store(dst: str) -> str:
+    """今の保管場所の塊（asr_store.pack）を dst に取ってくる。パスを返す。保管場所が無ければ ''。"""
+    st = store_state()
+    if st == 'none':
+        return ''
+    if st != 'ready':
+        raise SystemExit('保管場所 magi-asr-store の状態を確かめられないので止めます')
+    os.makedirs(dst, exist_ok=True)
+    pack = os.path.join(dst, 'asr_store.pack')
+    rc, out = _kaggle('datasets', 'download', f'{_user()}/{STORE_SLUG}', '-f', 'asr_store.pack', '-p', dst, '-o', '-q')
+    if rc != 0:
+        raise SystemExit(f'保管場所を取ってこられません: {out[-500:]}')
+    if not os.path.isfile(pack):  # 大きいファイルは zip で届くことがある
+        import zipfile
+        for z in [f for f in os.listdir(dst) if f.endswith('.zip')]:
+            with zipfile.ZipFile(os.path.join(dst, z)) as zf:
+                zf.extractall(dst)
+            os.remove(os.path.join(dst, z))
+    if not os.path.isfile(pack):
+        raise SystemExit(f'保管場所の塊が見つかりません: {os.listdir(dst)}')
+    return pack
+
+
+def pack_info(pack_path: str) -> dict:
+    """保管場所の塊（tar）を展開せずに、世代番号と学習の進み具合を読む。"""
+    import tarfile
+    import tempfile
+    tmp = tempfile.mkdtemp(prefix='packinfo_')
+    gen = 0
+    small = ('train_state.json', 'PAUSED', 'DONE', 'DATA_ID')
+    with tarfile.open(pack_path) as t:
+        for m in t:
+            parts = [x for x in m.name.split('/') if x not in ('', '.')]
+            if len(parts) == 1 and parts[0] == 'STORE_GEN' and m.isfile():
+                gen = int(t.extractfile(m).read().decode().strip() or 0)
+            if not parts or not parts[0].startswith('state'):
+                continue
+            d = os.path.join(tmp, parts[0])
+            os.makedirs(d, exist_ok=True)
+            if len(parts) == 2 and m.isfile():
+                if parts[1] in small:
+                    with open(os.path.join(d, parts[1]), 'wb') as f:
+                        f.write(t.extractfile(m).read())
+                elif parts[1] == 'last.ckpt':
+                    open(os.path.join(d, 'last.ckpt'), 'wb').close()  # 有無だけ分かればよい
+    info = {'gen': gen, 'progress': progress_all(tmp)}
+    shutil.rmtree(tmp, ignore_errors=True)
+    return info
+
+
+def _prog_key(progress: dict | None) -> dict:
+    """比べるのは「学習が進んだ state フォルダ」だけ（空のフォルダの有無では食い違いにしない）。"""
+    return {k: [v.get('gs', -1), v.get('data_id', '')] for k, v in sorted((progress or {}).items())
+            if v.get('has_ckpt') or v.get('gs', -1) >= 0}
+
+
+def guard_store(cur: dict | None, started: dict | None) -> str:
+    """回収した結果で保管場所を置き換えてよいか。'' = よい。そうでなければ理由。
+    cur = 今の保管場所（無ければ None）、started = ノートブックが始めた時点に見えていた保管場所（PREV.json）。
+    2 つが一致するときだけ置き換える（＝今の保管場所の続きとして作られた結果だけを保存する）。
+    一致しないのは、保管場所を読めないまま最初から学習した・別の実行が先に保存した、のどちらか。置き換えると前の学習が消える。"""
+    if cur is None:
+        return ''
+    if started is None:
+        return '' if not _prog_key(cur['progress']) and not cur['gen'] else 'ノートブックが開始時の保管場所の様子を残していません'
+    if int(started.get('gen', 0)) != int(cur['gen']):
+        return f"保管場所の世代が違います（今 {cur['gen']} / 開始時 {started.get('gen', 0)}）"
+    if _prog_key(started.get('progress')) != _prog_key(cur['progress']):
+        return ('ノートブックは今の保管場所の続きから始まっていません（今 ' + json.dumps(_prog_key(cur['progress']), ensure_ascii=False)
+                + ' / 開始時 ' + json.dumps(_prog_key(started.get('progress')), ensure_ascii=False) + '）')
+    return ''
+
+
+def collect(outdir: str, store_dir: str, current_pack: str | None = None, run_id: str = '') -> dict:
+    """GPU ノートブックの出力 → 保管場所の新しい中身。成果物が無ければ空のまま（保管場所を上書きしない）。
+    current_pack: 今の保管場所の塊（無ければ ''、確かめない旧来の動きは None）。巻き戻りの検査に使う。"""
     rp = os.path.join(outdir, 'result.json')
     res = json.load(open(rp)) if os.path.exists(rp) else {'ok': False, 'missing': True}
     src = os.path.join(outdir, 'store')
     if os.path.isdir(src) and os.path.exists(os.path.join(src, 'STORE_ID')):
         import tarfile
+        if current_pack is not None:
+            cur = pack_info(current_pack) if current_pack else None
+            pv = os.path.join(src, 'PREV.json')
+            started = json.load(open(pv)) if os.path.exists(pv) else None
+            why = guard_store(cur, started)
+            res['store_guard'] = {'current': cur, 'started': started, 'new': progress_all(src), 'refused': why}
+            if why:
+                print(f'🛑 保管場所を置き換えません: {why}', file=sys.stderr)
+                res['store_refused'] = why
+                return res
+        # 実行ログを保管場所に残す（Kaggle は最後の 1 回ぶんしか保持しない）。新しい順に 40 本まで
+        logs = sorted(glob.glob(os.path.join(outdir, '*.log')))
+        if logs:
+            import gzip
+            ld = os.path.join(src, 'logs')
+            os.makedirs(ld, exist_ok=True)
+            name = time.strftime('%Y%m%d_%H%M%S', time.gmtime()) + (f'_{run_id}' if run_id else '') + '_gpu.log.gz'
+            with open(logs[0], 'rb') as fi, gzip.open(os.path.join(ld, name), 'wb') as fo:
+                shutil.copyfileobj(fi, fo)
+            for old in sorted(os.listdir(ld))[:-40]:
+                os.remove(os.path.join(ld, old))
         os.makedirs(store_dir, exist_ok=True)
         # 1 ファイルにまとめる（拡張子 .tar だと Kaggle が勝手に展開するため .pack）
         with tarfile.open(os.path.join(store_dir, 'asr_store.pack'), 'w') as t:
@@ -382,6 +646,120 @@ def collect(outdir: str, store_dir: str) -> dict:
         json.dump(meta, open(os.path.join(store_dir, 'dataset-metadata.json'), 'w'))
         res['store_ready'] = True
     return res
+
+
+def kernel_log_text(path: str) -> str:
+    """Kaggle のログファイル（JSON の配列、または 1 行 1 件）を読みやすい文字列にする。"""
+    raw = open(path, encoding='utf-8', errors='replace').read()
+    lines = []
+    try:
+        items = json.loads(raw)
+    except ValueError:
+        items = []
+        for ln in raw.splitlines():
+            ln = ln.strip().rstrip(',')
+            if ln.startswith('['):
+                ln = ln[1:]
+            if ln.endswith(']'):
+                ln = ln[:-1]
+            try:
+                items.append(json.loads(ln))
+            except ValueError:
+                if ln:
+                    items.append({'data': ln + '\n'})
+    for it in items:
+        if isinstance(it, dict):
+            lines.append(str(it.get('data', '')))
+    text = ''.join(lines) if lines else raw
+    out = []
+    for ln in text.replace('\r', '\n').split('\n'):
+        try:  # UTF-8 が latin-1 として二重に符号化されて届くことがある → 戻せる行だけ戻す
+            ln = ln.encode('latin-1').decode('utf-8')
+        except (UnicodeEncodeError, UnicodeDecodeError):
+            pass
+        out.append(ln)
+    return '\n'.join(out)
+
+
+def bundle(dst: str, gpu_out: str = '', cpu_out: str = '', data_out: str = '', store_pack: str = '') -> list[str]:
+    """Claude へ渡すファイルを dst に集める（このあと handoff.py pack で暗号化する）。
+    採否の判定専用の発話ごとの中身（FLEURS test・介護重要語の確認側）は入れない。数字だけ入れる。"""
+    os.makedirs(dst, exist_ok=True)
+    made = []
+
+    def put(name: str, text: str):
+        fp = os.path.join(dst, name)
+        os.makedirs(os.path.dirname(fp), exist_ok=True)
+        with open(fp, 'w', encoding='utf-8') as f:
+            f.write(text)
+        made.append(name)
+
+    def strip_private(d: dict) -> dict:
+        """採否の判定専用の中身を落とす: FLEURS test・無音は数字だけ、介護重要語は探索側の発話だけ残す。"""
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        from asr import textnorm
+        for k in list(d):
+            if not isinstance(d[k], dict) or 'per' not in d[k]:
+                continue
+            if k in ('eval_confirm', 'eval_care_confirm', 'eval_silence_confirm', 'eval_silence'):
+                d[k] = {kk: vv for kk, vv in d[k].items() if kk != 'per'}
+            elif k == 'eval_care':
+                d[k] = dict(d[k], per=[p for p in d[k]['per'] if textnorm.care_side(p.get('ref', '')) == 'explore'])
+        return d
+
+    for tag, out in (('gpu', gpu_out), ('cpu', cpu_out), ('data', data_out)):
+        if not out or not os.path.isdir(out):
+            continue
+        for lp in sorted(glob.glob(os.path.join(out, '*.log'))):
+            put(f'{tag}/kernel.log', kernel_log_text(lp))
+        for name in ('result.json', 'prep_report.json'):
+            fp = os.path.join(out, name)
+            if os.path.exists(fp):
+                put(f'{tag}/{name}', open(fp, encoding='utf-8').read())
+        fp = os.path.join(out, 'baseline_indicconformer_ne.json')
+        if os.path.exists(fp):
+            put(f'{tag}/baseline_indicconformer_ne.json',
+                json.dumps(strip_private(json.load(open(fp, encoding='utf-8'))), ensure_ascii=False))
+        md = os.path.join(out, 'mine')
+        if os.path.isdir(md):
+            for fp in sorted(glob.glob(os.path.join(md, '*'))):
+                n = os.path.basename(fp)
+                if n == 'confirm_private.json' or not os.path.isfile(fp):
+                    continue
+                put(f'{tag}/mine/{n}', open(fp, encoding='utf-8').read())
+    if store_pack and os.path.exists(store_pack):
+        import gzip
+        import tarfile
+        put('store/info.json', json.dumps(pack_info(store_pack), ensure_ascii=False))
+        with tarfile.open(store_pack) as t:
+            for m in t:
+                parts = [x for x in m.name.split('/') if x not in ('', '.')]
+                if not m.isfile() or not parts or m.size > 30_000_000:
+                    continue
+                rel = '/'.join(parts)
+                keep = (rel in ('history.jsonl', 'eval_candidate.json', 'adopted/eval.json', 'PREV.json')
+                        or (len(parts) == 2 and parts[0].startswith('state') and parts[1].endswith('.json'))
+                        or parts[0] == 'logs' or (parts[0] == 'adopted' and parts[-1] == 'export_report.json'))
+                if not keep:
+                    continue
+                data = t.extractfile(m).read()
+                if rel.endswith('.gz'):
+                    put('store/' + rel[:-3], kernel_log_text_bytes(gzip.decompress(data)))
+                elif rel.endswith('.json') and parts[-1] in ('eval_candidate.json', 'eval.json'):
+                    put('store/' + rel, json.dumps(strip_private(json.loads(data.decode('utf-8'))), ensure_ascii=False))
+                else:
+                    put('store/' + rel, data.decode('utf-8', 'replace'))
+    return made
+
+
+def kernel_log_text_bytes(data: bytes) -> str:
+    import tempfile
+    with tempfile.NamedTemporaryFile('wb', suffix='.log', delete=False) as f:
+        f.write(data)
+    try:
+        return kernel_log_text(f.name)
+    finally:
+        os.remove(f.name)
 
 
 def summarize_data(outdir: str) -> None:
@@ -404,10 +782,35 @@ def main():
     a2 = sub.add_parser('gpu-kernel'); a2.add_argument('dir'); a2.add_argument('--sha', required=True)
     a2.add_argument('--with-store', action='store_true'); a2.add_argument('--budget-h', type=float, default=10.8)
     a3 = sub.add_parser('collect'); a3.add_argument('outdir'); a3.add_argument('store_dir')
+    a3.add_argument('--current', default=None, help='今の保管場所の塊（無ければ空文字）。指定すると巻き戻りを検査する')
+    a3.add_argument('--run-id', default='')
     a4 = sub.add_parser('summarize-data'); a4.add_argument('outdir')
+    a5 = sub.add_parser('cpu-kernel'); a5.add_argument('dir'); a5.add_argument('--sha', required=True)
+    a5.add_argument('--ckpt', default='last', choices=['last', 'best', 'adopted'])
+    a5.add_argument('--mine-args', default='', help='mine_asr.py への追加引数（空白区切り）')
+    sub.add_parser('store-state')
+    a7 = sub.add_parser('fetch-store'); a7.add_argument('dst')
+    a8 = sub.add_parser('bundle'); a8.add_argument('dst')
+    for k in ('gpu-out', 'cpu-out', 'data-out', 'store-pack'):
+        a8.add_argument('--' + k, default='')
     a = ap.parse_args()
     if a.cmd == 'data-kernel':
         data_kernel(a.dir, a.sha)
+    elif a.cmd == 'cpu-kernel':
+        cpu_kernel(a.dir, a.sha, a.ckpt, a.mine_args.split())
+    elif a.cmd == 'store-state':
+        st = store_state()
+        print(st)
+        gh = os.environ.get('GITHUB_OUTPUT')
+        if gh:
+            with open(gh, 'a') as f:
+                f.write(f'store={st}\n')
+        sys.exit(0 if st in ('ready', 'none') else 1)
+    elif a.cmd == 'fetch-store':
+        print(fetch_store(a.dst))
+    elif a.cmd == 'bundle':
+        for n in bundle(a.dst, a.gpu_out, a.cpu_out, a.data_out, a.store_pack):
+            print(' ', n, os.path.getsize(os.path.join(a.dst, n)))
     elif a.cmd == 'summarize-data':
         summarize_data(a.outdir)
         rp = os.path.join(a.outdir, 'result.json')
@@ -419,17 +822,22 @@ def main():
     elif a.cmd == 'gpu-kernel':
         gpu_kernel(a.dir, a.sha, a.with_store, a.budget_h)
     else:
-        res = collect(a.outdir, a.store_dir)
+        res = collect(a.outdir, a.store_dir, a.current, a.run_id)
         print(json.dumps(res, ensure_ascii=False, indent=1))
         nxt = ''
         if res.get('status') == 'paused' or res.get('train_status') == 'paused':
             nxt = 'train'
         elif res.get('train_status') == 'trained' and res.get('status') != 'evaluated':
             nxt = 'train'  # 学習は終わったが評価の時間が足りなかった → 次の実行で評価だけ行う（DONE があるので学習はしない）
+        if res.get('store_refused'):
+            nxt = ''  # 保存していないので続きは起動しない（同じ所からやり直すだけになる）
         gh = os.environ.get('GITHUB_OUTPUT')
         if gh:
             with open(gh, 'a') as f:
-                f.write(f'next={nxt}\nstore_ready={"1" if res.get("store_ready") else ""}\n')
+                f.write(f'next={nxt}\nstore_ready={"1" if res.get("store_ready") else ""}\n'
+                        f'store_refused={"1" if res.get("store_refused") else ""}\n')
+        if res.get('store_refused'):
+            sys.exit(5)  # 保管場所を守るために保存を見送った（実行は赤くして気づけるようにする）
 
 
 if __name__ == '__main__':

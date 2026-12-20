@@ -201,7 +201,8 @@ class ShardAudio(torch.utils.data.Dataset):
             p = self.p_tts if e.get('src', '').startswith('tts') else self.p_real
             if rng.random() < p:
                 x = augment.simulate(x, rng, self.cfg)
-        x = x[: int(augment.AugConfig().max_seconds * SR)]
+        if self.train:  # 学習は上限 12 秒（§2）。評価・検証は切らない（切ると後半が脱落して誤り率が水増しされる）
+            x = x[: int(augment.AugConfig().max_seconds * SR)]
         ids = self.tok.text_to_ids(e['text']) if e.get('text') else []
         return torch.from_numpy(np.ascontiguousarray(x, dtype=np.float32)), torch.tensor(ids, dtype=torch.long)
 
@@ -224,8 +225,10 @@ class DurationBatchSampler(torch.utils.data.Sampler):
     skip: 再開時、この epoch で済んだバッチ数を飛ばす（同じデータを二度見ない）。"""
 
     def __init__(self, durations: list[float], max_sec: float, max_items: int = 256, seed: int = 0,
-                 rank: int = 0, world: int = 1, pad_factor: float = 1.14, pad_add: float = 0.9):
+                 rank: int = 0, world: int = 1, pad_factor: float = 1.14, pad_add: float = 0.9,
+                 cap: float | None = 12.0):
         self.d = durations
+        self.cap = cap  # 1 件の長さの上限（学習は 12 秒で切るので 12。評価は切らないので None）
         self.max_sec, self.max_items, self.seed = max_sec, max_items, seed
         self.rank, self.world = rank, world
         self.pf, self.pa = pad_factor, pad_add  # 話速変化（最大 1/0.88 倍）と前後の余白のぶんの見込み
@@ -242,7 +245,9 @@ class DurationBatchSampler(torch.utils.data.Sampler):
             chunk = sorted(idx[s:s + pool], key=lambda i: self.d[i])
             cur, mx = [], 0.0
             for i in chunk:
-                L = min(12.0, self.d[i] * self.pf + self.pa)
+                L = self.d[i] * self.pf + self.pa
+                if self.cap:
+                    L = min(self.cap, L)
                 if cur and (max(mx, L) * (len(cur) + 1) > self.max_sec or len(cur) >= self.max_items):
                     out.append(cur)
                     cur, mx = [], 0.0
@@ -269,12 +274,21 @@ class DurationBatchSampler(torch.utils.data.Sampler):
 # ------------------------------------------------------------------ 推論
 
 @torch.no_grad()
-def transcribe(model, arrays: list[np.ndarray], batch_sec: float = 240.0, device: str | None = None) -> list[str]:
-    """TDT（RNNT 側）の貪欲デコード。長さ順に並べて batch_sec 分ずつ流す。"""
+def transcribe(model, arrays: list[np.ndarray], batch_sec: float = 240.0, device: str | None = None,
+               with_ctc: bool = False):
+    """TDT（RNNT 側）の貪欲デコード。長さ順に並べて batch_sec 分ずつ流す。
+    with_ctc=True なら (TDT の結果, CTC 側の結果) を返す（アプリは CTC 側も照合に使う。誤り分析用）。"""
     device = device or ('cuda' if torch.cuda.is_available() else 'cpu')
     model.eval()
     order = sorted(range(len(arrays)), key=lambda i: len(arrays[i]))
     out = [''] * len(arrays)
+    out_ctc = [''] * len(arrays)
+
+    def texts(hyps):
+        if isinstance(hyps, tuple):
+            hyps = hyps[0]
+        return [h.text if hasattr(h, 'text') else str(h) for h in hyps]
+
     i = 0
     while i < len(order):
         L = len(arrays[order[min(len(order) - 1, i)]])
@@ -292,9 +306,12 @@ def transcribe(model, arrays: list[np.ndarray], batch_sec: float = 240.0, device
             enc, enc_len = model.forward(input_signal=X.to(device), input_signal_length=xl.to(device))
         hyps = model.decoding.rnnt_decoder_predictions_tensor(encoder_output=enc.float(), encoded_lengths=enc_len,
                                                                return_hypotheses=False)
-        if isinstance(hyps, tuple):
-            hyps = hyps[0]
-        for n, h in zip(ids, hyps):
-            out[n] = h.text if hasattr(h, 'text') else str(h)
+        for n, h in zip(ids, texts(hyps)):
+            out[n] = h
+        if with_ctc:
+            lp = model.ctc_decoder(encoder_output=enc.float())
+            ch = model.ctc_decoding.ctc_decoder_predictions_tensor(lp, decoder_lengths=enc_len, return_hypotheses=False)
+            for n, h in zip(ids, texts(ch)):
+                out_ctc[n] = h
         i = j
-    return out
+    return (out, out_ctc) if with_ctc else out

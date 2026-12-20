@@ -34,7 +34,7 @@ def log(*a):
     print(time.strftime('%H:%M:%S'), *a, flush=True)
 
 
-def make_recognizer(spec: str, base: str, data: str):
+def make_recognizer(spec: str, base: str, data: str, with_ctc: bool = False):
     kind, _, path = spec.partition(':')
     if kind == 'nemo':
         import torch
@@ -44,6 +44,8 @@ def make_recognizer(spec: str, base: str, data: str):
         am.load_trainable(model, ck['state_dict'])
         dev = 'cuda' if torch.cuda.is_available() else 'cpu'
         model.to(dev).eval()
+        if with_ctc:  # (TDT の結果, CTC 側の結果)
+            return lambda arrays: am.transcribe(model, arrays, device=dev, with_ctc=True)
         return lambda arrays: am.transcribe(model, arrays, device=dev)
     if kind == 'onnx-ctc':
         import onnx_asr
@@ -53,9 +55,56 @@ def make_recognizer(spec: str, base: str, data: str):
     raise ValueError(spec)
 
 
-def run(data: str, recog, limit: int = 0) -> dict:
+def recognize(recog, arrays, chunk: int = 256, tag: str = ''):
+    """まとめて認識する。戻り値は (正規化した結果, CTC 側の結果 または None)。"""
+    hyps, ctc = [], []
+    t = time.time()
+    for s in range(0, len(arrays), chunk):
+        r = recog(arrays[s:s + chunk])
+        if isinstance(r, tuple):
+            hyps += r[0]
+            ctc += r[1]
+        else:
+            hyps += r
+        if len(arrays) > chunk:
+            log(f'  {tag} {min(len(arrays), s + chunk)}/{len(arrays)}（{time.time() - t:.0f} 秒）')
+    return [textnorm.normalize(h) for h in hyps], ([textnorm.normalize(h) for h in ctc] if ctc else None)
+
+
+def score_set(name: str, ents: list[dict], hyps: list[str], ctc: list[str] | None = None, detail: bool = False) -> dict:
+    per = []
+    for k, (e, h) in enumerate(zip(ents, hyps)):
+        d, n = textnorm.cer_counts(e['text'], h)
+        row = {'d': d, 'n': n, 'hyp': h, 'ref': e['text']}
+        if ctc is not None:
+            row['hyp_ctc'] = ctc[k]
+            row['d_ctc'] = textnorm.cer_counts(e['text'], ctc[k])[0]
+        if detail:  # 誤り分析用の付帯情報（採否の判定には使わない）
+            row['dur'] = e.get('dur')
+            row['uid'] = f"{e.get('shard', '')}:{e.get('off', '')}"
+            for key in ('src', 'sid', 'voice', 'spk', 'style', 'short', 'kind'):
+                if key in e:
+                    row[key] = e[key]
+        per.append(row)
+    r = {'n': len(ents), 'per': per}
+    if name == 'eval_silence':
+        r['hallucination_rate'] = sum(1 for p in per if p['hyp']) / max(1, len(per))
+        if ctc is not None:
+            r['hallucination_rate_ctc'] = sum(1 for p in per if p['hyp_ctc']) / max(1, len(per))
+    else:
+        r['cer'] = sum(p['d'] for p in per) / max(1, sum(p['n'] for p in per))
+        if ctc is not None:
+            r['cer_ctc'] = sum(p['d_ctc'] for p in per) / max(1, sum(p['n'] for p in per))
+    if name == 'eval_care':
+        hits = [hit for p in per for _, hit in textnorm.term_hits(p['ref'], p['hyp'])]
+        r['term_recall'] = (sum(hits) / len(hits)) if hits else None
+        r['term_n'] = len(hits)
+    return r
+
+
+def run(data: str, recog, limit: int = 0, sets: list[str] | None = None, detail: bool = False) -> dict:
     res = {}
-    for name in SETS:
+    for name in (sets or SETS):
         ents = am.read_manifest(f'{data}/manifests/{name}.jsonl')
         if limit:
             ents = ents[:limit]
@@ -64,23 +113,10 @@ def run(data: str, recog, limit: int = 0) -> dict:
         ds = am.ShardAudio(ents, f'{data}/shards', None, train=False)
         arrays = [ds.audio(i) for i in range(len(ents))]
         t = time.time()
-        hyps = []
-        for s in range(0, len(arrays), 256):
-            hyps += recog(arrays[s:s + 256])
-        hyps = [textnorm.normalize(h) for h in hyps]
-        per = []
-        for e, h in zip(ents, hyps):
-            d, n = textnorm.cer_counts(e['text'], h)
-            per.append({'d': d, 'n': n, 'hyp': h, 'ref': e['text']})
-        r = {'n': len(ents), 'sec': round(time.time() - t, 1), 'per': per}
-        if name == 'eval_silence':
-            r['hallucination_rate'] = sum(1 for p in per if p['hyp']) / len(per)
-        else:
-            r['cer'] = sum(p['d'] for p in per) / max(1, sum(p['n'] for p in per))
-        if name == 'eval_care':
-            hits = [hit for p in per for _, hit in textnorm.term_hits(p['ref'], p['hyp'])]
-            r['term_recall'] = (sum(hits) / len(hits)) if hits else None
-            r['term_n'] = len(hits)
+        hyps, ctc = recognize(recog, arrays, tag=name)
+        r = score_set(name, ents, hyps, ctc, detail)
+        r['sec'] = round(time.time() - t, 1)
+        r['audio_sec'] = round(sum(len(x) for x in arrays) / am.SR, 1)
         log(name, {k: v for k, v in r.items() if k != 'per'})
         res[name] = r
     return res

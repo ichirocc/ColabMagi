@@ -64,3 +64,11 @@ def term_hits(ref: str, hyp: str, terms: dict | None = None) -> list[tuple[str, 
         if any(f in ref_n for f in forms_n):
             out.append((key, any(f in hyp_n for f in forms_n)))
     return out
+
+
+def care_side(ref: str) -> str:
+    """介護重要語の評価発話を 探索 / 確認 に分ける（原稿の文で決まる。同じ文の別話者・別の言い方は必ず同じ側）。
+    探索側は発話ごとの誤りを見てデータ作りに使ってよい。確認側は採否の判定専用で、数字しか見ない。"""
+    import hashlib
+    h = int(hashlib.md5(normalize(ref).encode('utf-8')).hexdigest()[:8], 16)
+    return 'explore' if h % 2 == 0 else 'confirm'

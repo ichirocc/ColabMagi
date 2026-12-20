@@ -1,0 +1,50 @@
+# Kaggle の TPU（TpuV5E8・週 20 時間の別枠）で PLaMo-3 0.8B の LoRA 学習・翻訳が動くか・速さを測る（ユーザー 2026-12-20「TPU を活用する」）
+# GPU の週枠（ASR と共有の台帳）は使わない。magi-store・本番には触れない（モデルは Hugging Face の公開版を直接読む）
+name: TPU お試し（Kaggle）
+on:
+  workflow_dispatch:
+concurrency: magi-tpu
+permissions:
+  contents: read
+env:
+  KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+  KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+  K: ${{ vars.KAGGLE_USERNAME }}/magi-tpu-probe
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -q -U kaggle six
+      - name: 今週の GPU・TPU の枠（Kaggle から）
+        run: kaggle quota | tee -a "$GITHUB_STEP_SUMMARY" || true
+      - name: TPU ノートブックを起動
+        run: |
+          mkdir -p /tmp/k && cp runner/tpu_probe.py /tmp/k/tpu_probe.py
+          python - <<'PY'
+          import json, os
+          meta = {'id': os.environ['K'], 'title': 'magi-tpu-probe', 'code_file': 'tpu_probe.py', 'language': 'python',
+                  'kernel_type': 'script', 'is_private': True, 'enable_gpu': False, 'enable_tpu': True,
+                  'enable_internet': True, 'machine_shape': 'TpuV5E8', 'dataset_sources': [], 'competition_sources': [],
+                  'kernel_sources': [], 'model_sources': []}
+          json.dump(meta, open('/tmp/k/kernel-metadata.json', 'w'), indent=1)
+          PY
+          kaggle kernels push -p /tmp/k
+      - name: 終了を待つ（最大 100 分）
+        run: |
+          for i in $(seq 1 100); do
+            sleep 60
+            S=$(kaggle kernels status "$K" 2>&1 || true); echo "$(date -u +%H:%M) $S"
+            if echo "$S" | grep -qiE 'complete|error|cancel'; then break; fi
+          done
+      - name: 結果
+        run: |
+          kaggle kernels output "$K" -p /tmp/out -o || true
+          ls -la /tmp/out || true
+          cat /tmp/out/tpu_probe.json 2>/dev/null | tee -a "$GITHUB_STEP_SUMMARY" || echo "tpu_probe.json なし"
+          tail -n 150 /tmp/out/*.log 2>/dev/null || true
+          kaggle quota || true

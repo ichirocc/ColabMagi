@@ -33,9 +33,13 @@ def log(*a):
     print(time.strftime('%H:%M:%S'), *a, flush=True)
 
 
-def build_entries(data: str, silence_frac: float, tts_frac: float, seed: int, limit: int | None):
+def build_entries(data: str, silence_frac: float, tts_frac: float, seed: int, limit: int | None,
+                  drop_voices: set | None = None):
     real = am.read_manifest(f'{data}/manifests/train_real.jsonl')
     tts = am.read_manifest(f'{data}/manifests/train_tts.jsonl')
+    n_tts0 = len(tts)
+    if drop_voices:  # 発音が欠ける合成の声を外す（google-x_low は息を伴う音と鼻母音が出ない → 音と文字の対応を崩す）
+        tts = [e for e in tts if e.get('voice') not in drop_voices]
     rng = np.random.default_rng(seed)
     if limit:
         real = [real[i] for i in rng.permutation(len(real))[:limit]]
@@ -47,7 +51,7 @@ def build_entries(data: str, silence_frac: float, tts_frac: float, seed: int, li
     n_sil = int((len(real) + len(tts)) * silence_frac / max(1e-6, 1 - silence_frac))
     sil = [{'silence': int(s), 'dur': float(d), 'text': '', 'src': 'silence'}
            for s, d in zip(rng.integers(0, 2**31 - 1, n_sil), rng.uniform(0.6, 8.0, n_sil))]
-    return real + tts + sil, {'real': len(real), 'tts': len(tts), 'silence': n_sil}
+    return real + tts + sil, {'real': len(real), 'tts': len(tts), 'silence': n_sil, 'tts_dropped_voice': n_tts0 - len(tts) if drop_voices else 0}
 
 
 def probe_batch_sec(model, enc_top, head, tok_vocab: int, candidates, vram_frac: float, lr_enc, lr_head) -> float:
@@ -118,6 +122,7 @@ def main():
     ap.add_argument('--devices', type=int, default=1)
     ap.add_argument('--silence-frac', type=float, default=0.10)
     ap.add_argument('--tts-frac', type=float, default=0.20)
+    ap.add_argument('--drop-voice', default='', help='学習から外す合成の声（カンマ区切り。例 google-x_low）')
     ap.add_argument('--val-every', type=int, default=500)
     ap.add_argument('--save-every', type=int, default=250)
     ap.add_argument('--val-limit', type=int, default=0)
@@ -167,7 +172,8 @@ def main():
     save_state()
     log(f'バッチ: 1 枚あたり最大 {batch_sec:.0f} 秒ぶんの音声 × GPU {a.devices} 枚 × 累積 {a.accum}')
 
-    entries, mix = build_entries(a.data, a.silence_frac, a.tts_frac, a.seed, a.limit or None)
+    entries, mix = build_entries(a.data, a.silence_frac, a.tts_frac, a.seed, a.limit or None,
+                                 drop_voices=set(a.drop_voice.split(',')) - {''})
     log('学習データ:', mix, f'合計 {sum(e["dur"] for e in entries) / 3600:.1f} 時間')
     val = am.read_manifest(f'{a.data}/manifests/eval_explore.jsonl')
     if a.val_limit:
@@ -247,9 +253,10 @@ def main():
     ckpt0 = os.path.join(a.ckpt_dir, 'last.ckpt')
     if os.path.exists(ckpt0) and int(os.environ.get('LOCAL_RANK', '0')) == 0:
         old_spe = st.get('spe')
-        if not old_spe:  # 記録が無い保存（12-20 の最初の実行）は GPU 1 枚・その時のバッチ秒数
+        if not old_spe:  # 記録が無い保存（12-20 の最初の実行）は GPU 1 枚・その時のバッチ秒数・その時のデータ（声を外す前）
             ck_meta = torch.load(ckpt0, map_location='cpu', weights_only=False).get('asr_meta', {})
-            s0 = am.DurationBatchSampler([e['dur'] for e in entries], ck_meta.get('batch_sec', batch_sec), seed=a.seed)
+            ent0, _ = build_entries(a.data, a.silence_frac, a.tts_frac, a.seed, a.limit or None)
+            s0 = am.DurationBatchSampler([e['dur'] for e in ent0], ck_meta.get('batch_sec', batch_sec), seed=a.seed)
             old_spe = max(1, len(s0) // a.accum)
         if old_spe != spe:
             ck = torch.load(ckpt0, map_location='cpu', weights_only=False)

@@ -51,6 +51,7 @@ def progress_all(store_dir):
 DATA_SLUG = 'magi-asr-ne-data'
 GPU_SLUG = 'magi-asr-ne-gpu'
 CPU_SLUG = 'magi-asr-ne-cpu'  # 誤りの書き出し（CPU。GPU 枠を使わない）
+RL_SLUG = 'magi-asr-ne-rl'    # Stage 3（仕上げ・強化学習）用のデータ作り（CPU）。データ準備（magi-asr-ne-data）とは別の出力
 STORE_SLUG = 'magi-asr-store'
 TRANSLATION_STORE = 'magi-store'  # 読み取り専用（介護文のネパール語側を TTS 原稿にする）
 INDIC_NE = 'https://huggingface.co/OpenVoiceOS-Model-Exports/ai4bharat-indicconformer-ne-onnx/resolve/main'
@@ -231,6 +232,12 @@ try:
         sh([sys.executable, '-m', 'pip', 'install', '-q', 'torch==2.9.*', 'torchaudio==2.9.*', 'torchvision==0.24.*',
             'nemo_toolkit[asr]==__NEMO__', 'bitsandbytes', 'soundfile', 'scipy'], tries=2)
         subprocess.check_call(check)
+    # 保存済みラベルの直し表（語の途中で切れた正解を戻す）。作れなくても規則だけで大半は直る
+    try:
+        subprocess.call([sys.executable, '-u', f'{W}/code/asr/label_fix.py', '--out', '/tmp/label_fix.json'], timeout=900)
+    except Exception as e:
+        print('⚠️ 直し表を作れませんでした:', repr(e)[:200], flush=True)
+    os.environ['ASR_LABEL_FIX'] = '/tmp/label_fix.json'
     base = '/tmp/parakeet_ja.nemo'
     sh(['curl', '-sSL', '--fail', '-o', base, __BASE_URL__])
     ngpu = int(subprocess.run([sys.executable, '-c', 'import torch;print(torch.cuda.device_count())'], capture_output=True, text=True).stdout.strip() or 0)
@@ -384,6 +391,12 @@ try:
         sh([sys.executable, '-m', 'pip', 'install', '-q', 'torch==2.9.*', 'torchaudio==2.9.*', 'torchvision==0.24.*',
             'nemo_toolkit[asr]==__NEMO__', 'soundfile', 'scipy', 'onnx-asr', 'onnxruntime'], tries=2)
         subprocess.check_call(check)
+    # 保存済みラベルの直し表（語の途中で切れた正解を戻す）。作れなくても規則だけで大半は直る
+    try:
+        subprocess.call([sys.executable, '-u', f'{W}/code/asr/label_fix.py', '--out', '/tmp/label_fix.json'], timeout=900)
+    except Exception as e:
+        print('⚠️ 直し表を作れませんでした:', repr(e)[:200], flush=True)
+    os.environ['ASR_LABEL_FIX'] = '/tmp/label_fix.json'
     base = '/tmp/parakeet_ja.nemo'
     sh(['curl', '-sSL', '--fail', '-o', base, __BASE_URL__])
     second = []
@@ -406,6 +419,52 @@ try:
     if os.path.exists(f'{OUT}/mine/summary.json'):
         res['summary'] = json.load(open(f'{OUT}/mine/summary.json'))
     res['ok'] = rc == 0
+except BaseException as e:
+    print('❌', repr(e), flush=True)
+    res['error'] = repr(e)[:500]
+finally:
+    res['elapsed_h'] = round((time.time() - T_START) / 3600, 2)
+    json.dump(res, open(f'{OUT}/result.json', 'w'), ensure_ascii=False)
+    print('RESULT', json.dumps(res, ensure_ascii=False)[:3000], flush=True)
+sys.exit(0)
+'''
+
+RL_ENTRY = COMMON + r'''
+RL_ARGS = __RL_ARGS__
+try:
+    os.makedirs(W, exist_ok=True)
+    clone()
+    sh([sys.executable, '-m', 'pip', 'install', '-q', 'piper-tts>=1.7', 'sentencepiece', 'soundfile', 'scipy', 'onnx-asr', 'onnxruntime'])
+    try:  # 日本語の合成（負例）に要る。ソースからの組み立てになるので、失敗しても残りは作る
+        sh([sys.executable, '-m', 'pip', 'install', '-q', 'pyopenjtalk'], tries=1)
+    except Exception as e:
+        print('⚠️ pyopenjtalk を入れられませんでした（日本語の合成は飛ばします）:', repr(e)[:200], flush=True)
+    data = [os.path.dirname(os.path.dirname(p)) for p in glob.glob('/kaggle/input/**/manifests/train_real.jsonl', recursive=True)]
+    base = data[0] if data else ''
+    print('Stage 1 のデータ（読むだけ）:', base or '添付なし（評価文との重なり確認とトークナイザの確認を飛ばします）', flush=True)
+    rc, why = supervise([sys.executable, '-u', f'{W}/code/asr/rl_data.py', '--out', OUT, '--tmp', '/tmp/asr_rl', '--base-data', base] + RL_ARGS,
+                        wall_ts=T_START + 10.5 * 3600, idle_s=5400)
+    res['rl_rc'], res['rl_reason'] = rc, why
+    if rc != 0:
+        raise RuntimeError(f'Stage 3 用データ作りが失敗 rc={rc} {why}')
+    res['rl'] = json.load(open(f'{OUT}/rl_report.json'))
+    bl = f'{OUT}/baseline_indicconformer_rl.json'
+    try:  # 比較用: IndicConformer（追加学習なし）を新しい評価セットにかける（日本語や環境音にどれだけ書いてしまうかの基準）
+        d = '/tmp/indic_ne'
+        os.makedirs(d, exist_ok=True)
+        for f in ('config.json', 'vocab.txt', 'model.int8.onnx'):
+            sh(['curl', '-sSL', '--fail', '-o', f'{d}/{f}', f'__INDIC__/{f}'])
+        rc, why = supervise([sys.executable, '-u', f'{W}/code/asr/eval_asr.py', '--data', '', '--rl-data', OUT, '--detail',
+                             '--sets', 'eval_care2,eval_short,eval_foreign,eval_noise', '--model', f'onnx-ctc:{d}', '--out', bl],
+                            wall_ts=T_START + 11.6 * 3600)
+        res['baseline_rc'] = rc
+        if os.path.exists(bl):
+            ev = json.load(open(bl))
+            res['baseline'] = {k: {kk: vv for kk, vv in v.items() if kk != 'per'} for k, v in ev.items() if isinstance(v, dict) and 'per' in v}
+    except Exception as e:  # 比較は付録。失敗してもデータ作りは成功扱い
+        res['baseline_error'] = repr(e)[:300]
+    subprocess.call([sys.executable, '-u', f'{W}/code/asr/rl_data.py', '--out', OUT, '--review-only', bl])
+    res['ok'] = True
 except BaseException as e:
     print('❌', repr(e), flush=True)
     res['error'] = repr(e)[:500]
@@ -440,7 +499,9 @@ def base_name() -> str:
 BASE_URL = BASES['nvidia']  # 互換（手元試験用）
 # Stage 1 の学習設定（仕様書 §2 の表どおり。VRAM はユーザー選択で T4 の約15GBまで＝測定で自動決定）
 TRAIN_ARGS = ['--epochs', '6', '--train-layers', '6', '--lr-head', '3e-4', '--lr-enc', '3e-5', '--vram-frac', '0.80',
-              '--silence-frac', '0.10', '--tts-frac', '0.20', '--val-every', '600', '--save-every', '300', '--workers', '-1']
+              '--silence-frac', '0.10', '--tts-frac', '0.20', '--val-every', '600', '--save-every', '300', '--workers', '-1',
+              # 合成の声 google-x_low は息を伴う音と鼻母音が出ない（12-21 の机上検証で判明）→ 学習から外す
+              '--drop-voice', 'google-x_low']
 
 
 def _user() -> str:
@@ -479,6 +540,18 @@ def cpu_kernel(kdir: str, sha: str, ckpt: str = 'last', mine_args: list[str] | N
         'kernel_type': 'script', 'is_private': True, 'enable_gpu': False, 'enable_internet': True,
         'dataset_sources': [f'{u}/{STORE_SLUG}'], 'competition_sources': [],
         'kernel_sources': [f'{u}/{DATA_SLUG}'], 'model_sources': [],
+    })
+
+
+def rl_kernel(kdir: str, sha: str, rl_args: list[str] | None = None):
+    """Stage 3 用のデータ作り（CPU）。Stage 1 のデータ（magi-asr-ne-data の出力）は読むだけ。保管場所には触れない。"""
+    u = _user()
+    code = (RL_ENTRY.replace('__SHA__', repr(sha)).replace('__REPO__', repr(REPO_URL)).replace('__INDIC__', INDIC_NE)
+            .replace('__RL_ARGS__', repr(list(rl_args or []))))
+    _write(kdir, code, {
+        'id': f'{u}/{RL_SLUG}', 'title': RL_SLUG, 'code_file': 'entry.py', 'language': 'python',
+        'kernel_type': 'script', 'is_private': True, 'enable_gpu': False, 'enable_internet': True,
+        'dataset_sources': [], 'competition_sources': [], 'kernel_sources': [f'{u}/{DATA_SLUG}'], 'model_sources': [],
     })
 
 
@@ -681,7 +754,7 @@ def kernel_log_text(path: str) -> str:
     return '\n'.join(out)
 
 
-def bundle(dst: str, gpu_out: str = '', cpu_out: str = '', data_out: str = '', store_pack: str = '') -> list[str]:
+def bundle(dst: str, gpu_out: str = '', cpu_out: str = '', data_out: str = '', store_pack: str = '', rl_out: str = '') -> list[str]:
     """Claude へ渡すファイルを dst に集める（このあと handoff.py pack で暗号化する）。
     採否の判定専用の発話ごとの中身（FLEURS test・介護重要語の確認側）は入れない。数字だけ入れる。"""
     os.makedirs(dst, exist_ok=True)
@@ -704,7 +777,7 @@ def bundle(dst: str, gpu_out: str = '', cpu_out: str = '', data_out: str = '', s
             if k in ('eval_confirm', 'eval_care_confirm', 'eval_silence_confirm', 'eval_silence'):
                 d[k] = {kk: vv for kk, vv in d[k].items() if kk != 'per'}
             elif k == 'eval_care':
-                d[k] = dict(d[k], per=[p for p in d[k]['per'] if textnorm.care_side(p.get('ref', '')) == 'explore'])
+                d[k] = dict(d[k], per=[p for p in d[k]['per'] if textnorm.care_side(p.get('ref0') or p.get('ref', '')) == 'explore'])
         return d
 
     for tag, out in (('gpu', gpu_out), ('cpu', cpu_out), ('data', data_out)):
@@ -727,6 +800,13 @@ def bundle(dst: str, gpu_out: str = '', cpu_out: str = '', data_out: str = '', s
                 if n == 'confirm_private.json' or not os.path.isfile(fp):
                     continue
                 put(f'{tag}/mine/{n}', open(fp, encoding='utf-8').read())
+    if rl_out and os.path.isdir(rl_out):  # Stage 3 用データ作りの出力。発話ごとの中身は rl_review.json（確認側を除いた抜き取り）だけ
+        for lp in sorted(glob.glob(os.path.join(rl_out, '*.log'))):
+            put('rl/kernel.log', kernel_log_text(lp))
+        for name in ('result.json', 'rl_report.json', 'rl_terms.json', 'rl_review.json', 'rl_texts.jsonl'):
+            fp = os.path.join(rl_out, name)
+            if os.path.exists(fp):
+                put(f'rl/{name}', open(fp, encoding='utf-8').read())
     if store_pack and os.path.exists(store_pack):
         import gzip
         import tarfile
@@ -791,13 +871,17 @@ def main():
     sub.add_parser('store-state')
     a7 = sub.add_parser('fetch-store'); a7.add_argument('dst')
     a8 = sub.add_parser('bundle'); a8.add_argument('dst')
-    for k in ('gpu-out', 'cpu-out', 'data-out', 'store-pack'):
+    for k in ('gpu-out', 'cpu-out', 'data-out', 'store-pack', 'rl-out'):
         a8.add_argument('--' + k, default='')
+    a9 = sub.add_parser('rl-kernel'); a9.add_argument('dir'); a9.add_argument('--sha', required=True)
+    a9.add_argument('--rl-args', default='', help='rl_data.py への追加引数（空白区切り）')
     a = ap.parse_args()
     if a.cmd == 'data-kernel':
         data_kernel(a.dir, a.sha)
     elif a.cmd == 'cpu-kernel':
         cpu_kernel(a.dir, a.sha, a.ckpt, a.mine_args.split())
+    elif a.cmd == 'rl-kernel':
+        rl_kernel(a.dir, a.sha, a.rl_args.split())
     elif a.cmd == 'store-state':
         st = store_state()
         print(st)
@@ -809,7 +893,7 @@ def main():
     elif a.cmd == 'fetch-store':
         print(fetch_store(a.dst))
     elif a.cmd == 'bundle':
-        for n in bundle(a.dst, a.gpu_out, a.cpu_out, a.data_out, a.store_pack):
+        for n in bundle(a.dst, a.gpu_out, a.cpu_out, a.data_out, a.store_pack, a.rl_out):
             print(' ', n, os.path.getsize(os.path.join(a.dst, n)))
     elif a.cmd == 'summarize-data':
         summarize_data(a.outdir)

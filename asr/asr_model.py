@@ -20,7 +20,7 @@ import soundfile as sf
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from asr import augment  # noqa: E402
+from asr import augment, textnorm  # noqa: E402
 
 SR = 16000
 
@@ -149,11 +149,25 @@ def loss_fn(model, batch):
 
 # ------------------------------------------------------------------ データ
 
-def read_manifest(path: str) -> list[dict]:
+def read_manifest(path: str, root: str | None = None) -> list[dict]:
+    """manifests/*.jsonl を読む。正解ラベルは今の正規化に直す（textnorm.repair。古い正規化で保存した分の語の割れを戻す）。
+    root: 音声の塊（shards/）の場所。2 つ目以降のデータ（Stage 3 の強化学習用など）は、エントリごとに場所を持たせる。"""
     if not os.path.exists(path):
         return []
+    out = []
     with open(path, encoding='utf-8') as f:
-        return [json.loads(x) for x in f if x.strip()]
+        for x in f:
+            if not x.strip():
+                continue
+            e = json.loads(x)
+            if e.get('text'):
+                t = textnorm.repair(e['text'])
+                if t != e['text']:  # 元の形も残す（探索 / 確認の振り分けは保存時の文で決めているので、直しても側が変わらないように）
+                    e['text0'], e['text'] = e['text'], t
+            if root:
+                e['root'] = root
+            out.append(e)
+    return out
 
 
 class ShardAudio(torch.utils.data.Dataset):
@@ -171,9 +185,10 @@ class ShardAudio(torch.utils.data.Dataset):
         return len(self.e)
 
     def _bytes(self, e):
-        f = self._fh.get(e['shard'])
+        key = (e.get('root') or self.root, e['shard'])
+        f = self._fh.get(key)
         if f is None:
-            f = self._fh[e['shard']] = open(os.path.join(self.root, e['shard']), 'rb')
+            f = self._fh[key] = open(os.path.join(*key), 'rb')
         f.seek(e['off'])
         return f.read(e['len'])
 

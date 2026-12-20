@@ -62,7 +62,7 @@ def split_care(r: dict) -> tuple[dict, dict]:
     """介護重要語の結果を 探索側 / 確認側 に分けて、それぞれの数字を出す。"""
     sides = {'explore': [], 'confirm': []}
     for p in r['per']:
-        sides[care_side(p['ref'])].append(p)
+        sides[care_side(p.get('ref0') or p['ref'])].append(p)
     out = {}
     for side, per in sides.items():
         hits = [hit for p in per for _, hit in textnorm.term_hits(p['ref'], p['hyp'])]

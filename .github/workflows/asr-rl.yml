@@ -1,0 +1,115 @@
+# Stage 3（仕上げ・強化学習）用のデータを Kaggle の CPU ノートブック（magi-asr-ne-rl）で作る。GPU 枠は使わない。
+# データ準備（magi-asr-ne-data）と保管場所（magi-asr-store）には触れない（読むだけ）。
+# 報告と見直し用の抜き取りは暗号化してブランチ asr-drop-rl に置く（採否の判定専用の発話は入れない）。
+# 起動: workflow_dispatch、または asr/RLDATA の 1 行目に「build」と書いてこのブランチに push
+name: ASR の Stage 3 用データ作り（Kaggle CPU）
+on:
+  push:
+    paths: ['asr/RLDATA']
+  workflow_dispatch:
+    inputs:
+      what:
+        description: すること
+        type: choice
+        default: build
+        options: ["build", "attach", "bundle"]
+      rl_args:
+        description: rl_data.py への追加引数
+        type: string
+        default: ""
+      hop:
+        description: 待ち続けた回数（3 回で止まる）
+        type: string
+        default: "0"
+concurrency: magi-asr-rl
+permissions:
+  contents: write
+  actions: write
+env:
+  KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+  KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+  GH_TOKEN: ${{ github.token }}
+  IN_WHAT: ${{ inputs.what }}
+  IN_ARGS: ${{ inputs.rl_args }}
+  IN_HOP: ${{ inputs.hop || '0' }}
+jobs:
+  rl:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -q -U kaggle six cryptography
+      - name: することを決める
+        id: s
+        run: |
+          WHAT="$IN_WHAT"; ARGS="$IN_ARGS"
+          if [ -z "$WHAT" ]; then
+            read -r WHAT ARGS < <(grep -v '^\s*\(#\|$\)' asr/RLDATA | head -n1) || true
+          fi
+          case "$WHAT" in build|attach|bundle) ;; *) echo "不明: $WHAT"; exit 1;; esac
+          { echo "what=$WHAT"; echo "args=$ARGS"; } >> "$GITHUB_OUTPUT"
+          echo "すること: $WHAT / 追加引数: $ARGS" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: CPU ノートブックを起動（実行中なら起動せずにそれを待つ）
+        if: steps.s.outputs.what == 'build'
+        env:
+          ARGS: ${{ steps.s.outputs.args }}
+        run: |
+          K="$KAGGLE_USERNAME/magi-asr-ne-rl"
+          S=$(kaggle kernels status "$K" 2>&1 || true); echo "今の状態: $S"
+          if echo "$S" | grep -qiE 'running|queued'; then
+            echo "▶️ 実行中なので、新しく起動せずに待ちます" | tee -a "$GITHUB_STEP_SUMMARY"; exit 0
+          fi
+          python asr/kaggle_asr.py rl-kernel /tmp/k --sha "$GITHUB_SHA" --rl-args="$ARGS"
+          kaggle kernels push -p /tmp/k
+          echo "🚀 起動しました（CPU。GPU 枠は使いません）" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: 終了を待つ（最大約5.3時間）
+        id: wait
+        if: steps.s.outputs.what == 'build' || steps.s.outputs.what == 'attach'
+        run: |
+          K="$KAGGLE_USERNAME/magi-asr-ne-rl"
+          for i in $(seq 1 160); do
+            sleep 120
+            S=$(kaggle kernels status "$K" 2>&1 || true); echo "$(date -u +%H:%M) $S"
+            if echo "$S" | grep -qiE 'complete|error|cancel'; then echo "state=done" >> "$GITHUB_OUTPUT"; exit 0; fi
+          done
+          echo "state=running" >> "$GITHUB_OUTPUT"
+      - name: まだ実行中なら、待ち続ける実行を予約
+        if: steps.wait.outputs.state == 'running' && fromJSON(inputs.hop || '0') < 3
+        run: |
+          gh workflow run asr-rl.yml --ref "${{ github.ref_name }}" -f what=attach -f hop=$(( IN_HOP + 1 ))
+      - name: 報告を集めて暗号化し、ブランチ asr-drop-rl に置く
+        if: steps.s.outputs.what == 'bundle' || steps.wait.outputs.state == 'done'
+        run: |
+          mkdir -p /tmp/rl /tmp/drop
+          kaggle kernels output "$KAGGLE_USERNAME/magi-asr-ne-rl" -p /tmp/rl -o --file-pattern '(\.log|result\.json|rl_report\.json|rl_terms\.json|rl_review\.json|rl_texts\.jsonl)$' > /dev/null 2>&1 || echo "（出力は取れません）"
+          ls -la /tmp/rl | awk '{print $5, $9}'
+          python asr/kaggle_asr.py bundle /tmp/bundle --rl-out /tmp/rl
+          NAME="rl_${GITHUB_RUN_ID}"
+          python asr/handoff.py pack /tmp/bundle "/tmp/drop/$NAME.bin" --pub asr/HANDOFF_PUB.pem
+          python - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json, os
+          p = '/tmp/rl/result.json'
+          if os.path.exists(p):
+              r = json.load(open(p))
+              print('データ作り:', 'ok' if r.get('ok') else '失敗', r.get('error', ''), '/ 時間', r.get('elapsed_h'), 'h')
+              rl = r.get('rl') or {}
+              for k in ('counts', 'hours', 'shard_gb'):
+                  print(' ', k, json.dumps(rl.get(k), ensure_ascii=False))
+              for k in ('tts_ja_error', 'fleurs_ja_error', 'musan_error'):
+                  if rl.get(k):
+                      print(' ', k, rl[k])
+          PY
+          rm -rf /tmp/dropgit && git init -q /tmp/dropgit && cd /tmp/dropgit
+          git checkout -q --orphan asr-drop-rl
+          mkdir drop && cp "/tmp/drop/$NAME.bin" drop/
+          printf 'Encrypted hand-off files (RSA-OAEP + AES-GCM). Only the key holder can read them.\n' > README.md
+          git add -A
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -qm "drop $NAME"
+          for i in 1 2 3 4; do
+            git push -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" asr-drop-rl && break
+            sleep $(( i * 5 ))
+          done
+          echo "📦 受け渡しファイル: ブランチ asr-drop-rl の drop/$NAME.bin" | tee -a "$GITHUB_STEP_SUMMARY"

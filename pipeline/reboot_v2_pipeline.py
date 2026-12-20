@@ -2146,7 +2146,7 @@ def _is_faith_domain(domain: str) -> bool:
 
 
 def _cpo_adoption(pre_acc, post_acc, h_pre, h_post, p2_loss, cpo_loss, max_val_inc, min_pref_acc,
-                  require_improvement=True, pre_pn=None, post_pn=None):
+                  require_improvement=True, pre_pn=None, post_pn=None, n_holdout=None, holdout_tol_pairs=0):
     """CPO を採るか。(採否, 見送り理由)。
     - eval_loss は悪化の上限（+max_val_inc）としてだけ使う
     - 取り置きの禁止・数字ペアがあれば、その選好正解率が下がったら採らない。require_improvement なら上がったときだけ採る
@@ -2156,7 +2156,10 @@ def _cpo_adoption(pre_acc, post_acc, h_pre, h_post, p2_loss, cpo_loss, max_val_i
     if post_acc < min_pref_acc:
         return False, f'pref_acc {post_acc:.1%} < 下限 {min_pref_acc:.0%}'
     if h_pre is not None and h_post is not None and h_post < h_pre - 1e-9:
-        return False, f'禁止・数字の検証用正解率が低下（{h_pre:.1%}→{h_post:.1%}）'
+        # [ColabMagi 2026-12-20 ユーザー選択] 取り置き n 組のうち holdout_tol_pairs 組までの低下は誤差として許す（1/160 組の差で落ちていた）
+        _drop_pairs = (h_pre - h_post) * n_holdout if n_holdout else None
+        if _drop_pairs is None or _drop_pairs > float(holdout_tol_pairs) + 1e-6:
+            return False, f'禁止・数字の検証用正解率が低下（{h_pre:.1%}→{h_post:.1%}）'
     if pre_pn is not None and post_pn is not None:
         # [Drive 12-19 準拠] Dev159 の禁止/数字を実際に訳させた誤り数で決める（生成で数えるので最も直接的）
         if post_pn['prohib_errs'] > pre_pn['prohib_errs']:
@@ -2537,7 +2540,9 @@ def _run_phase3_cpo(
         print(f"🛡️ [Phase3:CPO] Dev 禁止/数字チェック: 禁止エラー {pre_pn['prohib_errs']}→{post_pn['prohib_errs']} / "
               f"数字エラー {pre_pn['num_errs']}→{post_pn['num_errs']}")
     adopted, why = _cpo_adoption(pre_acc, post_acc, h_pre, h_post, post_p2_loss, cpo_val_loss,
-                                 max_val_inc, min_pref_acc, require_improvement, pre_pn, post_pn)
+                                 max_val_inc, min_pref_acc, require_improvement, pre_pn, post_pn,
+                                 n_holdout=len(hold_idx) if hold_idx else None,
+                                 holdout_tol_pairs=int(cpo_cfg.get('holdout_drop_tolerance_pairs', 1)))
     if h_post is not None:
         print(f'🔎 [Phase3:CPO] 検証用(禁止・数字) 選好正解率 {h_pre:.1%} → {h_post:.1%}（{len(hold_idx)} 組）')
     if not adopted and why:

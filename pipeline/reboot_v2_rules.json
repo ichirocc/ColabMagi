@@ -8818,7 +8818,9 @@
       },
       "max_cpo_rounds": 2,
       "on_policy_rejected": true,
-      "max_synthetic_chosen_ratio": 4.0
+      "max_synthetic_chosen_ratio": 4.0,
+      "holdout_drop_tolerance_pairs": 1,
+      "_comment_holdout_drop_tolerance_pairs": "ユーザー 2026-12-20 選択: 取り置きの禁止・数字ペアで 1 組までの低下は誤差として許す（ほかの採否条件はそのまま）"
     },
     "phase1_reuse": {
       "enabled": true,

@@ -409,3 +409,14 @@ def test_phase1_reuse_check(tmp_path):
     val.write_text(json.dumps({'src_lang': 'ne', 'tgt_lang': 'ja', 'source': 'वाक्य5', 'target': '文5'}, ensure_ascii=False), encoding='utf-8')
     ok, why = P._phase1_cache_check(cache, 'x', keys, P._phase1_dir_keys(str(val)), 0.02)
     assert not ok and '学習済み' in why
+
+
+def test_cpo_holdout_one_pair_drop_is_tolerated():
+    # 2026-12-20 ラウンド 1 の実例: 取り置き 160 組で 82.5%→81.9%（1 組）、Dev 禁止/数字 0→0、学習ペア 88.4→89.4%
+    pn = {'prohib_errs': 0, 'num_errs': 0, 'total_errs': 0}
+    ok, why = P._cpo_adoption(0.884, 0.894, 132 / 160, 131 / 160, 0.7089, 0.7162, 0.02, 0.7, True, pn, pn,
+                              n_holdout=160, holdout_tol_pairs=1)
+    assert ok, why
+    assert not P._cpo_adoption(0.884, 0.894, 132 / 160, 130 / 160, 0.7089, 0.7162, 0.02, 0.7, True, pn, pn,
+                               n_holdout=160, holdout_tol_pairs=1)[0]
+    assert not P._cpo_adoption(0.884, 0.894, 132 / 160, 131 / 160, 0.7089, 0.7162, 0.02, 0.7, True, pn, pn)[0]

@@ -5,8 +5,8 @@
     フォルダ（/kaggle/input, /kaggle/working）を作るので、学習・OOM 時のやり直し・合否判定・書き出しは同じ道を通る。
   ・保管場所は Kaggle の magi-asr-store のまま（正本は 1 つ）。Colab は始めに取り込み、終わりに新しい版として戻す。
     戻すときは Kaggle 側と同じ検査（今の保管場所の続きとして作った結果だけを保存）を通す。
-  ・Google ドライブ（マイドライブ/MagiASR）には途中経過を約 20 分ごとに写す。Colab は突然切れるので、次に同じセルを
-    実行したとき、ドライブの途中経過が「今の保管場所の続き」なら、そこから再開する（切れても失うのは最大 20 分ぶん）。
+  ・Google ドライブ（マイドライブ/MagiASR）には途中経過を約 10 分ごとに写す。Colab は突然切れるので、次に同じセルを
+    実行したとき、ドライブの途中経過が「今の保管場所の続き」なら、そこから再開する（切れても失うのは最大 15 分ぶん）。
   ・同時に動かさない: Kaggle の ASR ノートブックが動いていれば Colab は始めない。Colab が動いている間は札
     （非公開データセット magi-asr-colab-lock）を立て、Actions（asr-ne.yml）はそれを見て Kaggle を起動しない。
   ・Kaggle の GPU 枠（週 30 時間・共有台帳）は使わない。
@@ -35,7 +35,7 @@ LOCK_SLUG = 'magi-asr-colab-lock'
 TTL_S = 90 * 60      # 札の期限（動いている間は延ばし続ける）
 STALE_S = 35 * 60    # これだけ更新が無ければ、Colab は切れたとみなす
 BEAT_S = 10 * 60
-MIRROR_S = 20 * 60   # ドライブへ途中経過を写す間隔
+MIRROR_S = 10 * 60   # ドライブへ途中経過を写す間隔（学習側の保存は約 5 分ごと）
 BUSY_RC = 6
 DRIVE_DIR = '/content/drive/MyDrive/MagiASR'
 KIN, KOUT = '/kaggle/input', '/kaggle/working'

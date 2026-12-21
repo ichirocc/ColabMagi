@@ -199,6 +199,23 @@ try:
         shutil.copytree(data, '/tmp/asr_data', dirs_exist_ok=True)
         data = '/tmp/asr_data'
         print(f'📦 ローカルディスクへ展開しました（{time.time() - t0:.0f} 秒）', flush=True)
+    # RAM に余裕があれば、音声を裏で一度読んでおく（OS のページキャッシュに載り、1 周目から読み込み待ちが消える。Colab の L4 は RAM 約 53GB）
+    try:
+        avail = int(next(l for l in open('/proc/meminfo') if l.startswith('MemAvailable')).split()[1]) * 1024
+        if avail > need * 1.6 + 8e9:
+            import threading
+            def _warm(files=sorted(glob.glob(f'{data}/shards/*'))):
+                t0 = time.time()
+                for fp in files:
+                    with open(fp, 'rb') as f:
+                        while f.read(64 << 20):
+                            pass
+                print(f'🧠 音声 {need / 1e9:.1f}GB を RAM に先読みしました（{time.time() - t0:.0f} 秒）', flush=True)
+            threading.Thread(target=_warm, daemon=True).start()
+        else:
+            print(f'RAM 空き {avail / 1e9:.1f}GB → 先読みはしません', flush=True)
+    except Exception as e:  # noqa: BLE001
+        print('先読みを見送り:', repr(e)[:120], flush=True)
     else:
         print('⚠️ ローカルディスクが足りないので、添付データセットから直接読みます', flush=True)
     rep = json.load(open(f'{data}/prep_report.json'))

@@ -5480,6 +5480,142 @@ def _score_gate_outputs(items, gens, cfg: dict):
     }
 
 
+# ---------------------------------------------------------------------------------------------------------------
+# [ColabMagi 2026-12-21 ユーザー選択] アプリと同じ前処理: ネパール語の数詞をアラビア数字へ。
+# 正本は MagiTranslator の jane/NeNumberNormalizer.java（PR 137）。ここはその写しで、判定のときに原文へ通す
+# （アプリは ne->ja の入口で必ず通すので、通さずに測ると「実際には起きない数詞の誤り」で候補どうしを比べることになる）。
+_NE_NUM_EXTRA = {'साठ्ठी': 60, 'बिस': 20, 'चालिस': 40, 'अस्सी': 80, 'पैंतालिस': 45}
+_NE_NUM_SMALL = {'एक': 1, 'दुई': 2, 'तीन': 3, 'चार': 4, 'पाँच': 5, 'छ': 6, 'सात': 7, 'आठ': 8, 'नौ': 9, 'दस': 10, 'दश': 10}
+_NE_NUM_UNITS = {'करोड': 10_000_000, 'लाख': 100_000, 'हजार': 1000, 'सय': 100}
+_NE_NUM_STATE = {}
+
+
+def _ne_num_tables():
+    if _NE_NUM_STATE:
+        return _NE_NUM_STATE
+    import re
+    words = {}
+    for n, ws in _NE_NUM_WORDS_11_99.items():
+        if n >= 11:
+            for w in ws.split('|'):
+                words[w] = n
+    for w, n in _NE_NUM_EXTRA.items():
+        words.setdefault(w, n)
+    anyw = dict(words)
+    for w, n in _NE_NUM_SMALL.items():
+        anyw.setdefault(w, n)
+    dev = '\u0900-\u097F'
+    alt = lambda d: '|'.join(re.escape(w) for w in sorted(d, key=len, reverse=True))
+    num = '(?:' + alt(anyw) + r'|[0-9]+(?:\.[0-9]+)?)'
+    grp = num + r'\s*(?:करोड|लाख|हजार|सय)'
+    _NE_NUM_STATE.update(
+        words=words, anyw=anyw,
+        word_re=re.compile('(?<![' + dev + '])(' + alt(words) + ')(?![' + dev + '])'),
+        frac_re=re.compile('(?<![' + dev + r'])(सवा|साढे|साढ़े|पौने)\s+(' + alt(anyw) + '|[0-9]+)(?![' + dev + r'0-9])(\s+बजे)?'),
+        big_re=re.compile('(?<![' + dev + r'0-9])(?:(?:सवा|साढे|साढ़े|पौने)\s+)?' + grp + r'(?:\s+' + grp + r')*(?:\s+' + num + ')?(?![' + dev + '0-9])'),
+        big_after=re.compile(r'^\s*(सय|हजार|लाख|करोड)'),
+        dedh=re.compile('(?<![' + dev + '])डेढ(?![' + dev + '])'),
+        adhai=re.compile('(?<![' + dev + '])अढा(?:ई|इ)(?![' + dev + '])'))
+    return _NE_NUM_STATE
+
+
+def _ne_num_dec(v: float) -> str:
+    s = repr(float(v))
+    return s[:-2] if s.endswith('.0') else s
+
+
+def _ne_numbers_to_digits(text: str) -> str:
+    """सत्तरी मिनेट -> 70 मिनेट / सवा दुई बजे -> 2:15 बजे / सवा दुई घण्टा -> 2.25 घण्टा / अठतीस करोड -> 380000000 / ०-९ -> 0-9。
+    1 桁の数の単独（छ など）と、語尾の付いた形（सत्तरीको）は変えない。"""
+    if not text:
+        return text
+    T = _ne_num_tables()
+    s = text.translate({0x0966 + i: ord('0') + i for i in range(10)})
+
+    def val(w):
+        return T['anyw'][w] if w in T['anyw'] else float(w) if '.' in w else int(w)
+
+    def big(m):
+        tok = m.group(0).split()
+        total = cur = adj = 0.0
+        i0 = 0
+        if tok[0] == 'सवा':
+            adj, i0 = 0.25, 1
+        elif tok[0].startswith('साढ'):
+            adj, i0 = 0.5, 1
+        elif tok[0] == 'पौने':
+            adj, i0 = -0.25, 1
+        for i in range(i0, len(tok)):
+            t, mult = tok[i], None
+            for u in _NE_NUM_UNITS:
+                if t == u:
+                    mult, t = u, None
+                    break
+                if t.endswith(u) and len(t) > len(u):
+                    mult, t = u, t[:-len(u)]
+                    break
+            if t is not None:
+                try:
+                    cur = val(t) + (adj if i == i0 else 0)
+                except (KeyError, ValueError):
+                    return m.group(0)
+                if mult is None and i + 1 < len(tok):
+                    continue
+            if mult is not None:
+                total += cur * _NE_NUM_UNITS[mult]
+                cur = 0.0
+        total += cur
+        return str(int(round(total))) if total >= 1e7 else _ne_num_dec(round(total * 100) / 100.0)
+
+    s = T['big_re'].sub(big, s)
+
+    def frac(m):
+        if T['big_after'].match(s[m.end():]):
+            return m.group(0)
+        q, n, clock = m.group(1), int(val(m.group(2))), m.group(3) is not None
+        if clock:
+            r = f'{n}:15' if q == 'सवा' else f'{n}:30' if q.startswith('साढ') else f'{12 if n == 1 else n - 1}:45'
+            return r + ' बजे'
+        return _ne_num_dec(n + 0.25 if q == 'सवा' else n + 0.5 if q.startswith('साढ') else n - 0.25)
+
+    s = T['frac_re'].sub(frac, s)
+    s = T['adhai'].sub('2.5', T['dedh'].sub('1.5', s))
+    return T['word_re'].sub(lambda m: m.group(0) if T['big_after'].match(s[m.end():]) else str(T['words'][m.group(1)]), s)
+
+
+def _app_preprocess_fn(gate: dict):
+    """判定のとき原文に通す前処理（rules stat_eval.blind_promotion_gate.app_preprocess.ne_numbers, 既定 True）。(sl, src) -> src"""
+    on = bool((gate.get('app_preprocess') or {}).get('ne_numbers', True))
+    return (lambda sl, src: _ne_numbers_to_digits(src) if sl == 'ne' else src) if on else (lambda sl, src: src)
+
+
+def _significant_gain_check(gate: dict, mc: dict, reg_rate: float, flores: dict, semantic: dict) -> dict:
+    """[ColabMagi 2026-12-21 ユーザー選択] 「統計的に有意な改善」での昇格候補:
+    Blind が非劣化（純増 >= 0・退行率が上限以内）で、一般文の chrF++ が有意に上（ブートストラップ 95%CI の下端 > 0）、
+    かつ一般文の COMET も有意に上（差 > 0, p < alpha）。致命エラー・各ガード・判定役 LLM は呼び出し側の共通条件で見る。"""
+    cfg = gate.get('significant_gain') or {}
+    if not cfg.get('enabled', False):
+        return {'ok': False, 'why': '無効', 'enabled': False}
+    alpha, bad = float(cfg.get('alpha', 0.05)), []
+    if int(mc['net_gain']) < 0:
+        bad.append(f"Blind 純増{int(mc['net_gain']):+d}")
+    if reg_rate > float(gate.get('max_regression_rate', 0.01)):
+        bad.append(f'退行率{reg_rate * 100:.2f}%')
+    ob = (((flores or {}).get('bootstrap') or {}).get('overall')) or {}
+    ci = ob.get('ci95')
+    if not ci:
+        bad.append('一般文 chrF++ の検定なし')
+    elif float(ci[0]) <= 0:
+        bad.append(f"一般文 chrF++ が有意でない(CI下端{float(ci[0]):+.2f})")
+    cg = (((semantic or {}).get('comet') or {}).get(str(cfg.get('comet_set', 'general')))) or {}
+    if not cg:
+        bad.append('一般文 COMET 未測定')
+    elif not (float(cg.get('delta', 0)) > 0 and float(cg.get('p_two_sided', 1)) < alpha):
+        bad.append(f"一般文 COMET が有意でない({float(cg.get('delta', 0)):+.4f}, p={cg.get('p_two_sided')})")
+    why = ('不可: ' + '・'.join(bad)) if bad else (f"一般文 chrF++ {float(flores['delta_overall']):+.2f}（CI下端{float(ci[0]):+.2f}）・COMET {float(cg['delta']):+.4f}（p={cg['p_two_sided']}）")
+    return {'ok': not bad, 'why': why, 'enabled': True, 'bad': bad}
+
+
 def run_blind_statistical_gate_2000(
     work_dir: str = DEFAULT_WORK_DIR,
     out_dir: str = DEFAULT_OUT_DIR,
@@ -5521,8 +5657,13 @@ def run_blind_statistical_gate_2000(
     TAG_ID = tokenizer.convert_tokens_to_ids('<|plamo:tag|>')
     STOP_IDS = list({tid for tid in [tokenizer.eos_token_id, TAG_ID] if tid is not None and tid >= 0})
 
+    # [ColabMagi 2026-12-21] アプリと同じ前処理（ネパール語の数詞→数字）を原文に通してから訳させる。採点は元の原文で行う
+    _ps = _app_preprocess_fn((stat_cfg.get('blind_promotion_gate') or {}))
+    _n_pre = sum(1 for it in items if _ps(it['sl'], it['src']) != it['src'])
+    if _n_pre:
+        print(f'🔢 [アプリと同じ前処理] ネパール語の数詞→数字: Blind/Dev {_n_pre} 問の原文に適用（候補・本番とも同じ）')
     prompts = [
-        f"<|plamo:tag|>dataset<|plamo:msg|>translation<|plamo:tag|>input<|plamo:msg|>{it['src']}<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>{it['tl']}<|plamo:msg|>"
+        f"<|plamo:tag|>dataset<|plamo:msg|>translation<|plamo:tag|>input<|plamo:msg|>{_ps(it['sl'], it['src'])}<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>{it['tl']}<|plamo:msg|>"
         for it in items
     ]
 
@@ -5701,8 +5842,8 @@ def run_blind_statistical_gate_2000(
                         _sacrebleu = _import_sacrebleu()
                         _f_cache_path = os.path.join(work_dir, 'flores_cache.json')
                         _f_cache = _read_json_safe(_f_cache_path)
-                        _f_sig = _flores_items_sig(_f_items)
-                        _f_prompts = [_build_pfml3_prefix({'src_lang': x['sl'], 'tgt_lang': x['tl'], 'source': x['src']}) for x in _f_items]
+                        _f_sig = _flores_items_sig([dict(x, src=_ps(x['sl'], x['src'])) for x in _f_items])
+                        _f_prompts = [_build_pfml3_prefix({'src_lang': x['sl'], 'tgt_lang': x['tl'], 'source': _ps(x['sl'], x['src'])}) for x in _f_items]
                         _f_refs = [x['ref'] for x in _f_items]
                         _f_keys_dir = [f"{x['sl']}->{x['tl']}" for x in _f_items]
                         _shared_holder = {'bm': None}
@@ -5800,10 +5941,10 @@ def run_blind_statistical_gate_2000(
                     _sacrebleu = _import_sacrebleu()
                     _cr_cache_path = os.path.join(work_dir, 'care_ref_cache.json')
                     _cr_cache = _read_json_safe(_cr_cache_path)
-                    _cr_prompts = [_build_pfml3_prefix({'src_lang': x['sl'], 'tgt_lang': x['tl'], 'source': x['src']}) for x in _cr_items]
+                    _cr_prompts = [_build_pfml3_prefix({'src_lang': x['sl'], 'tgt_lang': x['tl'], 'source': _ps(x['sl'], x['src'])}) for x in _cr_items]
                     _cr_refs = [x['ref'] for x in _cr_items]
                     _cr_keys = [f"{x['sl']}->{x['tl']}" for x in _cr_items]
-                    _cr_sig = _flores_items_sig([{'sl': x['sl'], 'tl': x['tl'], 'src': x['src'], 'ref': x['ref']} for x in _cr_items])
+                    _cr_sig = _flores_items_sig([{'sl': x['sl'], 'tl': x['tl'], 'src': _ps(x['sl'], x['src']), 'ref': x['ref']} for x in _cr_items])
                     _cr_holder = {'bm': None}
 
                     def _eval_care_ref(adp_name: str):
@@ -5876,9 +6017,9 @@ def run_blind_statistical_gate_2000(
                 if _g50_items:
                     _g50_cache_path = os.path.join(work_dir, 'glossary50_cache.json')
                     _g50_cache = _read_json_safe(_g50_cache_path)
-                    _g50_prompts = [_build_pfml3_prefix({'source': x['src'], 'tgt_lang': x['tl'], 'glossary': x.get('glossary', [])},
+                    _g50_prompts = [_build_pfml3_prefix({'source': _ps(x['sl'], x['src']), 'tgt_lang': x['tl'], 'glossary': x.get('glossary', [])},
                                                         drop_glossary=False) for x in _g50_items]
-                    _g50_sig = _flores_items_sig([{'sl': x['sl'], 'tl': x['tl'], 'src': x['src'], 'ref': x.get('expected_term', '')} for x in _g50_items])
+                    _g50_sig = _flores_items_sig([{'sl': x['sl'], 'tl': x['tl'], 'src': _ps(x['sl'], x['src']), 'ref': x.get('expected_term', '')} for x in _g50_items])
                     _g50_holder = {'bm': None}
 
                     def _eval_g50(adp_name: str):
@@ -5926,9 +6067,9 @@ def run_blind_statistical_gate_2000(
                 if _fr_items:
                     _fr_cache_path = os.path.join(work_dir, 'field_reg_cache.json')
                     _fr_cache = _read_json_safe(_fr_cache_path)
-                    _fr_prompts = [_build_pfml3_prefix({'source': x['src'], 'tgt_lang': x['tl'], 'glossary': x['glossary']},
+                    _fr_prompts = [_build_pfml3_prefix({'source': _ps(x['sl'], x['src']), 'tgt_lang': x['tl'], 'glossary': x['glossary']},
                                                        drop_glossary=not x['glossary']) for x in _fr_items]
-                    _fr_sig = _flores_items_sig([{'sl': x['sl'], 'tl': x['tl'], 'src': x['src'], 'ref': json.dumps(x['glossary'], ensure_ascii=False)} for x in _fr_items])
+                    _fr_sig = _flores_items_sig([{'sl': x['sl'], 'tl': x['tl'], 'src': _ps(x['sl'], x['src']), 'ref': json.dumps(x['glossary'], ensure_ascii=False)} for x in _fr_items])
                     _fr_holder = {'bm': None}
 
                     def _eval_fr(adp_name: str):
@@ -6014,7 +6155,12 @@ def run_blind_statistical_gate_2000(
                 print(f"⚖️ [非劣性ゲート] ok={ni_ok} | {ni_info['why']}")
                 if ni_ok:  # 非劣性では「有意に悪くない」が劣化ガードの代わり
                     flores_guard_ok = care_ref_guard_ok = True
-            if (stat_ok or flores_promote_ok or care_ref_promote_ok or ni_ok) and dir_ok and crit_ok and fresh_ok and flores_guard_ok and care_ref_guard_ok and glossary_guard_ok and field_reg_guard_ok and semantic_ok:
+            # [ColabMagi 2026-12-21 ユーザー選択] 「統計的に有意な改善」の道（一般文 chrF++ と COMET がともに有意に上・Blind 非劣化）
+            sg_info = _significant_gain_check(gate, mcnemar_blind, reg_rate, flores_summary, semantic_summary)
+            sg_ok = sg_info['ok']
+            if sg_info.get('enabled'):
+                print(f"📈 [有意な改善の道] ok={sg_ok} | {sg_info['why']}")
+            if (stat_ok or flores_promote_ok or care_ref_promote_ok or ni_ok or sg_ok) and dir_ok and crit_ok and fresh_ok and flores_guard_ok and care_ref_guard_ok and glossary_guard_ok and field_reg_guard_ok and semantic_ok:
                 if os.path.exists(latest_gguf):
                     if not os.path.exists(backup_gguf):
                         shutil.copy2(latest_gguf, backup_gguf)
@@ -6034,15 +6180,17 @@ def run_blind_statistical_gate_2000(
                 promoted = True
                 _fl_tag = f", FLORES chrF++ {flores_summary['delta_overall']:+.2f}" if flores_summary else ""
                 _via = "Blind統計有意改善" if stat_ok else ("Dual-Gate(Blind非劣化+FLORES改善)" if flores_promote_ok else (
-                    "Triple-Gate(Blind非劣化+CareRef200改善)" if care_ref_promote_ok else f"非劣性ゲート({ni_info['why']})"))
+                    "Triple-Gate(Blind非劣化+CareRef200改善)" if care_ref_promote_ok else (
+                        f"有意な改善({sg_info['why']})" if sg_ok else f"非劣性ゲート({ni_info['why']})")))
                 promo_reason = (
                     f"{_via} (p={mcnemar_blind['p_exact']}, 純増{mcnemar_blind['net_gain']:+d}, "
                     f"退行率{reg_rate*100:.2f}%, 致命エラー{cand_blind['critical_errs']}<=base{base_blind['critical_errs']}{_fl_tag}) → personal_lora.gguf 本番昇格"
                 )
             else:
                 fails = []
-                if not (stat_ok or flores_promote_ok or care_ref_promote_ok):
-                    fails.append(f"統計基準未達(p={mcnemar_blind['p_exact']}, 純増{mcnemar_blind['net_gain']:+d}, 退行率{reg_rate*100:.2f}%)" + (f" / 非劣性も不可({ni_info['why']})" if ni_info else ''))
+                if not (stat_ok or flores_promote_ok or care_ref_promote_ok or sg_ok):
+                    fails.append(f"統計基準未達(p={mcnemar_blind['p_exact']}, 純増{mcnemar_blind['net_gain']:+d}, 退行率{reg_rate*100:.2f}%)" + (f" / 非劣性も不可({ni_info['why']})" if ni_info else '')
+                                 + (f" / 有意な改善も不可({sg_info['why']})" if sg_info.get('enabled') else ''))
                 if not dir_ok:
                     fails.append(f"方向別有意劣化検知({sig_reg_dirs})")
                 if not crit_ok:

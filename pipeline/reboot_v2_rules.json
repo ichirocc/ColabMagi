@@ -8992,6 +8992,16 @@
       "flores_min_delta_guard": -0.1,
       "flores_promote_delta_ge": 0.3,
       "glossary_eval_min_pass_rate": 0.9,
+      "app_preprocess": {
+        "ne_numbers": true,
+        "_note": "ColabMagi 2026-12-21 ユーザー選択: 判定ではアプリと同じ前処理（ネパール語の数詞→アラビア数字, MagiTranslator NeNumberNormalizer）を原文に通す。採点は元の原文で行う。"
+      },
+      "significant_gain": {
+        "enabled": true,
+        "alpha": 0.05,
+        "comet_set": "general",
+        "_note": "ColabMagi 2026-12-21 ユーザー選択: 一般文 chrF++ が有意に上（ブートストラップ 95%CI 下端 > 0）かつ一般文 COMET も有意に上・Blind 非劣化（純増>=0）なら昇格候補。致命エラー・各ガード・判定役は共通条件。本番化は毎回ユーザー承認。"
+      },
       "non_inferiority": {
         "enabled": false,
         "max_blind_net_loss": 5,

@@ -1082,6 +1082,19 @@ def _translate_batched_safe_impl(cur_model, tokenizer, prompts, stop_ids, init_b
         pad_cache['use_cache'] = kv_ok
         pad_cache['kv_fail_reason'] = kv_fail_reason
         pad_cache['zero_pad'] = (s_outs != b_outs)
+        # [ColabMagi 2026-12-21] 半精度（L4/A100）では、左パディングでも丸めの差で 1 文だけ語が入れ替わることがある。
+        # それで「同じ長さの文だけを束ねる」方式に落ちると、訳の控えの 256 文ごとの束が 3 文ずつになり、一般文 8,048 問が
+        # 1 時間に 2,000〜2,600 問になった（実測）。半精度のときは 4 文中 3 文以上が一致すれば左パディングのまま束ねる。
+        # fp32 は今までどおり全一致が条件（左パディングの本当の不具合は全文がずれる）
+        if pad_cache['zero_pad']:
+            try:
+                _half_p = next(cur_model.parameters()).dtype != torch.float32
+            except Exception:
+                _half_p = False
+            _same_p = sum(int(_a == _b) for _a, _b in zip(s_outs, b_outs))
+            if _half_p and len(s_outs) >= 4 and _same_p >= len(s_outs) - 1:
+                pad_cache['zero_pad'] = False
+                print(f"   ℹ️ [{label}] 半精度の丸め差（{len(s_outs) - _same_p}/{len(s_outs)} 文）→ 左パディングのまま束ねます")
         tag = f'[{label}] ' if label else ''
         kv_msg = 'KV-Cache有効' if kv_ok else f"KV-Cache無効(安全フォールバック: {pad_cache.get('kv_fail_reason') or 'unknown'})"
         if pad_cache['zero_pad']:

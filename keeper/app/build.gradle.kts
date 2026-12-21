@@ -7,7 +7,7 @@ plugins {
 android {
     namespace = "cc.ichiro.colabkeeper"
     // GeckoView 162 と androidx.core 1.19 が API 37 でのコンパイルと AGP 9.1 以上を求める
-    compileSdk { version = release(37) }
+    compileSdk { version = release(37) { minorApiLevel = 2 } }
 
     defaultConfig {
         applicationId = "cc.ichiro.colabkeeper"

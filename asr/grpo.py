@@ -85,6 +85,12 @@ def grpo_loss(model, batch, cands: list[list[str]], refs: list[str], tok, terms:
     dev = X.device
     enc, enc_len = model.forward(input_signal=X, input_signal_length=xl)
     ids = [[tok.text_to_ids(c) if c else [] for c in row] for row in cands]
+    # 暴走した長い候補（無音や日本語に延々と書く等）は、結合ネットワークの計算（発話 × 候補 × 時間 × 文字数）を膨らませて
+    # VRAM を食い潰す。尤度を計算する長さは「正解の 1.5 倍＋10 トークン」までに切る（報酬は切る前の全文で付ける）
+    for row in ids:
+        cap = int(len(row[-1]) * 1.5) + 10
+        for k in range(len(row) - 1):
+            del row[k][cap:]
     L = max(1, max(len(i) for row in ids for i in row))
     Y = torch.zeros(B * K, L, dtype=torch.long, device=dev)
     yl = torch.zeros(B * K, dtype=torch.long, device=dev)
@@ -104,4 +110,49 @@ def grpo_loss(model, batch, cands: list[list[str]], refs: list[str], tok, terms:
     stats = {'reward_model': float(model_r.mean()), 'reward_best': float(model_r.max(dim=1).values.mean()),
              'groups_flat': float((A.abs().sum(dim=1) == 0).float().mean()),
              'halluc': float(((model_r == R_EMPTY_BAD).float().mean())), 'pg': float(pg.detach()), 'sft': float(sft.detach())}
+    stats['_enc'] = (enc, enc_len)
     return loss, stats
+
+
+def make_training_step(model, tok, terms: dict | None = None, anchor: float = 1.0, log_fn=print, log_every: int = 50):
+    """Lightning の training_step の差し替え（Stage 3b）。バッチは通常の学習と同じ (音, 長さ, 正解, 長さ)。
+    候補は同じ音を 2 通りに聞かせて作る（そのまま／SpecAugment と Dropout を掛けた状態）＋正解。CPU の追加の音響加工は無い。
+    CTC 側は通常どおり正解で学習し続ける（アプリは CTC 側も照合に使うので、置き去りにしない）。"""
+    state = {'n': 0, 'acc': {}}
+
+    def decode(X, xl, noisy: bool) -> list[str]:
+        was = model.training
+        model.train(noisy)
+        try:
+            with torch.no_grad():
+                enc, enc_len = model.forward(input_signal=X, input_signal_length=xl)
+                hyps = model.decoding.rnnt_decoder_predictions_tensor(encoder_output=enc.float(), encoded_lengths=enc_len,
+                                                                       return_hypotheses=False)
+        finally:
+            model.train(was)
+        if isinstance(hyps, tuple):
+            hyps = hyps[0]
+        return [h.text if hasattr(h, 'text') else str(h) for h in hyps]
+
+    def training_step(batch, batch_idx):
+        X, xl, Y, yl = batch
+        refs = [tok.ids_to_text(Y[b, :int(yl[b])].tolist()) if int(yl[b]) else '' for b in range(X.shape[0])]
+        h0, h1 = decode(X, xl, False), decode(X, xl, True)
+        cands = [[h0[b], h1[b], refs[b]] for b in range(len(refs))]
+        loss, st = grpo_loss(model, (X, xl), cands, refs, tok, terms, anchor=anchor)
+        enc, enc_len = st.pop('_enc')  # エンコーダは 1 回だけ流す
+        if model.ctc_loss_weight > 0:
+            lp = model.ctc_decoder(encoder_output=enc)
+            ctc = model.ctc_loss(log_probs=lp, targets=Y, input_lengths=enc_len, target_lengths=yl)
+            loss = (1 - model.ctc_loss_weight) * loss + model.ctc_loss_weight * ctc
+        state['n'] += 1
+        for k, v in st.items():
+            state['acc'][k] = state['acc'].get(k, 0.0) + v
+        if state['n'] % log_every == 0:
+            avg = {k: round(v / log_every, 3) for k, v in state['acc'].items()}
+            state['acc'] = {}
+            log_fn(f'🎯 報酬つき学習 step {state["n"]}: 報酬（いまの出力）{avg["reward_model"]} / 群が同点の割合 {avg["groups_flat"]} '
+                   f'/ 無音で何か書いた割合 {avg["halluc"]} / pg {avg["pg"]} / 正解の手本 {avg["sft"]}')
+        return {'loss': loss}
+
+    return training_step

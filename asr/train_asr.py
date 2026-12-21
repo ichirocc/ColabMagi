@@ -155,6 +155,8 @@ def main():
     ap.add_argument('--rl-data', default='', help='Stage 3: rl_data.py の出力。指定すると混ぜ方が Stage 3 用になる')
     ap.add_argument('--rl-replay-frac', type=float, default=0.5, help='Stage 3: 実音声（Stage 1 のデータ）を混ぜ続ける割合')
     ap.add_argument('--rl-neg-frac', type=float, default=0.15, help='Stage 3: 何も書かないのが正しい音の割合')
+    ap.add_argument('--grpo', action='store_true', help='Stage 3b: 報酬つきの学習（仕様書 §4.3。asr/grpo.py）。--rl-data と一緒に使う')
+    ap.add_argument('--grpo-anchor', type=float, default=1.0, help='正解の手本（SFT アンカー）の重み')
     ap.add_argument('--init-from', default='', help='学習の出発点にする保存（Stage 3 は Stage 1 の採用モデル）。続きがあれば使わない')
     ap.add_argument('--val-every', type=int, default=500)
     ap.add_argument('--save-every', type=int, default=250)
@@ -221,6 +223,8 @@ def main():
     if os.environ.get('ASR_BATCH_SEC_SCALE'):  # OOM からの再開: 親が半分を指示
         batch_sec = max(24.0, batch_sec * float(os.environ['ASR_BATCH_SEC_SCALE']))
     st['batch_sec'] = batch_sec
+    if a.grpo:  # 1 発話につき候補 3 つぶんの結合ネットワークを計算する → 1 バッチの音声を 3 分の 1 に（記録は元の値のまま）
+        batch_sec = max(24.0, batch_sec / 3)
     rank0 = int(os.environ.get('LOCAL_RANK', '0')) == 0  # DDP の 2 枚目（同じスクリプトをもう一度走らせる）は状態ファイルを書かない
 
     def save_state():
@@ -340,6 +344,14 @@ def main():
     save_state()
 
     model.configure_optimizers = configure_optimizers
+    if a.grpo:
+        from asr import grpo
+        terms = None
+        tp = os.path.join(a.rl_data, 'rl_terms.json') if a.rl_data else ''
+        if tp and os.path.exists(tp):
+            terms = json.load(open(tp, encoding='utf-8')).get('terms') or None
+        model.training_step = grpo.make_training_step(model, tok, terms, anchor=a.grpo_anchor, log_fn=log)
+        log(f'🎯 報酬つきの学習（§4.3）: 候補 3 つ（そのまま／加工あり／正解）・重要語 {len(terms) if terms else "既定"} 語・手本の重み {a.grpo_anchor}')
     model.strict_loading = False
 
     def on_save_checkpoint(checkpoint):  # 凍結部分（変わらない約4.6億パラメータ）は保存しない

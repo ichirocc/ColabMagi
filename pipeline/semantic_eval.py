@@ -222,7 +222,12 @@ class Judge:
         with torch.no_grad():
             for s in range(0, len(msgs), bs):
                 b = self.tok(msgs[s:s + bs], return_tensors='pt', padding=True).to(self.m.device)
-                lg = self.m(**b).logits[:, -1, :].float()
+                # 最後の位置だけ語彙に通す（全位置の logits は 8 文 × 長いプロンプト × 語彙 15 万で数 GiB になり、L4 の残りに響く）
+                try:
+                    hs = self.m.base_model(**b).last_hidden_state[:, -1, :]
+                    lg = self.m.get_output_embeddings()(hs.to(self.m.get_output_embeddings().weight.device)).float()
+                except (AttributeError, TypeError):
+                    lg = self.m(**b).logits[:, -1, :].float()
                 two = torch.stack([lg[:, self.a], lg[:, self.b]], dim=1)
                 two = torch.nan_to_num(two, nan=0.0, posinf=1e4, neginf=-1e4)
                 out.extend(torch.softmax(two, dim=1)[:, 0].tolist())

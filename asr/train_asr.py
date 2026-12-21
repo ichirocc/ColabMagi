@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import math
 import os
@@ -178,9 +179,33 @@ def main():
     pl.seed_everything(a.seed, workers=True)
     model = am.build_model(a.base, f'{a.data}/tokenizer')
     enc_top, head, prefixes = am.apply_freeze(model, a.train_layers)
+    # 学習する層の数を変えた（12-21 ユーザー選択: 上 6 層 -> 上 12 層）: 最適化器の状態は層の数が合わず引き継げないので、
+    # 重みだけを出発点にして新しい区切りとして学び直す（学習率の予定は最初から。最良の記録は引き継ぎ、それを超えたときだけ更新）
+    lc = os.path.join(a.ckpt_dir, 'last.ckpt')
+    st_lc = json.load(open(os.path.join(a.ckpt_dir, 'train_state.json'))).get('layers_changed') if os.path.exists(os.path.join(a.ckpt_dir, 'train_state.json')) else None
+    if os.path.exists(lc) and int(os.environ.get('LOCAL_RANK', '0')) == 0:
+        old_l = torch.load(lc, map_location='cpu', weights_only=False).get('asr_meta', {}).get('train_layers', a.train_layers)
+        if int(old_l) != a.train_layers:
+            keep = os.path.join(a.ckpt_dir, f'layers{old_l}_last.ckpt')
+            os.replace(lc, keep)
+            sp = os.path.join(a.ckpt_dir, 'train_state.json')
+            if os.path.exists(sp):
+                st0 = json.load(open(sp))
+                for k in ('spe', 'legacy_batch_sec', 'batch_sec', 'batch_gpu_gib'):
+                    st0.pop(k, None)
+                st0['layers_changed'] = {'from': int(old_l), 'to': a.train_layers}
+                json.dump(st0, open(sp + '.tmp', 'w')); os.replace(sp + '.tmp', sp)
+            a.init_from = a.init_from or keep
+            st_lc = st0.get('layers_changed') if os.path.exists(sp) else {'from': int(old_l)}
+            log(f'🔧 学習する層を {old_l} -> {a.train_layers} に変更: {os.path.basename(keep)} の重みから新しい区切りで学び直します')
+    if st_lc and os.path.exists(lc) and int(os.environ.get('LOCAL_RANK', '0')) == 0:  # 新しい区切りの保存ができた → 古い出発点は不要（保管場所を軽く）
+        for f in glob.glob(os.path.join(a.ckpt_dir, 'layers*_last.ckpt')):
+            os.remove(f)
+    if st_lc and not a.init_from and not os.path.exists(lc):  # 層を増やした直後に切れて last.ckpt がまだ無い: 同じ出発点から
+        a.init_from = os.path.join(a.ckpt_dir, f"layers{st_lc['from']}_last.ckpt")
     if a.init_from and not os.path.exists(os.path.join(a.ckpt_dir, 'last.ckpt')):
         ck_i = torch.load(a.init_from, map_location='cpu', weights_only=False)
-        am.load_trainable(model, ck_i.get('state_dict', ck_i))
+        am.load_trainable(model, ck_i.get('state_dict', ck_i), widened=bool(st_lc))
         log(f'出発点: {a.init_from}（global_step {ck_i.get("global_step", "?")}）')
         del ck_i
     n_train = sum(p.numel() for p in enc_top + head)

@@ -184,13 +184,14 @@ def trainable_state(model) -> dict:
     return {k: v.detach().cpu() for k, v in model.state_dict().items() if k.startswith(pre)}
 
 
-def load_trainable(model, state: dict) -> None:
+def load_trainable(model, state: dict, widened: bool = False) -> None:
+    """widened=True: 学習する層を増やした後の出発点。保存に無い（今回から学習する）エンコーダ層は元のモデルの重みのまま使う。"""
     missing, unexpected = model.load_state_dict(state, strict=False)
     pre = getattr(model, '_asr_trainable_prefixes', None)
     if unexpected:
         raise RuntimeError(f'余計なキー: {unexpected[:5]}')
     if pre:
-        bad = [k for k in missing if k.startswith(pre)]
+        bad = [k for k in missing if k.startswith(pre) and not (widened and k.startswith('encoder.layers.'))]
         if bad:
             raise RuntimeError(f'学習済みの重みが足りません: {bad[:5]}')
 

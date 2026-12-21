@@ -354,7 +354,7 @@ try:
                 res['stage3'][name] = 'no_time'; status = 'paused'
                 break
             dl3 = T_START + (BUDGET_H - 0.75) * 3600  # 判定（2 モデル × 評価セット全部）に約 45 分残す
-            targs = ['--train-layers', '6', '--vram-frac', '0.80', '--val-every', '400', '--save-every', '200', '--workers', '-1',
+            targs = ['--train-layers', '12', '--vram-frac', '0.80', '--val-every', '400', '--save-every', '200', '--workers', '-1',
                      '--rl-data', rl, '--init-from', f'{ADOPTED}/model.ckpt'] + extra
             st3 = train_loop(S3, targs, dl3)
             print(f'Stage 3 {name}: 学習 {st3}', flush=True)
@@ -584,7 +584,7 @@ def base_name() -> str:
 
 BASE_URL = BASES['nvidia']  # 互換（手元試験用）
 # Stage 1 の学習設定（仕様書 §2 の表どおり。VRAM はユーザー選択で T4 の約15GBまで＝測定で自動決定）
-TRAIN_ARGS = ['--epochs', '8', '--train-layers', '6', '--lr-head', '3e-4', '--lr-enc', '3e-5', '--vram-frac', '0.80',
+TRAIN_ARGS = ['--epochs', '5', '--train-layers', '12', '--lr-head', '3e-4', '--lr-enc', '3e-5', '--vram-frac', '0.80',
               '--silence-frac', '0.10', '--tts-frac', '0.20', '--val-every', '600', '--save-every', '300', '--workers', '-1',
               # 合成の声 google-x_low は息を伴う音と鼻母音が出ない（12-21 の机上検証で判明）→ 学習から外す
               '--drop-voice', 'google-x_low']

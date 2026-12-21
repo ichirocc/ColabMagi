@@ -995,6 +995,11 @@ class _TrMemo:
     def flush_if_due(self, label: str = '') -> None:
         import time
         self.flush()
+        if _FAST_SAVE is not None:
+            try:
+                _FAST_SAVE(TR_MEMO_DIR)
+            except Exception:  # noqa: BLE001
+                pass
         if self.push is None or time.time() - self.last < self.interval_s:
             return
         self.last = time.time()
@@ -2735,10 +2740,9 @@ def _run_phase3_cpo(
         micro, _opt_steps = int(_part.get('micro') or 0), int(_part.get('opt_steps') or 0)
 
     def _slice(ep_i, next_i, ep_loss_v, ep_n_v):
-        if ckpt is not None and ckpt.slice_due():
-            ckpt.save_slice(model, ckpt_tag, {
+        if ckpt is not None and ckpt.tick(model, ckpt_tag, {
                 'sig': _enc_sig, 'ep': ep_i, 'next': next_i, 'micro': micro, 'opt_steps': _opt_steps, 'ep_loss': ep_loss_v,
-                'ep_n': ep_n_v, 'pre_acc': pre_acc, 'h_pre': h_pre, 'pre_pn': pre_pn}, optimizer=optimizer)
+                'ep_n': ep_n_v, 'pre_acc': pre_acc, 'h_pre': h_pre, 'pre_pn': pre_pn}, optimizer=optimizer):
             model.train()
 
     for ep in range(epochs):
@@ -3215,9 +3219,9 @@ def _run_phase3_opsd(model, tokenizer, src_rows: list, opsd_cfg: dict, max_seq_l
                 sch.step()
                 opt.zero_grad()
                 _opt_steps += 1
-                if ckpt is not None and st + bs < len(order) and ckpt.slice_due():
-                    ckpt.save_slice(model, 'opsd', {'sig': _rows_sig, 'ep': ep, 'next': st + bs, 'micro': micro, 'opt_steps': _opt_steps,
-                                                    'base_loss': base_loss, 'tot_kl': tot_kl, 'tot_nll': tot_nll, 'nb': nb}, optimizer=opt)
+                if ckpt is not None and st + bs < len(order) and ckpt.tick(
+                        model, 'opsd', {'sig': _rows_sig, 'ep': ep, 'next': st + bs, 'micro': micro, 'opt_steps': _opt_steps,
+                                        'base_loss': base_loss, 'tot_kl': tot_kl, 'tot_nll': tot_nll, 'nb': nb}, optimizer=opt):
                     model.train()
         print(f'   [Phase3:OPSD] epoch {ep + 1}/{epochs} KL={tot_kl / max(1, nb):.4f}' + (f' NLL={tot_nll / max(1, nb):.4f}' if nll_w > 0 else ''))
     model.eval()
@@ -3341,6 +3345,7 @@ def _phase1_cache_check(cache: dict, fp: str, cur_keys: set, val_keys, max_diff_
 
 
 ROUND_CKPT_DIR = 'round_ckpt'  # 強化ラウンド（cpo ステージ）の途中保存。ステージが最後まで終われば消す
+_FAST_SAVE = None  # run_stage が入れる関数（Colab でドライブが使えるとき）: 途中保存・訳の控えをドライブへ写す。速いので細かく呼ぶ
 _MID_SAVE = None  # run_stage が入れる関数（Colab など保管場所と直接やり取りできる環境）: 途中保存を保管場所へ送る。None なら途中保存しない
 
 
@@ -3405,9 +3410,12 @@ class _RoundCkpt:
             self.state = {}
             return {}
 
-    def save(self, model, done: list, **state) -> bool:
-        """いまの重みと進み具合を残す（保管場所へ送る関数があるときだけ）。"""
+    def save(self, model, done: list, _fast: bool = False, **state) -> bool:
+        """いまの重みと進み具合を残す（保管場所へ送る関数があるときだけ）。
+        _fast=True: ドライブへ写すだけ（保管場所へは送らない。数秒で済むので細かく残せる）。"""
         if not self.enabled or _MID_SAVE is None:
+            return False
+        if _fast and _FAST_SAVE is None:
             return False
         import json, os, time
         try:
@@ -3422,11 +3430,19 @@ class _RoundCkpt:
             state.setdefault('partial', None)  # 段が済んだ保存では「学習の最中」の記録を消す（save_slice だけが入れる）
             self.state = dict(self.state, **state, done=list(done), fingerprint=self.fp,
                               saved_at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))
-            self._t_last = time.time()
             with open(sp + '.tmp', 'w', encoding='utf-8') as f:
                 json.dump(self.state, f, ensure_ascii=False, default=str)
             os.replace(sp + '.tmp', sp)
             t0 = time.time()
+            self._t_fast = time.time()
+            if _FAST_SAVE is not None:
+                try:
+                    _FAST_SAVE(ROUND_CKPT_DIR)
+                except Exception as _fe:  # noqa: BLE001
+                    print(f'⚠️ [ドライブ] 写しを省略: {type(_fe).__name__}: {str(_fe)[:120]}', flush=True)
+            if _fast:
+                return True
+            self._t_last = time.time()
             _MID_SAVE(f"cpo 途中保存（済み: {','.join(done)}）")
             print(f'💾 [途中保存] {done} まで保存しました（{time.time() - t0:.0f} 秒）。ここで切れても、次の実行はこの続きから始まります', flush=True)
             return True
@@ -3454,12 +3470,30 @@ class _RoundCkpt:
             self._t_last = time.time()
         return time.time() - self._t_last >= float(self.SLICE_S)
 
+    FAST_S = 150.0  # ドライブへの写しの間隔（秒）。保管場所への保存（SLICE_S）より細かい
+
+    def fast_due(self) -> bool:
+        import time
+        if not self.enabled or _MID_SAVE is None or _FAST_SAVE is None:
+            return False
+        if not hasattr(self, '_t_fast'):
+            self._t_fast = time.time()
+        return time.time() - self._t_fast >= float(self.FAST_S)
+
+    def tick(self, model, tag: str, meta: dict, optimizer=None) -> bool:
+        """学習の区切りごとに呼ぶ: 時間が来ていれば保管場所へ保存、そうでなくてもドライブの間隔が来ていればドライブへ写す。"""
+        if self.slice_due():
+            return self.save_slice(model, tag, meta, optimizer=optimizer)
+        if self.fast_due():
+            return self.save_slice(model, tag, meta, optimizer=optimizer, fast=True)
+        return False
+
     def partial(self, tag: str) -> dict:
         """再開: この段（tag）の学習が途中まで進んだ記録があれば返す。無ければ {}。"""
         pt = (self.state or {}).get('partial') or {}
         return dict(pt) if (self.enabled and pt.get('tag') == tag) else {}
 
-    def save_slice(self, model, tag: str, meta: dict, optimizer=None) -> bool:
+    def save_slice(self, model, tag: str, meta: dict, optimizer=None, fast: bool = False) -> bool:
         """学習の最中の保存。済みの段（done）はそのまま、partial にこの段の進み具合を書く。"""
         import os, time
         try:
@@ -3475,9 +3509,8 @@ class _RoundCkpt:
         except Exception as e:  # noqa: BLE001
             print(f'⚠️ [途中保存] 最適化器を残せないので、この回の保存を省略: {type(e).__name__}: {str(e)[:160]}', flush=True)
             return False
-        ok = self.save(model, list((self.state or {}).get('done') or []), partial=dict(meta, tag=tag, has_opt=optimizer is not None))
-        self._t_last = time.time()
-        return ok
+        return self.save(model, list((self.state or {}).get('done') or []), _fast=fast,
+                         partial=dict(meta, tag=tag, has_opt=optimizer is not None))
 
     def restore_opt(self, optimizer) -> bool:
         """最適化器と乱数の状態を、学習の最中の保存から戻す。"""

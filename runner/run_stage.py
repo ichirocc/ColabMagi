@@ -24,6 +24,7 @@ import zipfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import store  # noqa: E402
+import drive_mirror  # noqa: E402
 
 GPU_STAGES = {'train', 'cpo', 'loop', 'gate', 'flores', 'mine'}
 # prepare が使った元データ。train/loop/gate の前に「同じ中身か」を確かめる（途中で取り込みが走ると混ざるため）
@@ -414,6 +415,12 @@ def _run_one(P, a, st, build, result, sync):
     """1 ステージを動かす。保管場所と直接やり取りできる環境（Colab）では、訳の控えを使う:
     訳している途中で切れても、次の実行は訳し終えた所から続く（学習の最中の保存は cpo ステージの _MID_SAVE）。"""
     memo_on = bool(sync) and st in ('cpo', 'loop', 'gate') and hasattr(P, '_TrMemo')
+    drive_on = memo_on and bool(drive_mirror.drive_dir())
+    if drive_on:  # 個人のドライブの写し（2026-12-21）: 保管場所より新しく、欠けていない途中経過があればそこから続ける
+        if st == 'cpo':
+            drive_mirror.restore_ckpt(a.work_dir)
+        drive_mirror.restore_memo(a.work_dir)
+        P._FAST_SAVE = lambda name: drive_mirror.mirror(a.work_dir, name)
     if memo_on:
         try:
             iv = 60.0 * float(((P._load_rules_cfg(a.work_dir).get('training') or {}).get('round_ckpt_interval_min', 8)))
@@ -422,8 +429,16 @@ def _run_one(P, a, st, build, result, sync):
         P._TR_MEMO = P._TrMemo(a.work_dir, interval_s=iv,
                                push=lambda msg: store.push(a.work_dir, msg, timeout=MID_SAVE_TIMEOUT_S))
     try:
-        return _run_one_impl(P, a, st, build, result, sync)
+        out = _run_one_impl(P, a, st, build, result, sync)
+        if drive_on:  # 最後まで終わった → ドライブの写しも消す（古い途中経過を次へ持ち越さない）
+            if st == 'cpo':
+                drive_mirror.clear(drive_mirror.CKPT)
+            if st == 'gate':
+                drive_mirror.clear(drive_mirror.MEMO)
+        return out
     finally:
+        if hasattr(P, '_FAST_SAVE'):
+            P._FAST_SAVE = None
         if memo_on:
             try:
                 P._TR_MEMO.flush()

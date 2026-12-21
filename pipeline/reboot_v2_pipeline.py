@@ -1525,7 +1525,7 @@ def prepare_reboot_v1_data(
     for _cr in _care_ref_rows(work_dir):  # [Drive 12-19 夜 準拠] CareRef-200 の原文・正解訳も学習から隔離
         leak_block_set.add((_cr['sl'], _cr['tl'], _norm_leak(_cr['src'])))
         leak_block_set.add((_cr['tl'], _cr['sl'], _norm_leak(_cr['ref'])))
-    for _gr in _glossary50_rows(work_dir, pipe) + _field_reg_rows(work_dir, pipe):  # [Drive v4 準拠] Glossary-50・FieldReg-48 も学習から隔離
+    for _gr in _glossary50_rows(work_dir, pipe) + _field_reg_rows(work_dir, pipe) + _weak_area_rows(work_dir, pipe):  # [Drive v4 準拠] Glossary-50・FieldReg-48 も学習から隔離
         leak_block_set.add((_gr['sl'], _gr['tl'], _norm_leak(_gr['src'])))
         leak_block_set.add((_gr['tl'], _gr['sl'], _norm_leak(_gr['ref'])))
     print(f'🛡️ ベンチマーク完全隔離キー数: {len(leak_block_set)} 件（NFKC+空白正規化・訓練混入 0件を強制）')
@@ -2883,7 +2883,7 @@ def leak_keys_for_annealing(work_dir: str, pipe: dict) -> set:
         b1 = json.load(open(p159, encoding='utf-8'))
         for sl, tl, s_ in b1.get('std_tests', []) + b1.get('unseen_tests', []):
             keys.add((sl, tl, _n(s_)))
-    for r in _care_ref_rows(work_dir) + _glossary50_rows(work_dir, pipe) + _field_reg_rows(work_dir, pipe):
+    for r in _care_ref_rows(work_dir) + _glossary50_rows(work_dir, pipe) + _field_reg_rows(work_dir, pipe) + _weak_area_rows(work_dir, pipe):
         keys.add((r['sl'], r['tl'], _n(r['src'])))
         keys.add((r['tl'], r['sl'], _n(r['ref'])))
     return keys
@@ -5066,6 +5066,15 @@ def _field_reg_rows(work_dir: str, pipe: dict | None = None) -> list:
     return out
 
 
+WEAK_AREA_FILE = 'eval_benchmark_field_regression_weak.jsonl'
+
+
+def _weak_area_rows(work_dir: str, pipe: dict | None = None) -> list:
+    """[ColabMagi 2026-12-21 ユーザー依頼] 本番の弱い分野を集めた評価（FieldReg と同じ形式・同じ採点）。無ければ空。
+    学習・CPO・採取からは隔離する。判定では本番と候補の点を出すだけ（昇格の条件にはまだ入れない）。"""
+    return _field_reg_rows(work_dir, {'field_regression_eval_file': (pipe or {}).get('weak_area_eval_file', WEAK_AREA_FILE)})
+
+
 def _score_field_regression_item(item: dict, pred: str):
     """[Drive v4 と同じ判定] must_contain_any のどれか・must_not_contain が無い・require_digits がそのまま入っている。"""
     import unicodedata
@@ -6113,6 +6122,53 @@ def run_blind_statistical_gate_2000(
             except Exception as _fre:
                 print(f'⚠️ FieldReg-48 の評価を省略: {type(_fre).__name__}: {_fre}')
 
+            # --- [ColabMagi 2026-12-21 ユーザー依頼] 弱点評価（本番の弱い分野）: 本番と候補の点を分野別に出す。昇格の条件には入れない ---
+            weak_area_summary = None
+            try:
+                _wa_items = _weak_area_rows(work_dir, pipe)
+                if _wa_items:
+                    _wa_cache_path = os.path.join(work_dir, 'weak_area_cache.json')
+                    _wa_cache = _read_json_safe(_wa_cache_path)
+                    _wa_prompts = [_build_pfml3_prefix({'source': _ps(x['sl'], x['src']), 'tgt_lang': x['tl'], 'glossary': x['glossary']},
+                                                       drop_glossary=not x['glossary']) for x in _wa_items]
+                    _wa_sig = _flores_items_sig([{'sl': x['sl'], 'tl': x['tl'], 'src': _ps(x['sl'], x['src']), 'ref': ''} for x in _wa_items])
+
+                    def _eval_wa(adp_name: str):
+                        _key = f"{adp_name}|{_adapter_sig(work_dir, adp_name)}|{_wa_sig}|{MODEL_ID}|{eval_dtype}"
+                        if _key in _wa_cache and _wa_cache[_key].get('preds'):
+                            return _wa_cache[_key]['preds']
+                        _bm = AutoModelForCausalLM.from_pretrained(MODEL_ID, trust_remote_code=True, dtype=eval_dtype, device_map=({'': 0} if has_cuda else 'cpu'))
+                        _adp_dir = _stage_adapter_from_drive(work_dir, out_dir, adp_name, local_prefix='stat_stage_', force_sync=False)
+                        _md = PeftModel.from_pretrained(_bm, _adp_dir)
+                        _md.eval()
+                        _pr = list(_translate_batched_safe(_md, tokenizer, _wa_prompts, STOP_IDS, init_bs=init_bs, max_new_toks=128, label=f'WeakArea:{adp_name}'))
+                        del _md, _bm
+                        gc.collect()
+                        if has_cuda:
+                            torch.cuda.empty_cache()
+                        _wa_cache[_key] = {'preds': _pr}
+                        _write_json_safe(_wa_cache_path, _wa_cache)
+                        return _pr
+                    _wac = _eval_wa(cand_name)
+                    _wab = _eval_wa(base_name) if (compare_baseline and base_name) else None
+                    weak_area_summary = _field_reg_score(_wa_items, _wac, _wab, 0.0, False, False)
+                    if _wab is not None:
+                        _wb = _field_reg_score(_wa_items, _wab, None, 0.0, False, False)
+                        weak_area_summary['baseline_by_category'] = _wb['by_category']
+                        weak_area_summary['baseline_by_dir'] = _wb['by_dir']
+                        weak_area_summary['baseline_failures'] = _wb['failures']
+                    weak_area_summary.pop('guard_ok', None)
+                    with open(os.path.join(work_dir, f'stat_eval_weak_area_{cand_name}.json'), 'w', encoding='utf-8') as _fwa:
+                        json.dump(dict(weak_area_summary, items=[{'id': x.get('id'), 'category': x.get('category'), 'dir': x['direction'], 'cand': c,
+                                                                  'base': (_wab[i] if _wab is not None else None)}
+                                                                 for i, (x, c) in enumerate(zip(_wa_items, _wac))]), _fwa, ensure_ascii=False, indent=1)
+                    print(f"🧗 [弱点評価 {weak_area_summary['n']} 問・参考] 候補 {weak_area_summary['hits']}/{weak_area_summary['n']} ({weak_area_summary['pass_rate'] * 100:.1f}%)"
+                          + (f" | 本番 {weak_area_summary['baseline_hits']}/{weak_area_summary['n']} ({weak_area_summary['baseline_pass_rate'] * 100:.1f}%)" if _wab is not None else '')
+                          + f" | 分野別 候補 {weak_area_summary['by_category']}"
+                          + (f" / 本番 {weak_area_summary['baseline_by_category']}" if _wab is not None else ''))
+            except Exception as _wae:
+                print(f'⚠️ 弱点評価を省略: {type(_wae).__name__}: {_wae}')
+
             # --- [ColabMagi 2026-12-20 ユーザー選択] 意味の近さ: COMET（参照訳つき）と判定役 LLM（訳が違う問題の一対比較）---
             # どちらも「本番より有意に悪い」なら昇格しない。動かなかったときは止めずに「未測定」として記録する。
             semantic_summary = None
@@ -6509,7 +6565,7 @@ def _distill_bench_index(work_dir: str, pipe: dict):
                 _add(it.get('tl') or it.get('tgt_lang'), it.get('ref') or it.get('reference') or it.get('target'))
         except Exception as e:
             print(f'⚠️ [蒸留] 追加ベンチを読めません {os.path.basename(p)}: {e}')
-    for it in _care_ref_rows(work_dir) + _glossary50_rows(work_dir, pipe) + _field_reg_rows(work_dir, pipe):  # CareRef-200・Glossary-50・FieldReg-48 と似た文は採取・自己蒸留に使わない
+    for it in _care_ref_rows(work_dir) + _glossary50_rows(work_dir, pipe) + _field_reg_rows(work_dir, pipe) + _weak_area_rows(work_dir, pipe):  # CareRef-200・Glossary-50・FieldReg-48 と似た文は採取・自己蒸留に使わない
         _add(it.get('sl'), it.get('src'))
         _add(it.get('tl'), it.get('ref'))
     return {k: sorted(v) for k, v in texts.items()}

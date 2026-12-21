@@ -41,3 +41,18 @@ def test_significant_gain_path():
     assert not _sg(comet=None)['ok'] and not _sg(ci=None)['ok']   # 未測定は不可
     assert not _sg(reg=0.02)['ok']
     assert not _sg(enabled=False)['ok']
+
+
+def test_weak_area_rows_load_and_score(tmp_path):
+    import json
+    rows = [{'id': 'WA001', 'category': 'vi_time_day', 'sl': 'vi', 'tl': 'ja', 'src': 'Hôm kia bà ấy bị sốt nhẹ.', 'ref': '', 'glossary': [],
+             'must_contain_any': ['おととい', '一昨日'], 'must_not_contain': [], 'require_digits': []},
+            {'id': 'WA002', 'category': 'ne_care_term', 'sl': 'ne', 'tl': 'ja', 'src': 'x', 'ref': '', 'glossary': [],
+             'must_contain_any': ['左'], 'must_not_contain': ['右'], 'require_digits': []}]
+    (tmp_path / P.WEAK_AREA_FILE).write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in rows), encoding='utf-8')
+    got = P._weak_area_rows(str(tmp_path))
+    assert [g['direction'] for g in got] == ['vi->ja', 'ne->ja']
+    s = P._field_reg_score(got, ['おととい、微熱がありました。', '右を向いてください。'], ['昨日、熱。', '左を向いて。'], 0.0, False, False)
+    assert s['hits'] == 1 and s['baseline_hits'] == 1 and s['by_category'] == {'vi_time_day': '1/1', 'ne_care_term': '0/1'}
+    assert P._weak_area_rows(str(tmp_path / 'none')) == []
+    assert P._field_reg_rows(str(tmp_path)) == []   # FieldReg-48 の読み込みには混ざらない

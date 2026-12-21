@@ -97,6 +97,8 @@ PUSH_PATTERNS = [
     'semantic_cache.json',           # COMET・判定役 LLM の結果（同じ訳なら再利用）
     'stat_eval_care_ref_outputs_*.json',
     'stat_eval_semantic_*.json',
+    'stat_eval_weak_area_*.json',   # 弱点評価（本番の弱い分野）の点と訳
+    'weak_area_cache.json',
     'stat_eval_rescore*',
     'logs/*',                        # Kaggle の実行ログ全体（Actions には末尾しか出ないため）
 ]

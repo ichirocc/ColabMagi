@@ -145,6 +145,10 @@ def main() -> int:
     stages = [s.strip() for s in a.stages.split(',') if s.strip()]
     holder = f'colab-{int(t0)}'
     prev = colab_lock.read()
+    if colab_lock.is_held(prev) and colab_lock.is_asr(prev):
+        print(f"⛔ 音声の Colab が動作中です（期限 {prev.get('until_utc')}）。無料の Colab は GPU 1 枚なので同時には動かしません。"
+              '音声が終わってから、もう一度このセルを実行してください', flush=True)
+        return colab_lock.BUSY_RC
     if colab_lock.is_held(prev):
         print(f"⚠️ 前の Colab の札が残っています（{prev.get('stages')}・期限 {prev.get('until_utc')}）。切れた実行の続きなら問題ありません。"
               '別の Colab がいま動いているなら、このセルを止めてください', flush=True)

@@ -29,3 +29,15 @@ def test_source_file_still_rebuilds(tmp_path, monkeypatch):
     d, calls, work = _run(tmp_path, monkeypatch, ['distill_cpo_claude.jsonl', 'care_a.jsonl'])
     assert d['changed'] == ['care_a.jsonl'] and not os.path.exists(work / 'build')
     assert 'build/' in calls[0][1]
+
+
+def test_asr_colab_lock_does_not_block_kaggle_but_blocks_translation_colab(monkeypatch, capsys):
+    import time
+    from runner import colab_lock
+    asr = dict(colab_lock.make('asr-colab', 'asr'), written=int(time.time()))
+    assert colab_lock.is_held(asr) and colab_lock.is_asr(asr) and not colab_lock.is_asr(colab_lock.make('colab-1', 'cpo'))
+    monkeypatch.setattr(colab_lock, 'read', lambda strict=False: asr)
+    monkeypatch.setattr(sys, 'argv', ['colab_lock.py', 'check'])
+    assert colab_lock.main() == 0                                   # Kaggle の翻訳・取り込みは止めない
+    monkeypatch.setattr(colab_lock, 'read', lambda strict=False: dict(colab_lock.make('colab-1', 'cpo'), written=int(time.time())))
+    assert colab_lock.main() == colab_lock.BUSY_RC                  # 翻訳の Colab が使用中なら止める

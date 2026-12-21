@@ -64,6 +64,11 @@ def is_held(lock: dict | None, now: float | None = None) -> bool:
     return not (w and now - w > STALE_S)
 
 
+def is_asr(lock: dict | None) -> bool:
+    """音声スレッドの Colab の札か（holder が asr で始まる。2026-12-21 に共通の札を使う取り決め）。"""
+    return bool(lock) and str(lock.get('holder') or '').startswith('asr')
+
+
 def make(holder: str, stages: str, now: float | None = None, ttl_s: int = TTL_S, held: bool = True) -> dict:
     now = time.time() if now is None else now
     return {'held': held, 'holder': holder, 'stages': stages, 'since': int(now), 'until': int(now + ttl_s) if held else 0,
@@ -212,6 +217,10 @@ def main() -> int:
     except LockUnreadable as e:
         print(f'⛔ Colab の札を読めません（{e}）。同時に書き換えないよう、安全側で起動しません。少し待ってやり直してください')
         return BUSY_RC
+    if is_held(lock) and is_asr(lock):
+        # 音声の Colab は magi-store も翻訳の Kaggle も使わない → Kaggle の翻訳・取り込みは止めない（止めるのは翻訳の Colab の開始だけ）
+        print(f"ℹ️ 音声の Colab が動作中です（期限 {lock.get('until_utc')}）。保管場所は使っていないので続けます")
+        return 0
     if is_held(lock):
         print(f"⛔ Colab が保管場所を使用中です（{lock.get('stages')}・期限 {lock.get('until_utc')}）")
         return BUSY_RC

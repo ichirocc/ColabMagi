@@ -185,3 +185,38 @@ def test_handoff_roundtrip(tmp_path):
     bad = bytearray(blob); bad[-5] ^= 1
     with pytest.raises(Exception):
         h.decrypt(open(priv, 'rb').read(), bytes(bad))
+
+
+def test_colab_coexist(tmp_path):
+    """Colab と Kaggle の共立: 札の期限、ドライブの途中経過が「今の保管場所の続き」のときだけ使うこと、写しの規則。"""
+    import json, os, time, zipfile
+    from asr import colab_asr as ca
+    now = 1_000_000.0
+    assert not ca.is_held(None, now) and not ca.is_held({'held': False, 'until': now + 9}, now)
+    assert ca.is_held({'held': True, 'until': now + 60, 'written': now - 60}, now)
+    assert not ca.is_held({'held': True, 'until': now - 1, 'written': now - 60}, now)            # 期限切れ
+    assert not ca.is_held({'held': True, 'until': now + 600, 'written': now - 36 * 60}, now)     # 更新が止まった＝切れた
+    cur = {'gen': 3, 'progress': {'state': {'gs': 100, 'data_id': 'd', 'has_ckpt': True}}}
+    ds = tmp_path / 'drive'; (ds / 'state').mkdir(parents=True)
+    assert not ca.lineage_ok(str(ds), cur)                                                       # 何も無い
+    json.dump({'gen': 3, 'progress': cur['progress']}, open(ds / 'LINEAGE.json', 'w'))
+    open(ds / 'state' / 'last.ckpt', 'wb').write(b'broken')
+    assert not ca.lineage_ok(str(ds), cur)                                                       # 写しかけの重み
+    with zipfile.ZipFile(ds / 'state' / 'last.ckpt', 'w') as z:
+        z.writestr('a', 'b')
+    assert ca.lineage_ok(str(ds), cur)
+    assert not ca.lineage_ok(str(ds), dict(cur, gen=4))                                          # Kaggle 側が先に進んだ
+    assert not ca.lineage_ok(str(ds), {'gen': 3, 'progress': {'state': {'gs': 200, 'data_id': 'd', 'has_ckpt': True}}})
+    so = tmp_path / 'out'; (so / 'state').mkdir(parents=True)
+    open(so / 'state' / 'last.ckpt', 'wb').write(b'x' * 10)
+    open(so / 'state' / 'train_state.json', 'w').write('{"gs": 5}')
+    open(so / 'state' / 'PAUSED', 'w').write('5')
+    dd = tmp_path / 'd2'; seen = {}
+    assert ca.mirror_to_drive(str(so), str(dd), seen) == 2 and not (dd / 'state' / 'last.ckpt').exists()  # 書いた直後の重みは待つ
+    old = time.time() - 300; os.utime(so / 'state' / 'last.ckpt', (old, old))
+    assert ca.mirror_to_drive(str(so), str(dd), seen) == 1 and (dd / 'state' / 'last.ckpt').exists()
+    assert ca.mirror_to_drive(str(so), str(dd), seen) == 0
+    os.remove(so / 'state' / 'PAUSED')
+    ca.mirror_to_drive(str(so), str(dd), seen)
+    assert not (dd / 'state' / 'PAUSED').exists()
+    assert 'wer:3' not in ca.key_lines('x wer:319] WER reference:abc\n10:00 📈 epoch 0 step 5\n') and '📈' in ca.key_lines('10:00 📈 epoch')

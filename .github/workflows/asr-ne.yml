@@ -87,6 +87,9 @@ jobs:
             elif [ "$SS" = none ] && [ "${{ inputs.new_store }}" = "true" ]; then echo "保管場所なしで最初から始めます（new_store=true）"
             else echo "🛑 保管場所を確かめられないので起動しません（状態: $SS。本当に最初から始めるなら new_store=true）" | tee -a "$GITHUB_STEP_SUMMARY"; exit 1
             fi
+            # Colab で同じ学習が動いている間は起動しない（同じ保管場所を同時に書き換えない。asr/colab_asr.py の札）
+            set +e; python asr/colab_asr.py lock-check | tee -a "$GITHUB_STEP_SUMMARY"; LRC=${PIPESTATUS[0]}; set -e
+            if [ "$LRC" != 0 ]; then echo "⏸️ Colab が使用中なので Kaggle は起動しません" | tee -a "$GITHUB_STEP_SUMMARY"; echo "skip=1" >> "$GITHUB_ENV"; exit 0; fi
             # 翻訳と GPU 枠を取り合わない: 共有台帳で今週の残りを確かめて予約してから起動する（足りなければ起動しない）
             # 台帳の補正（Kaggle 画面の実績との差）。入力または asr/LEDGER_ADJUST の各行「持ち主:時間:メモ」。同じメモは 1 回だけ記録
             { echo "${{ inputs.ledger_adjust }}"; cat asr/LEDGER_ADJUST 2>/dev/null || true; } | grep -v '^\s*\(#\|$\)' | while IFS=: read -r AO AH AN; do

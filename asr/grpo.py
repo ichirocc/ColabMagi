@@ -86,9 +86,9 @@ def grpo_loss(model, batch, cands: list[list[str]], refs: list[str], tok, terms:
     enc, enc_len = model.forward(input_signal=X, input_signal_length=xl)
     ids = [[tok.text_to_ids(c) if c else [] for c in row] for row in cands]
     # 暴走した長い候補（無音や日本語に延々と書く等）は、結合ネットワークの計算（発話 × 候補 × 時間 × 文字数）を膨らませて
-    # VRAM を食い潰す。尤度を計算する長さは「正解の 1.5 倍＋10 トークン」までに切る（報酬は切る前の全文で付ける）
+    # VRAM を食い潰す。尤度を計算する長さは「正解の 1.2 倍＋8 トークン」までに切る（報酬は切る前の全文で付ける）
     for row in ids:
-        cap = int(len(row[-1]) * 1.5) + 10
+        cap = int(len(row[-1]) * 1.2) + 8
         for k in range(len(row) - 1):
             del row[k][cap:]
     L = max(1, max(len(i) for row in ids for i in row))

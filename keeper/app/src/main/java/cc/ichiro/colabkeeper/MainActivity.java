@@ -2,6 +2,7 @@ package cc.ichiro.colabkeeper;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.net.Uri;
@@ -19,6 +20,7 @@ import android.widget.TextView;
 
 import java.util.ArrayDeque;
 
+import org.mozilla.geckoview.AllowOrDeny;
 import org.mozilla.geckoview.GeckoResult;
 import org.mozilla.geckoview.GeckoRuntime;
 import org.mozilla.geckoview.GeckoSession;
@@ -126,6 +128,44 @@ public class MainActivity extends Activity {
 
     private GeckoSession newSession() {
         GeckoSession s = new GeckoSession();
+        // ページからの確認（「このページを離れますか」など）を受け取る。受け取り手が無いと、Colab の実行中は
+        // 再読込・別ページへの移動が黙って取り消される（再読込ボタンが反応しなかった原因）
+        s.setPromptDelegate(new GeckoSession.PromptDelegate() {
+            @Override
+            public GeckoResult<PromptResponse> onBeforeUnloadPrompt(GeckoSession session, BeforeUnloadPrompt prompt) {
+                GeckoResult<PromptResponse> res = new GeckoResult<>();
+                new AlertDialog.Builder(MainActivity.this)
+                        .setMessage("このページを読み込み直します（または離れます）。Colab の裏の学習は止まりません。")
+                        .setPositiveButton("読み込み直す", (d, w) -> res.complete(prompt.confirm(AllowOrDeny.ALLOW)))
+                        .setNegativeButton("やめる", (d, w) -> res.complete(prompt.confirm(AllowOrDeny.DENY)))
+                        .setOnCancelListener(d -> res.complete(prompt.confirm(AllowOrDeny.DENY)))
+                        .show();
+                return res;
+            }
+
+            @Override
+            public GeckoResult<PromptResponse> onAlertPrompt(GeckoSession session, AlertPrompt prompt) {
+                GeckoResult<PromptResponse> res = new GeckoResult<>();
+                new AlertDialog.Builder(MainActivity.this)
+                        .setMessage(prompt.message)
+                        .setPositiveButton("OK", (d, w) -> res.complete(prompt.dismiss()))
+                        .setOnCancelListener(d -> res.complete(prompt.dismiss()))
+                        .show();
+                return res;
+            }
+
+            @Override
+            public GeckoResult<PromptResponse> onButtonPrompt(GeckoSession session, ButtonPrompt prompt) {
+                GeckoResult<PromptResponse> res = new GeckoResult<>();
+                new AlertDialog.Builder(MainActivity.this)
+                        .setMessage(prompt.message)
+                        .setPositiveButton("OK", (d, w) -> res.complete(prompt.confirm(ButtonPrompt.Type.POSITIVE)))
+                        .setNegativeButton("キャンセル", (d, w) -> res.complete(prompt.confirm(ButtonPrompt.Type.NEGATIVE)))
+                        .setOnCancelListener(d -> res.complete(prompt.dismiss()))
+                        .show();
+                return res;
+            }
+        });
         s.setNavigationDelegate(new GeckoSession.NavigationDelegate() {
             @Override
             public void onCanGoBack(GeckoSession session, boolean can) {

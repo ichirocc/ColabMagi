@@ -6,7 +6,8 @@ plugins {
 // 画面の操作を自動で行うことはしない。ページを開いたままにするだけ。
 android {
     namespace = "cc.ichiro.colabkeeper"
-    compileSdk = 36
+    // GeckoView 162 と androidx.core 1.19 が API 37 でのコンパイルと AGP 9.1 以上を求める
+    compileSdk { version = release(37) }
 
     defaultConfig {
         applicationId = "cc.ichiro.colabkeeper"

@@ -23,17 +23,17 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
       - uses: android-actions/setup-android@v3
         with:
           packages: 'platform-tools'
       - run: yes | sdkmanager --licenses >/dev/null || true
-      - run: sdkmanager "platform-tools" "platforms;android-36" "build-tools;35.0.0"
-      - name: Gradle 8.7
+      - run: sdkmanager "platform-tools" "platforms;android-37.0" "build-tools;37.0.0"
+      - name: Gradle 9.9.4
         run: |
-          wget -q -O /tmp/gradle.zip https://services.gradle.org/distributions/gradle-8.7-bin.zip
+          wget -q -O /tmp/gradle.zip https://services.gradle.org/distributions/gradle-9.9.4-bin.zip
           unzip -q /tmp/gradle.zip -d "$HOME/gradle-dist"
-          echo "$HOME/gradle-dist/gradle-8.7/bin" >> "$GITHUB_PATH"
+          echo "$HOME/gradle-dist/gradle-9.9.4/bin" >> "$GITHUB_PATH"
       - name: APK を作る
         working-directory: keeper
         run: |

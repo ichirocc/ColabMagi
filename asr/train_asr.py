@@ -187,6 +187,28 @@ def main():
 
     state_path = os.path.join(a.ckpt_dir, 'train_state.json')
     st = json.load(open(state_path)) if os.path.exists(state_path) else {}
+    # 12-20 の Stage 1 は NeMo の不具合で TDT ではなく RNNT の損失で学習していた（asr_model.fix_tdt_loss の説明）。
+    # その保存から続ける場合は、結合ネットワークの出力の並びを TDT 用に直してから再開する（文字の行・エンコーダ・
+    # 予測ネットワークは引き継ぐ）。物差しが変わるので最良の記録は取り直し、バッチの大きさも TDT 損失で測り直す
+    ckpt_m = os.path.join(a.ckpt_dir, 'last.ckpt')
+    if os.path.exists(ckpt_m) and int(os.environ.get('LOCAL_RANK', '0')) == 0:
+        ck_m = torch.load(ckpt_m, map_location='cpu', weights_only=False)
+        if ck_m.get('asr_meta', {}).get('loss') != 'tdt':
+            ck_m['state_dict'] = am.migrate_rnnt_rows(ck_m['state_dict'], model.tokenizer.vocab_size,
+                                                      int(model.joint.num_extra_outputs))
+            ck_m.setdefault('asr_meta', {})['loss'] = 'tdt'
+            ck_m['asr_meta']['migrated_from_rnnt_at'] = int(ck_m.get('global_step', 0))
+            if not st.get('spe'):  # 1 周のステップ数の記録が無い古い保存: 測り直す前の値を残す（再開位置の換算に使う）
+                st['legacy_batch_sec'] = ck_m['asr_meta'].get('batch_sec') or st.get('batch_sec')
+            torch.save(ck_m, ckpt_m + '.tmp'); os.replace(ckpt_m + '.tmp', ckpt_m)
+            bst = os.path.join(a.ckpt_dir, 'best.ckpt')  # 古い最良は RNNT のまま（TDT として読むと崩れる）→ 使わせない
+            if os.path.exists(bst):
+                os.remove(bst)
+            for k in ('best_val', 'best_step', 'metric', 'batch_sec'):
+                st.pop(k, None)
+            log(f'🔧 RNNT の損失で学習していた保存を TDT 用に並べ替えました（global_step {ck_m.get("global_step")}）。'
+                '最良の記録とバッチの大きさは取り直します')
+        del ck_m
     batch_sec = a.batch_sec or st.get('batch_sec') or 0
     if not batch_sec:
         if cuda:
@@ -297,7 +319,7 @@ def main():
         if not old_spe:  # 記録が無い保存（12-20 の最初の実行）は GPU 1 枚・その時のバッチ秒数・その時のデータ（声を外す前）
             ck_meta = torch.load(ckpt0, map_location='cpu', weights_only=False).get('asr_meta', {})
             ent0 = entries if a.rl_data else build_entries(a.data, a.silence_frac, a.tts_frac, a.seed, a.limit or None)[0]
-            s0 = am.DurationBatchSampler([e['dur'] for e in ent0], ck_meta.get('batch_sec', batch_sec), seed=a.seed)
+            s0 = am.DurationBatchSampler([e['dur'] for e in ent0], st.get('legacy_batch_sec') or ck_meta.get('batch_sec', batch_sec), seed=a.seed)
             old_spe = max(1, len(s0) // a.accum)
         if old_spe != spe:
             ck = torch.load(ckpt0, map_location='cpu', weights_only=False)
@@ -322,7 +344,7 @@ def main():
 
     def on_save_checkpoint(checkpoint):  # 凍結部分（変わらない約4.6億パラメータ）は保存しない
         checkpoint['state_dict'] = {k: v for k, v in checkpoint['state_dict'].items() if k.startswith(prefixes)}
-        checkpoint['asr_meta'] = {'tokenizer_vocab': tok.vocab_size, 'train_layers': a.train_layers, 'batch_sec': batch_sec}
+        checkpoint['asr_meta'] = {'tokenizer_vocab': tok.vocab_size, 'train_layers': a.train_layers, 'batch_sec': batch_sec, 'loss': 'tdt'}
 
     model.on_save_checkpoint = on_save_checkpoint
 

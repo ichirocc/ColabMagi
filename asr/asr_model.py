@@ -39,6 +39,7 @@ def build_model(base_nemo: str, tokenizer_dir: str, spec_aug_strength: float = 1
     for name in ('wer', 'ctc_wer'):
         if getattr(model, name, None) is not None:
             getattr(model, name).use_cer = True
+    fix_tdt_loss(model)
     # CTC 損失の mean_volume（合計 ÷ 正解トークン総数）は、無音チャンク（正解が空）だけのバッチで 0 除算 → inf になる。
     # 分母を 1 以上にする（それ以外は元のレシピのまま）
     ctc = model.ctc_loss
@@ -75,6 +76,59 @@ def build_model(base_nemo: str, tokenizer_dir: str, spec_aug_strength: float = 1
             if hasattr(sa, attr) and getattr(sa, attr):
                 setattr(sa, attr, int(math.ceil(getattr(sa, attr) * spec_aug_strength)))
     return model
+
+
+def fix_tdt_loss(model) -> bool:
+    """NeMo の change_vocabulary は、損失を設定（cfg.loss = tdt）を見ずに普通の RNNT 損失で作り直す
+    （`self.loss = RNNTLoss(num_classes=joint.num_classes_with_blank - 1)`）。その結果、
+      学習: 出力 1030 個のうち最後（1029 番）を blank とする RNNT。1024〜1028 番は使わない
+      推論: 1024 番が blank、1025〜1029 番が「何フレーム進むか」の TDT
+    と食い違い、TDT 側の文字起こしが崩れる（12-20 の Stage 1 は CTC 側 CER 31% に対し TDT 側 62%、無音の幻覚 100%）。
+    ここで設定どおりの TDT 損失に作り直す。作り直したら True。"""
+    from nemo.collections.asr.losses.rnnt import RNNTLoss
+    loss_name, loss_kwargs = model.extract_rnnt_loss_cfg(model.cfg.get('loss', None))
+    extra = int(getattr(model.joint, 'num_extra_outputs', 0) or 0)
+    if loss_name != 'tdt' or not extra:
+        return False
+    n = model.joint.num_classes_with_blank - 1 - extra
+    if not torch.cuda.is_available():
+        # NeMo の TDT 損失（numba）は GPU 専用。CPU の机上検証では同じ式の PyTorch 版（遅い）を使う
+        loss_name = 'tdt_pytorch'
+        loss_kwargs = {'durations': list(loss_kwargs['durations']), 'sigma': float(loss_kwargs.get('sigma', 0.0))}
+    model.loss = RNNTLoss(num_classes=n, loss_name=loss_name, loss_kwargs=loss_kwargs)
+    if loss_name == 'tdt_pytorch':  # PyTorch 版は中で .cuda() を直書きしている → CPU ではその場に置いたままにする
+        inner = model.loss._loss
+        fwd = inner.forward
+
+        def forward_cpu(*a, **k):
+            orig = torch.Tensor.cuda
+            torch.Tensor.cuda = lambda self, *_, **__: self
+            try:
+                return fwd(*a, **k)
+            finally:
+                torch.Tensor.cuda = orig
+        inner.forward = forward_cpu
+    if model.joint.fuse_loss_wer:
+        model.joint.set_loss(model.loss)
+    assert type(model.loss._loss).__name__.startswith('TDT') and model.loss._loss.blank == n, 'TDT 損失になっていません'
+    return True
+
+
+def migrate_rnnt_rows(state: dict, vocab: int, extra: int = 5) -> dict:
+    """12-20 の Stage 1（RNNT 損失で学習してしまった保存）を TDT 用に並べ替える。結合ネットワークの最後の層で
+      旧 最後の行（blank として学習）→ 新 vocab 番（TDT の blank）
+      新 vocab+1 〜 vocab+extra 番（進むフレーム数）→ 重み 0・「1 フレーム進む」だけ少し有利な初期値から学び直す
+    文字の行（0 〜 vocab−1）とエンコーダ・予測ネットワークはそのまま引き継ぐ。"""
+    out = dict(state)
+    for k, v in state.items():
+        if k.startswith('joint.') and v.shape[:1] == (vocab + 1 + extra,):
+            v = v.clone()
+            v[vocab] = state[k][vocab + extra]
+            v[vocab + 1:] = 0
+            if v.dim() == 1:
+                v[vocab + 2] = 1.0  # durations = [0,1,2,3,4] の「1」
+            out[k] = v
+    return out
 
 
 def apply_freeze(model, n_train_layers: int = 6):

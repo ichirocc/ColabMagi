@@ -75,6 +75,8 @@ def _make_store(tmp_path):
     rules['pipeline']['model_id'] = str(model_dir)
     rules['training']['max_seq_len'] = 96
     rules['distill']['rounds']['first_round_from_production'] = False
+    rules['training']['phase3_cpo']['max_cpo_rounds'] = 2      # ここは「切れても続きから」の確認。回数と自己蒸留の有無は固定する
+    rules['training']['phase3_opsd']['enabled'] = True
     json.dump(rules, open(store_dir / 'reboot_v2_rules.json', 'w', encoding='utf-8'), ensure_ascii=False)
     rows = [{'src_lang': a, 'tgt_lang': b, 'source': s, 'target': t} for a, b, s, t in ROWS]
     pipe = rules['pipeline']
@@ -312,3 +314,12 @@ def test_cut_during_first_cpo_pass_keeps_prepared_pairs(world):
     assert world.calls == ['cpo1', 'cpo2', 'opsd', 'annealing']
     assert world.seen['cpo1']['rows'] == rows1 and world.seen['cpo1']['ref'] == ref1
     assert res['cpo_adopted'] and res['cpo_round'] == 2 and world.store_state() is None
+
+
+def test_more_cpo_passes_only_while_it_keeps_improving():
+    ok = P._cpo_more_passes_ok
+    assert ok(1, 0.79, None, 0.709, 0.7116, 0.02, 0.01)[0]                 # 2 回目までは今までどおり
+    assert ok(2, 0.822, 0.794, 0.7146, 0.7116, 0.02, 0.01)[0]              # 伸びていて loss も範囲内 → 3 回目へ
+    assert not ok(2, 0.80, 0.794, 0.7146, 0.7116, 0.02, 0.01)[0]           # 伸びが 1 ポイント未満
+    assert not ok(3, 0.85, 0.822, 0.7230, 0.7116, 0.02, 0.01)[0]           # loss の悪化が上限の半分超
+    assert not ok(2, 0.82, None, 0.7146, 0.7116, 0.02, 0.01)[0]            # 前の回の値が無い → 止める

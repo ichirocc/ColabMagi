@@ -8816,7 +8816,7 @@
         "onpolicy_max_sources": 600,
         "max_new_toks": 256
       },
-      "max_cpo_rounds": 2,
+      "max_cpo_rounds": 4, "more_passes_min_acc_gain": 0.01, "_comment_max_cpo_rounds": "ユーザー 2026-12-21「推奨で」: 上限 4 回。3 回目以降は選好正解率が 1 ポイント以上伸び、eval_loss の悪化が上限の半分以内のときだけ",
       "on_policy_rejected": true,
       "max_synthetic_chosen_ratio": 4.0,
       "holdout_drop_tolerance_pairs": 1,
@@ -8827,7 +8827,7 @@
       "max_diff_ratio": 0.02
     },
     "phase3_opsd": {
-      "enabled": true,
+      "enabled": false, "_comment_enabled": "ユーザー 2026-12-21「推奨で」: ほぼ毎回見送りなので止め、その時間を CPO の回数に回す",
       "n_sources": 800,
       "top_k": 16,
       "num_train_epochs": 1,

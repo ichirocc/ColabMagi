@@ -4133,7 +4133,10 @@ def train_reboot_v1(
                                       for r in cpo_rows if _is_prohibition_or_number_row(r)][:80]
                 cpo_info['dev_prohib_num_items'] = len(_pn_eval_items)
                 # [Drive v4 準拠] CPO を最大 2 回まで繰り返す（採用されたら、その結果を基準に次の回。不採用ならそこで止める）
-                _max_cpo_rounds = max(1, min(2, int(cpo_cfg.get('max_cpo_rounds', 1))))
+                # [ColabMagi 2026-12-21 ユーザー「推奨で」] 上限を 4 回に。3 回目以降は「前の回で正しい訳を選ぶ率が 1 ポイント以上
+                # 上がり、Phase 2 後からの eval_loss の悪化が上限の半分以内」のときだけ続ける（毎回の採否チェックはそのまま）
+                _max_cpo_rounds = max(1, min(4, int(cpo_cfg.get('max_cpo_rounds', 1))))
+                _prev_rd_acc = None
                 _cur_ref_loss = p2_ref_loss
                 final_loss, cpo_pref_acc, cpo_adopted = post_p2, 0.0, False
                 _cpo_first, _ck_base = 1, {'p2_ref_loss': p2_ref_loss}
@@ -4143,6 +4146,13 @@ def train_reboot_v1(
                     _cur_ref_loss = final_loss
                     cpo_info['rounds_adopted'] = _n_prev
                     _cpo_first = _n_prev + 1
+                    _prev_rd_acc = cpo_pref_acc
+                    if _n_prev >= 2:  # 再開: 前回ここで「もう続けない」と決めていたら、同じ判断をする
+                        _pa = _ck_state.get('cpo_prev_acc')
+                        if not _cpo_more_passes_ok(_n_prev, cpo_pref_acc, _pa, final_loss, p2_ref_loss,
+                                                   float(cpo_cfg.get('max_val_loss_increase', 0.02)),
+                                                   float(cpo_cfg.get('more_passes_min_acc_gain', 0.01)))[0]:
+                            _cpo_first = _max_cpo_rounds + 1
                 for _cpo_rd in (range(_cpo_first, _max_cpo_rounds + 1) if 'cpo' not in _ck_done else ()):
                     _rd_loss, _rd_acc, _rd_adopted = _run_phase3_cpo(
                         model=model,
@@ -4167,8 +4177,17 @@ def train_reboot_v1(
                     final_loss, cpo_pref_acc, cpo_adopted = _rd_loss, _rd_acc, True
                     _cur_ref_loss = _rd_loss
                     cpo_info['rounds_adopted'] = _cpo_rd
+                    _more_ok, _more_why = _cpo_more_passes_ok(_cpo_rd, _rd_acc, _prev_rd_acc, _rd_loss, p2_ref_loss,
+                                                              float(cpo_cfg.get('max_val_loss_increase', 0.02)),
+                                                              float(cpo_cfg.get('more_passes_min_acc_gain', 0.01)))
                     if _ck is not None and _cpo_rd < _max_cpo_rounds:  # 次の回の前に残す（最後の回は下でまとめて残す）
-                        _ck.save(model, [f'cpo{_cpo_rd}'], cpo_passes=_cpo_rd, cpo_loss=_rd_loss, cpo_pref_acc=_rd_acc, **_ck_base)
+                        _ck.save(model, [f'cpo{_cpo_rd}'], cpo_passes=_cpo_rd, cpo_loss=_rd_loss, cpo_pref_acc=_rd_acc,
+                                 cpo_prev_acc=_prev_rd_acc, **_ck_base)
+                    _prev_rd_acc = _rd_acc
+                    if not _more_ok:
+                        if _cpo_rd < _max_cpo_rounds:
+                            print(f'⏹️ [Phase3:CPO] {_cpo_rd} 回で止めます（{_more_why}）')
+                        break
                 cpo_status = 'adopted' if cpo_adopted else 'rejected_by_gate'
                 if not cpo_adopted:
                     final_loss = post_p2
@@ -5621,6 +5640,20 @@ def _app_preprocess_fn(gate: dict):
     """判定のとき原文に通す前処理（rules stat_eval.blind_promotion_gate.app_preprocess.ne_numbers, 既定 True）。(sl, src) -> src"""
     on = bool((gate.get('app_preprocess') or {}).get('ne_numbers', True))
     return (lambda sl, src: _ne_numbers_to_digits(src) if sl == 'ne' else src) if on else (lambda sl, src: src)
+
+
+def _cpo_more_passes_ok(n_done: int, acc: float, prev_acc, loss: float, base_loss: float, max_inc: float, min_gain: float):
+    """CPO の次の回へ進んでよいか。2 回目までは今までどおり進む。3 回目以降は、直前の回で正しい訳を選ぶ率が min_gain 以上
+    上がっていて、Phase 2 後からの eval_loss の悪化が上限の半分以内のときだけ。戻り値 (進む?, 止める理由)。"""
+    if n_done < 2:
+        return True, ''
+    if prev_acc is None:  # 再開直後で前の回の値が無い → 安全側で止める
+        return False, '再開後で前の回の値が無い'
+    if float(acc) - float(prev_acc) < float(min_gain):
+        return False, f'正しい訳を選ぶ率の伸びが小さい（{float(prev_acc) * 100:.1f}% → {float(acc) * 100:.1f}%）'
+    if float(loss) - float(base_loss) > float(max_inc) / 2.0:
+        return False, f'eval_loss の悪化が上限の半分を超えた（{float(base_loss):.4f} → {float(loss):.4f}）'
+    return True, ''
 
 
 def _significant_gain_check(gate: dict, mc: dict, reg_rate: float, flores: dict, semantic: dict) -> dict:

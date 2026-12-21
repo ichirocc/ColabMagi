@@ -1053,17 +1053,18 @@ def _translate_batched_safe_impl(cur_model, tokenizer, prompts, stop_ids, init_b
                 # fp32 は今までどおり全一致が条件（KV-Cache の本当の不具合は全文がずれる）
                 if not kv_ok:
                     try:
-                        _half = next(cur_model.parameters()).dtype != torch.float32
+                        _half = _model_is_half(cur_model)
                     except Exception:
                         _half = False
                     _same = sum(int(_a == _b) for _a, _b in zip(s_outs, kv_outs))
-                    if _half and len(s_outs) >= 4 and _same >= len(s_outs) - 1:
+                    if _half and _near_same_outputs(s_outs, kv_outs):
                         kv_ok = True
                         print(f"   ℹ️ [{label}] 半精度の丸め差（{len(s_outs) - _same}/{len(s_outs)} 文）→ KV-Cache は有効のまま使います")
                 if not kv_ok:  # [Drive v3 準拠] 不一致の中身を出す（原因を追えるように）
                     for _idx, (_a, _b) in enumerate(zip(s_outs, kv_outs)):
                         if _a != _b:
-                            kv_fail_reason = f'出力不一致(probe#{_idx}): off="{_a[:40]}" vs kv="{_b[:40]}"'
+                            kv_fail_reason = (f'出力不一致 {len(s_outs) - _same}/{len(s_outs)} 文・半精度={_half}'
+                                              f'(probe#{_idx}): off="{_a[:40]}" vs kv="{_b[:40]}"')
                             break
             except Exception as _kv_e:
                 kv_ok = False
@@ -1088,11 +1089,11 @@ def _translate_batched_safe_impl(cur_model, tokenizer, prompts, stop_ids, init_b
         # fp32 は今までどおり全一致が条件（左パディングの本当の不具合は全文がずれる）
         if pad_cache['zero_pad']:
             try:
-                _half_p = next(cur_model.parameters()).dtype != torch.float32
+                _half_p = _model_is_half(cur_model)
             except Exception:
                 _half_p = False
             _same_p = sum(int(_a == _b) for _a, _b in zip(s_outs, b_outs))
-            if _half_p and len(s_outs) >= 4 and _same_p >= len(s_outs) - 1:
+            if _half_p and _near_same_outputs(s_outs, b_outs):
                 pad_cache['zero_pad'] = False
                 print(f"   ℹ️ [{label}] 半精度の丸め差（{len(s_outs) - _same_p}/{len(s_outs)} 文）→ 左パディングのまま束ねます")
         tag = f'[{label}] ' if label else ''
@@ -5640,6 +5641,26 @@ def _app_preprocess_fn(gate: dict):
     """判定のとき原文に通す前処理（rules stat_eval.blind_promotion_gate.app_preprocess.ne_numbers, 既定 True）。(sl, src) -> src"""
     on = bool((gate.get('app_preprocess') or {}).get('ne_numbers', True))
     return (lambda sl, src: _ne_numbers_to_digits(src) if sl == 'ne' else src) if on else (lambda sl, src: src)
+
+
+def _near_same_outputs(xs, ys) -> bool:
+    """半精度の丸め差か、本当の不具合かを見分ける。丸め差は語尾や 1 語が入れ替わるだけで文はほぼ同じ、
+    不具合（KV-Cache・パディングの取り違え）は文ごと崩れる。4 文以上で、全文が 6 割以上・平均 85% 以上一致なら丸め差とみなす。
+    長い一般文（FLORES）は 4 文中 2 文で語が入れ替わることがあり、「3 文以上が完全一致」では足りなかった（2026-12-22 実測）。"""
+    import difflib
+    if len(xs) < 4 or len(xs) != len(ys):
+        return False
+    rs = [1.0 if a == b else difflib.SequenceMatcher(None, a, b).ratio() for a, b in zip(xs, ys)]
+    return min(rs) >= 0.6 and sum(rs) / len(rs) >= 0.85 and all(bool(a.strip()) == bool(b.strip()) for a, b in zip(xs, ys))
+
+
+def _model_is_half(model) -> bool:
+    """重みのどれかが半精度（bf16/fp16）か。最初の重みだけを見ると、LoRA や埋め込みが fp32 のままのモデルで見誤る。"""
+    try:
+        import torch as _t
+        return any(p.dtype in (_t.bfloat16, _t.float16) for p in model.parameters())
+    except Exception:
+        return False
 
 
 def _cpo_more_passes_ok(n_done: int, acc: float, prev_acc, loss: float, base_loss: float, max_inc: float, min_gain: float):

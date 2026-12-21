@@ -323,3 +323,11 @@ def test_more_cpo_passes_only_while_it_keeps_improving():
     assert not ok(2, 0.80, 0.794, 0.7146, 0.7116, 0.02, 0.01)[0]           # 伸びが 1 ポイント未満
     assert not ok(3, 0.85, 0.822, 0.7230, 0.7116, 0.02, 0.01)[0]           # loss の悪化が上限の半分超
     assert not ok(2, 0.82, None, 0.7146, 0.7116, 0.02, 0.01)[0]            # 前の回の値が無い → 止める
+
+
+def test_near_same_outputs_separates_rounding_from_breakage():
+    a = ['उनले वाइफाइमा बज्ने ढोका घण्टी बनाएको छ', '今日は雨が降っています。', 'Hôm nay trời mưa to.', '薬は朝に1錠です。']
+    b = ['उनले वाइफाइमा बज्ने ढोका घण्टी बनाएका छन', '今日は雨が降っている。', 'Hôm nay trời mưa to.', '薬は朝に1錠です。']
+    assert P._near_same_outputs(a, b)                                     # 語尾が違うだけ = 丸め差
+    assert not P._near_same_outputs(a, ['', '。。。。', 'abc', '薬は朝に1錠です。'])  # 文ごと崩れる = 不具合
+    assert not P._near_same_outputs(a[:3], b[:3])                         # 3 文以下では判断しない

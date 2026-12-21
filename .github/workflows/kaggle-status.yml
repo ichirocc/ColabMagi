@@ -31,6 +31,10 @@ on:
         type: boolean
         required: false
         default: false
+      weak_eval:
+        description: '弱点評価（本番の弱い分野）を CPU で測る: アダプター名（例 adapter_production_current）。GPU の学習と並行して動かせる。空なら何もしない'
+        required: false
+        default: ''
       fetch_key:
         description: '（Claude 用）ファイル渡し: 受け取る側の公開鍵（DER を URL 用 base64 にした 1 行）。入れると暗号化して取り出すだけを行う'
         required: false
@@ -106,6 +110,32 @@ jobs:
           W=$(dirname "$(find w -name 'eval_benchmark_2000.json' | head -1)")
           cp "$GITHUB_WORKSPACE/pipeline/reboot_v2_rules.json" "$W/"
           cd "$GITHUB_WORKSPACE" && python3 -c "import sys; sys.path.insert(0, 'pipeline'); import reboot_v2_pipeline as P; P.rescore_gate_from_cache('/tmp/rs/$W')"
+  weak_eval:
+    if: ${{ inputs.weak_eval != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          pip install -q -U kaggle six
+          pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -q transformers peft sentencepiece accelerate sacrebleu numba
+      - name: 弱点評価を CPU で測る（問題文と訳は表示しない）
+        env:
+          ADP: ${{ inputs.weak_eval }}
+        run: |
+          set -o pipefail
+          case "$ADP" in adapter_production_current|adapter_reboot_v2|adapter_reboot_v2_best) ;; *) echo "アダプター名が違います"; exit 2;; esac
+          mkdir -p /tmp/we && cd /tmp/we
+          kaggle datasets download "$KAGGLE_USERNAME/magi-store" -f store.pack -p . -o -q
+          for z in *.zip; do [ -f "$z" ] && unzip -qo "$z"; done
+          mkdir -p w && tar -xf store.pack -C w --wildcards "*$ADP/*" '*eval_benchmark_field_regression_weak.jsonl'
+          W=$(dirname "$(find w -name 'eval_benchmark_field_regression_weak.jsonl' | head -1)")
+          cp "$GITHUB_WORKSPACE/pipeline/reboot_v2_rules.json" "$W/"
+          cd "$GITHUB_WORKSPACE" && python tools/weak_eval_cpu.py "/tmp/we/$W" "$ADP" 2>&1 | grep -v "→" | tail -40
   fetch:
     if: ${{ inputs.fetch_key != '' }}
     permissions:

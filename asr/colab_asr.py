@@ -56,11 +56,19 @@ def is_held(lock: dict | None, now: float | None = None) -> bool:
     return not (w and now - w > STALE_S)
 
 
+def lock_exists() -> bool:
+    """札のデータセットがあるか。無いデータセットに status を聞くと Kaggle は 404 ではなく 403 を返すことがある
+    （12-21 に Actions で確認）ので、自分のデータセットの一覧で確かめる。一覧を取れなければ例外。"""
+    rc, out = ka._kaggle('datasets', 'list', '--mine', '--search', LOCK_SLUG, '--csv')
+    if rc != 0:
+        raise RuntimeError(f'データセットの一覧を取れません: {out[-200:]}')
+    return f'/{LOCK_SLUG}' in out
+
+
 def read_lock() -> tuple[dict | None, str]:
     """(札, ログの末尾)。札のデータセットが無ければ (None, '')。あるのに読めなければ例外（空きとは言えない）。"""
     ds = f'{ka._user()}/{LOCK_SLUG}'
-    rc, out = ka._kaggle('datasets', 'status', ds)
-    if rc == 404:
+    if not lock_exists():
         return None, ''
     d = tempfile.mkdtemp(prefix='asrlock_')
     rc, out = ka._kaggle('datasets', 'download', ds, '-p', d, '--unzip', '-o', '-q')
@@ -99,8 +107,13 @@ def write_lock(held: bool, note: str = '', log_path: str = '') -> bool:
         open(f'{d}/colab_log.txt', 'w', encoding='utf-8').write(txt)
         ds = f'{ka._user()}/{LOCK_SLUG}'
         json.dump({'title': LOCK_SLUG, 'id': ds, 'licenses': [{'name': 'other'}]}, open(f'{d}/dataset-metadata.json', 'w'))
-        rc, _ = ka._kaggle('datasets', 'status', ds)
-        if rc == 404:
+        try:
+            exists = lock_exists()
+        except RuntimeError as e:
+            shutil.rmtree(d, ignore_errors=True)
+            log('⚠️ 札を書けませんでした:', repr(e)[:200])
+            return False
+        if not exists:
             rc, out = ka._kaggle('datasets', 'create', '-p', d, '-q')
         else:
             rc, out = ka._kaggle('datasets', 'version', '-p', d, '-m', 'lock', '-q', '-d')

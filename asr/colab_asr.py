@@ -366,6 +366,11 @@ def run(max_hours: float, sha: str, use_drive: bool = True) -> int:
         log('次: ' + ('学習は完了しています' if st == 'done' else '同じセルをもう一度実行すると続きから進みます'))
         rc = 0
         return rc
+    except KeyboardInterrupt:
+        log('⏹️ 止められました。保管場所へは戻しません（次回はドライブの最後の写しから再開します）')
+        if drive_store and state['entry_started']:
+            mirror_to_drive(store_out, drive_store, seen)
+        return 130
     finally:
         stop.set()
         write_lock(False, f'end rc={rc}', LOG)

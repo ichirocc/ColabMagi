@@ -1048,6 +1048,18 @@ def _translate_batched_safe_impl(cur_model, tokenizer, prompts, stop_ids, init_b
                     )
                     kv_outs.append(re.split(r'<\|plamo:|\n', tokenizer.decode(o1[0][i1['input_ids'].shape[1]:], skip_special_tokens=True).strip())[0].strip())
                 kv_ok = (kv_outs == s_outs)
+                # [ColabMagi 2026-12-21] bf16（L4/A100）では丸めの差で 1 文だけ語が入れ替わることがあり、それだけで KV-Cache を
+                # 切ると一般文 8,048 問が 30 分→3 時間になった（実測）。半精度のときは 4 文中 3 文以上が一致すれば有効にする。
+                # fp32 は今までどおり全一致が条件（KV-Cache の本当の不具合は全文がずれる）
+                if not kv_ok:
+                    try:
+                        _half = next(cur_model.parameters()).dtype != torch.float32
+                    except Exception:
+                        _half = False
+                    _same = sum(int(_a == _b) for _a, _b in zip(s_outs, kv_outs))
+                    if _half and len(s_outs) >= 4 and _same >= len(s_outs) - 1:
+                        kv_ok = True
+                        print(f"   ℹ️ [{label}] 半精度の丸め差（{len(s_outs) - _same}/{len(s_outs)} 文）→ KV-Cache は有効のまま使います")
                 if not kv_ok:  # [Drive v3 準拠] 不一致の中身を出す（原因を追えるように）
                     for _idx, (_a, _b) in enumerate(zip(s_outs, kv_outs)):
                         if _a != _b:

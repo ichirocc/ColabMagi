@@ -211,6 +211,15 @@ def main():
             log(f'🔧 RNNT の損失で学習していた保存を TDT 用に並べ替えました（global_step {ck_m.get("global_step")}）。'
                 '最良の記録とバッチの大きさは取り直します')
         del ck_m
+    if cuda and st.get('batch_sec') and not a.batch_sec:
+        # 測った GPU と容量が違えば測り直す（Kaggle T4 15GB で測った値を Colab の L4 24GB / A100 40GB でそのまま使うと
+        # 半分ほどしか使えず遅い。逆に大きい GPU の値を T4 で使うと OOM）。再開位置は旧バッチの並びから換算されるので安全
+        now_gib = round(torch.cuda.get_device_properties(0).total_memory / 2**30, 1)
+        was_gib = st.get('batch_gpu_gib') or 14.6  # 記録の無い値は Kaggle T4（14.6GiB）で測ったもの
+        if abs(now_gib - was_gib) > 0.1 * was_gib:
+            log(f'GPU の容量が違う（測ったとき {was_gib}GiB → 今 {now_gib}GiB）のでバッチの大きさを測り直します')
+            st.setdefault('legacy_batch_sec', st['batch_sec'])
+            st.pop('batch_sec', None)
     batch_sec = a.batch_sec or st.get('batch_sec') or 0
     if not batch_sec:
         if cuda:
@@ -223,6 +232,7 @@ def main():
                                         cands or [60], a.vram_frac, a.lr_enc, a.lr_head)
             model.cpu()
             torch.cuda.empty_cache()
+            st['batch_gpu_gib'] = round(torch.cuda.get_device_properties(0).total_memory / 2**30, 1)
         else:
             batch_sec = 60
     if os.environ.get('ASR_BATCH_SEC_SCALE'):  # OOM からの再開: 親が半分を指示

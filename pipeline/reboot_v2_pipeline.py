@@ -2436,7 +2436,7 @@ def _synth_repetition_pairs(rows, max_per_kind: int, seed: int, exclude_keys=Non
             and (r.get('src_lang'), r.get('tgt_lang'), r.get('source')) not in exclude_keys
             and not _has_repetition_loop(r['target'])]
     pool.sort(key=lambda r: -len(r['target']))  # 長い文を優先
-    pool = pool[:max(1, max_per_kind * 4)]
+    pool = pool[:max(1, max_per_kind * 8)]
     rng.shuffle(pool)
     out, counts, seen = [], {}, set()
     for r in pool:
@@ -2457,12 +2457,37 @@ def _synth_repetition_pairs(rows, max_per_kind: int, seed: int, exclude_keys=Non
             rej = t.replace('。', ' ').strip()
             if rej != t:
                 cands.append(('ja_period_dropped', rej))
+        # [ColabMagi 2026-12-22] 句をまるごと落とす癖（判定役 LLM で本番に負けた主因の一つ。日本語にする向きで多い）への対照ペア。
+        # 読点で区切った句を 1 つ抜いた訳を不正解側にする。正解側は人手の正解訳のまま
+        if counts.get('clause_dropped', 0) < max_per_kind:
+            _rej_cd = _drop_one_clause(t, r['tgt_lang'], rng)
+            if _rej_cd:
+                cands.append(('clause_dropped', _rej_cd))
+        if cands and any(k == 'clause_dropped' for k, _ in cands) and r['tgt_lang'] == 'ja' and rng.random() < 0.6:
+            cands = [c for c in cands if c[0] == 'clause_dropped']  # 日本語訳では句落ちを優先（負けが多い向き）
         for kind, rej in ([rng.choice(cands)] if cands else []):  # 1文につき1種類
             counts[kind] = counts.get(kind, 0) + 1
             seen.add(key)
             out.append({'src_lang': r['src_lang'], 'tgt_lang': r['tgt_lang'], 'source': r['source'],
                         'chosen': t, 'rejected': rej, 'glossary': [], 'domain': f'synth_{kind}'})
     return out, counts
+
+
+def _drop_one_clause(t: str, tgt_lang: str, rng):
+    """訳文から句を 1 つ抜いた文を返す（作れなければ None）。数字を含む句は抜かない（数字抜けは別の対照ペアが受け持つ）。"""
+    sep = '、' if tgt_lang == 'ja' else ','
+    parts = t.split(sep)
+    if len(parts) < 2:
+        return None
+    idx = [i for i, c in enumerate(parts) if len(c.strip()) >= (4 if tgt_lang == 'ja' else 8) and not re.search(r'[0-9０-９०-९]', c)
+           and i < len(parts) - 1]  # 文末の句（述語）は残す
+    if not idx:
+        return None
+    i = rng.choice(idx)
+    rej = sep.join(parts[:i] + parts[i + 1:]).strip()
+    if tgt_lang != 'ja' and rej:
+        rej = rej[0].upper() + rej[1:] if tgt_lang == 'vi' else rej
+    return rej if rej and rej != t and len(rej) >= len(t) * 0.4 else None
 
 
 def _build_repetition_onpolicy_pairs(model, tokenizer, rows, stop_ids, init_bs: int, max_sources: int = 600,

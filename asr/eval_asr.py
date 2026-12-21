@@ -25,7 +25,7 @@ import time
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from asr import asr_model as am, textnorm  # noqa: E402
+from asr import asr_model as am, ne_numbers, textnorm  # noqa: E402
 
 SETS = ['eval_confirm', 'eval_explore', 'eval_existing', 'eval_care', 'eval_silence']
 # Stage 3 用（rl_data.py が作る。--rl-data で場所を渡す）。どれも発話ごとに side = explore / confirm を持つ
@@ -104,6 +104,9 @@ def score_set(name: str, ents: list[dict], hyps: list[str], ctc: list[str] | Non
             r['hallucination_rate_ctc'] = sum(1 for p in per if p['hyp_ctc']) / max(1, len(per))
     else:
         r['cer'] = sum(p['d'] for p in per) / max(1, sum(p['n'] for p in per))
+        # アプリで見える形（数詞 -> アラビア数字。MagiTranslator の NeNumberNormalizer と同じ）での CER。参考値で採否には使わない
+        dn = [textnorm.cer_counts(ne_numbers.normalize(p['ref']), ne_numbers.normalize(p['hyp'])) for p in per]
+        r['cer_app'] = sum(d for d, _ in dn) / max(1, sum(n for _, n in dn))
         if ctc is not None:
             r['cer_ctc'] = sum(p['d_ctc'] for p in per) / max(1, sum(p['n'] for p in per))
     if name in SETS_RL:  # 探索側 / 確認側 を分けて数える（採否は確認側。探索側は誤りを見て対策してよい）

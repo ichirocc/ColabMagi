@@ -50,3 +50,14 @@ def test_terms_v2_and_repair():
     assert tn.care_side('गर् यो') == tn.care_side('गर्\u200dयो')   # 振り分けは保存時の形で決まる
     rw = rt.reward_terms([{'label': 'चाक सफा गर्छु', 'side': 'train'}, {'label': 'चाक उठाउनुहोस्', 'side': 'train'}])
     assert 'चाक' in rw['terms'] and 'सफा' not in rw['terms']
+
+
+def test_grpo_reward():
+    import pytest
+    torch = pytest.importorskip('torch')
+    from asr import grpo
+    assert grpo.reward('', '') == 1.0 and grpo.reward('', 'हो') == -2.0      # 無音: 空が正しい / 何か書いたら厳罰
+    assert grpo.reward('खुट्टा दुख्छ', 'खुट्टा दुख्छ') == 1.5                    # 完全一致＋重要語
+    assert 0 < grpo.reward('खुट्टा दुख्छ', 'कुटा दुख्छ') < 1.0                   # 重要語を落とすとボーナスなし
+    a = grpo.advantages(torch.tensor([[1., 1., 1.], [1., -2., 1.]]))
+    assert a[0].abs().sum() == 0 and a[1, 1] < 0 < a[1, 0]                    # 全員同じ報酬の群は 0（アンカーだけが効く）

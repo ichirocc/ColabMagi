@@ -57,6 +57,8 @@ def build_model(base_nemo: str, tokenizer_dir: str, spec_aug_strength: float = 1
             if isinstance(losses, (list, tuple)):
                 losses = torch.cat(list(losses), 0)
                 target_lengths = torch.cat(list(target_lengths), 0)
+            if getattr(model, '_asr_per_sample', False):  # 報酬つきの学習（grpo.py）は 1 件ずつの値を使う
+                return losses
             if red == 'mean_batch':
                 return losses.mean()
             if red == 'mean':

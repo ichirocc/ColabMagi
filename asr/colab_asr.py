@@ -323,6 +323,15 @@ def run(max_hours: float, sha: str, use_drive: bool = True) -> int:
                 log('🛑 学習データを取り込めませんでした:', out[-400:])
                 return 1
             log(f'📥 取り込み完了（{time.time() - tq:.0f} 秒）')
+        # Stage 1 が終わっていれば Stage 3 用データ（約 2GB）も取り込む（無ければ Stage 1 の判定までで終わる）
+        rl = f'{KIN}/{ka.RL_SLUG}'
+        s1 = (ka.progress_all(overlay) if overlay else cur['progress']).get('state', {})
+        if not os.path.exists(f'{rl}/rl_report.json'):
+            rcq, out = ka._kaggle('kernels', 'output', f'{user}/{ka.RL_SLUG}', '-p', rl, tries=2)
+            if rcq != 0 or not os.path.exists(f'{rl}/rl_report.json'):
+                log('ℹ️ Stage 3 用データは取り込めませんでした（Stage 1 だけ進めます）:', out[-200:])
+                shutil.rmtree(rl, ignore_errors=True)
+        log('Stage 1 の状態:', s1.get('status') or '途中', '/ Stage 3 用データ:', 'あり' if os.path.exists(f'{rl}/rl_report.json') else 'なし')
         # 5) Kaggle と同じプログラムを動かす
         ka.gpu_kernel('/content/asr_k', sha, with_store=True, budget_h=max_hours)
         state['entry_started'] = True

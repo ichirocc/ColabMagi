@@ -104,7 +104,9 @@ jobs:
             G=$(grep -oP '^GRANTED=\K[0-9.]+' /tmp/ledger.txt | tail -1)
             B=$(python -c "print(round(min(11.0, float('$G') - 0.3), 2))")
             echo "予約 ${G}h → ノートブックの持ち時間 ${B}h" | tee -a "$GITHUB_STEP_SUMMARY"
-            python asr/kaggle_asr.py gpu-kernel /tmp/k --sha "${{ github.sha }}" $WS --budget-h "$B"
+            # Stage 3 用データ（CPU ノートブック magi-asr-ne-rl の出力）ができていれば添付する
+            WR=""; if kaggle kernels status "$KAGGLE_USERNAME/magi-asr-ne-rl" 2>&1 | grep -qi complete; then WR="--with-rl"; fi
+            python asr/kaggle_asr.py gpu-kernel /tmp/k --sha "${{ github.sha }}" $WS $WR --budget-h "$B"
           fi
           kaggle kernels push -p /tmp/k
           echo "🚀 起動しました" | tee -a "$GITHUB_STEP_SUMMARY"

@@ -249,41 +249,49 @@ try:
     hb = '/tmp/asr_heartbeat'
     deadline = T_START + (BUDGET_H - 0.45) * 3600  # 最後の約27分は評価ゲート用に残す
     env = dict(os.environ, PYTORCH_CUDA_ALLOC_CONF='expandable_segments:True', PYTHONUNBUFFERED='1')
-    status = 'failed'
-    for attempt in range(4):
-        if os.path.exists(f'{STATE}/DONE'):
-            status = 'trained'; break
-        cmd = [sys.executable, '-u', f'{W}/code/asr/train_asr.py', '--data', data, '--base', base, '--ckpt-dir', STATE,
-               '--deadline', str(deadline), '--devices', str(devices), '--heartbeat', hb] + __TRAIN_ARGS__
-        rc, why = supervise(cmd, wall_ts=deadline + 0.25 * 3600, hb=hb, env=env)
-        print(f'学習プロセス終了 rc={rc} 理由={why}（{attempt + 1} 回目）', flush=True)
-        if os.path.exists(f'{STATE}/DONE'):
-            status = 'trained'; break
-        if os.path.exists(f'{STATE}/PAUSED') or why == 'wall':
-            status = 'paused'; break
-        if rc == 76 or os.path.exists(f'{STATE}/OOM'):  # OOM → バッチを半分にして続きから（2 枚のまま）
-            st = json.load(open(f'{STATE}/train_state.json'))
-            st['batch_sec'] = max(24.0, st.get('batch_sec', 240) / 2)
-            json.dump(st, open(f'{STATE}/train_state.json', 'w'))
-            print('💥 OOM → 1 枚あたり', st['batch_sec'], '秒に縮めて再開', flush=True)
-            continue
-        if rc == 77 or os.path.exists(f'{STATE}/NAN'):  # NaN/inf で止めた → 最後の正常な last.ckpt から 1 回だけやり直す
-            nan_n = fl.get('nan_restarts', 0) + 1
-            fl['nan_restarts'] = nan_n; json.dump(fl, open(flags, 'w'))
-            print(f'🛑 学習が NaN/inf で止まりました（{nan_n} 回目）', flush=True)
-            if nan_n <= 2 and time.time() < deadline:
+    dv = {'n': devices}
+
+    def train_loop(sdir, targs, dl):
+        """学習を見張りながら動かす（OOM → バッチ半分、NaN → やり直し、固まり → 1 枚）。'trained' / 'paused' / 'failed' を返す。"""
+        status = 'failed'
+        for attempt in range(4):
+            if os.path.exists(f'{sdir}/DONE'):
+                status = 'trained'; break
+            cmd = [sys.executable, '-u', f'{W}/code/asr/train_asr.py', '--data', data, '--base', base, '--ckpt-dir', sdir,
+                   '--deadline', str(dl), '--devices', str(dv['n']), '--heartbeat', hb] + targs
+            rc, why = supervise(cmd, wall_ts=dl + 0.25 * 3600, hb=hb, env=env)
+            print(f'学習プロセス終了 rc={rc} 理由={why}（{attempt + 1} 回目）', flush=True)
+            if os.path.exists(f'{sdir}/DONE'):
+                status = 'trained'; break
+            if os.path.exists(f'{sdir}/PAUSED') or why == 'wall':
+                status = 'paused'; break
+            if rc == 76 or os.path.exists(f'{sdir}/OOM'):  # OOM → バッチを半分にして続きから（2 枚のまま）
+                st = json.load(open(f'{sdir}/train_state.json'))
+                st['batch_sec'] = max(24.0, st.get('batch_sec', 240) / 2)
+                json.dump(st, open(f'{sdir}/train_state.json', 'w'))
+                print('💥 OOM → 1 枚あたり', st['batch_sec'], '秒に縮めて再開', flush=True)
                 continue
-            status = 'failed'; break
-        if (why == 'freeze' or attempt >= 1) and devices > 1:  # 2 枚の同期で固まった・原因不明で続けて落ちた → 1 枚で続ける
-            fl['no_ddp'] = True; json.dump(fl, open(flags, 'w')); devices = 1
-            print('🧊 2 枚の学習が固まったので 1 枚に切り替えて続きから', flush=True)
-            continue
-        if time.time() > deadline:
-            status = 'paused'; break
-        if attempt >= 1:
-            break  # 2 回続けて原因不明の失敗 → 止める（ログを見て直す）
+            if rc == 77 or os.path.exists(f'{sdir}/NAN'):  # NaN/inf で止めた → 最後の正常な last.ckpt から 1 回だけやり直す
+                nan_n = fl.get('nan_restarts', 0) + 1
+                fl['nan_restarts'] = nan_n; json.dump(fl, open(flags, 'w'))
+                print(f'🛑 学習が NaN/inf で止まりました（{nan_n} 回目）', flush=True)
+                if nan_n <= 2 and time.time() < dl:
+                    continue
+                status = 'failed'; break
+            if (why == 'freeze' or attempt >= 1) and dv['n'] > 1:  # 2 枚の同期で固まった・原因不明で続けて落ちた → 1 枚で続ける
+                fl['no_ddp'] = True; json.dump(fl, open(flags, 'w')); dv['n'] = 1
+                print('🧊 2 枚の学習が固まったので 1 枚に切り替えて続きから', flush=True)
+                continue
+            if time.time() > dl:
+                status = 'paused'; break
+            if attempt >= 1:
+                break  # 2 回続けて原因不明の失敗 → 止める（ログを見て直す）
+        return status
+
+    status = train_loop(STATE, __TRAIN_ARGS__, deadline)
     res['train_status'] = status
-    if status == 'trained' and os.path.exists(f'{STATE}/best.ckpt') and time.time() < T_START + (BUDGET_H - 0.3) * 3600:
+    if (status == 'trained' and os.path.exists(f'{STATE}/best.ckpt') and not os.path.exists(f'{STATE}/GATED')
+            and time.time() < T_START + (BUDGET_H - 0.3) * 3600):
         prev_eval = f'{ADOPTED}/eval.json'
         cand_eval = f'{STORE_OUT}/eval_candidate.json'
         rc, why = supervise([sys.executable, '-u', f'{W}/code/asr/eval_asr.py', '--data', data, '--base', base,
@@ -300,6 +308,67 @@ try:
                 print('✅ 採用（保管場所の adopted/ に保存。本番アプリへの反映はしない）', flush=True)
             else:
                 print('↩️ 不採用（前回の採用モデルのまま）:', ev['decision']['reason'], flush=True)
+            open(f'{STATE}/GATED', 'w').write(json.dumps(ev['decision'], ensure_ascii=False))  # 判定は 1 回だけ（次回以降は Stage 3 へ）
+            status = 'evaluated'
+    # ---- Stage 3（仕上げ）: 3a = 新しい介護の文と「何も書かない」音での追加学習 → 3b = 報酬つきの学習（§4.3）。
+    # それぞれ別の保存場所（state_s3a / state_s3b）で、Stage 1 の採用モデルから出発し、合否判定（悪化なら自動で元のまま）を通す。
+    # 判定では、前の採用モデルも新しい評価セット（介護文・短い語・日本語・雑音）で測り直して比べる
+    rl = [os.path.dirname(os.path.dirname(p)) for p in glob.glob('/kaggle/input/**/manifests/rl_pos.jsonl', recursive=True)]
+    res['stage3'] = {}
+    if rl and os.path.exists(f'{ADOPTED}/model.ckpt') and os.path.exists(f'{STATE}/DONE'):
+        rl = rl[0]
+        rl_id = json.load(open(f'{rl}/rl_report.json')).get('finished', '') + '|' + data_id
+        if shutil.disk_usage('/tmp').free > 12e9:
+            shutil.copytree(rl, '/tmp/asr_rl', dirs_exist_ok=True)
+            rl = '/tmp/asr_rl'
+        PHASES = (('s3a', ['--epochs', '2', '--lr-head', '1e-4', '--lr-enc', '1e-5', '--warmup', '200']),
+                  ('s3b', ['--epochs', '1', '--lr-head', '5e-5', '--lr-enc', '5e-6', '--warmup', '100', '--grpo']))
+        for name, extra in PHASES:
+            S3 = f'{STORE_OUT}/state_{name}'
+            os.makedirs(S3, exist_ok=True)
+            old3 = open(f'{S3}/DATA_ID').read().strip() if os.path.exists(f'{S3}/DATA_ID') else ''
+            if old3 and old3 != rl_id:
+                shutil.rmtree(S3); os.makedirs(S3)
+            open(f'{S3}/DATA_ID', 'w').write(rl_id)
+            if os.path.exists(f'{S3}/GATED'):
+                res['stage3'][name] = 'done'
+                continue
+            if time.time() > T_START + (BUDGET_H - 1.2) * 3600:
+                res['stage3'][name] = 'no_time'; status = 'paused'
+                break
+            dl3 = T_START + (BUDGET_H - 0.75) * 3600  # 判定（2 モデル × 評価セット全部）に約 45 分残す
+            targs = ['--train-layers', '6', '--vram-frac', '0.80', '--val-every', '400', '--save-every', '200', '--workers', '-1',
+                     '--rl-data', rl, '--init-from', f'{ADOPTED}/model.ckpt'] + extra
+            st3 = train_loop(S3, targs, dl3)
+            print(f'Stage 3 {name}: 学習 {st3}', flush=True)
+            res['stage3'][name] = st3
+            if st3 != 'trained':
+                status = 'paused' if st3 == 'paused' else 'failed'
+                break
+            if not os.path.exists(f'{S3}/best.ckpt'):
+                shutil.copy(f'{S3}/last.ckpt', f'{S3}/best.ckpt')
+            cand3, prev3 = f'{STORE_OUT}/eval_{name}.json', f'{STORE_OUT}/eval_{name}_prev.json'
+            rc, why = supervise([sys.executable, '-u', f'{W}/code/asr/eval_asr.py', '--data', data, '--base', base, '--rl-data', rl,
+                                 '--model', f'nemo:{S3}/best.ckpt', '--out', cand3,
+                                 '--prev-model', f'nemo:{ADOPTED}/model.ckpt', '--prev-out', prev3],
+                                wall_ts=T_START + BUDGET_H * 3600, env=env)
+            if rc != 0 or not os.path.exists(cand3):
+                print(f'⚠️ Stage 3 {name}: 判定が終わりませんでした rc={rc} {why}（次回やり直す）', flush=True)
+                res['stage3'][name] = 'gate_pending'; status = 'paused'
+                break
+            ev3 = json.load(open(cand3))
+            res['stage3'][name] = ev3['decision']
+            if ev3['decision']['adopt']:
+                shutil.copy(f'{ADOPTED}/model.ckpt', f'{ADOPTED}/model_before_{name}.ckpt')  # 1 つ前を残す（手で戻せるように）
+                shutil.copy(f'{S3}/best.ckpt', f'{ADOPTED}/model.ckpt')
+                shutil.copy(cand3, f'{ADOPTED}/eval.json')
+                print(f'✅ Stage 3 {name}: 採用（本番アプリへの反映はしない）', ev3['decision']['reason'], flush=True)
+            else:
+                print(f'↩️ Stage 3 {name}: 不採用（前の採用モデルのまま）:', ev3['decision']['reason'], flush=True)
+            open(f'{S3}/GATED', 'w').write(json.dumps(ev3['decision'], ensure_ascii=False))
+            for f in ('last.ckpt', 'best.ckpt'):  # 判定が済んだ段の重みは保管場所から外す（1 つ約 2GB。採用ぶんは adopted/ にある）
+                if os.path.exists(f'{S3}/{f}'):
+                    os.remove(f'{S3}/{f}')
             status = 'evaluated'
     # 採用モデルを MagiTranslator アプリの Parakeet と同じ形式（Parakeet_ja_v4 と同じファイル構成）に書き出す。採用が変わったときだけ。
     # 書き出し用の部品は学習の環境と混ぜない（--target の別フォルダに --no-deps で入れ、書き出しの子プロセスだけが見る）
@@ -555,7 +624,7 @@ def rl_kernel(kdir: str, sha: str, rl_args: list[str] | None = None):
     })
 
 
-def gpu_kernel(kdir: str, sha: str, with_store: bool, budget_h: float = 10.8):
+def gpu_kernel(kdir: str, sha: str, with_store: bool, budget_h: float = 10.8, with_rl: bool = False):
     u = _user()
     code = (GPU_ENTRY.replace('__SHA__', repr(sha)).replace('__REPO__', repr(REPO_URL))
             .replace('__BUDGET_H__', repr(float(budget_h))).replace('__NEMO__', NEMO_VERSION)
@@ -567,7 +636,8 @@ def gpu_kernel(kdir: str, sha: str, with_store: bool, budget_h: float = 10.8):
         'kernel_type': 'script', 'is_private': True, 'enable_gpu': True, 'enable_internet': True,
         'machine_shape': 'NvidiaTeslaT4',
         'dataset_sources': [f'{u}/{STORE_SLUG}'] if with_store else [], 'competition_sources': [],
-        'kernel_sources': [f'{u}/{DATA_SLUG}'], 'model_sources': [],
+        # Stage 3 用データ（magi-asr-ne-rl の出力）は、できていれば添付する（無ければ Stage 1 だけ進む）
+        'kernel_sources': [f'{u}/{DATA_SLUG}'] + ([f'{u}/{RL_SLUG}'] if with_rl else []), 'model_sources': [],
     })
 
 
@@ -861,6 +931,7 @@ def main():
     a1 = sub.add_parser('data-kernel'); a1.add_argument('dir'); a1.add_argument('--sha', required=True)
     a2 = sub.add_parser('gpu-kernel'); a2.add_argument('dir'); a2.add_argument('--sha', required=True)
     a2.add_argument('--with-store', action='store_true'); a2.add_argument('--budget-h', type=float, default=10.8)
+    a2.add_argument('--with-rl', action='store_true')
     a3 = sub.add_parser('collect'); a3.add_argument('outdir'); a3.add_argument('store_dir')
     a3.add_argument('--current', default=None, help='今の保管場所の塊（無ければ空文字）。指定すると巻き戻りを検査する')
     a3.add_argument('--run-id', default='')
@@ -904,7 +975,7 @@ def main():
             with open(gh, 'a') as f:
                 f.write(f'next={"train" if ok else ""}\n')
     elif a.cmd == 'gpu-kernel':
-        gpu_kernel(a.dir, a.sha, a.with_store, a.budget_h)
+        gpu_kernel(a.dir, a.sha, a.with_store, a.budget_h, a.with_rl)
     else:
         res = collect(a.outdir, a.store_dir, a.current, a.run_id)
         print(json.dumps(res, ensure_ascii=False, indent=1))

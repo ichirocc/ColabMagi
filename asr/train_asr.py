@@ -214,8 +214,13 @@ def main():
     batch_sec = a.batch_sec or st.get('batch_sec') or 0
     if not batch_sec:
         if cuda:
+            # 試す大きさは GPU の容量から絞る（T4 15GB / Colab Pro の L4 23GB・A100 40GB）。実測では 12 秒 × 20 件（240 秒）で
+            # 約 9.5GiB ＝ 1 秒あたり約 0.04GiB。明らかに入らない大きさから試して OOM を踏む回数を減らす
+            # （損失の計算中の OOM は、まれに CUDA ごと落ちて捕まえられないことがある）
+            tot_gib = torch.cuda.get_device_properties(0).total_memory / 2**30
+            cands = [c for c in [1920, 1440, 1200, 960, 720, 600, 480, 360, 240, 180, 120, 60] if c <= tot_gib * a.vram_frac / 0.035]
             batch_sec = probe_batch_sec(model, enc_top, head, model.tokenizer.vocab_size,
-                                        [960, 720, 600, 480, 360, 240, 180, 120, 60], a.vram_frac, a.lr_enc, a.lr_head)
+                                        cands or [60], a.vram_frac, a.lr_enc, a.lr_head)
             model.cpu()
             torch.cuda.empty_cache()
         else:

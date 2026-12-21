@@ -2325,7 +2325,10 @@ def _select_cpo_pool(rows: list, pcfg: dict, seed: int):
     rng.shuffle(hard)
     rng.shuffle(easy)
     max_total = int(pcfg.get('max_total', 600))
-    hard = hard[:max_total]
+    # [ColabMagi 2026-12-21] 誤り文が上限を埋めると正しく訳せた文が 0 件になり（実測 hard 600 / easy 0）、
+    # 60・70・80 分のように「できていた数」を忘れて退行した（Blind ne->ja -4）。上限の一定割合は正しく訳せた文に残す。
+    reserve = min(len(easy), int(max_total * float(pcfg.get('easy_min_share', 0.4))))
+    hard = hard[:max(0, max_total - reserve)]
     n_easy = max(int(pcfg.get('min_easy', 120)), int(len(hard) * float(pcfg.get('easy_per_hard', 1.0))))
     easy = easy[:max(0, min(n_easy, max_total - len(hard)))]
     keep = {id(r) for r in hard + easy}

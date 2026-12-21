@@ -41,5 +41,7 @@ def test_pool_selection_takes_all_errors_and_matching_easy():
     assert info == {'pool': 55, 'hard': 5, 'easy': 10, 'hard_by_kind': {'time': 5}}
     assert len(out) == 16 and out[0]['source'] == 'u'
     out2, info2 = P._select_cpo_pool(rows, {'min_easy': 3, 'max_total': 4}, 1)
-    assert info2['hard'] == 4 and info2['easy'] == 0
+    assert info2['hard'] == 3 and info2['easy'] == 1   # 上限の 4 割（切り捨て 1 件）は正しく訳せた文に残す
+    out3, info3 = P._select_cpo_pool(rows, {'max_total': 4, 'easy_min_share': 0.0}, 1)
+    assert info3['hard'] == 4 and info3['easy'] == 0
     assert P._select_cpo_pool(rows[:1], {}, 1) == (rows[:1], None)

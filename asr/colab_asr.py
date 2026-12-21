@@ -57,6 +57,7 @@ def is_held(lock: dict | None, now: float | None = None) -> bool:
     return not (w and now - w > STALE_S)
 
 
+LAST_PUSH = '/content/asr_last_push.json'  # この Colab が最後に保管場所へ戻した世代
 SHARED_SLUG = 'magi-colab-lock'  # 翻訳と共通の札（無料の Colab は GPU を同時に 1 つしか使えない → 翻訳と音声で順番に使う）
 
 
@@ -267,7 +268,16 @@ def run(max_hours: float, sha: str, use_drive: bool = True) -> int:
         shutil.rmtree(KOUT, ignore_errors=True)
         os.makedirs(f'{KIN}/{ka.STORE_SLUG}', exist_ok=True)
         os.makedirs(KOUT, exist_ok=True)
-        pack = ka.fetch_store(f'{KIN}/{ka.STORE_SLUG}')
+        # 自分（この Colab・ドライブ）が最後に戻した世代より古い版が届いたら取り直す（保存直後は前の版が届くことがある）
+        min_gen = None
+        for fp in (LAST_PUSH, os.path.join(drive_store, 'LINEAGE.json') if drive_store else ''):
+            try:
+                g = int(json.load(open(fp))['gen']) if fp and os.path.exists(fp) else None
+            except Exception:  # noqa: BLE001
+                g = None
+            if g is not None:
+                min_gen = g if min_gen is None else max(min_gen, g)
+        pack = ka.fetch_store(f'{KIN}/{ka.STORE_SLUG}', min_gen=min_gen)
         cur = ka.pack_info(pack) if pack else None
         log('保管場所:', json.dumps(cur, ensure_ascii=False) if cur else '（まだ無い）')
         if not pack:
@@ -353,7 +363,7 @@ def run(max_hours: float, sha: str, use_drive: bool = True) -> int:
             json.dump({'gen': cur['gen'], 'progress': cur['progress']}, open(f'{store_out}/PREV.json', 'w'))
             open(f'{store_out}/STORE_GEN', 'w').write(str(int(cur['gen']) + 1))
         shutil.copyfile(LOG, f'{KOUT}/colab.log')
-        now_pack = ka.fetch_store('/content/store_now')
+        now_pack = ka.fetch_store('/content/store_now', min_gen=int(cur['gen']))
         res = ka.collect(KOUT, '/content/store_new', current_pack=now_pack or '', run_id='colab')
         if res.get('store_refused'):
             log('🛑 保管場所は置き換えません:', res['store_refused'], '（途中経過はドライブに残っています）')
@@ -368,6 +378,7 @@ def run(max_hours: float, sha: str, use_drive: bool = True) -> int:
         if ka.store_state() != 'ready':
             log('⚠️ 保管場所の新しい版がまだ処理中です')
         new = ka.pack_info('/content/store_new/asr_store.pack')
+        json.dump({'gen': new['gen']}, open(LAST_PUSH, 'w'))
         if drive_store:  # 次に切れたときの出発点は、いま戻した版
             json.dump({'gen': new['gen'], 'progress': new['progress']}, open(f'{drive_store}/LINEAGE.json', 'w'))
         log('✅ 保管場所へ戻しました:', json.dumps(new, ensure_ascii=False), f'/ 経過 {(time.time() - t0) / 3600:.2f} 時間')

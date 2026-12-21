@@ -696,8 +696,25 @@ def store_state(wait_s: int = 900) -> str:
         time.sleep(20)
 
 
-def fetch_store(dst: str) -> str:
-    """今の保管場所の塊（asr_store.pack）を dst に取ってくる。パスを返す。保管場所が無ければ ''。"""
+def fetch_store(dst: str, min_gen: int | None = None, wait_s: int = 600) -> str:
+    """今の保管場所の塊（asr_store.pack）を dst に取ってくる。パスを返す。保管場所が無ければ ''。
+    min_gen: 自分が最後に保存した世代。保存の直後は status が ready でも 1 つ前の版が届くことがある（翻訳側で 12-21 に実害）
+    ので、届いた世代がこれより古ければ 20 秒おきに最大 wait_s 秒取り直し、それでも古ければ止める。"""
+    if min_gen is not None:
+        t0 = time.time()
+        while True:
+            pack = _fetch_store_once(dst)
+            g = pack_info(pack)['gen'] if pack else -1
+            if g >= min_gen:
+                return pack
+            if time.time() - t0 > wait_s:
+                raise SystemExit(f'保管場所が古い版のまま届きます（世代 {g} < 最後に保存した {min_gen}）。古い中身で上書きしないよう止めます')
+            print(f'⏳ 保管場所の新しい版がまだ届きません（世代 {g} < {min_gen}）。20 秒後に取り直します', flush=True)
+            time.sleep(20)
+    return _fetch_store_once(dst)
+
+
+def _fetch_store_once(dst: str) -> str:
     st = store_state()
     if st == 'none':
         return ''

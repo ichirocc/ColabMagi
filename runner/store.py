@@ -186,8 +186,64 @@ def wait_ready(max_s: int = 900, sleep=None) -> bool:
         sleep(15)
 
 
-def pull(work: str) -> None:
-    """magi-store の最新バージョン → work。"""
+GEN_FILE = 'magi_flags/store_gen.json'  # 保存のたびに書く通し印。取り出した中身が「自分が最後に保存した版」かを見分ける
+GEN_WAIT_S = 600                        # 1 つ前の版が届いたとき、新しい版が届くまで待つ上限
+
+
+def _last_gen_path(work: str) -> str:
+    return os.path.abspath(work).rstrip('/') + '.lastgen.json'
+
+
+def _read_gen(path: str) -> dict:
+    try:
+        return json.load(open(path, encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+
+
+def _pack_gen(pack: str) -> dict:
+    try:
+        with tarfile.open(pack) as t:
+            f = t.extractfile(GEN_FILE)
+            return json.load(f) if f else {}
+    except (KeyError, OSError, ValueError, tarfile.TarError):
+        return {}
+
+
+def is_stale(pulled: dict, last: dict) -> bool:
+    """取り出した版が、この場所から最後に保存した版より古いか。印が無い・別の場所からの新しい保存は古くない。"""
+    if not last or not last.get('ts'):
+        return False
+    if pulled.get('gen') == last.get('gen'):
+        return False
+    return float(pulled.get('ts') or 0) < float(last['ts'])
+
+
+def pull(work: str, sleep=None) -> None:
+    """magi-store の最新バージョン → work。
+    [2026-12-21] 保存の直後は、状態が ready でも 1 つ前の版が届くことがある（実測: loop の保存の直後に gate が取り出して、
+    loop の成果と再開の印が cpo 終了時の中身に戻り、以後の保存でその古い中身が上書きされた）。保存のたびに通し印を入れ、
+    自分が最後に保存した版より古い中身が届いたら、新しい版が届くまで取り直す。届かなければ止める（古い中身で進めない）。"""
+    import time
+    sleep = sleep or time.sleep
+    last = _read_gen(_last_gen_path(work))
+    t0 = time.time()
+    while True:
+        pack = _download_pack(work)
+        got = _pack_gen(pack)
+        if not is_stale(got, last):
+            break
+        if time.time() - t0 > GEN_WAIT_S:
+            raise RuntimeError(f'保管場所から 1 つ前の版しか届きません（{GEN_WAIT_S} 秒待ちました）。古い中身で進めると直前のステージの成果が消えるので止めます。少し待ってからやり直してください')
+        print('⏳ 保管場所から 1 つ前の版が届きました。新しい版が届くまで取り直します', flush=True)
+        sleep(20)
+    os.makedirs(work, exist_ok=True)
+    with tarfile.open(pack) as t:
+        t.extractall(work)  # mtime も復元される
+    print(f'⬇️ {_dataset()} → {work}')
+
+
+def _download_pack(work: str) -> str:
     side = _side(work)
     shutil.rmtree(side, ignore_errors=True)
     os.makedirs(side, exist_ok=True)
@@ -203,10 +259,7 @@ def pull(work: str) -> None:
             os.remove(os.path.join(side, z))
     if not os.path.isfile(pack):
         raise RuntimeError(f'{PACK} がデータセットにありません（移行ノートブックを先に実行）')
-    os.makedirs(work, exist_ok=True)
-    with tarfile.open(pack) as t:
-        t.extractall(work)  # mtime も復元される
-    print(f'⬇️ {_dataset()} → {work}')
+    return pack
 
 
 def _build_pack(work: str, prev_pack: str | None, out_pack: str, allow_promote: bool, pending: bool,
@@ -247,10 +300,16 @@ def push(work: str, message: str, allow_promote: bool = False, pending: bool = F
          replace_prefixes=(), mirror_prefixes=(), timeout: float | None = None) -> None:
     """work → magi-store の新しいバージョン。timeout（秒）を渡すと、送信がそれ以上かかったら RuntimeError にする
     （学習の途中保存用: 送信が固まっても学習を止めない）。"""
+    import time
+    import uuid
     side = _side(work)
     dist = os.path.join(side, 'dist')
     shutil.rmtree(dist, ignore_errors=True)
     os.makedirs(dist)
+    gen = {'gen': uuid.uuid4().hex, 'ts': time.time()}
+    os.makedirs(os.path.join(work, 'magi_flags'), exist_ok=True)
+    with open(os.path.join(work, GEN_FILE), 'w', encoding='utf-8') as f:
+        json.dump(gen, f)
     _build_pack(work, os.path.join(side, PACK), os.path.join(dist, PACK), allow_promote, pending, drop_prefixes,
                 replace_prefixes, mirror_prefixes)
     with open(os.path.join(dist, 'dataset-metadata.json'), 'w', encoding='utf-8') as f:
@@ -261,6 +320,8 @@ def push(work: str, message: str, allow_promote: bool = False, pending: bool = F
         print(f'ℹ️ {e} → そのまま保存を試します')
     _kaggle('datasets', 'version', '-p', dist, '-m', message[:200], '-q', **({'timeout': timeout} if timeout else {}))
     shutil.copy2(os.path.join(dist, PACK), os.path.join(side, PACK))  # 次の push の基準
+    with open(_last_gen_path(work), 'w', encoding='utf-8') as f:  # 次の pull が「これより古い版」を見分ける
+        json.dump(gen, f)
     if not allow_promote:
         print('🛡️ 本番ファイル(personal_lora.gguf 等)は前のバージョンのまま（allow_promote=False）')
     if pending:

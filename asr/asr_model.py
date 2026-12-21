@@ -96,6 +96,16 @@ def fix_tdt_loss(model) -> bool:
         loss_name = 'tdt_pytorch'
         loss_kwargs = {'durations': list(loss_kwargs['durations']), 'sigma': float(loss_kwargs.get('sigma', 0.0))}
     model.loss = RNNTLoss(num_classes=n, loss_name=loss_name, loss_kwargs=loss_kwargs)
+    # 正解が全部空のバッチ（無音だけ）は正解の表の幅が 0 になる。GPU の TDT の計算は行ごとに labels[u] を読むので、
+    # 幅 0 の表だと範囲外を読む（CUDA の不正アクセスで落ちるおそれ。NaN 対策では拾えない）→ 幅 1 にしてから渡す
+    inner0 = model.loss._loss
+    fwd0 = inner0.forward
+
+    def forward_pad(acts, labels, act_lens, label_lens):
+        if labels.shape[1] == 0:
+            labels = labels.new_zeros((labels.shape[0], 1))
+        return fwd0(acts=acts, labels=labels, act_lens=act_lens, label_lens=label_lens)
+    inner0.forward = forward_pad
     if loss_name == 'tdt_pytorch':  # PyTorch 版は中で .cuda() を直書きしている → CPU ではその場に置いたままにする
         inner = model.loss._loss
         fwd = inner.forward

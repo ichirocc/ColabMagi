@@ -40,6 +40,7 @@ BUSY_RC = 6
 DRIVE_DIR = '/content/drive/MyDrive/MagiASR'
 KIN, KOUT = '/kaggle/input', '/kaggle/working'
 LOG = '/content/asr_colab.log'
+T0 = time.time()
 
 
 def log(*a):
@@ -56,19 +57,22 @@ def is_held(lock: dict | None, now: float | None = None) -> bool:
     return not (w and now - w > STALE_S)
 
 
-def lock_exists() -> bool:
+SHARED_SLUG = 'magi-colab-lock'  # 翻訳と共通の札（無料の Colab は GPU を同時に 1 つしか使えない → 翻訳と音声で順番に使う）
+
+
+def lock_exists(slug: str = LOCK_SLUG) -> bool:
     """札のデータセットがあるか。無いデータセットに status を聞くと Kaggle は 404 ではなく 403 を返すことがある
     （12-21 に Actions で確認）ので、自分のデータセットの一覧で確かめる。一覧を取れなければ例外。"""
-    rc, out = ka._kaggle('datasets', 'list', '--mine', '--search', LOCK_SLUG, '--csv')
+    rc, out = ka._kaggle('datasets', 'list', '--mine', '--search', slug, '--csv')
     if rc != 0:
         raise RuntimeError(f'データセットの一覧を取れません: {out[-200:]}')
-    return f'/{LOCK_SLUG}' in out
+    return any(ln.split(',')[0].strip().endswith('/' + slug) for ln in out.splitlines())
 
 
-def read_lock() -> tuple[dict | None, str]:
+def read_lock(slug: str = LOCK_SLUG) -> tuple[dict | None, str]:
     """(札, ログの末尾)。札のデータセットが無ければ (None, '')。あるのに読めなければ例外（空きとは言えない）。"""
-    ds = f'{ka._user()}/{LOCK_SLUG}'
-    if not lock_exists():
+    ds = f'{ka._user()}/{slug}'
+    if not lock_exists(slug):
         return None, ''
     d = tempfile.mkdtemp(prefix='asrlock_')
     rc, out = ka._kaggle('datasets', 'download', ds, '-p', d, '--unzip', '-o', '-q')
@@ -92,11 +96,14 @@ def key_lines(text: str, n: int = 80) -> str:
 _W = threading.Lock()
 
 
-def write_lock(held: bool, note: str = '', log_path: str = '') -> bool:
+def write_lock(held: bool, note: str = '', log_path: str = '', slug: str = LOCK_SLUG) -> bool:
     with _W:
         d = tempfile.mkdtemp(prefix='asrlockw_')
         now = time.time()
-        lock = {'held': held, 'holder': 'asr-colab', 'note': note, 'written': int(now), 'until': int(now + TTL_S) if held else 0,
+        # 項目は翻訳側の札（runner/colab_lock.py）と同じ名前にそろえる（共通の札を互いに読めるように）
+        lock = {'held': held, 'holder': 'asr-colab', 'stages': 'asr', 'note': note, 'written': int(now), 'since': int(T0),
+                'until': int(now + TTL_S) if held else 0,
+                'until_utc': time.strftime('%Y-%m-%dT%H:%MZ', time.gmtime(now + TTL_S)) if held else '',
                 'written_utc': time.strftime('%Y-%m-%dT%H:%MZ', time.gmtime(now))}
         json.dump(lock, open(f'{d}/lock.json', 'w'))
         txt = ''
@@ -104,11 +111,20 @@ def write_lock(held: bool, note: str = '', log_path: str = '') -> bool:
             with open(log_path, 'rb') as f:
                 f.seek(max(0, os.path.getsize(log_path) - 2_000_000))
                 txt = key_lines(f.read().decode('utf-8', 'replace'))
-        open(f'{d}/colab_log.txt', 'w', encoding='utf-8').write(txt)
-        ds = f'{ka._user()}/{LOCK_SLUG}'
-        json.dump({'title': LOCK_SLUG, 'id': ds, 'licenses': [{'name': 'other'}]}, open(f'{d}/dataset-metadata.json', 'w'))
+        ds = f'{ka._user()}/{slug}'
+        if slug == LOCK_SLUG:
+            open(f'{d}/colab_log.txt', 'w', encoding='utf-8').write(txt)
+        else:
+            # 共通の札には翻訳側のログの写しが一緒に置いてある。新しい版に入れないと消えるので、そのまま引き継ぐ
+            k = tempfile.mkdtemp(prefix='asrlockk_')
+            ka._kaggle('datasets', 'download', ds, '-p', k, '--unzip', '-o', '-q', tries=1)
+            for f in os.listdir(k):
+                if f not in ('lock.json', 'dataset-metadata.json') and os.path.isfile(os.path.join(k, f)):
+                    shutil.copyfile(os.path.join(k, f), os.path.join(d, f))
+            shutil.rmtree(k, ignore_errors=True)
+        json.dump({'title': slug, 'id': ds, 'licenses': [{'name': 'other'}]}, open(f'{d}/dataset-metadata.json', 'w'))
         try:
-            exists = lock_exists()
+            exists = lock_exists(slug)
         except RuntimeError as e:
             shutil.rmtree(d, ignore_errors=True)
             log('⚠️ 札を書けませんでした:', repr(e)[:200])
@@ -209,9 +225,19 @@ def run(max_hours: float, sha: str, use_drive: bool = True) -> int:
     if r:
         log('🛑 Kaggle で ASR の学習が動いています。同じ保管場所を同時に書き換えないよう、Colab では始めません')
         return BUSY_RC
+    # 翻訳の Colab が動いていれば始めない（無料の Colab は GPU を同時に 1 つまで。共通の札で順番に使う）
+    try:
+        sh_lock, _ = read_lock(SHARED_SLUG)
+    except Exception as e:  # noqa: BLE001
+        log('🛑 共通の札を読めないので始めません（少し待ってもう一度実行してください）:', repr(e)[:200])
+        return 1
+    if is_held(sh_lock) and not str(sh_lock.get('holder', '')).startswith('asr'):
+        log(f"🛑 翻訳の Colab が使用中です（{sh_lock.get('holder')}・期限 {sh_lock.get('until_utc')}）。終わってから実行してください")
+        return BUSY_RC
     if not write_lock(True, 'start', ''):
         log('🛑 札を立てられないので始めません')
         return 1
+    write_lock(True, 'start', '', slug=SHARED_SLUG)
     stop = threading.Event()
     drive_store = os.path.join(DRIVE_DIR, 'store') if use_drive and os.path.isdir('/content/drive/MyDrive') else ''
     store_out = f'{KOUT}/store'
@@ -225,6 +251,7 @@ def run(max_hours: float, sha: str, use_drive: bool = True) -> int:
             if now - beat.last >= BEAT_S:
                 beat.last = now
                 write_lock(True, 'running', LOG)
+                write_lock(True, 'running', '', slug=SHARED_SLUG)  # 共通の札にはログを載せない
             if drive_store and state['entry_started'] and now - last_m >= MIRROR_S:
                 last_m = now
                 n = mirror_to_drive(store_out, drive_store, seen)
@@ -342,6 +369,7 @@ def run(max_hours: float, sha: str, use_drive: bool = True) -> int:
     finally:
         stop.set()
         write_lock(False, f'end rc={rc}', LOG)
+        write_lock(False, f'end rc={rc}', '', slug=SHARED_SLUG)
 
 
 def main():

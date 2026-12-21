@@ -96,7 +96,7 @@ jobs:
               python runner/gpu_ledger.py seed --once --owner "$AO" --used "$AH" --note "adjust:${AN}" | tee -a "$GITHUB_STEP_SUMMARY"
             done
             set +e
-            python runner/gpu_ledger.py reserve --owner asr --hours 11.3 --min-hours 2.5 --run "${{ github.run_id }}" \
+            python runner/gpu_ledger.py reserve --owner asr --hours 11.3 --min-hours 1.5 --run "${{ github.run_id }}" \
               --kernel "$K" | tee /tmp/ledger.txt
             RC=${PIPESTATUS[0]}; set -e
             cat /tmp/ledger.txt >> "$GITHUB_STEP_SUMMARY"

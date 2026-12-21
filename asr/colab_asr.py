@@ -406,6 +406,14 @@ def main():
         sys.exit(BUSY_RC)
     held = is_held(lock)
     print('札:', json.dumps(lock, ensure_ascii=False) if lock else '（無し）', '→', '使用中' if held else '空き')
+    if a.cmd == 'lock-show':  # 翻訳と共通の札も見せる（音声の札だけ見て「Colab が空き」と誤読しないように。12-21 の誤案内）
+        try:
+            sh, _ = read_lock(SHARED_SLUG)
+            print('共通の札（翻訳と音声で 1 つの Colab）:', '（無し）' if not sh else
+                  f"holder={sh.get('holder')} written={sh.get('written')} until={sh.get('until')}",
+                  '→', '使用中' if is_held(sh) else '空き')
+        except Exception as e:  # noqa: BLE001
+            print('共通の札を読めません:', repr(e)[:200])
     if a.cmd == 'lock-show' and tail:
         print('--- Colab のログ（要点）---')
         print(tail)

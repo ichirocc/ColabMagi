@@ -826,7 +826,13 @@ def _configure_runtime_resources(torch_mod):
         fast_cache_dir = '/tmp/magi_fast_cache'
     try:
         os.makedirs(fast_cache_dir, exist_ok=True)
-        os.environ.setdefault('HF_HOME', os.path.join(fast_cache_dir, 'hf_home'))
+        # [ColabMagi 2026-12-22] HF_HOME は /dev/shm に置かない。/dev/shm は実行不可（noexec）で、判定役 LLM が使う
+        # 高速化部品（.so）を読み込めず「failed to map segment from shared object」で未測定になった（A100 ハイメモリで実測）
+        _hf_base = fast_cache_dir
+        if fast_cache_dir.startswith('/dev/shm'):
+            _hf_base = '/content/magi_fast_cache' if os.path.isdir('/content') and os.access('/content', os.W_OK) else '/tmp/magi_fast_cache'
+            os.makedirs(_hf_base, exist_ok=True)
+        os.environ.setdefault('HF_HOME', os.path.join(_hf_base, 'hf_home'))
         os.environ.setdefault('HF_DATASETS_CACHE', os.path.join(fast_cache_dir, 'hf_datasets'))
         import importlib.util as _ilu
         if _ilu.find_spec('hf_transfer') is not None:

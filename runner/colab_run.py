@@ -65,6 +65,23 @@ def resume_queue(requested: str, mark: dict, now: float | None = None) -> list:
     return [s for s in requested.split(',') if s]
 
 
+def regate_only(work: str) -> str:
+    """前回の判定が「測れなかった条件がある」だけで止まり、候補がそのときのままなら、学習はやり直さず判定だけをやり直す。
+    戻り値は理由（'' = 当てはまらない）。判定役 LLM が環境の都合で動かなかったときに、同じ候補を測り直すため。"""
+    sem = os.path.join(work, 'stat_eval_semantic_adapter_reboot_v2.json')
+    adp = os.path.join(work, 'adapter_reboot_v2', 'adapter_model.safetensors')
+    try:
+        if not (os.path.isfile(sem) and os.path.isfile(adp)) or os.path.getmtime(sem) < os.path.getmtime(adp):
+            return ''
+        d = json.load(open(sem, encoding='utf-8'))
+        fails = [str(x) for x in ((d.get('guard') or {}).get('fails') or [])]
+        if fails and all('未測定' in x for x in fails):
+            return fails[0]
+    except (OSError, ValueError):
+        pass
+    return ''
+
+
 def _code_sha() -> str:
     """いま動いているコードの版（どの修正が入った実行かをログから分かるように）。"""
     try:
@@ -200,6 +217,11 @@ def main() -> int:
         queue = resume_queue(requested, read_mark(work))
         if queue != stages:
             print(f'⏯️ 前回の続きから再開します: {queue}（{requested} のうち終わった分は保存済み）', flush=True)
+        elif requested == ROUND:
+            _why = regate_only(work)
+            if _why:
+                requested, queue = 'gate', ['gate']
+                print(f'🔁 前回の判定は測れなかった条件で止まりました（{_why[:80]}）。候補は同じなので、学習はせず判定だけをやり直します', flush=True)
         while queue and hop < 36:
             hop += 1
             st = queue[0]

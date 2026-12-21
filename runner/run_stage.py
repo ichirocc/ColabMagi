@@ -407,7 +407,32 @@ def _want_next_round(cfg: dict, rd: dict, mine: dict, promoted: bool, plan: dict
     return True
 
 
+TR_MEMO_PREFIX = 'tr_memo/'  # 訳の控え（pipeline の TR_MEMO_DIR）。判定まで終わったら保管場所からも消す
+
+
 def _run_one(P, a, st, build, result, sync):
+    """1 ステージを動かす。保管場所と直接やり取りできる環境（Colab）では、訳の控えを使う:
+    訳している途中で切れても、次の実行は訳し終えた所から続く（学習の最中の保存は cpo ステージの _MID_SAVE）。"""
+    memo_on = bool(sync) and st in ('cpo', 'loop', 'gate') and hasattr(P, '_TrMemo')
+    if memo_on:
+        try:
+            iv = 60.0 * float(((P._load_rules_cfg(a.work_dir).get('training') or {}).get('round_ckpt_interval_min', 8)))
+        except Exception:  # noqa: BLE001
+            iv = 480.0
+        P._TR_MEMO = P._TrMemo(a.work_dir, interval_s=iv,
+                               push=lambda msg: store.push(a.work_dir, msg, timeout=MID_SAVE_TIMEOUT_S))
+    try:
+        return _run_one_impl(P, a, st, build, result, sync)
+    finally:
+        if memo_on:
+            try:
+                P._TR_MEMO.flush()
+            except Exception:  # noqa: BLE001
+                pass
+            P._TR_MEMO = None
+
+
+def _run_one_impl(P, a, st, build, result, sync):
     if st == 'prepare':
         _preflight_audit(a.work_dir)
         P.prepare_reboot_v1_data(work_dir=a.work_dir, extract_dir=a.extract_dir, out_dir=a.out_dir)
@@ -491,9 +516,12 @@ def _run_one(P, a, st, build, result, sync):
             _record_collapse_signals(rd, result.get('distill_mine'), rep)
             _write_rounds(a.work_dir, rd)
             result['next_round'] = _want_next_round(P._load_rules_cfg(a.work_dir), rd, result.get('distill_mine'), promoted, plan)
+        if getattr(P, '_TR_MEMO', None) is not None:
+            P._TR_MEMO.new = []  # 判定まで終わった → 訳の控えは不要
+        shutil.rmtree(os.path.join(a.work_dir, TR_MEMO_PREFIX.rstrip('/')), ignore_errors=True)
         if sync:
             _push_done(a.work_dir, f"gate: {'合格' if promoted else '見送り'}", allow_promote=a.allow_promote,
-                       pending=promoted and not a.allow_promote)
+                       pending=promoted and not a.allow_promote, drop_prefixes=(TR_MEMO_PREFIX,))
     elif st == 'flores':  # v2: 外部 FLORES-200 だけを評価（Blind はやり直さない・本番は変えない）
         if not hasattr(P, 'run_flores_only'):
             raise SystemExit('このパイプラインには flores ステージがありません（v2 のみ）')

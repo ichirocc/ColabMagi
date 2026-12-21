@@ -889,9 +889,120 @@ def _translate_batched_safe(cur_model, tokenizer, prompts, stop_ids, init_bs: in
     # 戻さないと、例外を受けて先へ進む呼び出し元（学習前の誤訳採取など）で、以降の学習が左詰めのまま進んでしまう
     _pad0 = getattr(tokenizer, 'padding_side', 'right')
     try:
-        return _translate_batched_safe_impl(cur_model, tokenizer, prompts, stop_ids, init_bs, max_new_toks, pad_cache, label, log_every)
+        memo = _TR_MEMO
+        mk = memo.model_key(cur_model) if (memo is not None and prompts) else None
+        if mk is None:
+            return _translate_batched_safe_impl(cur_model, tokenizer, prompts, stop_ids, init_bs, max_new_toks, pad_cache, label, log_every)
+        # [ColabMagi 2026-12-21] 訳の控え: 同じ重み・同じ原文の訳は前回の実行のものを使い、残りだけを小分けに訳して控えに足す。
+        # Colab が訳している途中（学習前の誤訳採取・自己蒸留・改善ループ・判定）で切れても、次の実行は訳し終えた所から続く
+        prompts = list(prompts)
+        keys = [memo.key(mk, max_new_toks, stop_ids, p) for p in prompts]
+        outs = [memo.get(k) for k in keys]
+        miss = [i for i, o in enumerate(outs) if o is None]
+        if len(miss) < len(prompts):
+            print(f"⏯️ [{label or '訳'}] 控えにある訳 {len(prompts) - len(miss)}/{len(prompts)} 件を再利用", flush=True)
+        if pad_cache is None:
+            pad_cache = {'checked': False, 'zero_pad': False, 'use_cache': False}
+        for c0 in range(0, len(miss), memo.chunk):
+            ch = miss[c0:c0 + memo.chunk]
+            res = list(_translate_batched_safe_impl(cur_model, tokenizer, [prompts[i] for i in ch], stop_ids, init_bs, max_new_toks,
+                                                    pad_cache, label, log_every))
+            for i, r in zip(ch, res):
+                outs[i] = r
+                memo.put(keys[i], r)
+            memo.flush_if_due(label)
+        return outs
     finally:
         tokenizer.padding_side = _pad0
+
+
+_TR_MEMO = None  # run_stage が入れる（保管場所と直接やり取りできる環境 = Colab）。None なら控えを使わない
+TR_MEMO_DIR = 'tr_memo'
+
+
+class _TrMemo:
+    """訳の控え（重み・原文・生成の設定ごと）。作業フォルダーの tr_memo/memo.jsonl に追記し、一定時間ごとに保管場所へ送る。
+    訳は貪欲法（do_sample=False）なので、同じ重み・同じ原文なら同じ訳になる。重みが変われば鍵が変わり、古い控えは使われない。"""
+
+    def __init__(self, work_dir: str, interval_s: float = 480.0, chunk: int = 256, push=None):
+        import os, time
+        self.path = os.path.join(work_dir, TR_MEMO_DIR, 'memo.jsonl')
+        self.interval_s, self.chunk, self.push = float(interval_s), max(8, int(chunk)), push
+        self.d, self.new, self.last, self._mk = {}, [], time.time(), (None, None)
+        try:
+            if os.path.isfile(self.path):
+                import json
+                with open(self.path, encoding='utf-8') as f:
+                    for ln in f:
+                        try:
+                            k, v = json.loads(ln)
+                            self.d[k] = v
+                        except Exception:  # noqa: BLE001  書きかけの最後の行など
+                            continue
+                print(f'⏯️ [訳の控え] 前回までの訳 {len(self.d)} 件を読み込みました', flush=True)
+        except Exception as e:  # noqa: BLE001
+            print(f'⚠️ [訳の控え] 読み込めないので使いません: {type(e).__name__}: {str(e)[:120]}')
+            self.d = {}
+
+    def model_key(self, model):
+        """いまの LoRA の重みの指紋。LoRA つきのモデルでなければ None（控えを使わない）。"""
+        try:
+            import hashlib
+            from peft import get_peft_model_state_dict
+            name = getattr(model, 'active_adapter', 'default')
+            name = name if isinstance(name, str) else 'default'
+            sd = get_peft_model_state_dict(model, adapter_name=name)
+            if not sd:
+                return None
+            h = hashlib.sha1()
+            for k in sorted(sd):
+                t = sd[k].detach()
+                h.update(k.encode('utf-8'))
+                h.update(str((tuple(t.shape), str(t.dtype))).encode())
+                h.update(t.float().cpu().numpy().tobytes())
+            base_dt = str(getattr(model, 'dtype', ''))
+            return f"{h.hexdigest()[:24]}|{base_dt}|{getattr(getattr(model, 'config', None), '_name_or_path', '')}"
+        except Exception:  # noqa: BLE001
+            return None
+
+    @staticmethod
+    def key(mk: str, max_new_toks: int, stop_ids, prompt: str) -> str:
+        import hashlib
+        stops = ','.join(str(x) for x in sorted(stop_ids)) if isinstance(stop_ids, (list, tuple, set)) else str(stop_ids)
+        return hashlib.sha1(f'{mk}|{int(max_new_toks)}|{stops}|{prompt}'.encode('utf-8')).hexdigest()
+
+    def get(self, k: str):
+        return self.d.get(k)
+
+    def put(self, k: str, v) -> None:
+        if isinstance(v, str) and k not in self.d:
+            self.d[k] = v
+            self.new.append(k)
+
+    def flush(self) -> None:
+        import json, os
+        if not self.new:
+            return
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            with open(self.path, 'a', encoding='utf-8') as f:
+                for k in self.new:
+                    f.write(json.dumps([k, self.d[k]], ensure_ascii=False) + '\n')
+            self.new = []
+        except Exception as e:  # noqa: BLE001
+            print(f'⚠️ [訳の控え] 書き込みを省略: {type(e).__name__}: {str(e)[:120]}')
+
+    def flush_if_due(self, label: str = '') -> None:
+        import time
+        self.flush()
+        if self.push is None or time.time() - self.last < self.interval_s:
+            return
+        self.last = time.time()
+        try:
+            self.push(f'訳の控え（{label or "訳"}・{len(self.d)} 件）')
+            print(f'💾 [訳の控え] {len(self.d)} 件を保管場所へ送りました。ここで切れても、次の実行は訳し終えた所から続きます', flush=True)
+        except Exception as e:  # noqa: BLE001
+            print(f'⚠️ [訳の控え] 送信を省略（処理は続けます）: {type(e).__name__}: {str(e)[:160]}', flush=True)
 
 
 def _translate_batched_safe_impl(cur_model, tokenizer, prompts, stop_ids, init_bs: int, max_new_toks: int = 192,
@@ -2451,8 +2562,11 @@ def _run_phase3_cpo(
     faith_holdout_frac: float = None,
     cfg: dict = None,
     prohib_num_eval_items: list = None,
+    ckpt=None,
+    ckpt_tag: str = '',
 ):
     """Phase 3: Contrastive Preference Optimization (ALMA-R / CPO, Xu et al. ICML 2024).
+    ckpt（_RoundCkpt）を渡すと、学習の最中も一定時間ごとに保存し、次の実行は同じ並び順の続きから学習する。
     参照モデル不要（VRAM増0）・長さ正規化・NLLアンカー付き・VAL損失安全ゲート付き。
     """
     import copy, gc, math, random, time
@@ -2559,17 +2673,37 @@ def _run_phase3_cpo(
                 wins += int((c_lp > r_lp).sum().item())
         return wins / max(1, len(sub))
 
-    pre_acc = _eval_pref_acc(train_idx)
-    h_pre = _eval_pref_acc(hold_idx) if hold_idx else None
-    # [Drive 12-19 準拠] 学習前に Dev159 の禁止/数字の問題を実際に訳させて誤り数を数える
+    # [ColabMagi 2026-12-21] 再開: この回の学習が途中まで進んだ保存があり、ペアの中身も同じなら、その続きから学習する
+    import hashlib as _hl_ck
+    _enc_sig = _hl_ck.sha1(repr((len(encoded), sorted(holdout), [(len(a), len(b), c, a[-3:], b[-3:]) for a, b, c in encoded])).encode()).hexdigest()[:16]
+    _part = ckpt.partial(ckpt_tag) if ckpt is not None else {}
+    _pre_sd = ckpt.get_tensors(ckpt.PRE) if _part else None
+    if _part and (_part.get('sig') != _enc_sig or _pre_sd is None or set(_pre_sd) != set(get_peft_model_state_dict(model))):
+        # 途中の重みから「最初からやり直す」ことはできない（学習前の重みが要る）。学習前の重みがあればそこへ戻してやり直す
+        print('ℹ️ [Phase3:CPO] 途中保存のペアがいまと違うので、この回は最初からやり直します')
+        if _pre_sd is not None and set(_pre_sd) == set(get_peft_model_state_dict(model)):
+            _cur_sd = get_peft_model_state_dict(model)
+            set_peft_model_state_dict(model, {k: v.to(_cur_sd[k].dtype) for k, v in _pre_sd.items()})
+        _part, _pre_sd = {}, None
     cpo_inf_bs = max(8, bs * 2) if (has_cuda and use_bf16) else max(2, bs)
     pre_pn = None
-    if cfg is not None and prohib_num_eval_items:
-        pre_pn = _score_prohib_and_num_errors(model, tokenizer, prohib_num_eval_items, cfg,
-                                              init_bs=cpo_inf_bs, max_new_toks=128)
-        model.config.use_cache = False
-        print(f"🛡️ [Phase3:CPO] 学習前 Dev 禁止/数字チェック ({pre_pn['n']}問): 禁止エラー={pre_pn['prohib_errs']} / 数字エラー={pre_pn['num_errs']}")
-    backup_sd = {k: v.detach().cpu().clone() for k, v in get_peft_model_state_dict(model).items()}
+    if _part:
+        pre_acc, h_pre, pre_pn = float(_part['pre_acc']), _part.get('h_pre'), _part.get('pre_pn')
+        backup_sd = {k: v.clone() for k, v in _pre_sd.items()}
+        print(f"⏯️ [Phase3:CPO] 学習の続きから再開: {int(_part['ep']) + 1}/{epochs} 周目の {int(_part['next'])}/{len(train_idx)} 組目から"
+              f"（学習前pref_acc={pre_acc:.1%}）", flush=True)
+    else:
+        pre_acc = _eval_pref_acc(train_idx)
+        h_pre = _eval_pref_acc(hold_idx) if hold_idx else None
+        # [Drive 12-19 準拠] 学習前に Dev159 の禁止/数字の問題を実際に訳させて誤り数を数える
+        if cfg is not None and prohib_num_eval_items:
+            pre_pn = _score_prohib_and_num_errors(model, tokenizer, prohib_num_eval_items, cfg,
+                                                  init_bs=cpo_inf_bs, max_new_toks=128)
+            model.config.use_cache = False
+            print(f"🛡️ [Phase3:CPO] 学習前 Dev 禁止/数字チェック ({pre_pn['n']}問): 禁止エラー={pre_pn['prohib_errs']} / 数字エラー={pre_pn['num_errs']}")
+        backup_sd = {k: v.detach().cpu().clone() for k, v in get_peft_model_state_dict(model).items()}
+        if ckpt is not None:
+            ckpt.put_tensors(ckpt.PRE, backup_sd)  # この回の学習前の重み（不採用のとき・再開のときに戻す先）
     print(f'🎯 [Phase3:CPO] 開始: pairs={len(train_idx)}（忠実性の検証用に {len(hold_idx)} 組を取り置き）, ep={epochs}, lr={lr}, beta={beta}, nll_w={nll_w} | 学習前pref_acc={pre_acc:.1%}'
           + (f' | 検証用(禁止・数字) {h_pre:.1%}' if h_pre is not None else ''))
 
@@ -2589,12 +2723,36 @@ def _run_phase3_cpo(
     model.train()
     optimizer.zero_grad()
     micro = 0
+    _opt_steps = 0
+    if _part:
+        if _part.get('has_opt'):
+            ckpt.restore_opt(optimizer)
+        import warnings as _w_ck
+        with _w_ck.catch_warnings():
+            _w_ck.simplefilter('ignore')
+            for _ in range(int(_part.get('opt_steps') or 0)):
+                scheduler.step()  # 学習率の位置を合わせる
+        micro, _opt_steps = int(_part.get('micro') or 0), int(_part.get('opt_steps') or 0)
+
+    def _slice(ep_i, next_i, ep_loss_v, ep_n_v):
+        if ckpt is not None and ckpt.slice_due():
+            ckpt.save_slice(model, ckpt_tag, {
+                'sig': _enc_sig, 'ep': ep_i, 'next': next_i, 'micro': micro, 'opt_steps': _opt_steps, 'ep_loss': ep_loss_v,
+                'ep_n': ep_n_v, 'pre_acc': pre_acc, 'h_pre': h_pre, 'pre_pn': pre_pn}, optimizer=optimizer)
+            model.train()
+
     for ep in range(epochs):
         order = list(train_idx)
         rng.shuffle(order)
         ep_loss = 0.0
         ep_n = 0
-        for start in range(0, len(order), bs):
+        _from = 0
+        if _part:
+            if ep < int(_part['ep']):
+                continue  # 済みの周（並び順の乱数だけ進める）
+            if ep == int(_part['ep']):
+                _from, ep_loss, ep_n = int(_part['next']), float(_part.get('ep_loss') or 0.0), int(_part.get('ep_n') or 0)
+        for start in range(_from, len(order), bs):
             chunk = [encoded[idx] for idx in order[start:start + bs]]
             c_ids, c_mask = _collate_side([x[0] for x in chunk])
             r_ids, r_mask = _collate_side([x[1] for x in chunk])
@@ -2616,7 +2774,12 @@ def _run_phase3_cpo(
                 optimizer.step()
                 scheduler.step()
                 optimizer.zero_grad()
+                _opt_steps += 1
+                if start + bs < len(order):
+                    _slice(ep, start + bs, ep_loss, ep_n)  # 勾配をためていない区切りでだけ保存する
         print(f'   [Phase3:CPO] epoch {ep + 1}/{epochs} avg_loss={ep_loss / max(1, ep_n):.4f}')
+        if ep + 1 < epochs and micro % grad_accum == 0:
+            _slice(ep + 1, 0, 0.0, 0)
 
     post_acc = _eval_pref_acc(train_idx)
     h_post = _eval_pref_acc(hold_idx) if hold_idx else None
@@ -2795,7 +2958,7 @@ def _run_phase4_annealing(model, ann_path: str, ann_cfg: dict, tok_fn, collator,
 def _run_phase3_opsd(model, tokenizer, src_rows: list, opsd_cfg: dict, max_seq_len: int, eval_fn, base_loss: float,
                      use_bf16: bool, has_cuda: bool, stop_ids, inf_bs: int, val_rows: list, cfg: dict = None,
                      prohib_num_eval_items: list = None, exclude_keys=None, anchor_rows: list = None,
-                     anchor_adapter: str = None, focus_rows: list = None):
+                     anchor_adapter: str = None, focus_rows: list = None, ckpt=None):
     """[ColabMagi 2026-12-19] オンポリシー自己蒸留（OPSD, arXiv 2601.18734 の翻訳版）＋先生の上位候補の事前保存（オフライン蒸留）。
     1) いまのモデルが普段のプロンプトで訳す（生徒の訳 = オンポリシー）
     2) 同じモデルに正解訳を用語集として見せたプロンプト（先生役）で、生徒の訳の各位置の上位 k 候補の確率を 1 回だけ計算して保存
@@ -2870,33 +3033,18 @@ def _run_phase3_opsd(model, tokenizer, src_rows: list, opsd_cfg: dict, max_seq_l
         hyps = [(h or '').strip() for h in hyps]
         return round(sacrebleu.corpus_chrf(hyps, [[r['target'] for r in a_val]], word_order=2).score, 3)
 
-    pre_v = _val_score()
-    pre_a = _anchor_score()
-    pre_pn = None
-    if cfg is not None and prohib_num_eval_items:
-        pre_pn = _score_prohib_and_num_errors(model, tokenizer, prohib_num_eval_items, cfg, init_bs=inf_bs, max_new_toks=128)
-        model.config.use_cache = False
-
-    # 1) 生徒の訳（オンポリシー）。錨の一般文も同じく生徒が訳す
-    gens = _translate_batched_safe(model, tokenizer, [_build_pfml3_prefix({**r, 'glossary': []}) for r in rows + a_rows], stop_ids,
-                                   init_bs=inf_bs, max_new_toks=max_new, label='OPSD:生徒')
-    model.config.use_cache = False
-    items = []
-    for n_r, (r, g) in enumerate(zip(rows + a_rows, gens)):
-        is_anchor = n_r >= len(rows)
-        g = (g or '').strip()
-        if not g:
-            continue
-        s_p = tokenizer(_build_pfml3_prefix({**r, 'glossary': []}), add_special_tokens=True).input_ids
-        t_p = s_p if is_anchor else tokenizer(_opsd_teacher_prefix(r), add_special_tokens=True).input_ids
-        y = tokenizer(g, add_special_tokens=False).input_ids + tag_ids
-        ref = tokenizer(r['target'].strip(), add_special_tokens=False).input_ids + tag_ids
-        if len(t_p) + len(y) > max_seq_len or len(s_p) + max(len(y), len(ref)) > max_seq_len:
-            continue
-        items.append({'s_p': s_p, 't_p': t_p, 'y': y, 'ref': ref, 'same': g == r['target'].strip(), 'anchor': is_anchor})
-    if not items:
-        return base_loss, False, info
-
+    # [ColabMagi 2026-12-21] 再開: 生徒の訳・先生の候補・学習前の点が保存済みなら作り直さず、学習の続きから始める
+    _rows_sig = __import__('hashlib').sha1(repr([(r.get('src_lang'), r.get('tgt_lang'), r.get('source')) for r in rows + a_rows + a_val + vr]
+                                                ).encode('utf-8')).hexdigest()[:16]
+    _part = ckpt.partial('opsd') if ckpt is not None else {}
+    _saved = ckpt.get_obj(ckpt.ITEMS) if _part else None
+    _pre_sd = ckpt.get_tensors(ckpt.PRE) if _part else None
+    if _part and (_part.get('sig') != _rows_sig or not _saved or _pre_sd is None or set(_pre_sd) != set(get_peft_model_state_dict(model))):
+        print('ℹ️ [Phase3:OPSD] 途中保存の原文がいまと違うので、自己蒸留は最初からやり直します')
+        if _pre_sd is not None and set(_pre_sd) == set(get_peft_model_state_dict(model)):
+            _cur_sd = get_peft_model_state_dict(model)
+            set_peft_model_state_dict(model, {k: v.to(_cur_sd[k].dtype) for k, v in _pre_sd.items()})
+        _part, _saved, _pre_sd = {}, None, None
     def _batch(seqs):
         ml = max(len(x) for x in seqs)
         ids = torch.full((len(seqs), ml), pad_id, dtype=torch.long)
@@ -2906,57 +3054,100 @@ def _run_phase3_opsd(model, tokenizer, src_rows: list, opsd_cfg: dict, max_seq_l
             am[i, :len(x)] = 1
         return ids.to(device), am.to(device)
 
-    # 2) 先生役（正解訳を用語集で見せた同じモデル）の上位 k 候補を 1 回だけ計算して CPU に保存 → 学習中は先生の計算なし
-    def _teacher_topk(its):
-        model.eval()
-        with torch.no_grad():
-            for i in range(0, len(its), bs * 2):
-                ch = its[i:i + bs * 2]
-                ids, am = _batch([x['t_p'] + x['y'] for x in ch])
-                with torch.amp.autocast('cuda', dtype=torch.bfloat16, enabled=(has_cuda and use_bf16)):
-                    lg = model(input_ids=ids, attention_mask=am).logits
-                for j, x in enumerate(ch):
-                    a = len(x['t_p']) - 1
-                    pos = lg[j, a:a + len(x['y'])].float()
-                    lp = torch.log_softmax(pos, dim=-1)
-                    v, ix = lp.topk(top_k, dim=-1)
-                    x['t_lp'], x['t_ix'] = v.half().cpu(), ix.int().cpu()
-                del lg
-        if has_cuda:
-            torch.cuda.empty_cache()
+    if _part:
+        items, pre_v, pre_a, pre_pn = _saved['items'], _saved['pre_v'], _saved['pre_a'], _saved['pre_pn']
+        info.update(_saved.get('info') or {})
+        base_loss = float(_part.get('base_loss', base_loss))  # 基準は学習前に測った値（いまの重みは途中まで進んでいる）
+        anc_items = [x for x in items if x['anchor']]
+        print(f"⏯️ [Phase3:OPSD] 学習の続きから再開: {int(_part['next'])}/{len(items)} 件目から（生徒の訳・先生の候補は保存済み）", flush=True)
+    else:
+        pre_v = _val_score()
+        pre_a = _anchor_score()
+        pre_pn = None
+        if cfg is not None and prohib_num_eval_items:
+            pre_pn = _score_prohib_and_num_errors(model, tokenizer, prohib_num_eval_items, cfg, init_bs=inf_bs, max_new_toks=128)
+            model.config.use_cache = False
 
-    _teacher_topk([x for x in items if not x['anchor']])
-    anc_items = [x for x in items if x['anchor']]
-    if anc_items:
-        # 錨: 本番アダプターを別名で読み、先生として切り替えて計算 → すぐ外して生徒（default）に戻す
-        _cur = getattr(model, 'active_adapter', 'default')
-        _cur = _cur if isinstance(_cur, str) else 'default'
-        _req = {n: p.requires_grad for n, p in model.named_parameters()}
-        try:
-            model.load_adapter(anchor_adapter, adapter_name='magi_anchor', is_trainable=False)
-            model.set_adapter('magi_anchor')
-            _teacher_topk(anc_items)
-        finally:
-            model.set_adapter(_cur)
-            if 'magi_anchor' in getattr(model, 'peft_config', {}):
-                model.delete_adapter('magi_anchor')
-            for n, p in model.named_parameters():
-                if n in _req:
-                    p.requires_grad_(_req[n])
-    _self = [x for x in items if not x['anchor']]
-    agree = sum(int(x['t_ix'][t, 0].item() == x['y'][t]) for x in _self for t in range(len(x['y']))) / max(1, sum(len(x['y']) for x in _self))
-    a_agree = (sum(int(x['t_ix'][t, 0].item() == x['y'][t]) for x in anc_items for t in range(len(x['y'])))
-               / max(1, sum(len(x['y']) for x in anc_items))) if anc_items else None
-    info.update({'sources': len(rows), 'items': len(_self), 'same_as_ref': sum(x['same'] for x in _self),
-                 'teacher_top1_agree': round(agree, 3), 'anchor_items': len(anc_items),
-                 'anchor_top1_agree': (round(a_agree, 3) if a_agree is not None else None)})
-    print(f"🧑‍🏫 [Phase3:OPSD] 生徒の訳 {len(_self)} 件（正解と同じ {info['same_as_ref']} 件）・先生の上位 {top_k} 候補を保存"
-          f"（先生の 1 位が生徒の語と一致 {agree:.1%}）")
-    if anc_items:
-        print(f"⚓ [Phase3:OPSD] 本番を先生にした一般文 {len(anc_items)} 件（本番の 1 位が生徒の語と一致 {a_agree:.1%}）"
-              f"・一般文の確認用 {len(a_val)} 文")
+        # 1) 生徒の訳（オンポリシー）。錨の一般文も同じく生徒が訳す
+        gens = _translate_batched_safe(model, tokenizer, [_build_pfml3_prefix({**r, 'glossary': []}) for r in rows + a_rows], stop_ids,
+                                       init_bs=inf_bs, max_new_toks=max_new, label='OPSD:生徒')
+        model.config.use_cache = False
+        items = []
+        for n_r, (r, g) in enumerate(zip(rows + a_rows, gens)):
+            is_anchor = n_r >= len(rows)
+            g = (g or '').strip()
+            if not g:
+                continue
+            s_p = tokenizer(_build_pfml3_prefix({**r, 'glossary': []}), add_special_tokens=True).input_ids
+            t_p = s_p if is_anchor else tokenizer(_opsd_teacher_prefix(r), add_special_tokens=True).input_ids
+            y = tokenizer(g, add_special_tokens=False).input_ids + tag_ids
+            ref = tokenizer(r['target'].strip(), add_special_tokens=False).input_ids + tag_ids
+            if len(t_p) + len(y) > max_seq_len or len(s_p) + max(len(y), len(ref)) > max_seq_len:
+                continue
+            items.append({'s_p': s_p, 't_p': t_p, 'y': y, 'ref': ref, 'same': g == r['target'].strip(), 'anchor': is_anchor})
+        if not items:
+            return base_loss, False, info
 
-    backup_sd = {k: v.detach().cpu().clone() for k, v in get_peft_model_state_dict(model).items()}
+        # 2) 先生役（正解訳を用語集で見せた同じモデル）の上位 k 候補を 1 回だけ計算して CPU に保存 → 学習中は先生の計算なし
+        def _teacher_topk(its):
+            model.eval()
+            with torch.no_grad():
+                for i in range(0, len(its), bs * 2):
+                    ch = its[i:i + bs * 2]
+                    ids, am = _batch([x['t_p'] + x['y'] for x in ch])
+                    with torch.amp.autocast('cuda', dtype=torch.bfloat16, enabled=(has_cuda and use_bf16)):
+                        lg = model(input_ids=ids, attention_mask=am).logits
+                    for j, x in enumerate(ch):
+                        a = len(x['t_p']) - 1
+                        pos = lg[j, a:a + len(x['y'])].float()
+                        lp = torch.log_softmax(pos, dim=-1)
+                        v, ix = lp.topk(top_k, dim=-1)
+                        x['t_lp'], x['t_ix'] = v.half().cpu(), ix.int().cpu()
+                    del lg
+            if has_cuda:
+                torch.cuda.empty_cache()
+
+        _teacher_topk([x for x in items if not x['anchor']])
+        anc_items = [x for x in items if x['anchor']]
+        if anc_items:
+            # 錨: 本番アダプターを別名で読み、先生として切り替えて計算 → すぐ外して生徒（default）に戻す
+            _cur = getattr(model, 'active_adapter', 'default')
+            _cur = _cur if isinstance(_cur, str) else 'default'
+            _req = {n: p.requires_grad for n, p in model.named_parameters()}
+            try:
+                model.load_adapter(anchor_adapter, adapter_name='magi_anchor', is_trainable=False)
+                model.set_adapter('magi_anchor')
+                _teacher_topk(anc_items)
+            finally:
+                model.set_adapter(_cur)
+                if 'magi_anchor' in getattr(model, 'peft_config', {}):
+                    model.delete_adapter('magi_anchor')
+                for n, p in model.named_parameters():
+                    if n in _req:
+                        p.requires_grad_(_req[n])
+        _self = [x for x in items if not x['anchor']]
+        agree = sum(int(x['t_ix'][t, 0].item() == x['y'][t]) for x in _self for t in range(len(x['y']))) / max(1, sum(len(x['y']) for x in _self))
+        a_agree = (sum(int(x['t_ix'][t, 0].item() == x['y'][t]) for x in anc_items for t in range(len(x['y'])))
+                   / max(1, sum(len(x['y']) for x in anc_items))) if anc_items else None
+        info.update({'sources': len(rows), 'items': len(_self), 'same_as_ref': sum(x['same'] for x in _self),
+                     'teacher_top1_agree': round(agree, 3), 'anchor_items': len(anc_items),
+                     'anchor_top1_agree': (round(a_agree, 3) if a_agree is not None else None)})
+        print(f"🧑‍🏫 [Phase3:OPSD] 生徒の訳 {len(_self)} 件（正解と同じ {info['same_as_ref']} 件）・先生の上位 {top_k} 候補を保存"
+              f"（先生の 1 位が生徒の語と一致 {agree:.1%}）")
+        if anc_items:
+            print(f"⚓ [Phase3:OPSD] 本番を先生にした一般文 {len(anc_items)} 件（本番の 1 位が生徒の語と一致 {a_agree:.1%}）"
+                  f"・一般文の確認用 {len(a_val)} 文")
+
+    if _part:
+        backup_sd = {k: v.clone() for k, v in _pre_sd.items()}
+    else:
+        backup_sd = {k: v.detach().cpu().clone() for k, v in get_peft_model_state_dict(model).items()}
+        if ckpt is not None:  # ここまで（訳と先生の計算）を残す。学習の最中に切れても作り直さない
+            ckpt.put_tensors(ckpt.PRE, backup_sd)
+            ckpt.put_obj(ckpt.ITEMS, {'items': items, 'pre_v': pre_v, 'pre_a': pre_a, 'pre_pn': pre_pn,
+                                      'info': {k: v for k, v in info.items() if k != 'status'}})
+            ckpt.save_slice(model, 'opsd', {'sig': _rows_sig, 'ep': 0, 'next': 0, 'micro': 0, 'opt_steps': 0, 'base_loss': base_loss,
+                                            'tot_kl': 0.0, 'tot_nll': 0.0, 'nb': 0})
     trainable = [p for p in model.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(trainable, lr=lr, weight_decay=float(opsd_cfg.get('weight_decay', 0.01)))
     total = max(1, math.ceil(len(items) * epochs / (bs * grad_accum)))
@@ -2967,10 +3158,27 @@ def _run_phase3_opsd(model, tokenizer, src_rows: list, opsd_cfg: dict, max_seq_l
     model.train()
     opt.zero_grad()
     micro, tot_kl, tot_nll, nb = 0, 0.0, 0.0, 0
+    _opt_steps = 0
+    if _part:
+        if _part.get('has_opt'):
+            ckpt.restore_opt(opt)
+        import warnings as _w_ck
+        with _w_ck.catch_warnings():
+            _w_ck.simplefilter('ignore')
+            for _ in range(int(_part.get('opt_steps') or 0)):
+                sch.step()
+        micro, _opt_steps = int(_part.get('micro') or 0), int(_part.get('opt_steps') or 0)
+        tot_kl, tot_nll, nb = float(_part.get('tot_kl') or 0.0), float(_part.get('tot_nll') or 0.0), int(_part.get('nb') or 0)
     for ep in range(epochs):
         order = list(range(len(items)))
         rng.shuffle(order)
-        for st in range(0, len(order), bs):
+        _from = 0
+        if _part:
+            if ep < int(_part.get('ep') or 0):
+                continue
+            if ep == int(_part.get('ep') or 0):
+                _from = int(_part.get('next') or 0)
+        for st in range(_from, len(order), bs):
             ch = [items[k] for k in order[st:st + bs]]
             ids, am = _batch([x['s_p'] + x['y'] for x in ch])
             L = ids.shape[1]
@@ -3006,6 +3214,11 @@ def _run_phase3_opsd(model, tokenizer, src_rows: list, opsd_cfg: dict, max_seq_l
                 opt.step()
                 sch.step()
                 opt.zero_grad()
+                _opt_steps += 1
+                if ckpt is not None and st + bs < len(order) and ckpt.slice_due():
+                    ckpt.save_slice(model, 'opsd', {'sig': _rows_sig, 'ep': ep, 'next': st + bs, 'micro': micro, 'opt_steps': _opt_steps,
+                                                    'base_loss': base_loss, 'tot_kl': tot_kl, 'tot_nll': tot_nll, 'nb': nb}, optimizer=opt)
+                    model.train()
         print(f'   [Phase3:OPSD] epoch {ep + 1}/{epochs} KL={tot_kl / max(1, nb):.4f}' + (f' NLL={tot_nll / max(1, nb):.4f}' if nll_w > 0 else ''))
     model.eval()
     del opt, sch
@@ -3182,7 +3395,10 @@ class _RoundCkpt:
                 return {}
             set_peft_model_state_dict(model, {k: v.to(cur[k].dtype) for k, v in sd.items()})
             self.state = st
-            print(f"⏯️ [途中保存] 前回の続きから再開します（済み: {st.get('done')}・CPO 採用 {st.get('cpo_passes', 0)} 回・保存 {st.get('saved_at')}）", flush=True)
+            _pt = st.get('partial') or {}
+            print(f"⏯️ [途中保存] 前回の続きから再開します（済み: {st.get('done')}・CPO 採用 {st.get('cpo_passes', 0)} 回"
+                  + (f"・{_pt.get('tag')} の学習の途中（{_pt.get('ep', 0) + 1} 周目の {_pt.get('next', 0)} 組目から）" if _pt else '')
+                  + f"・保存 {st.get('saved_at')}）", flush=True)
             return st
         except Exception as e:  # noqa: BLE001
             print(f'⚠️ [途中保存] 読み込めないので最初からやり直します: {type(e).__name__}: {str(e)[:160]}')
@@ -3203,8 +3419,10 @@ class _RoundCkpt:
                 os.remove(sp)  # 重みを書き終えるまでは「途中保存なし」に見えるようにする
             save_file({k: v.detach().cpu().contiguous() for k, v in get_peft_model_state_dict(model).items()},
                       os.path.join(self.dir, self.WEIGHTS))
+            state.setdefault('partial', None)  # 段が済んだ保存では「学習の最中」の記録を消す（save_slice だけが入れる）
             self.state = dict(self.state, **state, done=list(done), fingerprint=self.fp,
                               saved_at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))
+            self._t_last = time.time()
             with open(sp + '.tmp', 'w', encoding='utf-8') as f:
                 json.dump(self.state, f, ensure_ascii=False, default=str)
             os.replace(sp + '.tmp', sp)
@@ -3219,6 +3437,113 @@ class _RoundCkpt:
     def clear(self) -> None:
         import shutil
         shutil.rmtree(self.dir, ignore_errors=True)
+
+    # ---- [ColabMagi 2026-12-21] 学習の最中の保存（時間ごと）。Colab は 30〜70 分で切れることがあり、1 回の CPO は約 30 分かかる ----
+    SLICE_S = 480.0  # この秒数ごとに、学習の最中でも重み・最適化器・進み具合を残す（train_reboot_v1 が設定値で上書き）
+    PRE, OPT, ROWS, ITEMS = 'pass_pre.safetensors', 'opt.pt', 'cpo_rows.json', 'opsd_items.pt'
+
+    def _p(self, name: str) -> str:
+        import os
+        return os.path.join(self.dir, name)
+
+    def slice_due(self) -> bool:
+        import time
+        if not self.enabled or _MID_SAVE is None:
+            return False
+        if not hasattr(self, '_t_last'):
+            self._t_last = time.time()
+        return time.time() - self._t_last >= float(self.SLICE_S)
+
+    def partial(self, tag: str) -> dict:
+        """再開: この段（tag）の学習が途中まで進んだ記録があれば返す。無ければ {}。"""
+        pt = (self.state or {}).get('partial') or {}
+        return dict(pt) if (self.enabled and pt.get('tag') == tag) else {}
+
+    def save_slice(self, model, tag: str, meta: dict, optimizer=None) -> bool:
+        """学習の最中の保存。済みの段（done）はそのまま、partial にこの段の進み具合を書く。"""
+        import os, time
+        try:
+            if optimizer is not None:
+                import torch
+                # 乱数の状態も残す（ドロップアウトの並びを、切れなかったときと同じにするため）
+                torch.save({'opt': optimizer.state_dict(), 'rng': torch.get_rng_state(),
+                            'cuda_rng': (torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None)},
+                           self._p(self.OPT) + '.tmp')
+                os.replace(self._p(self.OPT) + '.tmp', self._p(self.OPT))
+            elif os.path.isfile(self._p(self.OPT)):
+                os.remove(self._p(self.OPT))
+        except Exception as e:  # noqa: BLE001
+            print(f'⚠️ [途中保存] 最適化器を残せないので、この回の保存を省略: {type(e).__name__}: {str(e)[:160]}', flush=True)
+            return False
+        ok = self.save(model, list((self.state or {}).get('done') or []), partial=dict(meta, tag=tag, has_opt=optimizer is not None))
+        self._t_last = time.time()
+        return ok
+
+    def restore_opt(self, optimizer) -> bool:
+        """最適化器と乱数の状態を、学習の最中の保存から戻す。"""
+        blob = self.get_obj(self.OPT)
+        if not isinstance(blob, dict) or 'opt' not in blob:
+            return False
+        try:
+            import torch
+            optimizer.load_state_dict(blob['opt'])
+            if blob.get('rng') is not None:
+                torch.set_rng_state(blob['rng'])
+            if blob.get('cuda_rng') is not None and torch.cuda.is_available():
+                try:
+                    torch.cuda.set_rng_state_all(blob['cuda_rng'])
+                except Exception:  # noqa: BLE001  GPU の枚数が前回と違うなど
+                    pass
+            return True
+        except Exception as e:  # noqa: BLE001
+            print(f'⚠️ [途中保存] 最適化器を戻せません（新しい最適化器で続けます）: {type(e).__name__}: {str(e)[:120]}')
+            return False
+
+    def put_tensors(self, name: str, sd: dict) -> None:
+        import os
+        try:
+            from safetensors.torch import save_file
+            os.makedirs(self.dir, exist_ok=True)
+            save_file({k: v.detach().cpu().contiguous() for k, v in sd.items()}, self._p(name))
+        except Exception as e:  # noqa: BLE001
+            print(f'⚠️ [途中保存] {name} を残せません: {type(e).__name__}: {str(e)[:120]}')
+
+    def get_tensors(self, name: str):
+        import os
+        try:
+            from safetensors.torch import load_file
+            return load_file(self._p(name)) if os.path.isfile(self._p(name)) else None
+        except Exception:  # noqa: BLE001
+            return None
+
+    def put_obj(self, name: str, obj) -> None:
+        import json, os
+        try:
+            os.makedirs(self.dir, exist_ok=True)
+            if name.endswith('.json'):
+                with open(self._p(name) + '.tmp', 'w', encoding='utf-8') as f:
+                    json.dump(obj, f, ensure_ascii=False)
+            else:
+                import torch
+                torch.save(obj, self._p(name) + '.tmp')
+            os.replace(self._p(name) + '.tmp', self._p(name))
+        except Exception as e:  # noqa: BLE001
+            print(f'⚠️ [途中保存] {name} を残せません: {type(e).__name__}: {str(e)[:120]}')
+
+    def get_obj(self, name: str):
+        """指紋が合った途中保存（load 済み）のときだけ読む。"""
+        import json, os
+        if not self.state or not os.path.isfile(self._p(name)):
+            return None
+        try:
+            if name.endswith('.json'):
+                with open(self._p(name), encoding='utf-8') as f:
+                    return json.load(f)
+            import torch
+            return torch.load(self._p(name), map_location='cpu', weights_only=False)
+        except Exception as e:  # noqa: BLE001
+            print(f'⚠️ [途中保存] {name} を読めません: {type(e).__name__}: {str(e)[:120]}')
+            return None
 
 
 def train_reboot_v1(
@@ -3528,15 +3853,21 @@ def train_reboot_v1(
                 {'cpo': cpo_cfg, 'opsd': tr_cfg.get('phase3_opsd'), 'annealing': tr_cfg.get('phase4_annealing'),
                  'lora': lora_cfg, 'model': MODEL_ID},
                 int((_read_json_safe(os.path.join(work_dir, 'distill_rounds.json')) or {}).get('rounds', 0))), enabled=True)
+            _RoundCkpt.SLICE_S = 60.0 * float(tr_cfg.get('round_ckpt_interval_min', 8))
             _ck_state = _ck.load(model)
             _ck_done = set(_ck_state.get('done') or [])
+        # [ColabMagi 2026-12-21] 再開: 前回つくった CPO ペア（いまのモデルの誤訳で差し替え済み）があれば作り直さない。
+        # 作り直すと、途中まで進んだ重みで誤訳を採り直すことになり、ペアが前回と変わってしまう
+        _rows_cached = _ck.get_obj(_ck.ROWS) if (_ck is not None and _ck_state and 'cpo' not in _ck_done) else None
+        _rows_cached = _rows_cached if (isinstance(_rows_cached, dict) and _rows_cached.get('rows')) else None
+        _skip_onpol = 'cpo' in _ck_done or _rows_cached is not None
         cpo_rows, cpo_info = _load_cpo_pairs(work_dir, pipe)
         print(
             f"📥 [Phase3:CPO] ペア読込: {cpo_info.get('file')} | 読込{cpo_info['read']} / 使用{cpo_info['used']} "
             f"/ 不正{cpo_info['bad']} / ベンチ一致除外{cpo_info['leak_excluded']}"
         )
         # [Drive 12-19 準拠] CPO ファイルのペアの rejected を、いまのモデルが実際に出す誤訳に差し替える（誤っていないものはそのまま）
-        if cpo_rows and cpo_cfg.get('on_policy_rejected', True) and 'cpo' not in _ck_done:  # 再開で CPO が済みなら作り直さない
+        if cpo_rows and cpo_cfg.get('on_policy_rejected', True) and not _skip_onpol:  # 再開で CPO が済みなら作り直さない
             try:
                 cpo_rows, _opr = _build_on_policy_cpo_rows(model, tokenizer, cpo_rows, cfg,
                                                           init_bs=int(rt.get('inf_bs', 24)), max_new_toks=128)
@@ -3577,7 +3908,7 @@ def train_reboot_v1(
             cpo_info['synthetic'] = _syn_counts
             print(f"🧪 [Phase3:CPO] 数字・禁止の対照ペアを追加: {_syn_counts}（合計 {len(_syn_rows)} 件）→ CPO 全 {len(cpo_rows)} 件")
         op_cfg = cpo_cfg.get('onpolicy_negatives') or {}
-        if op_cfg.get('enabled', True) and 'cpo' not in _ck_done:
+        if op_cfg.get('enabled', True) and not _skip_onpol:
             try:
                 _op_src = []
                 for _jp in (P2_JSONL, P1_JSONL):
@@ -3629,7 +3960,7 @@ def train_reboot_v1(
                     seed=int(cpo_cfg.get('seed', 2026121803)) + 31, exclude_keys=_have_rp)
                 _have_rp |= {(r['src_lang'], r['tgt_lang'], r['source']) for r in _rs_rows}
                 _ro_rows, _ro_info = [], {'sources': 0, 'failed': 0, 'kinds': {}}
-                if rep_cfg.get('onpolicy', True) and 'cpo' not in _ck_done:
+                if rep_cfg.get('onpolicy', True) and not _skip_onpol:
                     _tag_id2 = tokenizer.convert_tokens_to_ids('<|plamo:tag|>')
                     _stop2 = list({t for t in [tokenizer.eos_token_id, _tag_id2] if t is not None and t >= 0})
                     _ro_rows, _ro_info = _build_repetition_onpolicy_pairs(
@@ -3660,6 +3991,17 @@ def train_reboot_v1(
         cpo_info['real_vs_synthetic_chosen'] = [_n_real, min(_n_syn, int(_syn_ratio * _n_real))]
         print(f"⚖️ [Phase3:CPO] 正解側の内訳: 実対訳 {_n_real} 件 : 作った訳（自己蒸留・Claude 作成） {cpo_info['real_vs_synthetic_chosen'][1]} 件"
               f"（上限 1:{_syn_ratio:g}）| 出どころ {cpo_info.get('origins') or {}}")
+        if _rows_cached is not None:
+            cpo_rows = list(_rows_cached['rows'])
+            cpo_info.update({k: v for k, v in (_rows_cached.get('info') or {}).items() if k not in cpo_info or k in (
+                'on_policy_rejected', 'claude_pool', 'real_vs_synthetic_chosen')})
+            print(f'⏯️ [Phase3:CPO] 前回の実行でつくった CPO ペア {len(cpo_rows)} 件をそのまま使います（上の内訳は作り直しぶんで、使いません）', flush=True)
+        elif _ck is not None and 'cpo' not in _ck_done and cpo_rows:
+            try:
+                json.dumps(cpo_rows, ensure_ascii=False)
+                _ck.put_obj(_ck.ROWS, {'rows': cpo_rows, 'info': json.loads(json.dumps(cpo_info, ensure_ascii=False, default=str))})
+            except (TypeError, ValueError) as _re:
+                print(f'⚠️ [途中保存] CPO ペアを残せません（再開時は作り直します）: {str(_re)[:120]}')
         if not cpo_rows:
             cpo_status = 'skipped_no_pairs'
             print('⚠️ [Phase3:CPO] 有効だが使えるペアが0件 → スキップ（Phase 2 の結果を最終とします）')
@@ -3709,6 +4051,8 @@ def train_reboot_v1(
             if cpo_only:
                 pre_p2 = post_p2 = p2_ref_loss
             print(f'📏 [Phase3:CPO] 基準 eval_loss（Phase 2 後・同条件再測定）: {p2_ref_loss:.4f}（Phase 2 記録値 {post_p2:.4f}）')
+            if _ck is not None and not _ck_state:  # 学習の準備（誤訳の採取・基準の測定）が済んだ → ここで一度残す
+                _ck.save(model, [], p2_ref_loss=p2_ref_loss)
 
             from peft import get_peft_model_state_dict, set_peft_model_state_dict
             p2_backup_sd = {k: v.detach().cpu().clone() for k, v in get_peft_model_state_dict(model).items()}
@@ -3752,6 +4096,8 @@ def train_reboot_v1(
                         prof=_prof,
                         cfg=cfg,
                         prohib_num_eval_items=_pn_eval_items,
+                        ckpt=_ck,
+                        ckpt_tag=f'cpo{_cpo_rd}',
                     )
                     if _max_cpo_rounds > 1:
                         print(f'🔁 [Phase3:CPO {_cpo_rd}/{_max_cpo_rounds} 回目] eval_loss={_rd_loss:.4f}, pref_acc={_rd_acc:.3f}, 採用={_rd_adopted}')
@@ -3817,12 +4163,13 @@ def train_reboot_v1(
                         _focus_rows = _focus_rows_for_domains(_opsd_src + [r for r in _anc_rows], cfg, _plan.get('focus_domains') or [])
                         print(f"🧭 [強化ラウンド] 重点: 錨 {_plan.get('anchor_n')} 文（弱い方向 {_plan.get('anchor_dirs')}）"
                               f"・分野 {_plan.get('focus_domains')} → 学習データから {len(_focus_rows)} 文")
-                    _opsd_base = _eval_val_loss_for_cpo()
+                    _opsd_base = float((_ck_state.get('partial') or {}).get('base_loss')) if (_ck_state.get('partial') or {}).get('tag') == 'opsd' \
+                        else _eval_val_loss_for_cpo()
                     final_loss, _opsd_ok, _opsd_info = _run_phase3_opsd(
                         model, tokenizer, _opsd_src, opsd_cfg, int(tr_cfg['max_seq_len']), _eval_val_loss_for_cpo, _opsd_base,
                         use_bf16, has_cuda, _stop2, int(rt.get('inf_bs', 24)), _opsd_val, cfg=cfg,
                         prohib_num_eval_items=locals().get('_pn_eval_items') or [], anchor_rows=_anc_rows, anchor_adapter=_anc_ad,
-                        focus_rows=_focus_rows)
+                        focus_rows=_focus_rows, ckpt=_ck)
                     del _anc_rows
                     cpo_info['opsd'] = _opsd_info
                     del _opsd_src, _opsd_val

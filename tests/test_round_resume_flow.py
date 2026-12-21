@@ -218,8 +218,9 @@ def test_cpo_stage_without_cut_saves_three_times_and_cleans_up(world):
     assert world.calls == ['on_policy_rejected', 'onpolicy_pairs', 'rep_onpolicy', 'cpo1', 'cpo2', 'opsd', 'annealing']
     assert res['cpo_adopted'] and res['opsd_adopted'] and res['annealing_adopted'] and res['cpo_round'] == 2
     msgs = [m for m, _ in world.pushes]
-    assert ['cpo1' in msgs[0], msgs[1].endswith('（済み: cpo）'), 'cpo,opsd' in msgs[2]] == [True, True, True]   # 途中保存 3 回
-    assert msgs[3].startswith('cpo: 強化ラウンド 2') and world.pushes[3][1] == ('round_ckpt/',)                  # 最後の保存で途中保存は消す
+    # 途中保存 4 回: 学習の準備（誤訳の採取・基準の測定）→ CPO 1 回目 → CPO → 自己蒸留
+    assert [msgs[0].endswith('（済み: ）'), 'cpo1' in msgs[1], msgs[2].endswith('（済み: cpo）'), 'cpo,opsd' in msgs[3]] == [True] * 4
+    assert msgs[4].startswith('cpo: 強化ラウンド 2') and world.pushes[4][1] == ('round_ckpt/',)                  # 最後の保存で途中保存は消す
     assert world.store_state() is None and not (world.work / P.ROUND_CKPT_DIR).exists()
     assert world.adapter_sum(world.store) == pytest.approx(start + 0.4 * n, abs=1e-2)                           # CPO 2 回＋自己蒸留＋仕上げ
     assert json.load(open(world.store / 'magi_flags' / 'colab_chain.json')) == {'rest': ['loop', 'gate']}        # 「続き」の印は最後にだけ
@@ -235,11 +236,11 @@ def test_cut_during_second_cpo_pass_resumes_from_first(world):
     assert not (world.store / 'magi_flags' / 'colab_chain.json').exists()        # 途中保存に「このステージは済み」の印を混ぜない
     assert world.adapter_sum(world.store) == start                               # 候補アダプターは元のまま（最後にだけ更新）
     assert json.load(open(world.store / 'distill_rounds.json'))['rounds'] == 1
-    w1 = world.seen['cpo2']['w']                                                 # 1 回目のあとの重み
+    w1, rows1 = world.seen['cpo2']['w'], world.seen['cpo2']['rows']               # 1 回目のあとの重み・ペアの数
 
     res = world.run(prev_cpo=1)                                                  # 新しい Colab で再実行
-    assert world.calls == ['on_policy_rejected', 'onpolicy_pairs', 'rep_onpolicy', 'cpo2', 'opsd', 'annealing']   # 1 回目はやり直さない
-    assert world.seen['cpo2'] == {'ref': 0.68, 'w': w1, 'rows': world.seen['cpo2']['rows']}                       # 基準も重みも 1 回目の結果
+    assert world.calls == ['cpo2', 'opsd', 'annealing']                          # 1 回目も誤訳の採取もやり直さない（ペアは前回のもの）
+    assert world.seen['cpo2'] == {'ref': 0.68, 'w': w1, 'rows': rows1}           # 基準も重みもペアも 1 回目の結果
     assert w1 == pytest.approx(start + 0.1 * n, abs=1e-2)
     assert res['cpo_adopted'] and res['opsd_adopted'] and res['annealing_adopted'] and res['cpo_round'] == 2
     assert world.adapter_sum(world.store) == pytest.approx(start + 0.4 * n, abs=1e-2)                           # 切れなかったときと同じ
@@ -299,3 +300,15 @@ def test_changed_data_ignores_old_checkpoint(world):
     world.run()
     assert world.calls == ['on_policy_rejected', 'onpolicy_pairs', 'rep_onpolicy', 'cpo1', 'cpo2', 'opsd', 'annealing']
     assert world.seen['cpo1']['w'] == start and world.seen['cpo1']['rows'] >= len(CPO) + 1
+
+
+def test_cut_during_first_cpo_pass_keeps_prepared_pairs(world):
+    """[2026-12-21] 1 回目の CPO の最中に切れても、誤訳の採取（約 10 分）と基準の測定はやり直さない。"""
+    assert world.run(cut_at='cpo1') == {'cut': True}
+    st = world.store_state()
+    assert st['done'] == [] and st['p2_ref_loss'] is not None and (world.store / P.ROUND_CKPT_DIR / 'cpo_rows.json').is_file()
+    rows1, ref1 = world.seen['cpo1']['rows'], world.seen['cpo1']['ref']
+    res = world.run()                                                             # 新しい Colab で再実行
+    assert world.calls == ['cpo1', 'cpo2', 'opsd', 'annealing']
+    assert world.seen['cpo1']['rows'] == rows1 and world.seen['cpo1']['ref'] == ref1
+    assert res['cpo_adopted'] and res['cpo_round'] == 2 and world.store_state() is None

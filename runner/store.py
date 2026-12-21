@@ -59,6 +59,7 @@ PULL_PATTERNS = [
     'build/*',                       # prepare(CPU)→train(GPU) の受け渡し用
     'resume/*',                      # Kaggle の時間上限で一時停止した学習のチェックポイント（次回再開用）
     'round_ckpt/*',                  # 強化ラウンド（cpo）の途中保存。Colab が途中で切れても続きから再開するため
+    'tr_memo/*',                     # 訳の控え。Colab が訳の途中（誤訳採取・改善ループ・判定）で切れても続きから
     'magi_flags/*',                  # fp16 が不安定だった印（NO_FP16）など
     'flores_cache.json',             # v2 ゲート: 同じアダプターの FLORES-200 スコアを再利用
     'gen_cache/*',                   # v2 ゲート: 同じアダプターの 2000問の訳を再利用（本番ぶんの推論を省く）
@@ -83,6 +84,7 @@ PUSH_PATTERNS = [
     'build/*',
     'resume/*',
     'round_ckpt/*',
+    'tr_memo/*',
     'magi_flags/*',
     'flores_cache.json',
     'gen_cache/*',

@@ -312,7 +312,7 @@ SOURCE_PATTERNS = ['care_*.jsonl', 'eval_benchmark_care_ref_*.jsonl', 'eval_benc
 MIRROR_PREFIXES = ('adapter_production_current/',)
 # 学習データ（build/）を作り直さなくてよい追加ファイル。Phase 3 が実行時に直接読む（Claude 作成の強化学習ペア）。
 # SOURCE_PATTERNS に無い名前は取り込み時に黙って捨てられるので、届けるファイルは必ずどちらかに載せる
-SIDE_PATTERNS = ['distill_cpo_claude.jsonl']
+SIDE_PATTERNS = ['distill_cpo_claude.jsonl', 'eval_benchmark_field_regression_weak.jsonl']  # 弱点評価は判定の参考だけ（prepare のやり直し不要）
 
 
 def _sha(p: str) -> str:

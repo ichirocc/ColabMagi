@@ -147,15 +147,13 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
       - run: pip install -q -U kaggle six cryptography
-      - name: Colab が保管場所を使っていないことを確かめる（使用中なら止める）
-        run: python runner/colab_lock.py check
       - name: 鍵の組を作り、公開鍵を表示
         run: |
           umask 077
@@ -183,6 +181,10 @@ jobs:
           python tools/drop_decrypt.py "$RUNNER_TEMP/drop.bin" "$RUNNER_TEMP/drop.key" /tmp/drop
           rm -f "$RUNNER_TEMP/drop.key"
           ls -la /tmp/drop
+          # Colab が動いている間は待つ（止められた・終わった時点で取り込む）。取り込みの間は短い札を立て、Colab の開始はそれを待つ
+          python runner/colab_lock.py wait-free 240
+          python runner/colab_lock.py take "upload-${{ github.run_id }}"
+          trap 'python runner/colab_lock.py drop "upload-${{ github.run_id }}" || true' EXIT
           python -c "import sys; sys.path.insert(0, 'runner'); import store; print(store.sync_from_folder('/tmp/drop', apply=True, work='/tmp/magi_sync/apply', remove_missing=False))" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: 受け渡し用の暗号文ブランチを消す
         if: always()

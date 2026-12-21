@@ -32,6 +32,8 @@ LOCK_FILE = 'lock.json'
 LOG_FILE = 'colab_log.txt'
 TTL_S = 90 * 60
 STALE_S = 35 * 60
+UPLOAD_TTL_S = 20 * 60     # データ取り込みの札（upload-*）の最長時間
+UPLOAD_SETTLE_S = 45
 BEAT_S = 10 * 60  # Colab は動いている間この間隔で期限を延ばし、ログの写しを置く
 BUSY_RC = 6
 LOG_MAX_BYTES = 1_500_000
@@ -67,6 +69,28 @@ def is_held(lock: dict | None, now: float | None = None) -> bool:
 def is_asr(lock: dict | None) -> bool:
     """音声スレッドの Colab の札か（holder が asr で始まる。2026-12-21 に共通の札を使う取り決め）。"""
     return bool(lock) and str(lock.get('holder') or '').startswith('asr')
+
+
+def is_upload(lock: dict | None) -> bool:
+    """データ取り込み（Actions の upload_drop）が短時間だけ立てる札か（holder が upload で始まる）。"""
+    return bool(lock) and str(lock.get('holder') or '').startswith('upload')
+
+
+def wait_free(max_s: float, poll_s: float = 30.0, sleep=time.sleep, reader=None) -> bool:
+    """翻訳の Colab の札が下りるまで待つ（音声の札は保管場所を使わないので空きと同じ）。max_s 以内に空けば True。
+    札を読めないときは使用中として待ち続ける。"""
+    reader = reader or (lambda: read(strict=True))
+    t_end = time.time() + max_s
+    while True:
+        try:
+            lock = reader()
+            if not is_held(lock) or is_asr(lock):
+                return True
+        except LockUnreadable:
+            pass
+        if time.time() >= t_end:
+            return False
+        sleep(poll_s)
 
 
 def make(holder: str, stages: str, now: float | None = None, ttl_s: int = TTL_S, held: bool = True) -> dict:
@@ -210,8 +234,33 @@ def main() -> int:
         except LockUnreadable as e:
             print(f'札: 読めません（{e}）')
         return 0
+    if cmd == 'wait-free':
+        # upload_drop 用: Colab が終わる（止められる）まで待ってから取り込む。引数 = 待つ上限（分）
+        mins = float(sys.argv[2]) if len(sys.argv) > 2 else 300
+        if not wait_free(mins * 60):
+            print(f'⛔ {mins:.0f} 分待っても Colab の札が下りませんでした')
+            return BUSY_RC
+        print('✅ Colab は使っていません')
+        return 0
+    if cmd in ('take', 'drop'):
+        # upload_drop 用: 取り込みの間だけ短い札を立てる（Colab の開始はこの札が下りるまで待つ）
+        holder = sys.argv[2] if len(sys.argv) > 2 else 'upload'
+        if cmd == 'drop':
+            write(make(holder, 'upload', held=False))
+            return 0
+        write(make(holder, 'upload', ttl_s=UPLOAD_TTL_S))
+        time.sleep(UPLOAD_SETTLE_S)  # 同じ瞬間に Colab が始まっていないか、少し置いて読み直す
+        try:
+            cur = read(strict=True)
+        except LockUnreadable:
+            cur = None
+        if not cur or cur.get('holder') != holder:
+            print(f"⛔ 札を取れませんでした（いまの札: {(cur or {}).get('holder')}）")
+            return BUSY_RC
+        print(f'🔒 取り込みの札を立てました（{holder}・最長 {UPLOAD_TTL_S // 60} 分）')
+        return 0
     if cmd != 'check':
-        raise SystemExit('使い方: colab_lock.py check|show')
+        raise SystemExit('使い方: colab_lock.py check|show|wait-free [分]|take <名前>|drop <名前>')
     try:
         lock = read(strict=True)
     except LockUnreadable as e:

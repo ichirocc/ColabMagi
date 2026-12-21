@@ -149,6 +149,12 @@ def main() -> int:
         print(f"⛔ 音声の Colab が動作中です（期限 {prev.get('until_utc')}）。無料の Colab は GPU 1 枚なので同時には動かしません。"
               '音声が終わってから、もう一度このセルを実行してください', flush=True)
         return colab_lock.BUSY_RC
+    if colab_lock.is_held(prev) and colab_lock.is_upload(prev):
+        # 新しいデータの取り込み（数分）が保管場所を書いている → 終わるのを待ってから始める（新しいデータで学習するため）
+        print(f"⏳ 新しいデータを保管場所へ取り込み中です（{prev.get('holder')}）。終わるまで待ってから始めます（最長 {colab_lock.UPLOAD_TTL_S // 60} 分）", flush=True)
+        colab_lock.wait_free(colab_lock.UPLOAD_TTL_S + 60, poll_s=20)
+        prev = colab_lock.read()
+        print('✅ 取り込みが終わりました。始めます', flush=True)
     if colab_lock.is_held(prev):
         print(f"⚠️ 前の Colab の札が残っています（{prev.get('stages')}・期限 {prev.get('until_utc')}）。切れた実行の続きなら問題ありません。"
               '別の Colab がいま動いているなら、このセルを止めてください', flush=True)

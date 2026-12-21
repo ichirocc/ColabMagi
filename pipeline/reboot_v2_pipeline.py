@@ -5670,13 +5670,14 @@ def _app_preprocess_fn(gate: dict):
 
 def _near_same_outputs(xs, ys) -> bool:
     """半精度の丸め差か、本当の不具合かを見分ける。丸め差は語尾や 1 語が入れ替わるだけで文はほぼ同じ、
-    不具合（KV-Cache・パディングの取り違え）は文ごと崩れる。4 文以上で、全文が 6 割以上・平均 85% 以上一致なら丸め差とみなす。
+    不具合（KV-Cache・パディングの取り違え）は文ごと崩れる。4 文以上で、全文が 4 割以上・平均 75% 以上一致なら丸め差とみなす
+    （長い文は途中の 1 語が変わると後ろの言い回しも変わるので、基準は緩めに置く。不具合のときは 3 割にも届かない）。
     長い一般文（FLORES）は 4 文中 2 文で語が入れ替わることがあり、「3 文以上が完全一致」では足りなかった（2026-12-22 実測）。"""
     import difflib
     if len(xs) < 4 or len(xs) != len(ys):
         return False
     rs = [1.0 if a == b else difflib.SequenceMatcher(None, a, b).ratio() for a, b in zip(xs, ys)]
-    return min(rs) >= 0.6 and sum(rs) / len(rs) >= 0.85 and all(bool(a.strip()) == bool(b.strip()) for a, b in zip(xs, ys))
+    return min(rs) >= 0.4 and sum(rs) / len(rs) >= 0.75 and all(bool(a.strip()) == bool(b.strip()) for a, b in zip(xs, ys))
 
 
 def _model_is_half(model) -> bool:

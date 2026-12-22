@@ -13,6 +13,7 @@ import argparse
 import collections
 import csv
 import glob
+import io
 import json
 import os
 import random
@@ -107,9 +108,11 @@ def prep(out: str):
         for m in tar:
             sid = os.path.basename(m.name)[:-4]
             if m.isfile() and sid in text:
-                x, sr = sf.read(tar.extractfile(m), dtype='float32')
+                x, sr = sf.read(io.BytesIO(tar.extractfile(m).read()), dtype='float32')     # 流しながらだと、読んだ所へは戻れない
                 assert sr == SR
                 bsd[sid] = x
+                if len(bsd) == len(text):
+                    break
     print('SpeechBSD', len(bsd), 'of', len(text), flush=True)
     ids = sorted(bsd)
     rng.shuffle(ids)
@@ -151,7 +154,7 @@ def prep(out: str):
     get(FLEURS + 'audio/test.tar.gz', 'fleurs.tgz')
     with tarfile.open('fleurs.tgz') as tar:
         ms = sorted((m for m in tar if m.isfile() and os.path.basename(m.name) in ref), key=lambda m: m.name)
-        for m in rng.sample(ms, 150):
+        for m in sorted(rng.sample(ms, 150), key=lambda m: m.offset):      # 前から順に（戻ると、最初から解き直しになる）
             x, sr = sf.read(tar.extractfile(m), dtype='float32')
             assert sr == SR
             add('read', os.path.basename(m.name)[:-4], x, ref[os.path.basename(m.name)])

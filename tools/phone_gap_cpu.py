@@ -15,6 +15,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import re
 import sys
 import time
 
@@ -22,8 +23,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'
 
 DIRS = ['ja->ne', 'ne->ja', 'ja->vi', 'vi->ja']
 SETS = {'flores': 300, 'care_ref': 10 ** 6, 'field_reg': 10 ** 6, 'weak': 10 ** 6, 'glossary': 10 ** 6, 'fresh': 10 ** 6, 'blind': 600,
-        'dev': 0, 'care_new': 0, 'field': 0, 'draw': 0}  # dev = 判定に入れていない開発用の問題（追加学習の強さ選びと同じもの。lora_strength.dev_items）/ care_new = そのうち新しく書いた介護の文だけ /
+        'dev': 0, 'care_new': 0, 'field': 0, 'draw': 0, 'words': 0, 'ask': 0}  # dev = 判定に入れていない開発用の問題（追加学習の強さ選びと同じもの。lora_strength.dev_items）/ care_new = そのうち新しく書いた介護の文だけ /
                                               # field = 現場の誤りの型（学習に使わない対。lora_strength.field_held）/ draw = 学習用の文（draw_sources.jsonl。自分の訳を何通りも作って、強化学習の対にする）
+                                              # words = 学習の材料に無かった介護の言葉（dev_words_claude.jsonl。学習に使わない）/ ask = 弱点を探すために訳させる文（保管場所の ask_words.jsonl）。どちらも鍵の語が訳に出たかを数える
 CHRF_SETS = ('flores', 'care_ref', 'fresh', 'dev', 'care_new', 'field')  # 正解訳との近さで測るセット（fresh = アプリの会話集などから抜いた、まっさらな問題）
 DRAW = {'temp': 0.6, 'top_p': 0.95, 'top_k': 64}  # n=8 のときの抽選のしかた（runner/tpu_train.py の RANK と同じ値）
 TAG = '<|plamo:tag|>'
@@ -68,6 +70,11 @@ def load_items(work: str, sizes: dict) -> list:
     if sizes.get('draw'):
         with open(os.path.join(work, 'draw_sources.jsonl'), encoding='utf-8') as f:
             add('draw', [{'sl': r['src_lang'], 'tl': r['tgt_lang'], 'src': r['source'], 'ref': r['target']} for r in map(json.loads, f)])
+    for name, path in (('words', os.path.join(os.path.dirname(P.__file__), 'dev_words_claude.jsonl')), ('ask', os.path.join(work, 'ask_words.jsonl'))):
+        if sizes.get(name):
+            with open(path, encoding='utf-8') as f:
+                rows = [json.loads(l) for l in f if l.strip()]
+            add(name, [{'sl': d[:2], 'tl': d[-2:], 'src': r[d[:2]], 'ref': r[d[-2:]], 'key': r['key'][d[-2:]]} for d in DIRS for r in rows])
     if sizes.get('blind'):
         with open(os.path.join(work, 'eval_benchmark_2000.json'), encoding='utf-8') as f:
             rows = json.load(f)['items']
@@ -155,7 +162,6 @@ class Llama:
 
     def translate(self, prompts: list, max_new: list, log=None, draw: int = 0) -> list:
         """draw = 0 なら 1 問に 1 つの訳。1 以上なら 1 問に [貪欲, 抽選 1, ..., 抽選 draw] の一覧（プロンプトの計算は使い回す）。"""
-        import re
         import numpy as np
         L, B = self.L, self.batch
         mem = L.llama_get_memory(self.ctx)
@@ -314,6 +320,9 @@ def score(work: str, items: list, runs: dict) -> dict:
             elif st == 'glossary':
                 s = P._glossary50_score(rows, pr, None, 0.0)
                 r.update(hits=s['hits'], by_dir=s['by_dir'])
+            elif st in ('words', 'ask'):
+                ok = [bool(re.search(x['key'], y + ' ', re.I)) for x, y in zip(rows, pr)]
+                r.update(hits=sum(ok), by_dir={d: f'{sum(o for o, k in zip(ok, keys) if k == d)}/{keys.count(d)}' for d in DIRS})
             else:
                 s = P._score_gate_outputs(rows, pr, cfg)
                 r.update(hits=sum(s['per_pass']), errors={**s['error_counts'], **s['semantic_domain_counts']},

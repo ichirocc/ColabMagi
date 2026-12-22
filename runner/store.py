@@ -119,7 +119,7 @@ PROMOTION_PATTERNS = [
 ]
 
 IGNORE_PATTERNS = ['OLD_DELETE_*', '*/OLD_DELETE_*', '*__pycache__*', '.cache/*', '_store/*']
-KEEP_PATTERNS = PULL_PATTERNS + PUSH_PATTERNS + ['reboot_v*_rules.json', 'pending_promotion/*', 'adapter_try_*.safetensors', 'draw_sources.jsonl']
+KEEP_PATTERNS = PULL_PATTERNS + PUSH_PATTERNS + ['reboot_v*_rules.json', 'pending_promotion/*', 'adapter_try_*.safetensors', 'draw_sources.jsonl', 'ask_words.jsonl']
 
 
 def _match(rel: str, patterns) -> bool:
@@ -404,6 +404,7 @@ MIRROR_PREFIXES = ('adapter_production_current/',)
 SIDE_PATTERNS = ['distill_cpo_claude.jsonl', 'eval_benchmark_field_regression_weak.jsonl', 'pivot_human_*.jsonl',
                  'human_phrases_*.jsonl', 'eval_benchmark_fresh_judge.jsonl', 'care_ref_anchor_*.json',  # 弱点評価と累積の比較相手は判定の参考だけ（prepare のやり直し不要）
                  'draw_sources.jsonl',  # 自分の訳を何通りも作らせる学習用の文（tools/phone_gap_cpu.py の draw）
+                 'ask_words.jsonl',  # 弱点を探すために訳させる文（同じく ask）
                  'adapter_try_*.safetensors']  # 手元で少しだけ学ばせた重み（GitHub で測る・判定にかけるための置き場。本番ではない。要らなくなったら空のファイルを送って上書きする）
 
 

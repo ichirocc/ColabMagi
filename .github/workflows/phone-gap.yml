@@ -53,7 +53,7 @@ jobs:
             '*personal_lora_reboot_v2.gguf' '*external_bench_flores200_dev_4dir.jsonl.gz' '*human_phrases_dev_ja_ne.jsonl' \
             '*build/reboot_v2_val.jsonl' '*build/reboot_v2_phase1_train.jsonl' '*build/reboot_v2_phase2_train.jsonl' \
             '*adapter_reboot_v2_phase1/adapter_*' '*distill_cpo_claude.jsonl'
-          tar -xf store.pack -C w --wildcards '*adapter_try_*.safetensors' '*adapter_production_current/adapter_config.json' '*draw_sources.jsonl' 2>/dev/null || true
+          tar -xf store.pack -C w --wildcards '*adapter_try_*.safetensors' '*adapter_production_current/adapter_config.json' '*draw_sources.jsonl' '*ask_words.jsonl' 2>/dev/null || true
           W=$(dirname "$(find w -name personal_lora.gguf | head -1)")
           cp "$GITHUB_WORKSPACE/pipeline/reboot_v2_rules.json" "$W/"
           ls "$W" | wc -l

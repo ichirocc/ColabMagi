@@ -102,6 +102,25 @@ def test_field_set_is_held_out_from_later_pairs(tmp_path):
     assert len(LS.field_held(rows, per_dir=2)) == 2
 
 
+def test_word_sets_count_the_key_word(tmp_path):
+    """words = 学習に使わない言葉の試験（コードと一緒に置く）、ask = 弱点を探すための文（保管場所から）。訳に鍵の語が出たかを数える。"""
+    import re
+    import shutil
+    sys.path.insert(0, os.path.join(HERE, '..', 'runner'))
+    import store
+    assert store._match('ask_words.jsonl', store.SIDE_PATTERNS) and store._match('ask_words.jsonl', store.KEEP_PATTERNS)
+    shutil.copy(os.path.join(HERE, '..', 'pipeline', 'reboot_v2_rules.json'), tmp_path)
+    zero = {k: 0 for k in Q.SETS}
+    items = Q.load_items(str(tmp_path), {**zero, 'words': 1000})
+    assert len(items) == 224 and all(re.search(x['row']['key'], x['row']['ref'] + ' ', re.I) for x in items)
+    with open(tmp_path / 'ask_words.jsonl', 'w', encoding='utf-8') as f:
+        f.write(json.dumps({'ja': '痰が出ます。', 'ne': 'खकार आउँछ।', 'vi': 'Tôi có đờm.', 'key': {'ja': '痰|たん', 'ne': 'खकार', 'vi': 'đờm'}}, ensure_ascii=False) + '\n')
+    items = Q.load_items(str(tmp_path), {**zero, 'ask': 10})
+    runs = {'a': {x['id']: x['row']['ref'] for x in items}, 'b': {x['id']: 'खेल' for x in items}}
+    out = Q.score(str(tmp_path), items, runs)['ask']
+    assert len(items) == 4 and out['a']['hits'] == 4 and out['b']['hits'] == 0 and out['a']['by_dir']['ja->ne'] == '1/1'
+
+
 def test_many_translations_of_training_sentences(tmp_path):
     """draw = 学習用の文を何通りも訳す。貪欲と抽選の選び方は TPU の学習（RANK）と同じで、文は保管場所から届く。"""
     import shutil

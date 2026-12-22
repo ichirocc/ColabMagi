@@ -6,7 +6,8 @@
   python -m asr.whisper_app report s*.json --out whisper_ne_app.json        まとめ
 
 発話ごとの文は出さない（確認用の試験は、見て直すと判定が甘くなる）。書き出すのは、発話ごとの誤りの数と字数だけ（後で新しいモデルと対で比べるため）。
-アプリと違う所: 録音の区切り（VAD）を通さず 1 本を丸ごと渡す。30 秒より後ろは Whisper の作りで聞かれない。同じ文の繰り返しを 1 つにする後段は通さない。
+アプリと違う所: 録音の区切り（VAD）を通さず 1 本を丸ごと渡す（29 秒を超える録音だけ、アプリの上限と同じ 29 秒までの、いちばん静かな所で切って渡し、
+文をつなぐ）。同じ文の繰り返しを 1 つにする後段は通さない。
 """
 from __future__ import annotations
 
@@ -27,6 +28,18 @@ SR, NE = 16000, 50313            # <|ne|>
 SILENT, UNSURE = 0.6, -1.0       # Recognizer.NO_SPEECH_THRESHOLD / LOGPROB_THRESHOLD
 
 
+def parts(x: np.ndarray, longest: int = 29 * SR, step: int = SR * 3 // 10) -> list[np.ndarray]:
+    """長い録音を、上限までの後ろ 1/3 でいちばん静かな所で切る（Whisper は 30 秒までしか聞けない）。"""
+    out = []
+    while len(x) > longest:
+        a = longest * 2 // 3
+        e = [float(np.mean(x[i:i + step] ** 2)) for i in range(a, longest - step, step // 3)]
+        k = a + int(np.argmin(e)) * (step // 3) + step // 2
+        out.append(x[:k])
+        x = x[k:]
+    return out + [x]
+
+
 def prep(shard: str, out: str):
     import soundfile as sf
     k, n = map(int, shard.split('/'))
@@ -39,9 +52,11 @@ def prep(shard: str, out: str):
     tgz, rows, i = pd.download(f'{pd.FLEURS}/audio/test.tar.gz', out + '/test.tar.gz'), [], 0
 
     def add(name, x, ref, kind):
-        p = os.path.abspath(f'{out}/{kind}_{name}.f32')
-        np.clip(x, -1, 1).astype('<f4').tofile(p)
-        rows.append({'file': p, 'id': name, 'set': kind, 'ref': ref, 'dur': round(len(x) / SR, 3)})
+        files = []
+        for j, y in enumerate(parts(np.clip(x, -1, 1).astype('<f4'))):
+            files.append(os.path.abspath(f'{out}/{kind}_{name}_{j}.f32'))
+            y.tofile(files[-1])
+        rows.append({'files': files, 'id': name, 'set': kind, 'ref': ref, 'dur': round(len(x) / SR, 3)})
 
     with tarfile.open(tgz) as t:             # prep_data.fleurs と同じ選び方（wav で、文があるもの）
         for m in t:
@@ -58,7 +73,7 @@ def prep(shard: str, out: str):
         if j % n == k:
             add(f'{j:03d}', y, '', 'silence')
     json.dump(rows, open(out + '/list.json', 'w', encoding='utf-8'), ensure_ascii=False)
-    open(out + '/list.txt', 'w').write('\n'.join(r['file'] for r in rows) + '\n')
+    open(out + '/list.txt', 'w').write('\n'.join(f for r in rows for f in r['files']) + '\n')
     print('FLEURS test', i, '本のうち', sum(r['set'] == 'fleurs' for r in rows), '本、無音', sum(r['set'] == 'silence' for r in rows), '本')
 
 
@@ -86,16 +101,15 @@ def final_text(tok, x: list[str]) -> str:
 
 def score(data: str, raw: str, out: str, tokenizer: str):
     tok = Detokenizer(tokenizer)
-    rows = {r['file']: r for r in json.load(open(data + '/list.json', encoding='utf-8'))}
+    got = {x[0]: x for x in (line.rstrip('\n').split('\t') for line in open(raw, encoding='utf-8'))}
     res = []
-    for line in open(raw, encoding='utf-8'):
-        x = line.rstrip('\n').split('\t')
-        r = rows[x[0]]
-        hyp = textnorm.normalize(final_text(tok, x))
+    for r in json.load(open(data + '/list.json', encoding='utf-8')):
+        xs = [got[f] for f in r['files']]
+        hyp = textnorm.normalize(' '.join(final_text(tok, x) for x in xs))
         d, n = textnorm.cer_counts(r['ref'], hyp)
         da, na = textnorm.cer_counts(ne_numbers.normalize(r['ref']), ne_numbers.normalize(hyp))
         res.append({'id': r['id'], 'set': r['set'], 'dur': r['dur'], 'd': d, 'n': n, 'da': da, 'na': na, 'chars': len(hyp),
-                    'hit': int(x[5]), 'ms': [int(m) for m in x[6].split(',')]})
+                    'hit': max(int(x[5]) for x in xs), 'ms': [sum(int(x[6].split(',')[i]) for x in xs) for i in range(4)]})
     json.dump(res, open(out, 'w'))
     print(len(res), '本')
 

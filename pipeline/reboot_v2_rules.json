@@ -8752,7 +8752,9 @@
     ],
     "external_general_extra_per_dir": 1000,
     "_note_external_general": "ColabMagi 2026-12-20 user: 評価データを増やす. FLORES devtest all 1012/dir + NTREX-128 1000/dir (~8k items, ~50 min per adapter on T4x2). FLORES dev kept unused (spare).",
-    "field_regression_eval_file": "eval_benchmark_field_regression.jsonl"
+    "field_regression_eval_file": "eval_benchmark_field_regression.jsonl",
+    "field_regression_accept_add": {"FR38": ["飲ませました"]},
+    "_note_field_regression_accept_add": "ユーザー 2026-12-22 19:36 選択「加える」: 薬を「もう与えた」の訳として「飲ませました」も正しい。本番と候補の両方に同じ基準で効く"
   },
   "training": {
     "phase1": {

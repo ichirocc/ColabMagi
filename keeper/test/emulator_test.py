@@ -16,16 +16,17 @@ PKG = 'cc.ichiro.colabkeeper'
 HOST = 'http://10.0.2.2:8000'       # エミュレーターから見た、この機械
 JA, ASR = r'読み込み開始 .*magi_colab_run', r'読み込み開始 .*asr_colab_run'
 
-# ---- 試験用のページ: 1 秒ごとに知らせを送る。?bu = 離れる前に問いを出す、?hang = 押すと固まる ----
+# ---- 試験用のページ: 1 秒ごとに知らせを送る。?bu = 離れる前に問いを出す、?hang = 押すと固まる、?in = 下の端に入力欄 ----
 PAGE = '''<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width"><title>test</title>
 <body style="margin:0;min-height:90vh;font:28px sans-serif;background:#cde"><p id=p>試験用のページ</p><script>
 const id=Math.random().toString(36).slice(2,8), q=new URLSearchParams(location.search); let n=0;
-const send=k=>fetch('/'+k+'?id='+id+'&v='+document.visibilityState,{cache:'no-store'}).catch(()=>{});
+if(q.has('in')) document.body.insertAdjacentHTML('beforeend','<input style="position:fixed;bottom:0;left:0;width:90%;font-size:28px">');
+const send=k=>fetch('/'+k+'?id='+id+'&v='+document.visibilityState+'&h='+Math.round(visualViewport.height),{cache:'no-store'}).catch(()=>{});
 send('load'); setInterval(()=>{n++; send('tick')},1000);
 addEventListener('click',()=>{p.textContent='押した'; send('tap'); if(q.has('hang')) setTimeout(()=>{for(;;);},300)});
 if(q.has('bu')) addEventListener('beforeunload',e=>{e.preventDefault(); e.returnValue='x'});
 </script>'''.encode()
-SEEN = []       # (時刻, 種類, ページの印, 見えているか)
+SEEN = []       # (時刻, 種類, ページの印, 見えているか, 見えている高さ)
 
 
 class Page(http.server.BaseHTTPRequestHandler):
@@ -34,7 +35,7 @@ class Page(http.server.BaseHTTPRequestHandler):
         q = dict(urllib.parse.parse_qsl(u.query, keep_blank_values=True))
         kind = u.path.strip('/')
         if kind != 'page':
-            SEEN.append((time.time(), kind, q.get('id'), q.get('v')))
+            SEEN.append((time.time(), kind, q.get('id'), q.get('v'), int(q.get('h') or 0)))
         body = PAGE if kind == 'page' else b'ok'
         self.send_response(200)
         self.send_header('Content-Type', 'text/html; charset=utf-8')
@@ -121,14 +122,19 @@ def launch(url=None):
     sh('am start -n %s/.MainActivity%s' % (PKG, " --es url '%s'" % url if url else ''))
 
 
-def pids(part=''):
-    """{処理の名前: 番号}。part = '' なら全部。"""
+def pids():
+    """{処理の名前: 番号}。"""
     got = {}
     for x in sh('ps -A -o PID,NAME').splitlines():
         f = x.split()
-        if len(f) == 2 and f[1].startswith(PKG) and part in f[1]:
-            got[f[1][len(PKG):] or '本体'] = f[0]
+        if len(f) == 2 and f[1].startswith(PKG):
+            got[f[1][len(PKG):].replace('_disable_art_image_', '') or '本体'] = f[0]
     return got
+
+
+def tabs():
+    """ページの処理だけ。"""
+    return {k: v for k, v in pids().items() if re.match(r':(sandboxed_tab|isolatedTab|zygoteTab)', k)}
 
 
 BAD = []
@@ -156,6 +162,9 @@ def main():
     time.sleep(1)
     shot('1-battery')
     b = tap(find('Allow', 20))
+    end = time.time() + 15
+    while PKG not in sh('dumpsys deviceidle whitelist') and time.time() < end:
+        time.sleep(0.5)
     check('最初に通知と電池の許可を順に聞く', a and b and PKG in sh('dumpsys deviceidle whitelist'))
     check('翻訳のページを読み込み始める', wait_log(JA, 0, 60))
     wait_log('読み込み完了', 0, 120)
@@ -224,9 +233,10 @@ def main():
 
     # 5. ページの処理が落ちる・止められる → 同じ「音声」のページを開き直す
     m = len(log())
-    tabs = pids(':tab')
-    sh('kill -9 ' + ' '.join(tabs.values()))
-    check('ページの処理が落ちたら、同じページを開き直す', bool(tabs) and wait_log(ASR, m, 40), ' '.join(tabs) + ' → ' + ' / '.join(log()[m:m + 3]))
+    print('  動いている処理:', ' '.join(pids()))
+    got = tabs()
+    sh('kill -9 ' + ' '.join(got.values()))
+    check('ページの処理が落ちたら、同じページを開き直す', bool(got) and wait_log(ASR, m, 40), ' '.join(got) + ' → ' + ' / '.join(log()[m:m + 3]))
     wait_log('読み込み完了', m, 120)
     time.sleep(5)
     shot('5-after-crash')
@@ -250,7 +260,7 @@ def main():
         t = time.time()
         time.sleep(seconds)
         got = seen('tick', t)
-        adj = {k: sh('cat /proc/%s/oom_score_adj' % v).strip() for k, v in pids().items() if k == '本体' or ':tab' in k}
+        adj = {k: sh('cat /proc/%s/oom_score_adj' % v).strip() for k, v in {'本体': pids().get('本体'), **tabs()}.items()}
         check(name + 'も続く', len(got) >= seconds * 0.8 and {x[2] for x in got} == {first[2]} and {x[3] for x in got} == {'visible'},
               '%d 回/%d 秒、%s、止められにくさ %s' % (len(got), seconds, {x[3] for x in got}, adj))
     sh('input keyevent KEYCODE_HOME')
@@ -264,6 +274,25 @@ def main():
     launch()
     time.sleep(3)
     shot('7-back')
+    t = time.time()
+    tap(centre)
+    check('戻ったあとも、同じページを操作できる', (wait_seen('tap', t, 10) or (0, 0, 0))[2] == first[2])
+
+    # 文字を入れるとき（Google へのログインなど）、キーボードの分だけページが縮む
+    sh('settings put secure show_ime_with_hard_keyboard 1')
+    t = time.time()
+    launch(HOST + '/page?in=1')
+    tall = (wait_seen('tick', t) or (0,) * 5)[4]
+    size = tuple(map(int, re.findall(r'(\d+)x(\d+)', sh('wm size'))[-1]))
+    y = size[1] - 63 - 60       # 下の端（操作の帯の上）の入力欄
+    tap((size[0] // 3, y))
+    time.sleep(6)
+    t = time.time()
+    small = (wait_seen('tick', t) or (0,) * 5)[4]
+    shot('7-keyboard')
+    check('キーボードを出すと、ページが上に収まる', 0 < small < tall * 0.8, '高さ %d → %d、%s' % (tall, small, sh('dumpsys input_method | grep -o mInputShown=[a-z]*').split()))
+    sh('input keyevent KEYCODE_BACK')
+    time.sleep(1)
 
     # 8. アプリごと止められる → 常駐が起き直し、最後の Colab のページを開き直して知らせる
     sh('input keyevent KEYCODE_HOME')
@@ -271,8 +300,9 @@ def main():
     m = len(log())
     sh('kill -9 ' + pids()['本体'])
     check('アプリごと止められても、自動で「音声」を開き直す', wait_log('アプリごと止められたので再開: 「音声」', m, 90) and wait_log(ASR, m, 60), ' / '.join(log()[m:m + 3]))
-    check('開き直したことを通知する', '開き直しました' in sh('dumpsys notification --noredact'))
     wait_log('読み込み完了', m, 120)
+    time.sleep(1)
+    check('開き直したことを通知する', '開き直しました' in sh('dumpsys notification --noredact'))
     m = len(log())
     launch()
     time.sleep(6)
@@ -288,7 +318,7 @@ def main():
     shot('9-offline')
     sh('cmd connectivity airplane-mode disable')
     n = len(log())
-    check('つながったら自動で開き直す', wait_log(ASR, n, 100))
+    check('つながったら自動で開き直す', wait_log('ネットにつながりました', n, 40) and wait_log(ASR, n, 20))
     wait_log('読み込み完了', n, 120)
 
     # 10. 記録・上書きの更新・終了

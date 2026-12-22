@@ -141,7 +141,7 @@ public class MainActivity extends Activity {
     /** Keeper の今の状態を画面に映す。 */
     void refresh() {
         GeckoSession s = keeper == null ? null : keeper.top();
-        if (s != null && s.isOpen() && view.getSession() != s) {
+        if (onScreen && s != null && s.isOpen() && view.getSession() != s) {
             view.releaseSession();
             view.setSession(s);
         }
@@ -205,7 +205,7 @@ public class MainActivity extends Activity {
         super.onStart();
         onScreen = true;
         startForegroundService(new Intent(this, KeepService.class));
-        keeper.ensureOpen("画面を開いた");
+        keeper.ensureOpen("画面を開いた", false);
         keeper.keepActive();
     }
 
@@ -219,7 +219,8 @@ public class MainActivity extends Activity {
     protected void onStop() {
         super.onStop();
         onScreen = false;
-        keeper.keepActive();    // 画面から外れても止めない
+        view.releaseSession();  // 付けたままだと、このあと描く場所が消えるときに GeckoView がページを「見えていない」扱いにする
+        keeper.keepActive();
     }
 
     @Override

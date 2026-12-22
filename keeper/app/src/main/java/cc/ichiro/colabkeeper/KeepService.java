@@ -75,12 +75,7 @@ public class KeepService extends Service {
             wifi.acquire();
         }
         boolean restarted = intent == null;     // アプリごと止められたあと、Android が常駐を起こし直した
-        Keeper k = Keeper.get(this);
-        boolean closed = k.top() == null;
-        k.ensureOpen(restarted ? "アプリごと止められたので再開" : "常駐を開始");
-        if (restarted && closed) {
-            tellReopened(this, shown);
-        }
+        Keeper.get(this).ensureOpen(restarted ? "アプリごと止められたので再開" : "常駐を開始", restarted);
         return START_STICKY;
     }
 

@@ -5,6 +5,8 @@ import android.app.AlertDialog;
 import android.app.ApplicationExitInfo;
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.net.ConnectivityManager;
+import android.net.Network;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
@@ -90,8 +92,10 @@ final class Keeper {
     private boolean canGoBack;
     private int navSeq;                 // 移動の要求の通し番号（新しい要求や取り消しがあれば、前の要求の後始末はしない）
     private String note;                // 開き直しを待っているときの説明（画面の上に出す）
+    private boolean tell;               // 裏で開き直しているところ（読み込めたら通知する）
     private long recoverStart;
     private int recoveries;
+    private boolean offline;            // ネットにつながらず読み込めなかった（つながったら、待たずに開き直す）
     private int offlineTries;
 
     private Keeper(Context app) {
@@ -101,6 +105,16 @@ final class Keeper {
         url = prefs.getString("url", Page.TRANSLATE.url);
         log.add("起動 v" + BuildConfig.VERSION_NAME + "（Android " + Build.VERSION.RELEASE + "）" + lastExit());
         runtime = GeckoRuntime.create(app);
+        app.getSystemService(ConnectivityManager.class).registerDefaultNetworkCallback(new ConnectivityManager.NetworkCallback() {
+            @Override
+            public void onAvailable(Network network) {
+                if (offline) {
+                    offline = false;
+                    log.add("ネットにつながりました");
+                    reopenIn(3, "ネットにつながりました");
+                }
+            }
+        }, ui);
     }
 
     /** 前回アプリが止まった理由（裏で止められたかどうかを記録で分かるように）。 */
@@ -128,7 +142,7 @@ final class Keeper {
             front.releaseView();        // 作り直される前の画面が窓を持ったままだと、新しい画面に出せない
         }
         front = a;
-        ensureOpen("起動");
+        ensureOpen("起動", false);
         changed();
     }
 
@@ -160,10 +174,11 @@ final class Keeper {
     }
 
     /** 窓が無ければ、最後に開いていたページを開く。 */
-    void ensureOpen(String why) {
+    void ensureOpen(String why, boolean restarted) {
         if (sessions.isEmpty()) {
             log.add(why + ": 「" + label() + "」を開きます");
             openFresh(url);
+            tell = restarted;
         }
     }
 
@@ -226,6 +241,7 @@ final class Keeper {
         navSeq++;
         pendingUrl = null;
         note = null;
+        tell = false;
         closeAll();
         GeckoSession s = newSession();
         s.open(runtime);
@@ -306,9 +322,7 @@ final class Keeper {
             }
             log.add("「" + label() + "」を開き直します");
             openFresh(url);
-            if (builder() == null) {
-                KeepService.tellReopened(app, label());
-            }
+            tell = true;
         }, seconds * 1000L);
     }
 
@@ -358,15 +372,23 @@ final class Keeper {
                 log.add("読み込めませんでした（" + error.category + "/" + error.code + "）");
                 if (session == sessions.peekFirst()
                         && (error.category == WebRequestError.ERROR_CATEGORY_NETWORK || error.code == WebRequestError.ERROR_UNKNOWN_HOST)) {
+                    offline = true;
                     reopenIn(60 << Math.min(4, offlineTries++), "ネットにつながりません");     // 1・2・4・8・16 分と間をあける
                 }
                 return null;
             }
         });
         s.setProgressDelegate(new GeckoSession.ProgressDelegate() {
+            private boolean blank;      // 新しい窓は、まず空のページを読む（開けたことに数えない）
+
             @Override
             public void onPageStart(GeckoSession session, String to) {
+                blank = "about:blank".equals(to);
+                if (blank) {
+                    return;
+                }
                 pendingUrl = null;
+                offline = false;
                 log.add("読み込み開始 " + KeepLog.shortUrl(to));
                 if (note != null) {
                     note = null;
@@ -379,9 +401,16 @@ final class Keeper {
 
             @Override
             public void onPageStop(GeckoSession session, boolean success) {
+                if (blank) {
+                    return;
+                }
                 log.add("読み込み" + (success ? "完了" : "中断"));
-                if (success) {
+                if (success && session == sessions.peekFirst()) {
                     offlineTries = 0;
+                    if (tell && builder() == null) {
+                        KeepService.tellReopened(app, label());
+                    }
+                    tell = false;
                 }
             }
         });

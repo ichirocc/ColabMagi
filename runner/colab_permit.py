@@ -52,7 +52,12 @@ def _dataset() -> str:
 
 def exists() -> bool:
     out = _kaggle('datasets', 'list', '--mine', '--search', SLUG, '--csv')
-    return any(ln.split(',')[0].strip().endswith('/' + SLUG) for ln in out.splitlines())
+    if any(ln.split(',')[0].strip().endswith('/' + SLUG) for ln in out.splitlines()):
+        return True
+    try:   # 作ったばかりのものは、しばらく一覧の検索に出ない。直接たずねる
+        return 'ready' in _kaggle('datasets', 'status', _dataset()).lower()
+    except RuntimeError:
+        return False
 
 
 def store(blob: bytes) -> None:

@@ -73,3 +73,18 @@ def test_login_asks_only_for_colab_and_keeps_the_permit_sealed(monkeypatch, caps
 def test_login_without_the_colab_scope_keeps_nothing(monkeypatch, capsys):
     _, kept = _login(monkeypatch, 'openid')
     assert kept == [] and '❌' in capsys.readouterr().out
+
+
+def test_a_permit_saved_moments_ago_is_found(monkeypatch):
+    """作ったばかりの置き場は、一覧の検索に出ない。直接たずねて見つける。無いときは False。"""
+    monkeypatch.setenv('KAGGLE_USERNAME', 'u')
+    for status, want in (('ready', True), (RuntimeError('404 - Not Found'), False)):
+        def kaggle(*a):
+            if a[1] == 'list':
+                return 'No datasets found\n'
+            assert a == ('datasets', 'status', 'u/magi-colab-permit')
+            if isinstance(status, Exception):
+                raise status
+            return status
+        monkeypatch.setattr(C, '_kaggle', kaggle)
+        assert C.exists() is want

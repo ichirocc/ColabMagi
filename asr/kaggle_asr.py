@@ -855,35 +855,65 @@ def gpu_kernel(kdir: str, sha: str, with_store: bool, budget_h: float = 10.8, wi
     })
 
 
+BUSY_S, BUSY_TRIES = 90, 8  # Kaggle に「混み合っている」と断られたとき、待つ秒数と回数（合わせて最長 12 分）
+
+
 def _kaggle(*args: str, tries: int = 3, timeout: float | None = None) -> tuple[int, str]:
-    out = ''
-    for i in range(tries):
+    out, i, busy = '', 0, 0
+    while i < tries:
         try:
             r = subprocess.run(['kaggle', *args], capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired:
             out = f'{timeout:.0f} 秒待っても終わりません'
+            i += 1
             continue
         out = (r.stdout or '') + (r.stderr or '')
         if r.returncode == 0:
             return 0, out
+        if '429 Client Error' in out or 'Too Many Requests' in out:  # 呼び出しの回数の上限（12-23 に発生）。失敗とは数えず、間を空けて待つ
+            busy += 1
+            if busy > BUSY_TRIES:
+                break
+            time.sleep(BUSY_S)
+            continue
         if '404' in out or 'not found' in out.lower():
             return 404, out
-        time.sleep(15 * (i + 1))
+        i += 1
+        time.sleep(15 * i)
     return 1, out
 
 
 OLDER = r'''
-import shutil, sys, kagglehub
+import shutil, sys, time, kagglehub
 nb, dst, must = sys.argv[1:]
-for v in range(40, 0, -1):
-    try:
-        kagglehub.notebook_output_download(f'{nb}/versions/{v}', path=must)
-    except Exception:
-        continue
-    shutil.rmtree(dst, ignore_errors=True)
-    kagglehub.notebook_output_download(f'{nb}/versions/{v}', output_dir=dst)
-    print(f'前の版（{v}）を使います')
-    break
+
+
+def get(v, **k):  # その版に無ければ None。混み合っている・通信が切れたときは、待ってやり直す（無いものとして、もっと古い版へ進まない）
+    for i in range(10):
+        shutil.rmtree(k.get('output_dir', ''), ignore_errors=True)  # 途中まで届いた物が残っていると、取り直せない
+        try:
+            return kagglehub.notebook_output_download(f'{nb}/versions/{v}', **k)
+        except Exception as e:
+            code = getattr(getattr(e, 'response', None), 'status_code', None)
+            if not (code == 429 or (code or 0) >= 500 or (code is None and isinstance(e, OSError))):  # requests の通信の失敗は OSError の仲間
+                return None
+            err = e
+        time.sleep(60)
+    raise err
+
+
+try:
+    from kagglehub.clients import build_kaggle_client
+    from kagglehub.handle import parse_notebook_handle
+    from kagglehub.http_resolver import _get_current_version
+    with build_kaggle_client() as c:
+        last = int(_get_current_version(c, parse_notebook_handle(nb)))
+except Exception:  # 番号を聞けなければ、大きいほうから順に探す
+    last = 40
+for v in range(last, 0, -1):
+    if get(v, path=must) and get(v, output_dir=dst):
+        print(f'前の版（{v}）を使います')
+        break
 else:
     sys.exit('揃っている版がありません')
 '''

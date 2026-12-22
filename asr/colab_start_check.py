@@ -9,7 +9,7 @@
   ・Colab と同じ中身のイメージの中で、/kaggle/input を読むだけのマウントにして動かす（本物の Colab がそうなっているという推定）。
   ・colab_asr.run() と kaggle_asr.GPU_ENTRY をそのまま使う。偽物に替えるのは、札の読み書き、保管場所への書き込み（中身だけ見て送らない）、
     GPU の有無と、上に書いた学習の長さ、時間のかかる合否判定だけ。
-  ・公開の記録に出すのは、記録の要点（colab_asr.key_lines）と件数だけ。文は出さない。
+  ・公開の記録に出すのは、記録の要点（colab_asr.key_lines。使ったデータが作られた時刻も）と件数だけ。文は出さない。
 """
 from __future__ import annotations
 

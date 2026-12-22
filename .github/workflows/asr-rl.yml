@@ -84,7 +84,11 @@ jobs:
         if: steps.s.outputs.what == 'bundle' || steps.wait.outputs.state == 'done'
         run: |
           mkdir -p /tmp/rl /tmp/drop
-          kaggle kernels output "$KAGGLE_USERNAME/magi-asr-ne-rl" -p /tmp/rl -o --file-pattern '(\.log|result\.json|rl_report\.json|rl_terms\.json|rl_review\.json|rl_texts\.jsonl)$' > /dev/null 2>&1 || echo "（出力は取れません）"
+          for i in 1 2 3 4 5 6; do
+            kaggle kernels output "$KAGGLE_USERNAME/magi-asr-ne-rl" -p /tmp/rl -o --file-pattern '(\.log|result\.json|rl_report\.json|rl_terms\.json|rl_review\.json|rl_texts\.jsonl)$' > /tmp/out.txt 2>&1 && break
+            grep -qE '429 Client Error|Too Many Requests' /tmp/out.txt || { echo "（出力は取れません）"; break; }
+            echo "Kaggle が混み合っています。$(( i * 60 )) 秒待ちます"; sleep $(( i * 60 ))
+          done
           ls -la /tmp/rl | awk '{print $5, $9}'
           python asr/kaggle_asr.py bundle /tmp/bundle --rl-out /tmp/rl
           NAME="rl_${GITHUB_RUN_ID}"

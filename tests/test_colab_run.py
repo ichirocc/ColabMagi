@@ -287,6 +287,24 @@ def test_data_from_an_older_version(colab, monkeypatch):
     assert colab.run('end') == 0 and '取り込めませんでした' not in colab.lock()[1]
 
 
+def test_half_fetched_older_version_is_not_enough(colab, monkeypatch):
+    """前の版は kagglehub で取る。kagglehub は、取り込みの途中から .complete というフォルダを置く。それを「揃った」の印と間違えない。"""
+    tries = []
+
+    def older(slug, dst, must):
+        shutil.rmtree(dst, ignore_errors=True)
+        os.makedirs(f'{dst}/.complete')
+        tries.append(slug)
+        if len(tries) == 1:
+            return False  # 1 回目は途中で切れた
+        open(f'{dst}/{must}', 'w').write('{}')
+        return True
+    monkeypatch.setattr(ca.ka, 'older_output', older)
+    colab.kaggle.fail['output magi-asr-ne-data'] = 9
+    assert colab.run('end') == 0 and tries.count('magi-asr-ne-data') == 2
+    assert colab.lock()[1].count('始める準備で止まりました') == 1
+
+
 def test_missing_store_is_not_replaced(colab, monkeypatch):
     """日本語のモデルから学んでいるときに保管場所が見つからなければ、作り直さずに止まる（前の学習を消さない）。"""
     monkeypatch.setattr(ca.ka, 'NATIVE', False)

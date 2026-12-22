@@ -59,6 +59,7 @@ LEFT = f'/content/asr_left{TAG}'   # 前の回が保管場所へ戻せないま�
 KERNEL, OVERLAY = '/content/asr_k', '/content/overlay'                  # 学習の実行プログラム / 途中経過を重ねた保管場所
 STORE_NOW, STORE_NEW = '/content/store_now', '/content/store_new'       # 戻すときの、今の保管場所 / 新しい版
 LOG = '/content/asr_colab.log'
+FETCHED = '.asr_fetched'  # 学習データが最後まで届いた印（.complete は、前の版を取る kagglehub が取り込みの途中で作るフォルダの名前）
 LEG_H = 2.0          # ドライブに写せないときに、保管場所へ戻す間隔
 MARKS = ('PAUSED', 'DONE', 'OOM', 'NAN', 'PLATEAU', 'DIVERGED')  # 学習側が残す印（再開すると消える）
 LEG_MIN_H = 1.2      # 残りがこれより短ければ、次の区切りは始めない（準備と、最後の判定のための時間が要る）
@@ -233,12 +234,23 @@ def write_lock(held: bool, note: str = '', log_path: str = '', slug: str = LOCK_
                 f.seek(max(0, os.path.getsize(log_path) - 2_000_000))
                 txt = key_lines(f.read().decode('utf-8', 'replace'))
         ds = f'{ka._user()}/{slug}'
+        try:
+            exists = lock_exists(slug)
+        except RuntimeError as e:
+            shutil.rmtree(d, ignore_errors=True)
+            log('⚠️ 札を書けませんでした:', repr(e)[:200])
+            return False
         if slug == LOCK_SLUG:
             open(f'{d}/colab_log.txt', 'w', encoding='utf-8').write(txt)
-        else:
+        elif exists:
             # 共通の札には翻訳側のログの写しが一緒に置いてある。新しい版に入れないと消えるので、そのまま引き継ぐ
             k = tempfile.mkdtemp(prefix='asrlockk_')
-            ka._kaggle('datasets', 'download', ds, '-p', k, '--unzip', '-o', '-q', tries=1, timeout=CLI_S)
+            rc, out = ka._kaggle('datasets', 'download', ds, '-p', k, '--unzip', '-o', '-q', timeout=CLI_S)
+            if rc != 0:  # 読めないだけで、だれも使っていないとは言えない（Kaggle が混み合っているときなど）
+                shutil.rmtree(k, ignore_errors=True)
+                shutil.rmtree(d, ignore_errors=True)
+                log('⚠️ 共通の札を読めないので、書き換えません:', out[-200:])
+                return False
             try:
                 who = others(json.load(open(f'{k}/lock.json')))
             except (OSError, ValueError):
@@ -253,12 +265,6 @@ def write_lock(held: bool, note: str = '', log_path: str = '', slug: str = LOCK_
                     shutil.copyfile(os.path.join(k, f), os.path.join(d, f))
             shutil.rmtree(k, ignore_errors=True)
         json.dump({'title': slug, 'id': ds, 'licenses': [{'name': 'other'}]}, open(f'{d}/dataset-metadata.json', 'w'))
-        try:
-            exists = lock_exists(slug)
-        except RuntimeError as e:
-            shutil.rmtree(d, ignore_errors=True)
-            log('⚠️ 札を書けませんでした:', repr(e)[:200])
-            return False
         if not exists:
             rc, out = ka._kaggle('datasets', 'create', '-p', d, '-q', timeout=CLI_S)
         else:
@@ -586,24 +592,25 @@ def run(max_hours: float, sha: str, use_drive: bool = True, after: str = '') -> 
             with tarfile.open(pack, 'w') as t:
                 t.add(tmp, arcname='.')
             shutil.rmtree(tmp, ignore_errors=True)
-        # 4) 学習データ（Kaggle のデータ準備ノートブックの出力）を Colab のディスクへ。最後まで届いた印（.complete）が無ければ続きから取る
+        # 4) 学習データ（Kaggle のデータ準備ノートブックの出力）を Colab のディスクへ。最後まで届いた印（FETCHED）が無ければ続きから取る
         #    （prep_report.json は音声より先に届くので、それだけでは揃ったと言えない）
         for slug, what, must in ((ka.DATA_SLUG, '学習データ（約 10GB）', 'prep_report.json'), (ka.RL_SLUG, 'Stage 3 用データ（約 2GB）', 'rl_report.json'),
                                  (ka.EXTRA_SLUG, '長い録音を切り分けたデータ（約 0.5GB）', 'extra_report.json')):
             d, tq = f'{KIN}/{slug}', time.time()
-            if os.path.exists(f'{d}/.complete'):
+            if os.path.exists(f'{d}/{FETCHED}'):
                 continue
             log(f'📥 {what}を取り込みます')
             why = ka.fetch_output(slug, d, must)
             if not why:
-                open(f'{d}/.complete', 'w').close()
-                log(f'📥 取り込み完了（{time.time() - tq:.0f} 秒）')
+                open(f'{d}/{FETCHED}', 'w').close()
+                rep = json.load(open(f'{d}/{must}'))  # どの版で学んだかを、記録に残す（作り直しの前か後か）
+                log(f'📥 取り込み完了（{time.time() - tq:.0f} 秒・作成 {rep.get("finished", "?")} UTC）', json.dumps(rep.get('counts') or {}, ensure_ascii=False)[:300])
             elif slug == ka.DATA_SLUG or (ka.NATIVE and slug == ka.RL_SLUG):  # もとからネパール語のモデルは、Stage 3 から始める
                 raise RuntimeError(f'{what}を取り込めませんでした: {why}')
             else:  # Stage 3 用データが無ければ Stage 1 の判定までで終わり、切り分けたデータが無ければ今までのデータだけで学ぶ
                 log(f'ℹ️ {what}は取り込めませんでした（無しで進めます）:', why[-200:])
                 shutil.rmtree(d, ignore_errors=True)
-        log('Stage 1 の状態:', best.get('state', {}).get('status') or '途中', '/ Stage 3 用データ:', 'あり' if os.path.exists(f'{KIN}/{ka.RL_SLUG}/.complete') else 'なし')
+        log('Stage 1 の状態:', best.get('state', {}).get('status') or '途中', '/ Stage 3 用データ:', 'あり' if os.path.exists(f'{KIN}/{ka.RL_SLUG}/{FETCHED}') else 'なし')
         return cur, ka.pack_info(pack) if overlay else cur
 
     def save(cur: dict) -> bool:

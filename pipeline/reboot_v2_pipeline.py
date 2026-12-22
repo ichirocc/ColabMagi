@@ -1868,8 +1868,10 @@ def prepare_reboot_v1_data(
                 human_by_dir[f'{sl}->{tl}'].append(enrich_glossary({'src_lang': sl, 'tgt_lang': tl, 'source': s, 'target': t, 'glossary': [],
                                                                     'domain': 'human_' + fn.replace('.jsonl', '')}))
     _hg_rng = random.Random(prep['train_seed'] + 91)
+    _hg_first = {'human_' + fn.replace('.jsonl', '') for fn in HG.get('first') or []}
     for d, rows in human_by_dir.items():
         _hg_rng.shuffle(rows)
+        rows.sort(key=lambda r: r['domain'] not in _hg_first)  # 材料に無かった言葉を補う文は、枠があふれても必ず使う
         del rows[int(float(HG.get('max_share', 0.6)) * max(0, TARGET_PER_DIR.get(d, 0) - len(domain_by_dir[d]))):]
     if human_by_dir:
         print(f"🤝 一般文に人の訳を使用: { {d: len(v) for d, v in human_by_dir.items()} }")

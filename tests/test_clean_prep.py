@@ -53,11 +53,13 @@ def work(tmp_path):
     rows = [{'src_lang': 'ja', 'tgt_lang': 'ne', 'source': f'お母さんは{i}時に市場へ行きました。', 'target': f'आमा {i} बजे बजार जानुभयो।'} for i in range(100)]
     rows += [{'src_lang': 'ne', 'tgt_lang': 'ja', 'source': f'आमा {i} बजे घर आउनुभयो।', 'target': f'お母さんは{i}時に家へ帰りました。'} for i in range(100)]
     (w / 'human_phrases_app_ja_ne.jsonl').write_text(''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in rows), encoding='utf-8')
+    words = [{'src_lang': 'ja', 'tgt_lang': 'ne', 'source': f'しゃっくりが{i}分続いています。', 'target': f'बाडुली लागेको {i} मिनेट भयो।'} for i in range(2, 12)]
+    (w / 'human_phrases_care_words.jsonl').write_text(''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in words), encoding='utf-8')
 
     def run(clean: bool):
         c = copy.deepcopy(cfg)
         c['data_prep']['opus_filter']['clean_style'] = clean
-        c['data_prep']['human_general'].update(enabled=clean, files=['human_phrases_app_ja_ne.jsonl'], max_share=0.5)
+        c['data_prep']['human_general'].update(enabled=clean, files=['human_phrases_app_ja_ne.jsonl', 'human_phrases_care_words.jsonl'], first=['human_phrases_care_words.jsonl'], max_share=0.5)
         (w / 'reboot_v2_rules.json').write_text(json.dumps(c, ensure_ascii=False), encoding='utf-8')
         P.prepare_reboot_v1_data(str(w), str(tmp_path / 'x'), str(out))
         return [json.loads(ln) for ln in open(out / c['pipeline']['train_phase1_jsonl'], encoding='utf-8')]
@@ -72,6 +74,7 @@ def test_clean_prep_uses_human_rows_and_normal_writing(work):
     assert not any('MultiHPLT' in r['domain'] for r in rows)
     ne = [r for r in rows if (r['src_lang'], r['tgt_lang']) == ('ja', 'ne')]
     assert sum(r['domain'].startswith('human_') for r in ne) == 30 and all(' ।' not in r['target'] for r in ne)
+    assert sum('बाडुली' in r['target'] for r in ne) == 10  # 材料に無い言葉を補う文は、枠があふれても全部入る
 
 
 def test_switched_off_keeps_the_old_data(work):

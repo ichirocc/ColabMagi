@@ -5,6 +5,7 @@
 録音は利用者の私物。学習には使わない。音声はこの Colab から出さず、文字にした結果は利用者のドライブの 1 つのファイルにだけ書く。
 画面・ログ・公開の場所に出すのは件数だけ。今のアプリのモデルのほかに、作りの違う 3 つのモデルで同じ録音を文字にし、食い違う所を誤りの候補にする。
 最後の列は、音の近さで介護の用語を直す方法（asr/sound_repair.py）が、この録音で何を直すか。基準はゆるめにして、確率の差と音の違いも書く。
+--sheet を付けると、アプリの採点の道具（MagiTranslator の tools/asr_eval）で使える表も書く。途中で切れたら、同じ指示をもう一度出せば残りだけを調べる。
 """
 from __future__ import annotations
 
@@ -24,6 +25,48 @@ def find(src):
     return sorted({os.path.basename(p): p for p in out.splitlines()}.values(), key=os.path.basename)
 
 
+HEAD = ['録音', '秒', '声dB', '差dB', '言語']
+
+
+def before(path, cols):
+    """前に途中まで調べた結果（列の並びが同じときだけ使う）。{録音の名前: 行}"""
+    try:
+        lines = open(path, encoding='utf-8').read().split('\n')
+    except OSError:
+        return {}
+    return {x.split('\t')[0]: x.split('\t') for x in lines[1:] if x} if lines[0].split('\t') == cols else {}
+
+
+def draft(now, others):
+    """正しい文の下書きと、そう書いた理由。今のアプリのモデルの文 now と、ほかのモデルの文 others = {名前: 文} から決める。"""
+    from asr.ja_compare import bare
+    same = [t for t in others.values() if bare(t) == bare(now)]
+    if len(same) == len(others):
+        return now, '全部のモデルが同じ'
+    for t in others.values():
+        if bare(t) != bare(now) and sum(bare(u) == bare(t) for u in others.values()) >= 2:
+            return t, '推定: ほかの 2 つ以上が同じ文'
+    if same:
+        return now, '推定: 今のモデルと、ほかの %d つが同じ文' % len(same)
+    return '', 'ばらばら: ' + ' / '.join('%s=%s' % x for x in others.items())
+
+
+def sheet(rows, models, path):
+    """アプリの tools/asr_eval と同じ列の表（file, hyp, ref, note）。日本語の録音だけ。ref は下書きで、空の行は採点で数えられない。"""
+    n = {}
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write('file\thyp\tref\tnote\n')
+        for x in sorted(rows):
+            text = dict(zip(models + ['whisper'], x[len(HEAD):]))
+            if not x[4].startswith('ja') or not any(text.values()):
+                continue
+            now = text.pop('parakeet')
+            ref, note = draft(now, text)
+            n[note.split(':')[0]] = n.get(note.split(':')[0], 0) + 1
+            f.write('\t'.join([x[0], now, ref, note]) + '\n')
+    return n
+
+
 def level(x):
     """声の大きさ（dBFS）と、声と背景の差（dB）のおおよそ。"""
     n = len(x) // 480
@@ -41,10 +84,14 @@ def main():
     ap.add_argument('--models', default='parakeet,kanaria,haas')
     ap.add_argument('--whisper', default=os.environ.get('JA_REC_WHISPER', 'large-v3'))
     ap.add_argument('--max-min', type=float, default=90)
+    ap.add_argument('--sheet', default='', help='アプリの採点の道具と同じ形の表の書き先')
     a = ap.parse_args()
     t0 = time.time()
-    files = find(a.src)
-    print('録音', len(files), '本', flush=True)
+    files, models = find(a.src), a.models.split(',')
+    cols, out_abs = HEAD + models + ['whisper', '用語の直し'], os.path.abspath(a.out)
+    old = before(out_abs, cols)
+    print('録音', len(files), '本（前に調べた', len(old), '本）', flush=True)
+    files = [p for p in files if os.path.basename(p) not in old]
     if not files:
         return
     os.makedirs(os.path.join(a.work, 'wav'), exist_ok=True)
@@ -59,23 +106,24 @@ def main():
                 rows.append({'name': os.path.basename(p), 'wav': os.path.abspath(w), 'sec': len(x) / SR, 'level': level(x)})
     print('読めた録音', len(rows), '本', '%.0f 分' % (sum(r['sec'] for r in rows) / 60), flush=True)
     from faster_whisper import WhisperModel
-    wm = WhisperModel(a.whisper, device='cpu', compute_type='int8', cpu_threads=4)
-    out_abs = os.path.abspath(a.out)
+    wm = WhisperModel(a.whisper, device='cpu', compute_type='int8', cpu_threads=os.cpu_count() or 4)
+    a.sheet = a.sheet and os.path.abspath(a.sheet)
     os.chdir(a.work)
     from asr import ja_compare as jc
     from asr.sound_repair import SoundTerms
-    fs = [(m, jc.MODELS[m][0]()) for m in a.models.split(',')]
+    fs = [(m, jc.MODELS[m][0]()) for m in models]
 
     app = dict(fs).get('parakeet')
     sound = app and SoundTerms(app.vocab)
 
     def save(done):
         os.makedirs(os.path.dirname(out_abs), exist_ok=True)
+        lines = sorted(list(old.values()) + [[r['name'], '%.1f' % r['sec'], '%.0f' % r['level'][0], '%.0f' % r['level'][1], r['lang']] + r['text'] for r in done])
         with open(out_abs + '.part', 'w', encoding='utf-8') as f:
-            f.write('\t'.join(['録音', '秒', '声dB', '差dB', '言語'] + [m for m, _ in fs] + ['whisper', '用語の直し']) + '\n')
-            for r in sorted(done, key=lambda r: r['name']):
-                f.write('\t'.join([r['name'], '%.1f' % r['sec'], '%.0f' % r['level'][0], '%.0f' % r['level'][1], r['lang']] + r['text']) + '\n')
+            f.write('\n'.join('\t'.join(x) for x in [cols] + lines) + '\n')
         os.replace(out_abs + '.part', out_abs)
+        if a.sheet:
+            print('日本語の録音:', sheet(lines, models, a.sheet), flush=True)
 
     done = []
     for r in rows:

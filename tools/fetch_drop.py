@@ -69,7 +69,12 @@ def collect(patterns: list, tmp: str) -> list:
     items = []
     cdir = os.path.join(tmp, 'colab')
     os.makedirs(cdir, exist_ok=True)
-    if colab_lock._wait_ready():
+    try:
+        there = colab_lock._wait_ready()
+    except colab_lock.LockUnreadable as e:
+        print(f'ℹ️ {e}')
+        there = True
+    if there:
         for fn in (colab_lock.LOCK_FILE, colab_lock.LOG_FILE):
             try:
                 p = colab_lock._download(fn, cdir)

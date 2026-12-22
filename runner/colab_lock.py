@@ -39,8 +39,12 @@ BUSY_RC = 6
 LOG_MAX_BYTES = 1_500_000
 LOG_HEAD_BYTES = 200_000
 CLI_TIMEOUT_S = 240  # 札の読み書きで kaggle コマンドが固まっても、延長の繰り返しを止めない
+BUSY_WAIT_S = 300  # Kaggle が混雑（429 など）で断る間、状態を読み直し続ける時間
+BUSY_POLL_S = 30
+BUSY_TRIES = 6
 
 _WRITE = threading.Lock()  # 定期の延長と終了時の書き込みが重ならないように
+_BUSY = re.compile(r'\b(?:429|50[0234])\b|too many requests|timed? ?out|connection|秒で終わりません', re.I)
 _BAR = re.compile(r'^(.*?)\s*\d{1,3}%\|[^|]*\|')  # tqdm の進捗バー（「見出し:  12%|█▏   | 3/25 [..]」）
 
 
@@ -124,14 +128,26 @@ def compact_log(text: str, max_bytes: int = LOG_MAX_BYTES) -> str:
     return b.decode('utf-8', 'ignore')
 
 
-def _wait_ready(max_s: int = 120) -> bool:
-    """直前に書いた版の処理が終わるのを待つ。データセットが無い・状態が読めないときは False。"""
+def _is_busy(e: Exception) -> bool:
+    """Kaggle の一時的な断り（混雑 429・5xx・通信切れ・時間切れ）か。データセットが無いのとは違うので、待ってやり直す。"""
+    return bool(_BUSY.search(str(e)))
+
+
+def _wait_ready(max_s: int = 120, busy_s: int = BUSY_WAIT_S) -> bool:
+    """直前に書いた版の処理が終わるのを待つ。データセットが無いときは False。
+    混雑で断られている間は busy_s まで待ってやり直し、それでも読めなければ LockUnreadable
+    （False を返すと「札なし＝空き」と読まれ、Colab の使用中に保管場所を書き換えてしまう。2026-12-23 に 429 で発生）。"""
     t0 = time.time()
     while True:
         try:
             st = _k('datasets', 'status', _ds()).lower()
-        except RuntimeError:
-            return False
+        except RuntimeError as e:
+            if not _is_busy(e):
+                return False
+            if time.time() - t0 > busy_s:
+                raise LockUnreadable(f'Kaggle が混み合っています: {str(e)[:160]}') from None
+            time.sleep(BUSY_POLL_S)
+            continue
         if 'ready' in st or 'error' in st or not st.strip() or time.time() - t0 > max_s:
             return True
         time.sleep(10)
@@ -151,7 +167,12 @@ def _download(name: str, d: str) -> str | None:
 def read(strict: bool = False) -> dict | None:
     """いまの札。データセットがまだ無いときは None（札なし）。
     strict=True: データセットはあるのに札を読めないとき LockUnreadable（「空き」と決めつけない）。"""
-    if not _wait_ready():  # 書かれた直後の版は処理中で読めないことがある → 少し待つ（データセットが無ければすぐ抜ける）
+    try:
+        if not _wait_ready():  # 書かれた直後の版は処理中で読めないことがある → 少し待つ（データセットが無ければすぐ抜ける）
+            return None
+    except LockUnreadable:
+        if strict:
+            raise
         return None
     err = ''
     for i in range(3):
@@ -192,13 +213,25 @@ def write(lock: dict, log_path: str | None = None) -> bool:
             json.dump(lock, open(os.path.join(d, LOCK_FILE), 'w', encoding='utf-8'), ensure_ascii=False)
             json.dump({'title': LOCK_SLUG, 'id': _ds(), 'licenses': [{'name': 'other'}]},
                       open(os.path.join(d, 'dataset-metadata.json'), 'w', encoding='utf-8'))
-            exists = _wait_ready()  # 直前の版が処理中だと新しい版を受け付けないことがある
+            try:
+                exists = _wait_ready()  # 直前の版が処理中だと新しい版を受け付けないことがある
+            except LockUnreadable:
+                exists = True  # 混雑で状態が読めないだけ。作り直さず、新しい版として書いてみる
             try:
                 if not exists:
                     raise RuntimeError('データセットがまだありません')
-                _k('datasets', 'version', '-p', d, '-m', ('colab 使用中' if lock.get('held') else 'colab 終了'), '-q')
-                return True
+                for i in range(BUSY_TRIES):
+                    try:
+                        _k('datasets', 'version', '-p', d, '-m', ('colab 使用中' if lock.get('held') else 'colab 終了'), '-q')
+                        return True
+                    except RuntimeError as e:
+                        if not _is_busy(e) or i == BUSY_TRIES - 1:
+                            raise
+                        time.sleep(BUSY_POLL_S)
             except RuntimeError as e1:
+                if _is_busy(e1):
+                    print(f'⚠️ Kaggle が混み合っていて、札を書けませんでした（学習は続けます）: {str(e1)[:200]}')
+                    return False
                 try:
                     _k('datasets', 'create', '-p', d, '-q')
                     return True

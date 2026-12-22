@@ -58,3 +58,47 @@ def test_take_and_drop_when_free(monkeypatch):
     assert rc == 0 and [w['holder'] for w in wrote] == ['upload-1'] and wrote[0]['held']
     rc, wrote = _cmd(monkeypatch, dict(wrote[0], written=time.time()), 'drop', 'upload-1')
     assert rc == 0 and len(wrote) == 1 and not wrote[0]['held']
+
+
+BUSY = 'kaggle datasets status 失敗:  Request failed: 429 Client Error: Too Many Requests for url: https://api.kaggle.com/v1/x'
+
+
+def _cli(monkeypatch, answers):
+    """kaggle コマンドを偽物に替える。answers = {動作: [返事, …]}（返事が例外なら投げる。最後の返事は繰り返す）。戻り値 = 呼ばれた動作。"""
+    called, slept = [], []
+
+    def k(*a):
+        called.append(a[1])
+        q = answers[a[1]]
+        r = q.pop(0) if len(q) > 1 else q[0]
+        if isinstance(r, Exception):
+            raise r
+        return r
+    monkeypatch.setattr(L, '_k', k)
+    monkeypatch.setattr(L, '_ds', lambda: 'u/magi-colab-lock')
+    clock = [1000.0]
+    monkeypatch.setattr(L.time, 'time', lambda: clock[0])
+    monkeypatch.setattr(L.time, 'sleep', lambda s: (slept.append(s), clock.__setitem__(0, clock[0] + s)))
+    return called, slept
+
+
+def test_busy_kaggle_is_not_read_as_a_free_lock(monkeypatch):
+    _cli(monkeypatch, {'status': [RuntimeError(BUSY)]})
+    try:
+        L.read(strict=True)
+        assert False, '混雑で読めないのに空きと読んだ'
+    except L.LockUnreadable:
+        pass
+    assert L.read() is None                                       # 厳しく読まないときは、これまでどおり止めない
+    _cli(monkeypatch, {'status': [RuntimeError('kaggle datasets status 失敗: 404 Client Error: Not Found')]})
+    assert L.read(strict=True) is None                            # 本当に無いときは「札なし」
+
+
+def test_write_waits_out_a_busy_kaggle_and_never_recreates(monkeypatch):
+    called, slept = _cli(monkeypatch, {'status': [RuntimeError(BUSY), 'ready'], 'version': [RuntimeError(BUSY), RuntimeError(BUSY), 'ok']})
+    assert L.write(L.make('upload-1', 'upload')) is True
+    assert called == ['status', 'status', 'version', 'version', 'version'] and len(slept) == 3
+    called, _ = _cli(monkeypatch, {'status': [RuntimeError('404 Not Found')], 'create': ['ok']})
+    assert L.write(L.make('upload-1', 'upload')) is True and called == ['status', 'create']
+    called, _ = _cli(monkeypatch, {'status': ['ready'], 'version': [RuntimeError(BUSY)]})
+    assert L.write(L.make('upload-1', 'upload')) is False and 'create' not in called and called.count('version') == L.BUSY_TRIES

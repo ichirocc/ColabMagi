@@ -12,7 +12,7 @@ BRANCH, PID, LOG = 'claude/project-thread-uqmpqm', '/content/magi_runner.pid', '
 def alive() -> bool:
     try:
         with open(PID) as f, open(f'/proc/{int(f.read())}/cmdline', 'rb') as g:
-            return b'colab_run.py' in g.read()
+            return re.search(rb'colab_(run|next)\.py', g.read()) is not None
     except (OSError, ValueError):
         return False
 
@@ -32,7 +32,9 @@ def main() -> None:
     if e.get('MAGI_START') == '1' and not alive():
         subprocess.run(f'rm -rf /content/ColabMagi && git clone -q -b {BRANCH} https://github.com/ichirocc/ColabMagi.git /content/ColabMagi', shell=True, check=True)
         env = {k: v for k, v in e.items() if k not in ('MAGI_START', 'MAGI_WATCH_S')}
-        p = subprocess.Popen([sys.executable, '-u', '/content/ColabMagi/runner/colab_run.py', '--stages', e.get('MAGI_STAGES', 'cpo,loop,gate'), '--max-hours', '8'],
+        stages = e.get('MAGI_STAGES', 'cpo,loop,gate')
+        what = ['colab_next.py'] if stages == 'asr' else ['colab_run.py', '--stages', stages, '--max-hours', '8']   # asr = 音声の学習だけ
+        p = subprocess.Popen([sys.executable, '-u', f'/content/ColabMagi/runner/{what[0]}', *what[1:]],
                              stdout=open(LOG, 'wb'), stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True, env=env)
         with open(PID, 'w') as f:
             f.write(str(p.pid))

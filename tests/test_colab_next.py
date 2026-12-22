@@ -180,3 +180,10 @@ def test_room_is_made_only_when_the_disk_is_short(tmp_path, monkeypatch):
     fill()
     N.make_room(True)
     assert os.listdir(tmp_path) == []
+
+
+def test_speech_alone_ignores_an_old_translation(monkeypatch, capsys):
+    monkeypatch.setenv('MAGI_HOLDER', 'colab-1')
+    monkeypatch.setattr(N, 'run_asr', lambda cfg: print('音声', cfg['branch'], os.environ.get('MAGI_HOLDER')) or 0)
+    assert N.main() == 0
+    assert '音声 claude/project-thread-eqbu74 None' in capsys.readouterr().out

@@ -85,3 +85,7 @@ def test_cell_starts_once_and_reports_only_the_stage(tmp_path):
     assert cell(MAGI_START='1', MAGI_WATCH_S='0.1')[0] != 'WATCH started'   # 動いていれば二重には始めない
     two = cell(MAGI_START='0')
     assert two[-1] == 'WATCH finished' and any('WATCH cpo' in x for x in one + two) and not any('ひみつ' in x for x in one + two)
+    (run.parent / 'colab_next.py').write_text("import sys, time\nprint('➡️ 音声の学習を始めます', sys.argv[1:], flush=True); time.sleep(5)\n")
+    asr = cell(MAGI_START='1', MAGI_STAGES='asr')   # 音声だけ
+    assert asr[0] == 'WATCH started' and any('WATCH 音声' in x for x in asr) and asr[-1] == 'WATCH finished'
+    assert (tmp_path / 'magi_runner.log').read_text().strip().endswith('[]')

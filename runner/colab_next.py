@@ -6,6 +6,7 @@
   PID とログの置き場所も同じ。画面（翻訳のノートブックのセル）にも流し、「⏹ 学習を止める」ボタンは音声にも効く。
   下ろしたばかりの札は古いまま読まれることがあるので、終わった翻訳の札の名前を --after で渡す（音声の担当との取り決め）。
 - 翻訳が失敗で終わっていたら、音声のあとに最新のコードで 1 回だけやり直す（途中保存から続く）。
+- `python runner/colab_next.py` = 音声の学習だけを動かす（tools/colab_remote.json の stages を asr にしたとき。続けるかどうかの設定には関係なく動く）。
 """
 from __future__ import annotations
 
@@ -213,3 +214,13 @@ def after(rc: int, argv: list) -> int:
         refresh()
         swap(argv)
     return rc
+
+
+def main() -> int:
+    print('➡️ 音声の学習を始めます', flush=True)
+    os.environ.pop('MAGI_HOLDER', None)   # 前に終わった翻訳は無い
+    return run_asr(conf())
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

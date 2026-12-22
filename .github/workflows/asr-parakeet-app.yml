@@ -1,0 +1,81 @@
+# 学習したネパール語の Parakeet（保管場所で採用中のもの）を、アプリの実行部のまま、スマホと同じ種類の ARM の CPU で動かし、
+# 今のアプリの Whisper（asr-whisper-app.yml の結果）と同じ音で比べる。中身は asr/parakeet_app.py。
+# 重みは Kaggle の非公開の保管場所から読むだけで、成果物には入れない。記録に出すのは数字だけ（文は出さない）。
+# 起動: asr/app_parakeet/WHISPER_RUN（1 行目 = 比べる Whisper の実行の番号）を書き換えて push
+name: 学習したネパール語のモデルをアプリの中で測る（ARM の CPU）
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']
+    paths: ['asr/parakeet_app.py', 'asr/app_parakeet/**', '.github/workflows/asr-parakeet-app.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: asr-parakeet-app
+  cancel-in-progress: true
+
+jobs:
+  run:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: 準備
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+        run: |
+          pip install -q numpy scipy soundfile kaggle six
+          python3 -m asr.parakeet_app fetch --out model
+          (ls /usr/lib/llvm-*/lib/clang/*/lib/linux/libclang_rt.scudo_standalone-aarch64.so || (sudo apt-get update -q; sudo apt-get install -y -q libclang-rt-18-dev)) > scudo.log 2>&1 &
+          git clone -q --depth 1 https://github.com/ichirocc/MagiTranslator app && git -C app log --oneline -1
+          git -C app apply ../asr/app_patches/memory.patch 2>/dev/null && echo 'メモリの直しを当てました（結果は変わらない）' || echo 'メモリの直しは当てていません（もう入っているか、当たらない）'
+          cp asr/app_parakeet/parakeet_ne_clips.rs app/rtranslator-native/examples/
+          (cd app/rtranslator-native && cargo build -q --release --example parakeet_ne_clips 2>&1 | grep -E "^error" -A9 || true) &
+          (kaggle kernels output "$KAGGLE_USERNAME/magi-asr-ne-rl" -p rl -q --file-pattern 'manifests/eval_|shards/' > rl.log 2>&1 || tail -c 300 rl.log
+           python3 -m asr.whisper_app prep --shard ${{ matrix.shard }}/4 --out d $([ -f rl/manifests/eval_noise.jsonl ] && echo "--rl rl"); rm -rf rl) &
+          wait
+      - name: 動かす
+        run: |
+          export RTRANSLATOR_THREADS=4
+          B=app/rtranslator-native/target/release/examples/parakeet_ne_clips
+          time python3 -m asr.parakeet_app run --data d --bin $B --model model --out d/raw.tsv
+          if [ ${{ matrix.shard }} = 0 ]; then
+            S=$(ls /usr/lib/llvm-*/lib/clang/*/lib/linux/libclang_rt.scudo_standalone-aarch64.so | tail -1)
+            for n in 5 10 29; do echo "$PWD/d/mem_$n.f32" > one.txt; echo "== ${n} 秒の声、Android と同じ種類のメモリ管理（scudo）"; LD_PRELOAD=$S $B model one.txt one.tsv; done
+          fi
+          python3 -m asr.parakeet_app score --data d --raw d/raw.tsv --out p${{ matrix.shard }}.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: p${{ matrix.shard }}
+          path: p${{ matrix.shard }}.json
+
+  report:
+    needs: run
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          path: parts
+      - name: 比べる
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$(head -1 asr/app_parakeet/WHISPER_RUN)" -R "$GITHUB_REPOSITORY" -n whisper_ne_app -D old
+          pip install -q numpy scipy soundfile && python3 -m asr.parakeet_app report parts/p*.json --whisper old/whisper_ne_app.json --out parakeet_ne_app.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: parakeet_ne_app
+          path: parakeet_ne_app.json

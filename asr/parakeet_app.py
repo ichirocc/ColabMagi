@@ -5,7 +5,7 @@
   python -m asr.parakeet_app seal model model.bin ／ open model.bin model   別の機械へ渡すための暗号化と、その逆（鍵は Kaggle の秘密から作る）
   python -m asr.whisper_app prep --shard 0/8 --out d [--rl 場所]      試験の音（Whisper のときと同じもの）
   python -m asr.parakeet_app run --data d --bin 実行ファイル --model model --out d/raw.tsv
-  python -m asr.parakeet_app score --data d --raw d/raw.tsv --out s0.json
+  python -m asr.parakeet_app score --data d --raw d/raw.tsv --out s0.json [--ctc]     --ctc = アプリが照合に使う、もう 1 つの出力（CTC ヘッド）の文で数える
   python -m asr.parakeet_app report s*.json --whisper whisper_ne_app.json --out parakeet_ne_app.json
 
 置き換えてよいかの線（利用者にまだ確かめていない案。結果を見る前に決めた）のうち、ここで測れるもの:
@@ -79,8 +79,10 @@ def unseal(src: str, dst: str):
         t.extractall(dst, filter='data')
 
 
-def score(data: str, raw: str, out: str):
+def score(data: str, raw: str, out: str, ctc: bool = False):
     got = {x[0]: x for x in (line.rstrip('\n').split('\t') for line in open(raw, encoding='utf-8'))}
+    if ctc:
+        got = {k: [k, x[3], x[2]] for k, x in got.items()}
     res = []
     for r in json.load(open(data + '/list.json', encoding='utf-8')):
         xs = [got[f] for f in r['files']]
@@ -143,6 +145,7 @@ def main():
     p = sub.add_parser('score')
     for x in ('--data', '--raw', '--out'):
         p.add_argument(x, required=True)
+    p.add_argument('--ctc', action='store_true')
     p = sub.add_parser('report'); p.add_argument('files', nargs='+'); p.add_argument('--whisper', required=True); p.add_argument('--out', required=True)
     a = ap.parse_args()
     if a.cmd == 'fetch':
@@ -152,7 +155,7 @@ def main():
     elif a.cmd == 'run':
         sys.exit(subprocess.run([a.bin, a.model, a.data + '/list.txt', a.out]).returncode)
     elif a.cmd == 'score':
-        score(a.data, a.raw, a.out)
+        score(a.data, a.raw, a.out, a.ctc)
     else:
         whisper_app.report(a.files, a.out)
         print('\n== 今の Whisper と、同じ音で比べる（左が新しいモデル）==')

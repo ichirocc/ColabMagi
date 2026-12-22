@@ -17,6 +17,7 @@ Features と split_decode と同じ）し、NeMo の前処理との差と、NeMo
 使い方:
   python asr/export_onnx.py --base parakeet_ja.nemo --tok DATA/tokenizer --ckpt store/adopted/model.ckpt --out Parakeet_ne
   python asr/export_onnx.py --base parakeet_ja.nemo --out out_ja --verify-wavs a.wav    # 元の ja をそのまま（手順の確認用）
+  python asr/export_onnx.py --base indic_ne.nemo --out out_ic   # 公開のネパール語モデル（asr/indic.py。TDT ではなく RNNT だが、アプリの実行部はそのまま動く）
 """
 from __future__ import annotations
 
@@ -104,11 +105,11 @@ def export(m, out: str, source: str, keep_fp32: bool = False) -> dict:
     np.ascontiguousarray(w, dtype=np.float32).tofile(os.path.join(out, 'ctc_w.bin'))
     conv.bias.detach().cpu().float().numpy().astype(np.float32).tofile(os.path.join(out, 'ctc_b.bin'))
 
-    # 位置表を広げてから書き出す（アプリは最大 30 秒の区間を渡す。書き出しの入力例も位置表より長い）
-    try:
-        m.encoder.update_max_seq_length(seq_length=12000, device=next(m.parameters()).device)
-    except Exception as e:
-        log('update_max_seq_length:', e)
+    # 位置表を 120 秒ぶんの長さに作り直してから書き出す（アプリが渡すのは最大 30 秒）。表は圧縮されずに入るので、長いままだと
+    # （12-22 までは 12000 コマ）Parakeet で 98MB・IndicConformer で 49MB と、配布の大きさにも使用メモリにも響く
+    if hasattr(m.encoder.pos_enc, 'pe'):
+        del m.encoder.pos_enc.pe  # 広げることしかできない作りなので、消してから作る
+    m.encoder.set_max_audio_length(round(120 * int(pre.sample_rate) / f.hop_length / conf['subsampling']))
     log('書き出し: encoder')
     m.export(os.path.join(tmp, 'model.onnx'), onnx_opset_version=17, check_trace=False)
     os.replace(os.path.join(tmp, 'encoder-model.onnx'), os.path.join(tmp, 'encoder.onnx'))

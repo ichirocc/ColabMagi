@@ -181,6 +181,8 @@ class Parakeet:
         self.c = c = json.load(open(d + '/config.json'))
         self.vocab = [x.rstrip('\n') for x in open(d + '/vocab.txt', encoding='utf-8')]
         self.fb = np.fromfile(d + '/mel_fb.bin', np.float32).reshape(c['features'], c['n_fft'] // 2 + 1)
+        self.ctc_b = np.fromfile(d + '/ctc_b.bin', np.float32)
+        self.ctc_w = np.fromfile(d + '/ctc_w.bin', np.float32).reshape(len(self.ctc_b), -1)
         w = np.fromfile(d + '/window.bin', np.float32)
         self.win = np.zeros(c['n_fft'], np.float32)
         a = (c['n_fft'] - len(w)) // 2
@@ -198,7 +200,8 @@ class Parakeet:
         mu = m.mean(axis=1, keepdims=True)
         return ((m - mu) / (np.sqrt(((m - mu) ** 2).sum(axis=1, keepdims=True) / max(1, t - 1)) + 1e-5)).astype(np.float32)
 
-    def __call__(self, path):
+    def pieces(self, path):
+        """書いた字の番号とフレーム、encoder の出力。"""
         x, _ = sf.read(path, dtype='float32')
         f, c = self.mel(np.concatenate([x, TAIL])), self.c
         e, n = self.enc.run(None, {k.name: v for k, v in zip(self.enc.get_inputs(), (f[None], np.array([f.shape[1]], np.int64)))})[:2]
@@ -209,13 +212,22 @@ class Parakeet:
             y = self.joint.run(None, {'encoder_frame': e[:, :, t:t + 1].transpose(0, 2, 1), 'pred': g})[0].reshape(-1)
             k, step = int(np.argmax(y[:V + 1])), c['durations'][int(np.argmax(y[V + 1:]))]
             if k != blank:
-                toks.append(k)
+                toks.append((k, t))
                 g, h2, c2 = self.dec.run(None, {'targets': np.array([[k]], np.int32), 'h_in': h2, 'c_in': c2})
                 same += 1
             if step > 0 or k == blank or same >= 10:
                 t += max(1, step)
                 same = 0
-        return ''.join(self.vocab[i] for i in toks).replace('▁', ' ').strip()
+        return toks, e[0].T[:int(n[0])]
+
+    def ctc(self, h):
+        """CTC の対数確率 [フレーム][語彙 + 空き]。"""
+        z = h @ self.ctc_w.T + self.ctc_b
+        z -= z.max(axis=1, keepdims=True)
+        return z - np.log(np.exp(z).sum(axis=1, keepdims=True))
+
+    def __call__(self, path):
+        return ''.join(self.vocab[i] for i, _ in self.pieces(path)[0]).replace('▁', ' ').strip()
 
 
 class Haas:

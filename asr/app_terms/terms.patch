@@ -1,8 +1,176 @@
+diff --git a/rtranslator-native/src/jni_parakeet.rs b/rtranslator-native/src/jni_parakeet.rs
+index 774a196..b4f1614 100644
+--- a/rtranslator-native/src/jni_parakeet.rs
++++ b/rtranslator-native/src/jni_parakeet.rs
+@@ -12,6 +12,7 @@ use crate::parakeet::{Hotwords, Parakeet};
+ pub struct Native {
+     p: Parakeet,
+     hw: Mutex<Option<Hotwords>>,
++    fixes: Mutex<String>,
+ }
+ 
+ 
+@@ -20,7 +21,7 @@ pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural
+     let Ok(d) = env.get_string(&dir) else { return 0 };
+     let d: String = d.into();
+     match catch_unwind(|| Parakeet::load(&d)) {
+-        Ok(Ok(p)) => crate::handles::insert_shared(Native { p, hw: Mutex::new(None) }),
++        Ok(Ok(p)) => crate::handles::insert_shared(Native { p, hw: Mutex::new(None), fixes: Mutex::default() }),
+         Ok(Err(e)) => { crate::log::info("parakeet_ja", &format!("native load: {e}")); 0 }
+         Err(_) => 0,
+     }
+@@ -57,6 +58,27 @@ pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural
+     r
+ }
+ 
++/// care terms put right by their sound after the decoding (src/sound_repair.rs); `terms` null or empty: off. Returns the
++/// number of terms kept, -1 on an error
++#[no_mangle]
++pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural_1networks_voice_ParakeetJa_nativeSetSoundTerms<'l>(mut env: JNIEnv<'l>, _: JClass, handle: jlong, terms: JString<'l>, guard: JString<'l>) -> jni::sys::jint {
++    let Ok(n) = crate::handles::get_shared::<Native>(handle) else { return -1 };
++    let mut read = |s: &JString| -> String { if s.is_null() { String::new() } else { env.get_string(s).map(|x| x.into()).unwrap_or_default() } };
++    let (terms, guard) = (read(&terms), read(&guard));
++    let Ok(t) = catch_unwind(AssertUnwindSafe(|| crate::sound_repair::SoundTerms::new(&terms, &guard, &n.p.vocab))) else { return -1 };
++    let kept = t.len();
++    *n.p.sound.write().unwrap_or_else(|e| e.into_inner()) = (kept > 0).then(|| std::sync::Arc::new(t));
++    kept as jni::sys::jint
++}
++
++/// what the last part's repair changed, one per line: written, term, difference in log probability, distance in sound
++#[no_mangle]
++pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural_1networks_voice_ParakeetJa_nativeSoundFixes<'l>(env: JNIEnv<'l>, _: JClass, handle: jlong) -> jstring {
++    let Ok(n) = crate::handles::get_shared::<Native>(handle) else { return std::ptr::null_mut() };
++    let s = n.fixes.lock().unwrap_or_else(|e| e.into_inner()).clone();
++    env.new_string(s).map(|j| j.into_raw()).unwrap_or(std::ptr::null_mut())
++}
++
+ /// the text, or null on an error; stats: log prob, feature ms, encoder ms, decoding ms, frames, tokens,
+ /// prediction runs, joint runs
+ #[no_mangle]
+@@ -71,6 +93,7 @@ pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural
+     }));
+     match r {
+         Ok(Ok(o)) => {
++            *n.fixes.lock().unwrap_or_else(|e| e.into_inner()) = o.fixes.iter().map(|f| format!("{}\t{}\t{:.1}\t{:.2}\n", f.from, f.to, f.gap, f.distance)).collect();
+             let s = [o.log_prob, o.feat_ms as f64, o.enc_ms as f64, o.dec_ms as f64, o.frames as f64, o.tokens as f64, o.pred_runs as f64, o.joint_runs as f64, o.spotted as f64];
+             if !stats.is_null() {
+                 let m = (env.get_array_length(&stats).unwrap_or(0) as usize).min(s.len());
+diff --git a/rtranslator-native/src/lib.rs b/rtranslator-native/src/lib.rs
+index 63169b9..f8c07df 100644
+--- a/rtranslator-native/src/lib.rs
++++ b/rtranslator-native/src/lib.rs
+@@ -33,5 +33,6 @@ pub mod handles;
+ pub mod whisper_decode;
+ pub mod whisper_native;
+ pub mod parakeet;
++pub mod sound_repair;
+ pub mod nnapi;
+ pub mod log;
 diff --git a/rtranslator-native/src/parakeet.rs b/rtranslator-native/src/parakeet.rs
-index d77350a..5610cb5 100644
+index d77350a..1b6f4dd 100644
 --- a/rtranslator-native/src/parakeet.rs
 +++ b/rtranslator-native/src/parakeet.rs
-@@ -341,7 +341,7 @@ impl Parakeet {
+@@ -30,6 +30,8 @@ pub struct Parakeet {
+     pub joint: Session,
+     /// magi.267: the CTC head (ctc_w.bin [V+1][D] f32, ctc_b.bin), optional: CTC word spotting of the names
+     pub ctc: Option<(Vec<f32>, Vec<f32>)>,
++    /// care terms put right by their sound after the decoding (sound_repair.rs; needs the CTC head), None: off
++    pub sound: std::sync::RwLock<Option<std::sync::Arc<crate::sound_repair::SoundTerms>>>,
+ }
+ 
+ #[derive(Debug, Default, Clone)]
+@@ -49,6 +51,8 @@ pub struct Output {
+     /// after the transducer's last written frame (the whole CTC text when the transducer wrote nothing)
+     pub ctc_text: Option<String>,
+     pub ctc_tail: String,
++    /// the terms put right by their sound
++    pub fixes: Vec<crate::sound_repair::Fix>,
+ }
+ 
+ /// magi.365: the CTC head read as a second opinion on every part (setting parakeetCtcCheck, off by default). The
+@@ -128,6 +132,7 @@ impl Parakeet {
+             pred_net,
+             joint,
+             ctc,
++            sound: Default::default(),
+         })
+     }
+ 
+@@ -236,11 +241,11 @@ impl Parakeet {
+ 
+     /// greedy TDT decoding as ParakeetJa.transcribe (split decoder)
+     pub fn decode(&self, enc: &[f32], d: usize, len: usize, hw: Option<&mut Hotwords>) -> Result<(String, f64, usize, usize, usize), String> {
+-        self.decode_last(enc, d, len, hw).map(|(a, b, c, e, f, _)| (a, b, c, e, f))
++        self.decode_pieces(enc, d, len, hw).map(|(a, b, c, e, f, _)| (a, b, c, e, f))
+     }
+ 
+-    /// decode, with the frame of the last written piece (None: nothing written)
+-    fn decode_last(&self, enc: &[f32], d: usize, len: usize, hw: Option<&mut Hotwords>) -> Result<(String, f64, usize, usize, usize, Option<usize>), String> {
++    /// decode, with the written pieces and the frame each was written at
++    pub fn decode_pieces(&self, enc: &[f32], d: usize, len: usize, hw: Option<&mut Hotwords>) -> Result<(String, f64, usize, usize, usize, Vec<(usize, usize)>), String> {
+         let n_tok = self.vocab_size + 1;
+         let mut text = String::new();
+         let (mut log_sum, mut tokens) = (0f64, 0usize);
+@@ -251,7 +256,7 @@ impl Parakeet {
+         let mut pred = self.predict(last, &vec![0f32; st], &vec![0f32; st])?;
+         let (mut pred_runs, mut joint_runs) = (1usize, 0usize);
+         let (mut t, mut emitted) = (0usize, 0usize);
+-        let mut last_frame: Option<usize> = None;
++        let mut written: Vec<(usize, usize)> = Vec::new();
+         let mut boosted = Vec::new();
+         while t < len {
+             let one = self.joint_run(enc[t * d..(t + 1) * d].to_vec(), 1, d, &pred[0])?;
+@@ -290,7 +295,7 @@ impl Parakeet {
+                 for k in 0..n_tok { z += (logits[k] as f64 - mx).exp(); }
+                 log_sum += -z.ln();
+                 tokens += 1;
+-                last_frame = Some(t);
++                written.push((tok, t));
+                 if tok < self.vocab.len() { text.push_str(&self.vocab[tok]); }
+                 if let Some(h) = hw.as_deref_mut() { h.emitted(tok); }
+                 last = tok;
+@@ -302,7 +307,7 @@ impl Parakeet {
+             if step > 0 { t += step; emitted = 0; } else if tok == self.blank || emitted >= MAX_SYMBOLS { t += 1; emitted = 0; }
+         }
+         let out = text.replace('\u{2581}', " ").trim().to_string();
+-        Ok((out, if tokens == 0 { 0.0 } else { log_sum / tokens as f64 }, tokens, pred_runs, joint_runs, last_frame))
++        Ok((out, if tokens == 0 { 0.0 } else { log_sum / tokens as f64 }, tokens, pred_runs, joint_runs, written))
+     }
+ 
+     pub fn transcribe(&self, pcm: &[f32], hw: Option<&mut Hotwords>) -> Result<Output, String> { self.transcribe_valid(pcm, usize::MAX, hw) }
+@@ -315,21 +320,27 @@ impl Parakeet {
+         let (enc, d, len) = self.encode(mel, frames)?;
+         let t2 = std::time::Instant::now();
+         let mut hw = hw;
+-        let (mut text, log_prob, tokens, pred_runs, joint_runs, last_frame) = self.decode_last(&enc, d, len, hw.as_deref_mut())?;
++        let (mut text, log_prob, tokens, pred_runs, joint_runs, written) = self.decode_pieces(&enc, d, len, hw.as_deref_mut())?;
+         let mut spotted = 0;
++        let sound = self.sound.read().unwrap_or_else(|e| e.into_inner()).clone();
+         let lp = if self.ctc.is_some() && (CTC_CHECK.load(std::sync::atomic::Ordering::Relaxed)
+-            || hw.as_deref().is_some_and(|h| h.names() > 0)) { self.ctc_logprobs(&enc, d, len) } else { None };
++            || sound.is_some() || hw.as_deref().is_some_and(|h| h.names() > 0)) { self.ctc_logprobs(&enc, d, len) } else { None };
++        let mut fixes = vec![];
++        if let (Some(s), Some(lp)) = (&sound, lp.as_ref()) {
++            let keep = hw.as_deref().map_or(&[][..], |h| &h.words);
++            (text, fixes) = s.repair(lp, lp.len() / len, len, &written, &self.vocab, keep.iter().map(|w| w.as_str()));
++        }
+         if let (Some(h), Some(lp)) = (hw.as_deref(), lp.as_ref()) { if h.names() > 0 { (text, spotted) = self.spot(lp, len, h, text); } }
+         let (ctc_text, ctc_tail) = match lp.as_ref() {
+             Some(lp) if CTC_CHECK.load(std::sync::atomic::Ordering::Relaxed) => {
+-                let (all, tail) = self.ctc_greedy(lp, len, last_frame);
++                let (all, tail) = self.ctc_greedy(lp, len, written.last().map(|w| w.1));
+                 (Some(all), tail)
+             }
+             _ => (None, String::new()),
+         };
+         let t3 = std::time::Instant::now();
+         let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_millis() as u64;
+-        Ok(Output { text, log_prob, feat_ms: ms(t0, t1), enc_ms: ms(t1, t2), dec_ms: ms(t2, t3), frames: len, tokens, pred_runs, joint_runs, spotted, ctc_text, ctc_tail })
++        Ok(Output { text, log_prob, feat_ms: ms(t0, t1), enc_ms: ms(t1, t2), dec_ms: ms(t2, t3), frames: len, tokens, pred_runs, joint_runs, spotted, ctc_text, ctc_tail, fixes })
+     }
+ }
+ 
+@@ -341,7 +352,7 @@ impl Parakeet {
      /// CTC word spotting (Andrusenko & Laptev, Interspeech 2024): for each name, the frames where the CTC head finds
      /// it almost as likely as what it heard; what the greedy CTC path wrote there is replaced in the text by the name
      /// the CTC head's log probabilities [len][V+1], or None without a head
@@ -11,7 +179,7 @@ index d77350a..5610cb5 100644
          let (w, bias) = self.ctc.as_ref()?;
          let nv = bias.len();
          if len == 0 || w.len() != nv * d { return None; }
-@@ -387,7 +387,10 @@ impl Parakeet {
+@@ -387,7 +398,10 @@ impl Parakeet {
          (clean(all), clean(tail))
      }
  
@@ -23,7 +191,7 @@ index d77350a..5610cb5 100644
          let Some((_, bias)) = &self.ctc else { return (text, 0) };
          let nv = bias.len();
          if len == 0 || lp.len() < len * nv { return (text, 0); }
-@@ -420,7 +423,7 @@ impl Parakeet {
+@@ -420,7 +434,7 @@ impl Parakeet {
                  }
              }
              let Some((gap, s, e)) = top else { continue };
@@ -32,7 +200,15 @@ index d77350a..5610cb5 100644
              // what the greedy CTC path wrote over those frames
              let mut heard = String::new();
              let mut prev = if s > 0 { best[s - 1] } else { blank };
-@@ -482,6 +485,11 @@ pub struct Hotwords {
+@@ -476,12 +490,19 @@ pub struct Hotwords {
+     terms_by_first: HashMap<usize, Vec<std::sync::Arc<Vec<usize>>>>,
+     active: Vec<(std::sync::Arc<Vec<usize>>, usize)>,
+     pub term_count: usize,
++    /// every name and term given (sound_repair.rs leaves them as they are when written)
++    pub words: Vec<String>,
+ }
+ 
+ /// measurement switch (examples/parakeet_ab.rs): 1 = a boosted piece over the model's blank moves one frame at most,
  /// 2 = no boost over a blank leading by more than AB_MARGIN. 0 (the app) = off
  pub static AB_MODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
  pub const AB_MARGIN: f32 = 2.0;
@@ -44,7 +220,24 @@ index d77350a..5610cb5 100644
  pub const START: f32 = 1.0;
  pub const CONTINUE: f32 = 2.5;
  pub const MIN_CHARS: usize = 2;
-@@ -524,7 +532,7 @@ impl Hotwords {
+@@ -490,14 +511,8 @@ pub const MAX_ACTIVE: usize = 64;
+ 
+ impl Hotwords {
+     pub fn new(names: &[String], terms: &[String], vocab: &[String]) -> Hotwords {
+-        let mut ids: HashMap<&str, usize> = HashMap::new();
+-        let mut longest = 1;
+-        for (i, v) in vocab.iter().enumerate() {
+-            if v.is_empty() || v.starts_with('<') { continue; }
+-            ids.entry(v.as_str()).or_insert(i);
+-            longest = longest.max(v.encode_utf16().count());
+-        }
+-        let mut h = Hotwords { seqs: vec![], name_text: vec![], alt_first: vec![], progress: vec![], terms_by_first: HashMap::new(), active: vec![], term_count: 0 };
++        let (ids, longest) = pieces(vocab);
++        let mut h = Hotwords { seqs: vec![], name_text: vec![], alt_first: vec![], progress: vec![], terms_by_first: HashMap::new(), active: vec![], term_count: 0, words: names.iter().chain(terms).map(|w| w.trim().to_string()).collect() };
+         let alt = |ids: &HashMap<&str, usize>, first: usize| ids.get(format!("\u{2581}{}", vocab[first]).as_str()).copied();
+         for n in names {
+             let n = n.trim();
+@@ -524,7 +539,7 @@ impl Hotwords {
      }
  
      pub fn names(&self) -> usize { self.seqs.len() }
@@ -53,7 +246,7 @@ index d77350a..5610cb5 100644
      pub fn reset(&mut self) { self.progress.iter_mut().for_each(|p| *p = 0); self.active.clear(); }
  
      fn boost(&self, b: &mut [f32], n_tok: usize) {
-@@ -538,7 +546,9 @@ impl Hotwords {
+@@ -538,7 +553,9 @@ impl Hotwords {
              put(s[p], a);
              if p == 0 && self.alt_first[k] >= 0 { put(self.alt_first[k] as usize, a); }
          }
@@ -64,3 +257,310 @@ index d77350a..5610cb5 100644
          for (id, a) in add { if id < n_tok { b[id] += a; } }
      }
  
+@@ -569,8 +586,20 @@ impl Hotwords {
+     }
+ }
+ 
++/// the vocabulary's pieces with their numbers, and the length of the longest in UTF-16 units
++pub(crate) fn pieces(vocab: &[String]) -> (HashMap<&str, usize>, usize) {
++    let mut ids: HashMap<&str, usize> = HashMap::new();
++    let mut longest = 1;
++    for (i, v) in vocab.iter().enumerate() {
++        if v.is_empty() || v.starts_with('<') { continue; }
++        ids.entry(v.as_str()).or_insert(i);
++        longest = longest.max(v.encode_utf16().count());
++    }
++    (ids, longest)
++}
++
+ /// longest match on vocabulary pieces, measured in UTF-16 units as Java's substring
+-fn cut(text: &str, ids: &HashMap<&str, usize>, longest: usize) -> Option<Vec<usize>> {
++pub(crate) fn cut(text: &str, ids: &HashMap<&str, usize>, longest: usize) -> Option<Vec<usize>> {
+     let u: Vec<u16> = text.encode_utf16().collect();
+     let mut out = vec![];
+     let mut i = 0;
+diff --git a/rtranslator-native/src/sound_repair.rs b/rtranslator-native/src/sound_repair.rs
+new file mode 100644
+index 0000000..08e1c3a
+--- /dev/null
++++ b/rtranslator-native/src/sound_repair.rs
+@@ -0,0 +1,279 @@
++//! Care terms written as another word of the same, or nearly the same, sound (体交 as 太鼓, 整容 as 静養, 誤嚥 as ご縁):
++//! put right after the decoding. A bonus while decoding cannot do it: the transducer has already chosen the everyday
++//! word at its first piece, and some terms have a character the model's vocabulary lacks (褥瘡, 誤嚥, 麻痺). A term takes
++//! the place of what was written only when two witnesses agree:
++//!  1. the model: the best CTC alignment of the term anywhere in the part, as the difference in log probability from
++//!     the greedy CTC path over the same frames (0: the model's own choice; a term that was really said and lost to a
++//!     homophone -5 .. -20, unrelated words below -25);
++//!  2. the sound: the distance between the term's reading and the nearest reading of the characters written at those
++//!     frames (readings: data/kanji_yomi.tsv, from KANJIDIC2, CC BY-SA 4.0), per phoneme of the term.
++//! difference + the term's allowance - LAMBDA * distance >= THETA; an everyday word of the guard list gives way only
++//! above STRONG, without the allowance. Terms and names already written are never touched.
++
++use std::collections::{HashMap, HashSet};
++
++pub const THETA: f32 = -12.0;
++pub const LAMBDA: f32 = 20.0;
++pub const STRONG: f32 = -4.0;
++/// the farthest sound accepted, per phoneme
++pub const FAR: f32 = 0.3;
++/// frames (80 ms) a character may stand outside the alignment: the transducer writes a piece later than the CTC head
++const SLACK: usize = 4;
++
++struct Term {
++    word: String,
++    sound: Vec<u8>,
++    kana: usize,
++    allowance: f32,
++    /// spellings to align (a term with a character outside the vocabulary: with kana in its place) and their pieces
++    forms: Vec<(String, Vec<usize>)>,
++}
++
++#[derive(Debug, Clone)]
++pub struct Fix {
++    pub from: String,
++    pub to: String,
++    pub gap: f32,
++    pub distance: f32,
++}
++
++pub struct SoundTerms {
++    terms: Vec<Term>,
++    readings: HashMap<char, Vec<Vec<u8>>>,
++    guard: HashSet<String>,
++    pub theta: f32,
++    pub lambda: f32,
++    pub strong: f32,
++}
++
++fn is_kana(c: char) -> bool { ('ぁ'..='ゖ').contains(&c) || ('ァ'..='ー').contains(&c) }
++fn is_small(c: char) -> bool { matches!(c, 'ゃ' | 'ゅ' | 'ょ' | 'ぁ' | 'ぃ' | 'ぅ' | 'ぇ' | 'ぉ' | 'ャ' | 'ュ' | 'ョ' | 'ァ' | 'ィ' | 'ゥ' | 'ェ' | 'ォ' | 'ー') }
++
++/// the phonemes of a kana string: one byte each, the long vowels not yet joined
++fn phonemes(kana: &str) -> Vec<u8> {
++    const ROWS: [(&str, u8); 13] = [("カキクケコ", b'k'), ("ガギグゲゴ", b'g'), ("サシスセソ", b's'), ("ザジズゼゾ", b'z'), ("タチツテト", b't'),
++        ("ダヂヅデド", b'd'), ("ナニヌネノ", b'n'), ("ハヒフヘホ", b'h'), ("バビブベボ", b'b'), ("パピプペポ", b'p'), ("マミムメモ", b'm'), ("ラリルレロ", b'r'), ("アイウエオ", 0)];
++    let mut o: Vec<u8> = vec![];
++    for c in kana.chars() {
++        let c = if ('ぁ'..='ゖ').contains(&c) { char::from_u32(c as u32 + 0x60).unwrap_or(c) } else { c };
++        let small = match c { 'ャ' | 'ァ' => b'a', 'ュ' | 'ゥ' => b'u', 'ョ' | 'ォ' => b'o', 'ィ' => b'i', 'ェ' => b'e', _ => 0 };
++        if small != 0 {
++            if o.len() > 1 && matches!(o[o.len() - 1], b'i' | b'u' | b'e' | b'o') {
++                o.pop();
++                if matches!(c, 'ャ' | 'ュ' | 'ョ') && b"kgnhbpmr".contains(&o[o.len() - 1]) { o.push(b'y'); }
++            }
++            o.push(small);
++            continue;
++        }
++        let one: &[u8] = match c {
++            'シ' => b"Si", 'ジ' | 'ヂ' => b"Ji", 'チ' => b"Ci", 'ツ' => b"cu", 'ヅ' => b"zu", 'フ' => b"fu", 'ヤ' => b"ya", 'ユ' => b"yu", 'ヨ' => b"yo",
++            'ワ' => b"wa", 'ヲ' => b"o", 'ン' => b"N", 'ッ' => b"Q", 'ー' => b"H", 'ヴ' => b"bu", _ => b"",
++        };
++        if !one.is_empty() { o.extend_from_slice(one); continue; }
++        for (row, cons) in ROWS {
++            if let Some(k) = row.chars().position(|r| r == c) {
++                if cons != 0 { o.push(cons); }
++                o.push(b"aiueo"[k]);
++                break;
++            }
++        }
++    }
++    o
++}
++
++/// a vowel that only lengthens the one before (オウ, エイ, the same vowel twice) is the long mark
++fn lengthened(before: u8, x: u8) -> u8 {
++    if matches!(x, b'a' | b'i' | b'u' | b'e' | b'o') && (x == before || (before == b'o' && x == b'u') || (before == b'e' && x == b'i')) { b'H' } else { x }
++}
++
++fn joined(p: &[u8]) -> Vec<u8> {
++    let mut last = 0;
++    p.iter().map(|&x| { last = lengthened(last, x); last }).collect()
++}
++
++/// sounds easily taken for one another cost half
++fn swap(a: u8, b: u8) -> f32 {
++    const NEAR: [&[u8; 2]; 35] = [b"kg", b"sz", b"td", b"hb", b"hp", b"bp", b"mn", b"nN", b"mN", b"rd", b"rn", b"SJ", b"CJ", b"sS", b"zJ", b"cz", b"tC", b"SC", b"cs", b"ct",
++        b"kt", b"pk", b"gd", b"bd", b"fh", b"dz", b"iu", b"ei", b"ou", b"Sh", b"bm", b"gN", b"kh", b"gr", b"ny"];
++    if a == b { 0.0 } else if NEAR.iter().any(|n| (n[0] == a && n[1] == b) || (n[0] == b && n[1] == a)) { 0.5 } else { 1.0 }
++}
++fn skip(a: u8) -> f32 { match a { b'H' | b'Q' | b'y' => 0.4, b'N' => 0.8, _ => 1.0 } }
++
++/// the edit distances to every beginning of the term, for each last phoneme the characters so far can end in
++type Row = Vec<(u8, Vec<f32>)>;
++
++fn extend(rows: &Row, readings: &[Vec<u8>], term: &[u8]) -> Row {
++    let mut out: Row = vec![];
++    for (last, d) in rows {
++        for r in readings {
++            let (mut last, mut d) = (*last, d.clone());
++            for &x in r {
++                last = lengthened(last, x);
++                let mut n = Vec::with_capacity(d.len());
++                n.push(d[0] + skip(last));
++                for (j, &y) in term.iter().enumerate() { let v = (d[j] + swap(last, y)).min(d[j + 1] + skip(last)).min(n[j] + skip(y)); n.push(v); }
++                d = n;
++            }
++            match out.iter_mut().find(|o| o.0 == last) {
++                Some(o) => o.1.iter_mut().zip(&d).for_each(|(a, b)| *a = a.min(*b)),
++                None => out.push((last, d)),
++            }
++        }
++    }
++    out
++}
++
++/// the best alignment of `seq` in the part: (difference from the greedy path, its first frame, its last one). Every
++/// frame's difference is at most 0, so the first piece begins anew at each frame and one pass finds the best
++pub fn align(lp: &[f32], nv: usize, best: &[usize], seq: &[usize]) -> Option<(f32, usize, usize)> {
++    let (blank, ns, longest) = (nv - 1, 2 * seq.len() - 1, 6 * seq.len() + 10);
++    let mut dp = vec![(f32::MIN, 0usize); ns];
++    let mut top: Option<(f32, usize, usize)> = None;
++    for (t, &b) in best.iter().enumerate() {
++        let row = &lp[t * nv..(t + 1) * nv];
++        for i in (1..ns).rev() {
++            let mut p = dp[i];
++            if dp[i - 1].0 > p.0 { p = dp[i - 1]; }
++            if i % 2 == 0 && seq[i / 2] != seq[i / 2 - 1] && dp[i - 2].0 > p.0 { p = dp[i - 2]; }
++            dp[i] = if p.0 > -1e30 && t - p.1 < longest { (p.0 + row[if i % 2 == 0 { seq[i / 2] } else { blank }] - row[b], p.1) } else { (f32::MIN, 0) };
++        }
++        dp[0] = (row[seq[0]] - row[b], t);
++        let e = dp[ns - 1];
++        if e.0 > -1e30 && top.is_none_or(|x| e.0 > x.0) { top = Some((e.0, e.1, t)); }
++    }
++    top
++}
++
++impl SoundTerms {
++    /// `terms`: lines of word, reading, spellings to align (separated by |), allowance, separated by tabs. A term whose
++    /// spellings the vocabulary cannot write, or whose reading is too short to tell apart, is left out
++    pub fn new(terms: &str, guard: &str, vocab: &[String]) -> SoundTerms {
++        let lines = |s: &str| -> Vec<String> { s.lines().filter(|l| !l.is_empty() && !l.starts_with('#')).map(String::from).collect() };
++        let (ids, longest) = crate::parakeet::pieces(vocab);
++        let mut out = SoundTerms { terms: vec![], readings: HashMap::new(), guard: lines(guard).into_iter().collect(), theta: THETA, lambda: LAMBDA, strong: STRONG };
++        for l in lines(include_str!("../data/kanji_yomi.tsv")) {
++            let Some((c, r)) = l.split_once('\t') else { continue };
++            if let Some(c) = c.chars().next() { out.readings.insert(c, r.split(' ').map(phonemes).collect()); }
++        }
++        for l in lines(terms) {
++            let f: Vec<&str> = l.split('\t').collect();
++            if f.len() < 2 { continue; }
++            let sound = joined(&phonemes(f[1]));
++            let forms: Vec<(String, Vec<usize>)> = f.get(2).filter(|s| !s.is_empty()).unwrap_or(&f[0]).split('|')
++                .filter_map(|s| crate::parakeet::cut(s, &ids, longest).map(|q| (s.to_string(), q))).collect();
++            if sound.len() < 4 || forms.is_empty() { continue; }
++            out.terms.push(Term { word: f[0].to_string(), sound, kana: f[1].chars().count(), allowance: f.get(3).and_then(|x| x.parse().ok()).unwrap_or(0.0), forms });
++        }
++        out
++    }
++
++    pub fn len(&self) -> usize { self.terms.len() }
++    pub fn is_empty(&self) -> bool { self.terms.is_empty() }
++
++    /// the written characters `a..z` nearest in sound to the term, among those standing at the frames s..=e
++    fn nearest(&self, text: &[(char, usize)], term: &Term, s: usize, e: usize) -> Option<(f32, usize, usize)> {
++        let at = |i: usize| text[i].1 + SLACK >= s && text[i].1 <= e + SLACK;
++        let mut top: Option<(f32, f32, usize, usize)> = None;
++        for a in (0..text.len()).filter(|&a| at(a) && !is_small(text[a].0)) {
++            let mut rows: Row = vec![(0, { let mut d = vec![0f32]; for &y in &term.sound { d.push(d[d.len() - 1] + skip(y)); } d })];
++            let (mut z, mut hira, mut other) = (a, false, false);
++            while z < text.len() && z <= a + term.kana && at(z) {
++                // a character with the small kana after it is one sound
++                let mut n = z + 1;
++                while n < text.len() && is_kana(text[z].0) && is_small(text[n].0) { n += 1; }
++                let c = text[z].0;
++                if is_kana(c) {
++                    let k: String = text[z..n].iter().map(|x| x.0).collect();
++                    rows = extend(&rows, &[phonemes(&k)], &term.sound);
++                } else if let Some(r) = self.readings.get(&c) { rows = extend(&rows, r, &term.sound); } else { break; }
++                if ('ぁ'..='ゖ').contains(&c) { hira = true; } else { other = true; }
++                z = n;
++                let per = |x: f32| x / term.sound.len() as f32;
++                if per(rows.iter().flat_map(|r| r.1.iter().copied()).fold(f32::MAX, f32::min)) > FAR { break; }
++                // kanji with hiragana (が上, 井を): mostly a piece of two words, only taken as a spelling of the term
++                if hira && other {
++                    let w: String = text[a..z].iter().map(|x| x.0).collect();
++                    if !term.forms.iter().any(|f| f.0 == w) { continue; }
++                }
++                let d = per(rows.iter().map(|r| r.1[term.sound.len()]).fold(f32::MAX, f32::min));
++                let off = (text[a].1.abs_diff(s) + text[z - 1].1.abs_diff(e)) as f32;
++                if d <= FAR && top.is_none_or(|t| (d, off) < (t.0, t.1)) { top = Some((d, off, a, z)); }
++            }
++        }
++        top.map(|t| (t.0, t.2, t.3))
++    }
++
++    /// the text of the written pieces (piece, frame) with the terms put right, and what was changed. `keep`: words left
++    /// as they are when written (the favoured names and terms)
++    pub fn repair<'a>(&'a self, lp: &[f32], nv: usize, len: usize, written: &[(usize, usize)], vocab: &[String], keep: impl Iterator<Item = &'a str>) -> (String, Vec<Fix>) {
++        let text: Vec<(char, usize)> = written.iter().filter(|w| w.0 < vocab.len()).flat_map(|&(p, f)| vocab[p].chars().map(move |c| (if c == '\u{2581}' { ' ' } else { c }, f))).collect();
++        let plain: String = text.iter().map(|c| c.0).collect();
++        if nv == 0 || len == 0 || lp.len() < len * nv || text.is_empty() { return (plain.trim().to_string(), vec![]); }
++        let best: Vec<usize> = (0..len).map(|t| { let r = &lp[t * nv..(t + 1) * nv]; (0..nv).fold(0, |b, i| if r[i] > r[b] { i } else { b }) }).collect();
++        let mut found: Vec<(f32, usize, usize, usize, Fix)> = vec![];
++        for (k, term) in self.terms.iter().enumerate() {
++            if plain.contains(term.word.as_str()) { continue; }
++            for (_, seq) in &term.forms {
++                let Some((gap, s, e)) = align(lp, nv, &best, seq) else { continue };
++                if gap + term.allowance < self.theta { continue; }
++                let Some((distance, a, z)) = self.nearest(&text, term, s, e) else { continue };
++                let score = gap - self.lambda * distance;
++                let from: String = text[a..z].iter().map(|c| c.0).collect();
++                if score + term.allowance < self.theta || (score < self.strong && self.guard.contains(&from)) { continue; }
++                found.push((score + term.allowance, k, a, z, Fix { from, to: term.word.clone(), gap, distance }));
++            }
++        }
++        if found.is_empty() { return (plain.trim().to_string(), vec![]); }
++        let chars: Vec<char> = text.iter().map(|c| c.0).collect();
++        let mut kept: Vec<(usize, usize, &str)> = vec![];
++        for w in keep.chain(self.terms.iter().map(|t| t.word.as_str())) {
++            let c: Vec<char> = w.chars().collect();
++            if c.len() < 2 { continue; }
++            for a in 0..(chars.len() + 1).saturating_sub(c.len()) { if chars[a..a + c.len()] == c[..] { kept.push((a, a + c.len(), w)); } }
++        }
++        found.sort_by(|x, y| y.0.total_cmp(&x.0).then(x.1.cmp(&y.1)));
++        let mut done: Vec<(usize, usize, Fix)> = vec![];
++        for (_, _, a, z, f) in found {
++            if kept.iter().any(|&(p, q, w)| a < q && p < z && !f.to.contains(w)) || done.iter().any(|d| (a < d.1 && d.0 < z) || d.2.to == f.to) { continue; }
++            done.push((a, z, f));
++        }
++        done.sort_by_key(|d| d.0);
++        let (mut out, mut at) = (String::new(), 0);
++        for (a, z, f) in &done { out.extend(&chars[at..*a]); out.push_str(&f.to); at = *z; }
++        out.extend(&chars[at..]);
++        (out.trim().to_string(), done.into_iter().map(|d| d.2).collect())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn sounds() {
++        assert_eq!(joined(&phonemes("タイコウ")), b"taikoH");
++        assert_eq!(joined(&phonemes("がしょう")), b"gaSoH");
++        assert_eq!(joined(&phonemes("リョウシイ")), b"ryoHSiH");
++        assert_eq!(joined(&phonemes("ショクサツ")), b"Sokusacu");
++        assert_eq!(joined(&phonemes("セイヨウ")), b"seHyoH");
++    }
++
++    /// 6 pieces, 1 frame each: the everyday word is what the model wrote, the term a little less likely
++    #[test]
++    fn homophone() {
++        let vocab: Vec<String> = ["太", "鼓", "体", "交", "を", "正"].iter().map(|s| s.to_string()).collect();
++        let nv = vocab.len() + 1;
++        let row = |hot: usize, second: usize, gap: f32| { let mut r = vec![-30f32; nv]; r[hot] = -0.1; r[second] = -0.1 - gap; r };
++        let lp: Vec<f32> = [row(0, 2, 3.0), row(6, 4, 30.0), row(1, 3, 2.0), row(4, 6, 9.0)].concat();
++        let written = [(0, 0), (1, 2), (4, 3)];
++        let t = SoundTerms::new("体交\tタイコウ\t\t0\n", "", &vocab);
++        assert_eq!(t.len(), 1);
++        let (text, fixes) = t.repair(&lp, nv, 4, &written, &vocab, std::iter::empty());
++        assert_eq!((text.as_str(), fixes.len()), ("体交を", 1));
++        assert!((fixes[0].gap + 5.0).abs() < 1e-4, "{:?}", fixes);
++        // an everyday word of the guard list needs stronger evidence, and a kept word is left alone
++        let g = SoundTerms::new("体交\tタイコウ\t\t0\n", "太鼓\n", &vocab);
++        assert_eq!(g.repair(&lp, nv, 4, &written, &vocab, std::iter::empty()).0, "太鼓を");
++        assert_eq!(t.repair(&lp, nv, 4, &written, &vocab, ["太鼓"].into_iter()).0, "太鼓を");
++    }
++}

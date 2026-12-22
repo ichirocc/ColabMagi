@@ -4,6 +4,7 @@
 
 録音は利用者の私物。学習には使わない。音声はこの Colab から出さず、文字にした結果は利用者のドライブの 1 つのファイルにだけ書く。
 画面・ログ・公開の場所に出すのは件数だけ。今のアプリのモデルのほかに、作りの違う 3 つのモデルで同じ録音を文字にし、食い違う所を誤りの候補にする。
+最後の列は、音の近さで介護の用語を直す方法（asr/sound_repair.py）が、この録音で何を直すか。基準はゆるめにして、確率の差と音の違いも書く。
 """
 from __future__ import annotations
 
@@ -62,12 +63,16 @@ def main():
     out_abs = os.path.abspath(a.out)
     os.chdir(a.work)
     from asr import ja_compare as jc
+    from asr.sound_repair import SoundTerms
     fs = [(m, jc.MODELS[m][0]()) for m in a.models.split(',')]
+
+    app = dict(fs).get('parakeet')
+    sound = app and SoundTerms(app.vocab)
 
     def save(done):
         os.makedirs(os.path.dirname(out_abs), exist_ok=True)
         with open(out_abs + '.part', 'w', encoding='utf-8') as f:
-            f.write('\t'.join(['録音', '秒', '声dB', '差dB', '言語'] + [m for m, _ in fs] + ['whisper']) + '\n')
+            f.write('\t'.join(['録音', '秒', '声dB', '差dB', '言語'] + [m for m, _ in fs] + ['whisper', '用語の直し']) + '\n')
             for r in sorted(done, key=lambda r: r['name']):
                 f.write('\t'.join([r['name'], '%.1f' % r['sec'], '%.0f' % r['level'][0], '%.0f' % r['level'][1], r['lang']] + r['text']) + '\n')
         os.replace(out_abs + '.part', out_abs)
@@ -87,6 +92,8 @@ def main():
             if info.language != 'ja':        # 日本語として聞くとどうなるかも見る
                 seg, _ = wm.transcribe(x, beam_size=5, condition_on_previous_text=False, language='ja')
             r['text'].append(clean(''.join(s.text for s in seg)))
+            pieces, h = app.pieces(r['wav']) if app else ([], None)
+            r['text'].append(' '.join('%s→%s(%.1f,%.2f)' % f for f in sound.repair(app.ctc(h), pieces, theta=-20)[1]) if pieces else '')
         except Exception as e:  # noqa: BLE001  1 本の失敗で全部を止めない
             print('読めない録音を飛ばします:', type(e).__name__, flush=True)
             continue

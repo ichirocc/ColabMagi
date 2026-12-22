@@ -12,7 +12,7 @@ permissions:
 
 env:
   BASE: 97616013f3e2b391e0c0ceb94612f0e1a1a561b8   # magi.427
-  SETS: B 静か,B 雑音,B 普通の言葉,B 普通の言葉+雑音      # 測る組。空なら全部
+  SETS: ""      # 測る組（例: 普通の言葉,普通の言葉+雑音）。空なら全部
 
 jobs:
   voice:
@@ -20,7 +20,7 @@ jobs:
     timeout-minutes: 30
     strategy:
       matrix:
-        text: [sentences_b, everyday_b]      # 51037690296・51041709795 は sentences・everyday
+        text: [sentences, everyday, sentences_b, everyday_b]
         k: [0, 1, 2]
     steps:
       - uses: actions/checkout@v4
@@ -48,7 +48,7 @@ jobs:
     timeout-minutes: 40
     strategy:
       matrix:
-        k: [0, 1, 2, 3]
+        k: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -64,11 +64,11 @@ jobs:
       - name: 準備
         run: |
           git clone -q https://github.com/ichirocc/MagiTranslator app && git -C app checkout -q $BASE && git -C app apply ../asr/app_terms/terms.patch
-          cp asr/app_terms/parakeet_terms.rs app/rtranslator-native/examples/
+          cp asr/app_terms/parakeet_terms.rs app/rtranslator-native/examples/; mkdir app/rtranslator-native/data; cp asr/app_terms/kanji_yomi.tsv app/rtranslator-native/data/
           (curl -sL -o m.zip https://github.com/ichirocc/MagiTranslator/releases/download/models-v1/Parakeet_ja_v4.zip; unzip -q m.zip -d model) &
           (cd app/rtranslator-native && cargo build -q --release --example parakeet_terms 2>&1 | grep -E "^error" -A9 || true) &
           pip install -q numpy soundfile cryptography
-          python3 -m asr.ja_terms list --ev ev --voice voice --out x --shard ${{ matrix.k }}/4 --sets "$SETS"
+          python3 -m asr.ja_terms list --ev ev --voice voice --out x --shard ${{ matrix.k }}/8 --sets "$SETS"
           mkdir cls && javac -nowarn -d cls -sourcepath app/app/src/main/java asr/app_terms/AppText.java
           J="java -cp cls:app/app/src/main/resources nie.translator.rtranslator.voice_translation.neural_networks.voice.AppText"
           $J terms app/app/src/main/assets > x/terms.txt; $J names > x/names.txt
@@ -83,8 +83,8 @@ jobs:
       - name: 文字にする
         run: |
           M=$(dirname "$(find model -name config.json | head -1)")
-          V=none,app:0:0:2.5:0,spot5:0:0:2.5:0:-5,+app:1:0:2.5:0,+spot5:1:0:2.5:0:-5
-          RTRANSLATOR_THREADS=4 app/rtranslator-native/target/release/examples/parakeet_terms $M x/terms.txt,x/both.txt x/names.txt $V x/files.tsv > x/out.jsonl
+          V=none,app:0:0:2.5:0,spot5:1:0:2.5:0:-5,sound12:0:0:2.5:0:0:-12,sound15:0:0:2.5:0:0:-15,only12:0:0:0:0:0:-12
+          RTRANSLATOR_THREADS=4 app/rtranslator-native/target/release/examples/parakeet_terms $M x/terms.txt,x/both.txt x/names.txt $V x/files.tsv asr/app_terms/sound_terms.tsv asr/app_terms/sound_guard.txt > x/out.jsonl
           wc -l < x/out.jsonl
           python3 -m asr.ja_terms report --out x
           rm x/*.f32 && python3 asr/handoff.py pack x terms-${{ matrix.k }}.bin --pub asr/HANDOFF_PUB.pem

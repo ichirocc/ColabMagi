@@ -1,0 +1,203 @@
+"""同じ音・近い音の別の言葉に書かれた介護の用語（体交→太鼓、整容→静養、誤嚥→ご縁）を、音とモデルの確率の両方が合うときだけ直す。
+
+アプリに入れる版は Rust（asr/app_terms/terms.patch の rtranslator-native/src/sound_repair.rs）。これは録音を調べるための、同じ計算の Python 版。
+1. モデルの確率: 用語の書き方を CTC の確率に当てはめ、同じ時間のいちばん確かな書き方との差を出す（0 = モデル自身の書き方）。
+2. 音: その時間に書かれた字の読み（kanji_yomi.tsv）と用語の読みとの、音素の違い（用語の音素 1 つあたり）。
+差 + 用語ごとの上乗せ − LAMBDA × 音の違い が THETA 以上なら直す。sound_guard.txt の普段の言葉は、上乗せなしで STRONG 以上のときだけ直す。
+"""
+from __future__ import annotations
+
+import functools
+import os
+
+import numpy as np
+
+HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'app_terms')
+THETA, LAMBDA, STRONG, FAR, SLACK = -12.0, 20.0, -4.0, 0.3, 4
+SMALL = 'ゃゅょぁぃぅぇぉャュョァィゥェォー'
+MORA = {'シ': 'Si', 'ジ': 'Ji', 'ヂ': 'Ji', 'チ': 'Ci', 'ツ': 'cu', 'ヅ': 'zu', 'フ': 'fu', 'ヤ': 'ya', 'ユ': 'yu', 'ヨ': 'yo', 'ワ': 'wa', 'ヲ': 'o',
+        'ン': 'N', 'ッ': 'Q', 'ー': 'H', 'ヴ': 'bu'}
+for _row, _c in (('カキクケコ', 'k'), ('ガギグゲゴ', 'g'), ('サシスセソ', 's'), ('ザジズゼゾ', 'z'), ('タチツテト', 't'), ('ダヂヅデド', 'd'), ('ナニヌネノ', 'n'),
+                 ('ハヒフヘホ', 'h'), ('バビブベボ', 'b'), ('パピプペポ', 'p'), ('マミムメモ', 'm'), ('ラリルレロ', 'r'), ('アイウエオ', '')):
+    for _k, _v in zip(_row, 'aiueo'):
+        MORA.setdefault(_k, _c + _v)
+NEAR = {frozenset(x) for x in 'kg sz td hb hp bp mn nN mN rd rn SJ CJ sS zJ cz tC SC cs ct kt pk gd bd fh dz iu ei ou Sh bm gN kh gr ny'.split()}
+
+
+def is_kana(c):
+    return 'ぁ' <= c <= 'ゖ' or 'ァ' <= c <= 'ー'
+
+
+@functools.lru_cache(None)
+def phonemes(kana):
+    o = []
+    for c in kana:
+        c = chr(ord(c) + 0x60) if 'ぁ' <= c <= 'ゖ' else c
+        v = {'ャ': 'a', 'ァ': 'a', 'ュ': 'u', 'ゥ': 'u', 'ョ': 'o', 'ォ': 'o', 'ィ': 'i', 'ェ': 'e'}.get(c)
+        if v:
+            if len(o) > 1 and o[-1] in 'iueo':
+                o.pop()
+                if c in 'ャュョ' and o[-1] in 'kgnhbpmr':
+                    o.append('y')
+            o.append(v)
+        else:
+            o += MORA.get(c, '')
+    return tuple(o)
+
+
+def lengthened(before, x):
+    """前の母音を伸ばすだけの母音（オウ、エイ、同じ母音）は、長い音の印にそろえる。"""
+    return 'H' if x in 'aiueo' and (x == before or before + x in ('ou', 'ei')) else x
+
+
+def joined(p):
+    out = []
+    for x in p:
+        out.append(lengthened(out[-1] if out else '', x))
+    return tuple(out)
+
+
+def swap(a, b):
+    return 0.0 if a == b else 0.5 if frozenset((a, b)) in NEAR else 1.0
+
+
+def skip(a):
+    return 0.4 if a in 'HQy' else 0.8 if a == 'N' else 1.0
+
+
+def rows(name):
+    return [r.split('\t') for r in open(os.path.join(HERE, name), encoding='utf-8').read().split('\n') if r and r[0] != '#']
+
+
+class SoundTerms:
+    def __init__(self, vocab, terms=None, guard=None):
+        self.vocab = vocab
+        ids = {}
+        for i, v in enumerate(vocab):
+            if v and v[0] != '<':
+                ids.setdefault(v, i)
+        longest = max(map(len, ids))
+
+        def cut(s):
+            out = []
+            while s:
+                k = next((k for k in range(min(longest, len(s)), 0, -1) if s[:k] in ids), None)
+                if k is None:
+                    return None
+                out.append(ids[s[:k]])
+                s = s[k:]
+            return out
+
+        self.readings = {r[0]: [phonemes(x) for x in r[1].split(' ')] for r in rows('kanji_yomi.tsv')}
+        self.guard = {r[0] for r in (guard or rows('sound_guard.txt'))}
+        self.terms, self.forms = [], []
+        for word, kana, spell, allow in terms or rows('sound_terms.tsv'):
+            seqs = [(s, q) for s, q in ((s, cut(s)) for s in (spell or word).split('|')) if q]
+            snd = joined(phonemes(kana))
+            if len(snd) >= 4 and seqs:
+                self.forms += [(len(self.terms), q) for _, q in seqs]
+                self.terms.append((word, snd, len(kana), float(allow or 0), {s for s, _ in seqs}))
+        self.n = np.array([2 * len(q) - 1 for _, q in self.forms])
+        self.tok = np.full((len(self.forms), self.n.max()), len(vocab))        # 偶数番目 = 字、奇数番目 = 字の間の空き
+        self.jump = np.zeros_like(self.tok, bool)                               # 空きを飛ばして次の字へ進めるか（同じ字が続くときは進めない）
+        for k, (_, q) in enumerate(self.forms):
+            self.tok[k, 0:2 * len(q):2] = q
+            self.jump[k, 2:2 * len(q):2] = [a != b for a, b in zip(q, q[1:])]
+
+    def align(self, lp):
+        """用語の書き方ごとに、いちばん良い当てはめの（差、始まり、終わり）。差は 0 以下なので、始まりはいつでも新しく取り直してよい。"""
+        f, w = self.tok.shape
+        lim = (3 * (self.n + 1) + 10)[:, None]
+        dp, st = np.full((f, w), -np.inf), np.zeros((f, w), int)
+        gap, s, e = np.full(f, -np.inf), np.zeros(f, int), np.zeros(f, int)
+        last, idx = self.n - 1, np.arange(f)
+        for t, row in enumerate(lp):
+            add = row[self.tok] - row.max()
+            a, b = dp.copy(), st.copy()
+            up = dp[:, :-1] > a[:, 1:]
+            a[:, 1:][up], b[:, 1:][up] = dp[:, :-1][up], st[:, :-1][up]
+            up = self.jump[:, 2:] & (dp[:, :-2] > a[:, 2:])
+            a[:, 2:][up], b[:, 2:][up] = dp[:, :-2][up], st[:, :-2][up]
+            a[t - b >= lim] = -np.inf
+            dp, st = a + add, b
+            dp[:, 0], st[:, 0] = add[:, 0], t
+            end = dp[idx, last]
+            up = end > gap
+            gap[up], s[up], e[up] = end[up], st[idx, last][up], t
+        return gap, s, e
+
+    def nearest(self, text, term, s, e):
+        """s〜e に書かれた字のうち、用語に音がいちばん近い並び（音の違い、始まり、終わり）。"""
+        word, snd, kana, _, forms = term
+        at = lambda i: s - SLACK <= text[i][1] <= e + SLACK
+        top = None
+        for a in range(len(text)):
+            if not at(a) or text[a][0] in SMALL:
+                continue
+            d = [0.0]
+            for y in snd:
+                d.append(d[-1] + skip(y))
+            state, z, hira, other = {'': d}, a, False, False
+            while z < len(text) and z <= a + kana and at(z):
+                c, n = text[z][0], z + 1
+                while n < len(text) and is_kana(c) and text[n][0] in SMALL:
+                    n += 1
+                if is_kana(c):
+                    opts = [phonemes(''.join(x for x, _ in text[z:n]))]
+                elif c in self.readings:
+                    opts = self.readings[c]
+                else:
+                    break
+                new = {}
+                for last0, d0 in state.items():
+                    for r in opts:
+                        last, d = last0, d0
+                        for x in r:
+                            last = lengthened(last, x)
+                            m = [d[0] + skip(last)]
+                            for j, y in enumerate(snd):
+                                m.append(min(d[j] + swap(last, y), d[j + 1] + skip(last), m[j] + skip(y)))
+                            d = m
+                        new[last] = [min(p, q) for p, q in zip(new[last], d)] if last in new else d
+                state = new
+                hira, other, z = hira or 'ぁ' <= c <= 'ゖ', other or not 'ぁ' <= c <= 'ゖ', n
+                if min(map(min, state.values())) / len(snd) > FAR:
+                    break
+                if hira and other and ''.join(x for x, _ in text[a:z]) not in forms:      # 「が上」「井を」のような、2 つの言葉の切れ端
+                    continue
+                key = (round(min(d[-1] for d in state.values()) / len(snd), 5), abs(text[a][1] - s) + abs(text[z - 1][1] - e))
+                if key[0] <= FAR and (top is None or key < top[0]):
+                    top = (key, a, z)
+        return top and (top[0][0], top[1], top[2])
+
+    def repair(self, lp, written, keep=(), theta=THETA):
+        """written = [(字の番号, フレーム)]。戻り値 = 直した文、直した所 [(前, 後, 確率の差, 音の違い)]"""
+        text = [(' ' if c == '▁' else c, f) for p, f in written for c in self.vocab[p]]
+        plain = ''.join(c for c, _ in text)
+        if not text:
+            return '', []
+        found = []
+        for (k, _), gap, s, e in zip(self.forms, *self.align(lp)):
+            term = self.terms[k]
+            if gap + term[3] < theta or term[0] in plain:
+                continue
+            near = self.nearest(text, term, s, e)
+            if near:
+                d, a, z = near
+                score = gap - LAMBDA * d
+                if score + term[3] >= theta and not (score < STRONG and plain[a:z] in self.guard):
+                    found.append((score + term[3], k, a, z, (plain[a:z], term[0], float(gap), d)))
+        kept = []
+        for w in [*keep, *(t[0] for t in self.terms)]:
+            i = plain.find(w) if len(w) > 1 else -1
+            while i >= 0:
+                kept.append((i, i + len(w), w))
+                i = plain.find(w, i + 1)
+        done = []
+        for _, _, a, z, fix in sorted(found, key=lambda x: (-x[0], x[1])):
+            if any(a < q and p < z and w not in fix[1] for p, q, w in kept) or any((a < q and p < z) or f[1] == fix[1] for p, q, f in done):
+                continue
+            done.append((a, z, fix))
+        for a, z, fix in sorted(done, reverse=True):
+            plain = plain[:a] + fix[1] + plain[z:]
+        return plain.strip(), [f for _, _, f in sorted(done)]

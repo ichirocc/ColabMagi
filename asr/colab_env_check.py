@@ -6,6 +6,7 @@ GPU の無い機械で動かすので、GPU の上の速さや VRAM は分から
   3. TDT の損失（NeMo が numba で GPU 用に翻訳する）を、A100・L4・T4 用の命令に翻訳できるか
   4. 本物の土台モデルと作り物の小さなデータで、学習・検証・保存・再開ができるか
   5. 同じ機械で 2 回目を始めても動くか（部品はもう入っている）
+  6. GPU の試運転に失敗したときの入れ直し（動いた実績のある torch に替える）をしても、学習できるか
 --after <翻訳のコード>: 先に翻訳の Colab と同じ部品を入れ、同じやり方で元に戻してから確かめる（翻訳に続けて始めるときの状態）。
 作り物のデータは雑音とネパール語の数の語だけ（録音や利用者のデータは使わない）。
 """
@@ -44,8 +45,9 @@ def versions(*names):
 NAMES = ('torch', 'torchaudio', 'torchvision', 'numpy', 'numba', 'llvmlite', 'nemo_toolkit', 'bitsandbytes', 'lightning', 'transformers', 'protobuf')
 
 
-def install() -> bool:
-    """実行プログラムの「部品を入れる所」をそのまま取り出して動かす（GPU があるかの確認だけ外す）。"""
+def install(trial_fails: bool = False) -> bool:
+    """実行プログラムの「部品を入れる所」をそのまま取り出して動かす（GPU があるかの確認だけ外す）。
+    trial_fails: 1 回目の GPU の試運転が失敗したことにして、入れ直しの道を通す。"""
     from asr import kaggle_asr as ka
     os.environ.setdefault('KAGGLE_USERNAME', 'check')  # プログラムを書き出すだけ。Kaggle へはつながない
     os.makedirs(WORK, exist_ok=True)
@@ -57,6 +59,15 @@ def install() -> bool:
     assert part.count(' assert torch.cuda.is_available();') == 1
     part = part.replace(' assert torch.cuda.is_available();', '')
     sh = src[src.index('def sh('):src.index('def clone(')]
+    code = f'{WORK}/w/code/asr'
+    os.makedirs(code, exist_ok=True)
+    real = open(f'{ROOT}/asr/gpu_smoke.py', encoding='utf-8').read()
+    mark = f'{WORK}/trial_failed'
+    if os.path.exists(mark):
+        os.remove(mark)
+    fail = f'import os, sys\nif not os.path.exists({mark!r}):\n    open({mark!r}, "w").close()\n    sys.exit(1)\n'
+    open(f'{code}/gpu_smoke.py', 'w', encoding='utf-8').write(fail if trial_fails else real)
+    part = part.replace('import os, subprocess, sys, time\n', f'import os, subprocess, sys, time\nW = {WORK + "/w"!r}\n', 1)
     open(f'{WORK}/install.py', 'w', encoding='utf-8').write(part.replace('import os, subprocess, sys, time\n', 'import os, subprocess, sys, time\n' + sh, 1))
     t = time.time()
     r = subprocess.run([sys.executable, '-u', f'{WORK}/install.py'])
@@ -178,6 +189,12 @@ def main() -> int:
     res['4 学習・検証・保存'] = train(d, base, 3)
     res['4 再開'] = res['4 学習・検証・保存'] and train(d, base, 5)
     res['5 2 回目の部品'] = install()
+    res['6 入れ直し'] = install(trial_fails=True)
+    subprocess.run([sys.executable, '-c', f'import sys; sys.path.insert(0, {ROOT!r}); from asr import colab_env_check as c; print("入れ直した後:", c.versions(*c.NAMES))'])
+    r = subprocess.run([sys.executable, '-c', GPU_CHECK], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    print('\n'.join(r.stdout.splitlines()[-6:]), flush=True)
+    res['6 入れ直した後の損失の翻訳'] = 'RESULT bnb OK' in r.stdout and r.stdout.count('RESULT nvvm OK') == 3
+    res['6 入れ直した後の学習'] = res['6 入れ直し'] and train(d, base, 7)
     print()
     for k, v in res.items():
         print('RESULT', 'OK' if v else 'NG', k, flush=True)

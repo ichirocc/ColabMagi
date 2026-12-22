@@ -243,15 +243,27 @@ try:
     print('固定:', pins)
     check = [sys.executable, '-c', 'import nemo.collections.asr, bitsandbytes, torch, lightning; assert torch.cuda.is_available(); '
              'print("nemo", __import__("nemo").__version__, "torch", torch.__version__, "GPU", torch.cuda.device_count())']
-    try:  # 1) Kaggle の torch のまま NeMo を入れる（速い）
+    def trial():  # GPU の上で、損失と最適化を 1 回だけ試す
+        try:
+            return subprocess.run([sys.executable, '-u', f'{W}/code/asr/gpu_smoke.py'], timeout=900).returncode == 0
+        except subprocess.TimeoutExpired:
+            return False
+
+    try:  # 1) 今の torch のまま NeMo を入れる（速い）
         sh([sys.executable, '-m', 'pip', 'install', '-q', '-c', '/tmp/constraints.txt',
             'nemo_toolkit[asr]==__NEMO__', 'bitsandbytes', 'soundfile', 'scipy'], tries=2)
         subprocess.check_call(check)
-    except Exception as e:  # 2) 合わなければ、手元（CPU）で NeMo __NEMO__ の動作を確かめた torch 2.9 系にそろえて入れ直す（1 回の pip で）
-        print('⚠️ Kaggle の torch では NeMo が動かないので torch 2.9 系で入れ直します:', repr(e)[:200], flush=True)
-        sh([sys.executable, '-m', 'pip', 'install', '-q', 'torch==2.9.*', 'torchaudio==2.9.*', 'torchvision==0.24.*',
+        if not trial():
+            raise RuntimeError('GPU の試運転に失敗')
+    except Exception as e:  # 2) 合わなければ、動いた実績のある組み合わせで入れ直す（1 回の pip で）。2.11 = Kaggle の GPU、2.9 = 手元の CPU
+        proven = (['torch==2.9.*', 'torchaudio==2.9.*', 'torchvision==0.24.*'] if any(p.startswith('torch==2.11.') for p in pins) else
+                  ['--extra-index-url', 'https://download.pytorch.org/whl/cu130', 'torch==2.11.0+cu130', 'torchaudio==2.11.0+cu130', 'torchvision==0.26.0+cu130'])
+        print('⚠️ 今の torch では学習の部品が動かないので入れ直します:', proven[-3:], repr(e)[:200], flush=True)
+        sh([sys.executable, '-m', 'pip', 'install', '-q', *proven,
             'nemo_toolkit[asr]==__NEMO__', 'bitsandbytes', 'soundfile', 'scipy'], tries=2)
         subprocess.check_call(check)
+        if not trial():
+            print('⚠️ 入れ直しても GPU の試運転に失敗しました。このまま学習を始めてみます', flush=True)
     # 保存済みラベルの直し表（語の途中で切れた正解を戻す）。作れなくても規則だけで大半は直る
     try:
         subprocess.call([sys.executable, '-u', f'{W}/code/asr/label_fix.py', '--out', '/tmp/label_fix.json'], timeout=900)

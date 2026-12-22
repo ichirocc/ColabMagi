@@ -73,7 +73,7 @@ def prep(shard: str, out: str, rl: str = ''):
         y = augment.silence_chunk(rng)
         if j % n == k:
             add(f'{j:03d}', y, '', 'silence')
-    for kind, f in (('care', 'eval_care2'), ('short', 'eval_short'), ('noise', 'eval_noise')) if rl else ():
+    for kind, f in (('care', 'eval_care2'), ('short', 'eval_short'), ('noise', 'eval_noise'), ('foreign', 'eval_foreign')) if rl else ():
         for j, line in enumerate(open(f'{rl}/manifests/{f}.jsonl', encoding='utf-8')):
             if j % n == k:
                 e = json.loads(line)
@@ -87,7 +87,7 @@ def prep(shard: str, out: str, rl: str = ''):
             v[:sec * SR].tofile(f'{out}/mem_{sec}.f32')
     json.dump(rows, open(out + '/list.json', 'w', encoding='utf-8'), ensure_ascii=False)
     open(out + '/list.txt', 'w').write('\n'.join(f for r in rows for f in r['files']) + '\n')
-    print('FLEURS test', i, '本のうち', {kind: sum(r['set'] == kind for r in rows) for kind in ('fleurs', 'silence', 'care', 'short', 'noise')}, '本')
+    print('FLEURS test', i, '本のうち', {kind: sum(r['set'] == kind for r in rows) for kind in ('fleurs', 'silence', 'care', 'short', 'noise', 'foreign')}, '本')
 
 
 class Detokenizer:
@@ -148,7 +148,7 @@ def report(files: list[str], out: str):
     print(f"無音・雑音だけの音に何か書いた: {sum(r['chars'] > 0 for r in sil)} / {len(sil)}（{100 * sum(r['chars'] > 0 for r in sil) / max(1, len(sil)):.1f}%）")
     # 採否と同じく、確認側の数字で比べる（探索側は対策を考えるときに中身を見てよい側）
     for side, name in (('confirm', '確認側'), ('explore', '探索側')):
-        care, short, noise = ([r for r in rows if r['set'] == x and r['side'] == side] for x in ('care', 'short', 'noise'))
+        care, short, noise, foreign = ([r for r in rows if r['set'] == x and r['side'] == side] for x in ('care', 'short', 'noise', 'foreign'))
         if care:
             t = np.array([r['terms'] for r in care], float)
             q = t[rng.integers(0, len(t), (2000, len(t)))].sum(1)
@@ -156,6 +156,8 @@ def report(files: list[str], out: str):
                   f'{np.percentile(100 * q[:, 0] / q[:, 1], 2.5):.1f}〜{np.percentile(100 * q[:, 0] / q[:, 1], 97.5):.1f}）、介護の文の誤り率 {cer(care):.1f}%（{len(care)} 本）')
             print(f'{name}: 短い言葉をそのまま書けた {100 * sum(r["exact"] for r in short) / len(short):.1f}%（{len(short)} 本）、誤り率 {cer(short):.1f}%')
             print(f'{name}: 本物の環境音だけに何か書いた', f'{100 * sum(r["chars"] > 0 for r in noise) / len(noise):.1f}%（{len(noise)} 本）' if noise else '測れません（試験の音が 0 本）')
+            if foreign:      # 2 言語で聞くとき、日本語の声をネパール語の文にしないか（置き換えの線には入れていない）
+                print(f'{name}: 日本語の声に何か書いた {100 * sum(r["chars"] > 0 for r in foreign) / len(foreign):.1f}%（{len(foreign)} 本）')
     for lo, hi in ((4, 6), (9, 11), (18, 22)):
         ms = [r['ms'] for r in fl if lo <= r['dur'] < hi]
         if ms:

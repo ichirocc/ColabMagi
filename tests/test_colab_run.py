@@ -198,7 +198,7 @@ def test_half_read_store_is_not_saved(colab):
 def test_upload_fails_then_resume(colab):
     """保管場所へ戻せないまま終わっても、同じ Colab でもう一度始めれば、残っている途中経過から続く（層を増やした直後はステップ数が
     保管場所より小さいが、先まで進んだものとして扱う）。"""
-    colab.kaggle.fail['version magi-asr-store'] = 3
+    colab.kaggle.fail['version ' + ca.ka.STORE_SLUG] = 3
     assert colab.run('pause', 'end') == 1
     assert colab.store() == (7, 0, 22639) and colab.left() == ['end']
     assert colab.run('nothing', 'end') == 0                    # 続きから始めた回が落ちても、取っておいた分は失わない
@@ -210,7 +210,7 @@ def test_upload_fails_then_resume(colab):
 def test_old_marks_do_not_come_back(colab):
     """途中経過（印の無い、動いている最中のもの）を今の保管場所に重ねるとき、保管場所に残っている前の区切りの印（PAUSED = 22639）を
     持ち込まない。持ち込むと、進み具合を古い歩数で数えてしまう。"""
-    colab.kaggle.fail['version magi-asr-store'] = 3
+    colab.kaggle.fail['version ' + ca.ka.STORE_SLUG] = 3
     assert colab.run('kill', 'end') == 1 and os.path.exists(ca.KOUT + '/store/state/last.ckpt')
     assert colab.run('nothing', 'nothing') == 1
     given = ca.ka.pack_info(f'{ca.KIN}/{ca.ka.STORE_SLUG}/asr_store.pack')['progress']['state']
@@ -287,8 +287,9 @@ def test_data_from_an_older_version(colab, monkeypatch):
     assert colab.run('end') == 0 and '取り込めませんでした' not in colab.lock()[1]
 
 
-def test_missing_store_is_not_replaced(colab):
+def test_missing_store_is_not_replaced(colab, monkeypatch):
     """日本語のモデルから学んでいるときに保管場所が見つからなければ、作り直さずに止まる（前の学習を消さない）。"""
+    monkeypatch.setattr(ca.ka, 'NATIVE', False)
     shutil.rmtree(colab.kaggle.box / ca.ka.STORE_SLUG)
     assert colab.run('end') == 1 and not [c for c in colab.kaggle.calls if c.endswith(ca.ka.STORE_SLUG) and c.startswith('create')]
 

@@ -3,15 +3,12 @@
  "conds": [
   "f16-lora-train",
   "f16-cand-train",
-  "f16-mix25-train",
   "f16-mix50-train",
   "f16-mix75-train",
   "f16-lora90-train",
-  "q4km-lora-app",
-  "q4km-mix50-app",
-  "q4km-cand-app"
+  "f16-lora80-train"
  ],
- "shards": 2,
+ "shards": 1,
  "sizes": {
   "flores": 0,
   "care_ref": 0,
@@ -20,7 +17,8 @@
   "glossary": 0,
   "blind": 0,
   "fresh": 0,
-  "dev": 1000
+  "dev": 0,
+  "care_new": 1000
  },
- "run": "dev-mix-r8"
+ "run": "care-new-r8"
 }

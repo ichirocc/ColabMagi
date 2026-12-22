@@ -54,7 +54,8 @@ PHASES = ('p1', 'p2', 'cpo', 'ann')
 PAIRS = 16  # CPO の 1 歩で見る組の数（GPU の実効バッチと同じ）
 LATE = r'claude_r[4-9]_'  # 今の本番（12-22 の昇格）の学習より後に作った対の型
 VIEWS = (('train', 'bf16'), ('app', 'q4'))  # 採点のしかた: 判定と同じ形、スマホと同じ形（アプリの書き方 ＋ 4 ビットの重み）
-WEIGHT = {'general': 0.3, 'app': 0.3, 'field': 0.2, 'care': 0.2}  # 総合点での重み。問題が少なくて点がぶれやすいセットは軽くする
+# 総合点での重み。問題が少なくて点がぶれやすいセットは軽くする。care（val）は学習データに似た文が多いので、新しく書いた介護の文（care_new）を重くみる
+WEIGHT = {'general': 0.25, 'app': 0.25, 'field': 0.15, 'care': 0.1, 'care_new': 0.25}
 
 
 def digest(path: str) -> str:
@@ -603,7 +604,7 @@ class Session:
         if run.get('rows_max'):  # 手元の試験では行を減らす
             self.rows = {k: v[::max(1, len(v) // run['rows_max'])] for k, v in self.rows.items()}
         self.enc = Encoder(P, self.tok, self.rows['p1'])
-        self.dev = LS.dev_items(P, WORK, BUILD, self.pipe, {**LS.DEFAULTS, **((self.cfg['training']).get('lora_strength') or {}), 'general_per_dir': 400})
+        self.dev = LS.dev_items(P, WORK, BUILD, self.pipe, {**LS.DEFAULTS, **((self.cfg['training']).get('lora_strength') or {}), 'general_per_dir': 300})
         field = self.field_items()
         self.held = {(x['sl'], x['tl'], x['src']) for x in field}
         self.dev += field
@@ -684,7 +685,7 @@ class Session:
                 res[n][form]['mx'] = {s: round(sum(sum(v) / len(v) for v in ds.values()) / len(ds), 4) for s, ds in by.items()}
 
     def show(self, res: dict, ref: dict) -> dict:
-        """本番（ref）との差を 1 行ずつ。総合 = 文字の近さと意味の近さの平均。どちらも 4 つのセットの重みつき平均（WEIGHT）を 2 つの見方で平均したもので、
+        """本番（ref）との差を 1 行ずつ。総合 = 文字の近さと意味の近さの平均。どちらもセットごとの点の重みつき平均（WEIGHT）を 2 つの見方で平均したもので、
         意味の近さは採点モデルの 1 点を 10 点とみる（良い方向をプラスにする）。型 = 現場の誤りの型の問題のうち、誤った訳より正しい訳に近い数。"""
         out, whole = {}, lambda d: sum(sum(WEIGHT[s] * x for s, x in v.items()) / sum(WEIGHT[s] for s in v) for v in d.values()) / len(d)
         for n, r in res.items():

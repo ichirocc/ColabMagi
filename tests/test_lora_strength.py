@@ -1,4 +1,5 @@
 """追加学習を効かせる強さの調整（pipeline/lora_strength.py）を確かめる。"""
+import collections
 import json
 import os
 import re
@@ -99,6 +100,12 @@ def test_dev_items_skip_questions_seen_in_training(tmp_path):
     care = [x['src'] for x in its if x['set'] == 'care']
     assert len(care) == 18 and not {'原文 1', '原文 2', '少ない'} & set(care)
     assert [x['src'] for x in its if x['set'] == 'app'] == ['こんにちは']
+    # 新しく書いた介護の文は、どの方向にも同じ数だけ入る。原文も正解も、その言語の文字で書いてある
+    new = [x for x in LS.dev_items(P, str(tmp_path), str(tmp_path / 'out'), {}, {**LS.DEFAULTS, **SC}) if x['set'] == 'care_new']
+    dirs = collections.Counter((x['sl'], x['tl']) for x in new)
+    assert set(dirs) == {('ja', 'ne'), ('ne', 'ja'), ('ja', 'vi'), ('vi', 'ja')} and set(dirs.values()) == {117}
+    script = {'ja': '[ぁ-ん]', 'ne': '[\u0900-\u097f]', 'vi': '^[^ぁ-ん一-龥\u0900-\u097f]*[a-zà-ỹ][^ぁ-ん一-龥\u0900-\u097f]*$'}
+    assert all(re.search(script[x[a]], x[b]) for x in new for a, b in (('sl', 'src'), ('tl', 'ref')))
 
 
 def test_rules_turn_the_step_on_and_loop_uses_it():

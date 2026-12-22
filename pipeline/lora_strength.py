@@ -7,7 +7,10 @@
 
 選ぶのに使うのは、学習にも判定にも入れていない開発用の問題だけ:
   general = FLORES の dev（判定は devtest と NTREX）/ app = アプリの会話集から分けた human_phrases_dev_*.jsonl /
-  care = 検証用に取り分けた人訳（val）のうち、原文も訳も学習データに出てこないもの（val の半分ほどは、逆方向などで学習データにもある）
+  care = 検証用に取り分けた人訳（val）のうち、原文も訳も学習データに出てこないもの（val の半分ほどは、逆方向などで学習データにもある）/
+  care_new = 新しく書いた介護の場面の文（dev_care_claude.jsonl。日本語・ネパール語・ベトナム語の 117 組を 4 方向で使う）。
+             val は学習データとよく似た文が多く、2026-12-22 の候補が判定の介護文（CareRef-200）で下がったことに気づけなかったため足した。
+             判定の問題・学習データと似た文が無いことを確かめてある。学習にも判定にも入れない
 """
 from __future__ import annotations
 
@@ -17,7 +20,7 @@ import re
 import unicodedata
 
 DEFAULTS = {'enabled': False, 'grid': [1.0, 0.9, 0.8, 0.7, 0.6, 0.5], 'general_per_dir': 100, 'care_per_dir': 100, 'min_per_dir': 15, 'app_file': 'human_phrases_dev_ja_ne.jsonl',
-            'general_file': 'external_bench_flores200_dev_4dir.jsonl.gz', 'weights': {'general': 1.0, 'app': 1.0, 'care': 1.0},
+            'care_new_file': 'dev_care_claude.jsonl', 'general_file': 'external_bench_flores200_dev_4dir.jsonl.gz', 'weights': {'general': 1.0, 'app': 1.0, 'care': 1.0},
             'max_drop': {'app': 0.5, 'care': 0.5}, 'min_gain': 0.2}
 
 
@@ -57,7 +60,8 @@ def dev_items(P, work_dir: str, out_dir: str, pipe: dict, sc: dict) -> list:
         if r.get('source') and r.get('target') and len(g) < int(sc['care_per_dir']) and not {_norm(r['source']), _norm(r['target'])} & used:
             g.append({'set': 'care', 'sl': r['src_lang'], 'tl': r['tgt_lang'], 'src': r['source'], 'ref': r['target'], 'glossary': r.get('glossary')})
     out += [x for g in care.values() if len(g) >= int(sc['min_per_dir']) for x in g]  # 数問しかない方向は点がぶれるので使わない
-    return out
+    new = _read([os.path.join(os.path.dirname(os.path.abspath(__file__)), sc.get('care_new_file') or '-')])
+    return out + [{'set': 'care_new', 'sl': d[:2], 'tl': d[-2:], 'src': r[d[:2]], 'ref': r[d[-2:]]} for d in dirs for r in new]
 
 
 def table_row(sacrebleu, items: list, preds: list) -> dict:

@@ -37,6 +37,14 @@ def model(seed=0):
     return {k: jnp.asarray(v, jnp.float32) for k, v in base.items()}, lora, jnp.asarray(M.rope_tables(64))
 
 
+
+def test_every_development_set_has_a_weight():
+    import lora_strength as LS
+    import reboot_v2_pipeline as P
+    new = {x['set'] for x in LS.dev_items(P, '/nowhere', '/nowhere', {}, {**LS.DEFAULTS, 'general_per_dir': 0})}
+    assert new == {'care_new'} and set(T.WEIGHT) == {'general', 'app', 'care', 'field'} | new and abs(sum(T.WEIGHT.values()) - 1) < 1e-9
+
+
 def sents(n=9, seed=0):
     r = random.Random(seed)
     return [([r.randrange(4, V) for _ in range(r.randint(6, 20))], r.randint(2, 4)) for _ in range(n)]

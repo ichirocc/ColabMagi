@@ -5,6 +5,8 @@ __pycache__/
 *.gguf
 *.safetensors
 *.jsonl
+# 例外: Claude が新しく書いた開発用の介護の文（判定の問題でも、出典のある文でもない。TPU・Colab・GitHub のどこでもコードと一緒に届くように置く）
+!pipeline/dev_care_claude.jsonl
 *.zip
 adapter_*/
 *.whl

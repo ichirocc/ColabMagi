@@ -1,0 +1,2 @@
+{"n": 0, "action": "usage", "stages": "cpo,loop,gate", "machines": ["--gpu A100 --high-mem", "--gpu A100"], "key": "",
+ "note": "利用者の許可（notebooks/colab_permit.ipynb）が入ってから使う。action: usage=許可が使えるか確かめる（Colab は動かさない） / start=学習を始めて終わるまで見守る / stop=返す。key=暗号化した記録を受け取る公開鍵。n を変えて push すると動く"}

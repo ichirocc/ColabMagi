@@ -254,6 +254,21 @@ def test_pairs_stay_together_and_loss_matches_by_hand():
     assert float(got) == pytest.approx(want, rel=1e-4) and int(n) == len(c) and int(win) == int((c > r).sum())
 
 
+def test_only_pairs_not_yet_told_apart_are_learned(tmp_path, monkeypatch):
+    monkeypatch.setattr(T, 'TMP', str(tmp_path))
+    base, lora, _ = model()
+    c = T.Chips()
+    enc = [(p, 2) for p, _ in sents(14, 5)]
+    batches = M.pack(enc, 128, 3, random.Random(0), group=2, max_groups=3)   # 組の順番を混ぜて束ねても、差は元の順番で返る
+    one = c.row_loss(c.put([base] * c.n), c.put([lora] * c.n), c.put([np.float32(2)] * c.n), [enc] * c.n)[0]
+    got = c.gaps(c.put([base] * c.n), c.put([lora] * c.n), c.put([np.float32(2)] * c.n), [batches] * c.n)[0]
+    np.testing.assert_allclose(got, one[1::2] - one[0::2], atol=1e-3)
+    assert c.gaps(None, None, None, [[]] * c.n)[0].size == 0
+    rows, h = list('abcdefg'), {'hard': float(np.sort(got)[3]), 'easy': 0.0}
+    assert T.unlearned(rows, got, h, 1) == [r for r, g in zip(rows, got) if g < h['hard']] and len(T.unlearned(rows, got, h, 1)) == 3
+    assert T.unlearned(rows, got, {'hard': None}, 1) == rows and T.unlearned(rows, got, {**h, 'easy': 1.0}, 1) == rows
+
+
 def test_mix_adds_the_matrices():
     a, b = ({m: (x, np.random.default_rng(s).normal(size=y.shape).astype(np.float32)) for m, (x, y) in M.lora_init(s, r=4).items()} for s in (1, 2))
     full = lambda l, m, i: l[m][1][i] @ l[m][0][i]

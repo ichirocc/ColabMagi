@@ -43,8 +43,10 @@ DEFAULT = {'init': 'new', 'scale': 1.0, 'form': 'mix', 'general': 'human', 'ctx'
            'cpo': None, 'ann': None}
 # 強化学習（正しい訳と誤った訳の対）と仕上げ。どちらもパイプラインの Phase 3・4 と同じ値。条件に "cpo": {} のように書くと使う
 # usual = パイプラインと同じ対（候補集・合成・いまの誤訳）を使う。rank = 自分の訳を並べて作る対も使う（RANK の値を上書きする辞書。None なら使わない）
+# hard = 正しい訳と誤った訳の差（1 語あたりの対数確率）がこの値より小さい対、つまりまだ見分けられていない対だけを学ばせる（毎回選び直す。残りは easy の割合だけ混ぜる）。
+#   もう見分けられる対まで何周も学ばせると、正しい訳そのものの丸暗記が進んで、一般文と介護文の訳が悪くなる（12-22 の候補: 学習の前より、開発用の 3 セットとも意味の近さが悪化）
 OPTIONAL = {'cpo': {'passes': 2, 'epochs': 2, 'lr': 6e-6, 'ratio': 1.0, 'warm': 0.1, 'wd': 0.01, 'drop': 0.05, 'neft': 0.0, 'clip': 1.0, 'beta': 1.5, 'nll': 1.0,
-                    'usual': True, 'rank': None},
+                    'usual': True, 'rank': None, 'hard': None, 'easy': 0.1},
             'ann': {'epochs': 1, 'lr': 1.5e-5, 'ratio': 1.0, 'warm': 0.1, 'wd': 0.02, 'drop': 0.05, 'neft': 0.0, 'clip': 0.5, 'forgot': 1500}}
 # 自分の訳を並べて作る対: 方向ごとに src 文を、1 文 n 通りずつ抽選で訳し、人の訳に近いものを正・遠いものを誤にする。by = 近さの測り方（both / chrf / mx）。
 # 誤が「いまの訳」の対はすべて使い（合わせて most 組まで）、「遠い訳」の対はその far 倍まで足す。val_up = 検証損失の悪化の上限（limits を見よ）。
@@ -52,7 +54,6 @@ OPTIONAL = {'cpo': {'passes': 2, 'epochs': 2, 'lr': 6e-6, 'ratio': 1.0, 'warm': 
 RANK = {'src': 3000, 'n': 8, 'temp': 0.6, 'top_p': 0.95, 'seed': 1, 'by': 'both', 'gap': 0.1, 'far': 1.0, 'most': 8000, 'val_up': 0.06}
 PHASES = ('p1', 'p2', 'cpo', 'ann')
 PAIRS = 16  # CPO の 1 歩で見る組の数（GPU の実効バッチと同じ）
-LATE = r'claude_r[4-9]_'  # 今の本番（12-22 の昇格）の学習より後に作った対の型
 VIEWS = (('train', 'bf16'), ('app', 'q4'))  # 採点のしかた: 判定と同じ形、スマホと同じ形（アプリの書き方 ＋ 4 ビットの重み）
 # 総合点での重み。問題が少なくて点がぶれやすいセットは軽くする。care（val）は学習データに似た文が多いので、新しく書いた介護の文（care_new）を重くみる
 WEIGHT = {'general': 0.25, 'app': 0.25, 'field': 0.15, 'care': 0.1, 'care_new': 0.25}
@@ -461,14 +462,16 @@ class Chips:
         o = self.over('val', lambda nll, b: ((nll * b['w']).sum(), b['w'].sum()), base, lora, scale, batches)
         return [float(x) for x in np.sum([a for a, _ in o], 0) / np.maximum(np.sum([w for _, w in o], 0), 1)]
 
-    def pref(self, base, lora, scale, batches: list) -> list:
-        """正しい訳のほうを高く見た組の割合を台ごとに（CPO の束）。"""
+    def gaps(self, base, lora, scale, batches: list) -> list:
+        """組ごとの差（正しい訳 − 誤った訳 の平均対数確率。プラス = 正しい訳のほうを高く見ている）を台ごとに。並びは、束にしたときの組の順。"""
         import numpy as np
-        if not any(batches):
-            return [None] * self.n
-        o = self.over('pref', lambda nll, b: self.M.cpo_loss(nll, b, PAIRS, 1.0, 0.0)[1], base, lora, scale, batches)
-        w, n = np.sum([a for a, _ in o], 0), np.sum([c for _, c in o], 0)
-        return [float(x) / int(c) if c else None for x, c in zip(w, n)]
+        o = self.over('gaps', lambda nll, b: self.M.row_logp(nll, b, 2 * PAIRS)[0], base, lora, scale, batches) if any(batches) else []
+        out = [np.zeros(sum(len(b['rows']) for b in bs) // 2) for bs in batches]
+        for d, bs in enumerate(batches):
+            for i, b in enumerate(bs):
+                k, lp = np.array(b['rows'][0::2], int) // 2, o[i][d][:len(b['rows'])]
+                out[d][k] = lp[0::2] - lp[1::2]
+        return out
 
     def row_loss(self, base, lora, scale, encs: list) -> list:
         """行ごとの損失（1 語あたり）。encs[台] = 行の一覧。戻り値[台] = 損失の一覧。"""
@@ -605,7 +608,7 @@ class Session:
             self.rows = {k: v[::max(1, len(v) // run['rows_max'])] for k, v in self.rows.items()}
         self.enc = Encoder(P, self.tok, self.rows['p1'])
         self.dev = LS.dev_items(P, WORK, BUILD, self.pipe, {**LS.DEFAULTS, **((self.cfg['training']).get('lora_strength') or {}), 'general_per_dir': 300})
-        field = self.field_items()
+        field = LS.field_held(P._load_cpo_pairs(WORK, self.pipe)[0])
         self.held = {(x['sl'], x['tl'], x['src']) for x in field}
         self.dev += field
         seen = {norm(x[k]) for x in self.dev for k in ('src', 'ref')}  # 開発用の問題と同じ文は学ばせない（ふつうの量のほうは、問題を選ぶときに除いてある）
@@ -626,19 +629,6 @@ class Session:
         log(f'{self.c.n} 台 | 開発用の問題', dict(collections.Counter(x['set'] for x in self.dev)), '| 学習', {k: len(v) for k, v in self.rows.items()})
 
     # ---- 開発用の問題
-    def field_items(self, per_dir: int = 60) -> list:
-        """現場の誤りの型の問題。いまの本番が学習に使っていない Claude の対（LATE の型）を、型が偏らないよう方向ごとに取り分け、正しい訳を正解にする。
-        ここに入れた文は TPU の強化学習に使わない（本番も新しい候補も、同じように初めて見る文で比べる）。どの型も 3 分の 2 は学習に残す。"""
-        by = {}
-        for r in self.P._load_cpo_pairs(WORK, self.pipe)[0]:
-            if re.match(LATE, r.get('domain') or ''):
-                by.setdefault((r['src_lang'], r['tgt_lang']), {}).setdefault(r['domain'], []).append(r)
-        out = []
-        for _, kinds in sorted(by.items()):
-            qs = [sorted(v, key=lambda r: hashlib.md5(r['source'].encode('utf-8')).hexdigest())[:-(-len(v) // 3)] for _, v in sorted(kinds.items())]
-            out += [q[j] for j in range(max(map(len, qs))) for q in qs if j < len(q)][:per_dir]
-        return [{'set': 'field', 'sl': r['src_lang'], 'tl': r['tgt_lang'], 'src': r['source'], 'ref': r['chosen'], 'bad': r['rejected']} for r in out]
-
     def dev_prompts(self, form: str) -> list:
         P = self.P
         ps = P._app_preprocess_fn((self.cfg.get('stat_eval') or {}).get('blind_promotion_gate') or {})
@@ -923,14 +913,19 @@ class Session:
         log(f"[rank] 対 {len(rows)} 組（いまの訳が誤 {len(now)}・遠い訳が誤 {len(far)} から）方向 {dict(collections.Counter(r['src_lang'] + '>' + r['tgt_lang'] for r in rows))}")
         return rows
 
-    def pair_batches(self, rows: list, form: str, ep: int, seed: int | None) -> list:
-        enc = []
+    def pair_ids(self, rows: list, form: str, ep: int) -> list:
+        """[(組, (正しい訳の文, 誤った訳の文)), ...]。長すぎる組は外す。"""
+        out = []
         for r in rows:
             f = form if form != 'mix' else ('app', 'train')[(int(hashlib.md5(r['source'].encode('utf-8')).hexdigest()[:8], 16) + ep) % 2]
             p = self.enc.ids(self.enc.prefix({**r, 'target': r['chosen']}, f, True), True)
             two = [(p + self.enc.ids(r[k].strip() + '<|plamo:tag|>', False), len(p)) for k in ('chosen', 'rejected')]
             if max(len(x) for x, _ in two) <= LENGTH:
-                enc += two
+                out.append((r, two))
+        return out
+
+    def pair_batches(self, rows: list, form: str, ep: int, seed: int | None) -> list:
+        enc = [x for _, two in self.pair_ids(rows, form, ep) for x in two]
         return self.M.pack(enc, LENGTH, LANES, random.Random(seed) if seed is not None else None, group=2, max_groups=PAIRS)
 
     def cpo(self, loras: list) -> list:
@@ -957,19 +952,25 @@ class Session:
             ix = [i for i, r in enumerate(rs) if P._is_faith_domain(r.get('domain', ''))]
             random.Random(seed + 7).shuffle(ix)
             hold.append(set(ix[:max(5, min(300, int(len(ix) * float(cc['faith_holdout_frac']))))]) if len(ix) >= 25 else set())
-        train = [[r for i, r in enumerate(rs) if i not in h] for rs, h in zip(rows, hold)]
+        train = [[r for r, _ in self.pair_ids([r for i, r in enumerate(rs) if i not in h], v['form'], 0)] for rs, h, v in zip(rows, hold, self.pad)]
         held = [[r for i, r in enumerate(rs) if i in h] for rs, h in zip(rows, hold)]
         base, vals, two = self.bases(), self.vals(), self.twos()
         tb = [self.pair_batches(r, v['form'], 0, None) for r, v in zip(train, self.pad)]
         hb = [self.pair_batches(r, v['form'], 0, None) for r, v in zip(held, self.pad)]
-        measure = lambda ls: (c.pref(base, ls, two, tb), c.pref(base, ls, two, hb), c.val(base, ls, two, vals))
+        share = lambda gs: [float((g > 0).mean()) if len(g) else None for g in gs]
+
+        def measure(ls):
+            g = c.gaps(base, ls, two, tb)
+            return share(g), share(c.gaps(base, ls, two, hb)), c.val(base, ls, two, vals), g
         alive, now = [bool(v['cpo'] and t) for v, t in zip(self.pad, train)], measure(c.put(loras))  # 対が 1 つも作れなかった条件は、そのまま返す
         start = now[2]
         for k in range(max(v['cpo']['passes'] for v in self.pad if v['cpo'])):
-            alive = [a and k < v['cpo']['passes'] for a, v in zip(alive, self.pad)]
+            learn = [unlearned(r, g, v['cpo'], seed + k) if a and k < v['cpo']['passes'] else [] for a, r, g, v in zip(alive, train, now[3], self.pad)]
+            alive = [bool(r) for r in learn]
             if not any(alive):
                 break
-            batches = [[b for ep in range(v['cpo']['epochs']) for b in self.pair_batches(r, v['form'], ep, seed + v['seed'] * 100 + k * 10 + ep)] if a else [] for a, r, v in zip(alive, train, self.pad)]
+            log(f'[cpo{k + 1}] 学ばせる対', self.row_of(list(map(len, learn)), '.0f'))
+            batches = [[b for ep in range(v['cpo']['epochs']) for b in self.pair_batches(r, v['form'], ep, seed + v['seed'] * 100 + k * 10 + ep)] if a else [] for a, r, v in zip(alive, learn, self.pad)]
             new = self.run_steps(f'cpo{k + 1}', 'cpo', base, loras, batches, [v['cpo'] or {'warm': 0.1} for v in self.pad], 2 + k)
             got, new = measure(new), self.on_host(new)
             for d in range(c.n):
@@ -1082,6 +1083,14 @@ def best_pair(hyps: list, by: str, gap: float) -> tuple | None:
         if near(top) - near(h) >= gap:
             return top[0], h[0], kind, near(top) - near(h)
     return None
+
+
+def unlearned(rows: list, gaps, h: dict, seed: int) -> list:
+    """差が hard より小さい（まだ見分けられていない）対と、忘れないように残りの easy の割合。hard が None なら全部。"""
+    if h.get('hard') is None:
+        return rows
+    rng = random.Random(seed)
+    return [r for r, g in zip(rows, gaps) if (rng.random() < h['easy']) | bool(g < h['hard'])]
 
 
 def limits(h: dict, cc: dict) -> tuple:

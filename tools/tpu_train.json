@@ -3,7 +3,7 @@
  "n": 4,
  "idle_min": 40,
  "fix_min": 180,
- "note": "runs の説明は runner/tpu_train.py。form: train=判定の書き方 / app=アプリの書き方 / mix=半々。general: 一般文（TED）の訳を human=人の訳 / self=元のモデル自身の訳 / none=使わない / both=両方 / more=人の訳をほぼ全部足す / pure=more から TED を外す。ctx=日ネの行に前の会話と似た例文を付ける割合。from_best=前の run でいちばん良かった条件に上書き（条件ごとに from で選ぶ run を変えられる）。cpo=強化学習（正しい訳と誤った訳の対。rank=自分に何通りも訳させ、人の訳にいちばん近い訳を正・いまの訳を誤にする対。usual=これまでの対）、ann=仕上げ（人手の実対訳と忘れた文）。mixes=上位（a・b・c…）と本番（p）の重みを割合で足す",
+ "note": "runs の説明は runner/tpu_train.py。form: train=判定の書き方 / app=アプリの書き方 / mix=半々。general: 一般文（TED）の訳を human=人の訳 / self=元のモデル自身の訳 / none=使わない / both=両方 / more=人の訳をほぼ全部足す / pure=more から TED を外す。ctx=日ネの行に前の会話と似た例文を付ける割合。from_best=前の run でいちばん良かった条件に上書き（条件ごとに from で選ぶ run を変えられる）。cpo=強化学習（正しい訳と誤った訳の対。rank=自分に何通りも訳させ、人の訳にいちばん近い訳を正・いまの訳を誤にする対。usual=これまでの対）、ann=仕上げ（人手の実対訳と忘れた文）。hard=まだ見分けられていない対だけ学ぶ（値 = 差の境目）。nll=正しい訳そのものを覚える力の強さ。forgot=仕上げに足す「忘れた文」の数。mixes=上位（a・b・c…）と本番（p）の重みを割合で足す",
  "runs": [
   {"id": "r1", "variants": [
    {"name": "mix-human"},
@@ -37,13 +37,13 @@
   ]},
   {"id": "r4", "from_best": ["r1", "r2", "r3"], "variants": [
    {"name": "new-cpo2-ann", "from": ["r1", "r2"], "init": "@best", "p1": null, "p2": null, "cpo": {}, "ann": {}},
-   {"name": "new-cpo1-ann", "from": ["r1", "r2"], "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1}, "ann": {}},
-   {"name": "new-cpo2-lr2-ann", "from": ["r1", "r2"], "init": "@best", "p1": null, "p2": null, "cpo": {"lr": 1.2e-05}, "ann": {}},
-   {"name": "new-cpo4-ann", "from": ["r1", "r2"], "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 4}, "ann": {}},
-   {"name": "old-cpo2-ann", "from": ["r3"], "init": "@best", "p1": null, "p2": null, "cpo": {}, "ann": {}},
-   {"name": "old-cpo1-ann", "from": ["r3"], "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1}, "ann": {}},
-   {"name": "old-cpo2-lr2-ann", "from": ["r3"], "init": "@best", "p1": null, "p2": null, "cpo": {"lr": 1.2e-05}, "ann": {}},
-   {"name": "old-ann", "from": ["r3"], "init": "@best", "p1": null, "p2": null, "cpo": null, "ann": {}}
+   {"name": "new-cpo2", "from": ["r1", "r2"], "init": "@best", "p1": null, "p2": null, "cpo": {}, "ann": null},
+   {"name": "new-hard2", "from": ["r1", "r2"], "init": "@best", "p1": null, "p2": null, "cpo": {"hard": 1.0, "nll": 0.2}, "ann": null},
+   {"name": "new-ann0", "from": ["r1", "r2"], "init": "@best", "p1": null, "p2": null, "cpo": null, "ann": {"forgot": 0}},
+   {"name": "p08-hard", "init": "adapter_production_current", "p1": null, "p2": null, "scale": 0.8, "cpo": {"passes": 1, "epochs": 1, "lr": 3e-05, "hard": 1.0, "nll": 0.2}, "ann": null},
+   {"name": "old-cpo2", "from": ["r3"], "init": "@best", "p1": null, "p2": null, "cpo": {}, "ann": null},
+   {"name": "old-hard", "from": ["r3"], "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "epochs": 1, "lr": 3e-05, "hard": 1.0, "nll": 0.2}, "ann": null},
+   {"name": "old-ann0", "from": ["r3"], "init": "@best", "p1": null, "p2": null, "cpo": null, "ann": {"forgot": 0}}
   ]},
   {"id": "m1", "from_best": ["r1", "r2", "r3", "r4"], "mixes": [
    {"a": 0.9},
@@ -53,7 +53,7 @@
    {"a": 0.4, "p": 0.6},
    {"a": 0.5, "b": 0.5},
    {"a": 0.34, "b": 0.33, "c": 0.33},
-   {"a": 0.4, "b": 0.3, "p": 0.3}
+   {"p": 0.8}
   ]},
   {"id": "r5", "from_best": ["r1", "r2"], "variants": [
    {"name": "s3", "seed": 3},
@@ -76,14 +76,14 @@
    {"a": 0.15, "b": 0.15, "c": 0.15, "d": 0.15, "p": 0.4}
   ]},
   {"id": "r6", "from_best": ["r1", "r2", "r3", "r4", "m1", "r5", "m2"], "variants": [
-   {"name": "soup-cpo2-ann", "from": ["r5", "m2"], "init": "@best", "p1": null, "p2": null, "cpo": {}, "ann": {}},
-   {"name": "soup-cpo1-ann", "from": ["r5", "m2"], "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1}, "ann": {}},
-   {"name": "soup-cpo2-lr2-ann", "from": ["r5", "m2"], "init": "@best", "p1": null, "p2": null, "cpo": {"lr": 1.2e-05}, "ann": {}},
-   {"name": "soup-ann", "from": ["r5", "m2"], "init": "@best", "p1": null, "p2": null, "cpo": null, "ann": {}},
-   {"name": "again-cpo1-ann", "from": ["r4", "m1"], "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1}, "ann": {}},
-   {"name": "again-ann", "from": ["r4", "m1"], "init": "@best", "p1": null, "p2": null, "cpo": null, "ann": {}},
-   {"name": "again-cpo2-ann-s2", "from": ["r4", "m1"], "init": "@best", "p1": null, "p2": null, "seed": 2, "cpo": {}, "ann": {}},
-   {"name": "again-p2-cpo1-ann", "from": ["r4", "m1"], "init": "@best", "p1": null, "p2": {"epochs": 1, "lr": 1e-05}, "cpo": {"passes": 1}, "ann": {}}
+   {"name": "soup-cpo2", "from": ["r5", "m2"], "init": "@best", "p1": null, "p2": null, "cpo": {}, "ann": null},
+   {"name": "soup-hard2", "from": ["r5", "m2"], "init": "@best", "p1": null, "p2": null, "cpo": {"hard": 1.0, "nll": 0.2}, "ann": null},
+   {"name": "soup-hard", "from": ["r5", "m2"], "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "epochs": 1, "lr": 3e-05, "hard": 1.0, "nll": 0.2}, "ann": null},
+   {"name": "soup-ann0", "from": ["r5", "m2"], "init": "@best", "p1": null, "p2": null, "cpo": null, "ann": {"forgot": 0}},
+   {"name": "again-hard", "from": ["r4", "m1"], "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "epochs": 1, "lr": 3e-05, "hard": 1.0, "nll": 0.2}, "ann": null},
+   {"name": "again-hard2-s2", "from": ["r4", "m1"], "init": "@best", "p1": null, "p2": null, "seed": 2, "cpo": {"hard": 1.0, "nll": 0.2}, "ann": null},
+   {"name": "again-ann0", "from": ["r4", "m1"], "init": "@best", "p1": null, "p2": null, "cpo": null, "ann": {"forgot": 0}},
+   {"name": "again-p2-hard", "from": ["r4", "m1"], "init": "@best", "p1": null, "p2": {"epochs": 1, "lr": 1e-05}, "cpo": {"passes": 1, "epochs": 1, "lr": 3e-05, "hard": 1.0, "nll": 0.2}, "ann": null}
   ]},
   {"id": "m3", "from_best": ["r1", "r2", "r3", "r4", "m1", "r5", "m2", "r6"], "mixes": [
    {"a": 0.9},
@@ -96,24 +96,24 @@
    {"a": 0.4, "b": 0.3, "p": 0.3}
   ]},
   {"id": "r7", "from_best": ["r1", "r2", "r3", "r4", "m1", "r5", "m2", "r6", "m3"], "variants": [
-   {"name": "rank", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "lr": 6e-06, "usual": false, "rank": {}}, "ann": null},
-   {"name": "rank-lr2", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "lr": 1.2e-05, "usual": false, "rank": {}}, "ann": null},
-   {"name": "rank-2pass", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 2, "lr": 6e-06, "usual": false, "rank": {}}, "ann": null},
-   {"name": "rank-pairs", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "lr": 6e-06, "usual": true, "rank": {}}, "ann": null},
-   {"name": "rank-t1", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "lr": 6e-06, "usual": false, "rank": {"temp": 1.0}}, "ann": null},
-   {"name": "rank-far3", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "lr": 6e-06, "usual": false, "rank": {"far": 3}}, "ann": null},
-   {"name": "rank-ann", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "lr": 6e-06, "usual": false, "rank": {}}, "ann": {}},
-   {"name": "soup-rank-pairs-ann", "from": ["r5", "m2"], "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "lr": 6e-06, "usual": true, "rank": {}}, "ann": {}}
+   {"name": "rank", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "lr": 6e-06, "usual": false, "hard": null, "nll": 1.0, "rank": {}}, "ann": null},
+   {"name": "rank-lr2", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "lr": 1.2e-05, "usual": false, "hard": null, "nll": 1.0, "rank": {}}, "ann": null},
+   {"name": "rank-2pass", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 2, "lr": 6e-06, "usual": false, "hard": null, "nll": 1.0, "rank": {}}, "ann": null},
+   {"name": "rank-hard", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "lr": 6e-06, "usual": true, "hard": 1.0, "nll": 1.0, "rank": {}}, "ann": null},
+   {"name": "rank-t1", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "lr": 6e-06, "usual": false, "hard": null, "nll": 1.0, "rank": {"temp": 1.0}}, "ann": null},
+   {"name": "rank-far3", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "lr": 6e-06, "usual": false, "hard": null, "nll": 1.0, "rank": {"far": 3}}, "ann": null},
+   {"name": "rank-ann0", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "lr": 6e-06, "usual": false, "hard": null, "nll": 1.0, "rank": {}}, "ann": {"forgot": 0}},
+   {"name": "soup-rank-hard", "from": ["r5", "m2"], "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "lr": 6e-06, "usual": true, "hard": 1.0, "nll": 1.0, "rank": {}}, "ann": null}
   ]},
   {"id": "r8", "from_best": ["r7"], "variants": [
-   {"name": "again", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "lr": 6e-06, "usual": false, "rank": {"seed": 2}}, "ann": null},
-   {"name": "again-lr2", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "lr": 1.2e-05, "usual": false, "rank": {"seed": 2}}, "ann": null},
-   {"name": "again-n16", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "lr": 6e-06, "usual": false, "rank": {"seed": 2, "n": 16}}, "ann": null},
-   {"name": "again-most", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "lr": 6e-06, "usual": false, "rank": {"seed": 2, "gap": 0.05, "far": 2}}, "ann": null},
-   {"name": "again-pairs", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "lr": 6e-06, "usual": true, "rank": {"seed": 2}}, "ann": null},
-   {"name": "again-pairs-ann", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "lr": 6e-06, "usual": true, "rank": {"seed": 2}}, "ann": {}},
-   {"name": "again-ann", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "lr": 6e-06, "usual": false, "rank": {"seed": 2}}, "ann": {}},
-   {"name": "ann-only", "init": "@best", "p1": null, "p2": null, "cpo": null, "ann": {}}
+   {"name": "again", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "lr": 6e-06, "usual": false, "hard": null, "nll": 1.0, "rank": {"seed": 2}}, "ann": null},
+   {"name": "again-lr2", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "lr": 1.2e-05, "usual": false, "hard": null, "nll": 1.0, "rank": {"seed": 2}}, "ann": null},
+   {"name": "again-n16", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "lr": 6e-06, "usual": false, "hard": null, "nll": 1.0, "rank": {"seed": 2, "n": 16}}, "ann": null},
+   {"name": "again-most", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "lr": 6e-06, "usual": false, "hard": null, "nll": 1.0, "rank": {"seed": 2, "gap": 0.05, "far": 2}}, "ann": null},
+   {"name": "again-hard", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "lr": 6e-06, "usual": true, "hard": 1.0, "nll": 1.0, "rank": {"seed": 2}}, "ann": null},
+   {"name": "again-hard-ann0", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "lr": 6e-06, "usual": true, "hard": 1.0, "nll": 1.0, "rank": {"seed": 2}}, "ann": {"forgot": 0}},
+   {"name": "again-ann0", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "lr": 6e-06, "usual": false, "hard": null, "nll": 1.0, "rank": {"seed": 2}}, "ann": {"forgot": 0}},
+   {"name": "ann0-only", "init": "@best", "p1": null, "p2": null, "cpo": null, "ann": {"forgot": 0}}
   ]},
   {"id": "m4", "from_best": ["r1", "r2", "r3", "r4", "m1", "r5", "m2", "r6", "m3", "r7", "r8"], "mixes": [
    {"a": 0.9},

@@ -62,6 +62,7 @@ def edit(src: str, train: bool) -> str:
     swap(' assert torch.cuda.is_available();', '')
     short = ['--batch-sec', '24', '--max-steps', '2', '--val-every', '1', '--val-limit', '4', '--save-every', '1', '--workers', '1']
     swap("    if os.path.exists(f'{STATE}/LAYERS'):\n", f"    targs_s1 += {short}\n    if os.path.exists(f'{{STATE}}/LAYERS'):\n")
+    swap('layers < 24 and best > 0.20', 'layers < 24')  # 4 件だけの検証では、線（20%）を切ることがある
     swap("    if (status == 'trained' and os.path.exists(f'{STATE}/best.ckpt')", "    if (False and os.path.exists(f'{STATE}/best.ckpt')")
     return src
 

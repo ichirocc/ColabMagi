@@ -55,7 +55,18 @@ def _load_rules_cfg(work_dir: str):
     rules_path = os.path.join(work_dir, 'reboot_v2_rules.json')
     assert os.path.exists(rules_path), f'❌ 設定・ルール定義ファイルが見つかりません: {rules_path}'
     with open(rules_path, encoding='utf-8') as f:
-        return json.load(f)
+        cfg = json.load(f)
+    form = str((cfg.get('pipeline') or {}).get('prompt_form', 'train'))
+    assert form in ('train', 'app'), f'❌ pipeline.prompt_form は train か app です: {form}'
+    _PROMPT['form'] = form
+    _PROMPT['ne_numbers'] = bool((((cfg.get('stat_eval') or {}).get('blind_promotion_gate') or {}).get('app_preprocess') or {}).get('ne_numbers', True))
+    return cfg
+
+
+# [ColabMagi 2026-12-22] 学習と判定で使うプロンプトの形（rules pipeline.prompt_form。_load_rules_cfg が読むたびに入れる）。
+# 'train' = 今までの簡略形。'app' = アプリが実際に送る形（MagiTranslator jane/PlamoPrompt.java。公式 PFML3 と同じで、原文の言語と
+# 日本語の丁寧体の指定が付き、用語集は index/item の印で並べる）。今までの学習はアプリが一度も送らない形で行っていた
+_PROMPT = {'form': 'train', 'ne_numbers': True}
 
 
 class _PhaseProfiler:
@@ -255,10 +266,7 @@ def _score_prohib_and_num_errors(model, tokenizer, eval_items: list, cfg: dict, 
         return {'n': 0, 'prohib_errs': 0, 'num_errs': 0, 'total_errs': 0}
     tag_id = tokenizer.convert_tokens_to_ids('<|plamo:tag|>')
     stop_ids = list({tid for tid in [tokenizer.eos_token_id, tag_id] if tid is not None and tid >= 0})
-    prompts = [
-        f"<|plamo:tag|>dataset<|plamo:msg|>translation<|plamo:tag|>input<|plamo:msg|>{it['src']}<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>{it['tl']}<|plamo:msg|>"
-        for it in eval_items
-    ]
+    prompts = [_build_pfml3_prefix({'src_lang': it['sl'], 'tgt_lang': it['tl'], 'source': it['src']}) for it in eval_items]
     was_training = model.training
     model.eval()
     try:
@@ -696,13 +704,30 @@ def _build_synthetic_cpo_pairs(rows, inv_rules, max_per_kind: int, seed: int, ex
     return out, counts
 
 
+def _app_prompt(sl: str, tl: str, text: str, glossary=(), turns=()) -> str:
+    """アプリが送る形（PlamoPrompt.java の build と同じ文字列）。turns = 前の会話 [(原文, 訳), ...]（古い順）。"""
+    T, M, K, V = '<|plamo:tag|>', '<|plamo:msg|>', '<|plamo:key|>', '<|plamo:val|>'
+    p = f'{T}dataset{M}translation'
+    for a, b in turns:
+        p += f'{T}input{K}lang{V}{sl}{M}{a}{T}output{K}lang{V}{tl}{M}{b}'
+    if glossary:
+        p += f'{T}glossary' + ''.join(f'<|plamo:index|>{g[0]}<|plamo:item|>{g[1]}' for g in glossary)
+    p += f'{T}input{K}lang{V}{sl}{M}{text}{T}output{K}lang{V}{tl}'
+    return p + (f'{K}form{V}polite' if tl == 'ja' else '') + M
+
+
 def _build_pfml3_prefix(row: dict, drop_glossary: bool = False) -> str:
+    """訳させるプロンプト。row = source・tgt_lang（app の形では src_lang も）・glossary・history（app の形だけ。前の会話）。"""
+    glossary = [] if drop_glossary else [g for g in (row.get('glossary') or []) if len(g) >= 2]
+    if _PROMPT['form'] == 'app':
+        sl = row.get('src_lang') or row['sl']
+        # アプリは ne->ja の原文の数詞を必ず数字にしてから渡すので、学習でも同じ文を見せる（判定の原文は変換済みで、2 度通しても変わらない）
+        pre = _ne_numbers_to_digits if sl == 'ne' and _PROMPT['ne_numbers'] else (lambda t: t)
+        return _app_prompt(sl, row['tgt_lang'], pre(row['source']), glossary, [(pre(a), b) for a, b in (row.get('history') or ())])
     parts = ['<|plamo:tag|>dataset<|plamo:msg|>translation']
-    glossary = row.get('glossary') or []
-    if glossary and not drop_glossary:
-        g_txt = '\n'.join(f'{g[0]} => {g[1]}' for g in glossary if len(g) >= 2)
-        if g_txt:
-            parts.append(f'<|plamo:tag|>glossary<|plamo:msg|>{g_txt}')
+    if glossary:
+        g_txt = '\n'.join(f'{g[0]} => {g[1]}' for g in glossary)
+        parts.append(f'<|plamo:tag|>glossary<|plamo:msg|>{g_txt}')
     parts.append(f"<|plamo:tag|>input<|plamo:msg|>{row['source']}")
     parts.append(f"<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>{row['tgt_lang']}<|plamo:msg|>")
     return ''.join(parts)
@@ -718,6 +743,8 @@ def _make_tokenize_fn(tokenizer, max_seq_len: int):
         target = row['target'] + '<|plamo:tag|>'
         p_ids = tokenizer(prefix, add_special_tokens=True).input_ids
         t_ids = tokenizer(target, add_special_tokens=False).input_ids
+        if len(p_ids) + len(t_ids) > max_seq_len and row.get('history'):  # 長すぎるときは履歴を外す（訳を途中で切らない）
+            p_ids = tokenizer(_build_pfml3_prefix({**row, 'history': []}, drop_glossary=drop_g), add_special_tokens=True).input_ids
         if len(p_ids) + len(t_ids) > max_seq_len and stop_tok_ids:
             # Preserve stop token at sequence end so the model never learns to omit EOS
             keep_t = max(len(stop_tok_ids), max_seq_len - len(p_ids))
@@ -1397,8 +1424,11 @@ def _adapter_sig(work_dir: str, adapter_name: str) -> str:
 
 
 def _flores_items_sig(items) -> str:
+    """訳の使い回しの鍵に使う問題の指紋。プロンプトの形が今までと違うときは、それも混ぜる（別の形の訳を使い回さない）。"""
     import hashlib, json
-    return hashlib.sha256(json.dumps(items, ensure_ascii=False, sort_keys=True).encode('utf-8')).hexdigest()[:16]
+    body = json.dumps(items, ensure_ascii=False, sort_keys=True)
+    body = body if _PROMPT['form'] == 'train' else f"form={_PROMPT['form']}|{body}"
+    return hashlib.sha256(body.encode('utf-8')).hexdigest()[:16]
 
 
 def _read_json_safe(path: str) -> dict:
@@ -2983,6 +3013,24 @@ def _annealing_extra_rows(work_dir: str, ann_cfg: dict, leak_keys: set | None = 
     return out
 
 
+def _add_prompt_history(rows: list, frac: float, seed: int = 20261222, max_chars: int = 40) -> list:
+    """アプリの形で学習するとき、日本語とネパール語の行の割合 frac に「前の会話」を 1〜3 組付ける（アプリが履歴を付けるのはこの方向だけ）。
+    履歴は同じ方向の短い行から選ぶ。学習するのは今の文の訳だけで、履歴は見せるだけ。学習用の形（train）のときは何もしない。"""
+    import random
+    if _PROMPT['form'] != 'app' or frac <= 0:
+        return rows
+    pool = {}
+    for r in rows:
+        if 'vi' not in (r['src_lang'], r['tgt_lang']) and len(r['source']) <= max_chars and len(r['target']) <= 2 * max_chars:
+            pool.setdefault((r['src_lang'], r['tgt_lang']), []).append([r['source'], r['target']])
+    rng, out = random.Random(seed), []
+    for r in rows:
+        ps = pool.get((r['src_lang'], r['tgt_lang'])) or []
+        h = rng.sample(ps, rng.randint(1, 3)) if len(ps) >= 4 and rng.random() < frac else []
+        out.append({**r, 'history': [x for x in h if x[0] != r['source']]})
+    return out
+
+
 def _run_phase4_annealing(model, ann_path: str, ann_cfg: dict, tok_fn, collator, ds_val, eval_fn, out_dir: str,
                           bs: int, grad_accum: int, use_bf16: bool, has_cuda: bool, cpu_workers: int, ta_params: set,
                           leak_keys: set | None = None, extra_rows: list | None = None) -> dict:
@@ -3016,6 +3064,11 @@ def _run_phase4_annealing(model, ann_path: str, ann_cfg: dict, tok_fn, collator,
     if not rows:
         info['status'] = 'no_rows'
         return info
+    rows = _add_prompt_history(rows, float(ann_cfg.get('prompt_history_frac', 0.0)))
+    n_hist = sum(1 for r in rows if r.get('history'))
+    if n_hist:
+        info['history_rows'] = n_hist
+        print(f'💬 [Phase4:Annealing] アプリと同じ「前の会話」を {n_hist} 行に付けました', flush=True)
     backup = {k: v.detach().cpu().clone() for k, v in get_peft_model_state_dict(model).items()}
     ann_dir = os.path.join(out_dir, 'ckpt_reboot_v4_p4_anneal')
     try:
@@ -3411,6 +3464,8 @@ def _phase1_cache_fingerprint(cfg: dict, rt: dict, work_dir: str, bs_pair=None) 
         'bs': list(bs_pair) if bs_pair else [rt.get('train_bs'), rt.get('grad_accum')], 'bf16': bool(rt.get('use_bf16')),
         'fp16': os.environ.get('MAGI_FP16', ''),
     }
+    if _PROMPT['form'] != 'train':
+        parts['prompt_form'] = _PROMPT['form']
     h = hashlib.sha1(json.dumps(parts, sort_keys=True, ensure_ascii=False, default=str).encode('utf-8'))
     for fn in ('eval_benchmark_2000.json', 'eval_benchmark_159.json', 'eval_benchmark_care_ref_200.jsonl'):
         fp = os.path.join(work_dir, fn)
@@ -3984,7 +4039,7 @@ def train_reboot_v1(
             _ck = _RoundCkpt(work_dir, _RoundCkpt.fingerprint(
                 work_dir, _ck_files,
                 {'cpo': cpo_cfg, 'opsd': tr_cfg.get('phase3_opsd'), 'annealing': tr_cfg.get('phase4_annealing'),
-                 'lora': lora_cfg, 'model': MODEL_ID},
+                 'lora': lora_cfg, 'model': MODEL_ID, **({} if _PROMPT['form'] == 'train' else {'prompt_form': _PROMPT['form']})},
                 int((_read_json_safe(os.path.join(work_dir, 'distill_rounds.json')) or {}).get('rounds', 0))), enabled=True)
             _RoundCkpt.SLICE_S = 60.0 * float(tr_cfg.get('round_ckpt_interval_min', 8))
             _ck_state = _ck.load(model)
@@ -4575,10 +4630,7 @@ def run_smart_loop_and_triage(
         elif hasattr(cur_model, 'gradient_checkpointing_disable'):
             cur_model.gradient_checkpointing_disable()
         cur_model.eval()
-        prompts = [
-            f'<|plamo:tag|>dataset<|plamo:msg|>translation<|plamo:tag|>input<|plamo:msg|>{src}<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>{tl}<|plamo:msg|>'
-            for (_, tl, src) in all_tests
-        ]
+        prompts = [_build_pfml3_prefix({'src_lang': sl, 'tgt_lang': tl, 'source': src}) for (sl, tl, src) in all_tests]
         t_inf = time.perf_counter()
         gens = _translate_batched_safe(cur_model, tokenizer, prompts, STOP_IDS, init_bs=eval_bs, max_new_toks=int(loop_cfg.get('max_new_tokens', 192)), pad_cache=pad_cache, label='Dev159')
         inf_sec = max(1e-6, time.perf_counter() - t_inf)
@@ -5607,106 +5659,19 @@ def _score_gate_outputs(items, gens, cfg: dict):
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# [ColabMagi 2026-12-21 ユーザー選択] アプリと同じ前処理: ネパール語の数詞をアラビア数字へ。
-# 正本は MagiTranslator の jane/NeNumberNormalizer.java（PR 137）。ここはその写しで、判定のときに原文へ通す
-# （アプリは ne->ja の入口で必ず通すので、通さずに測ると「実際には起きない数詞の誤り」で候補どうしを比べることになる）。
-_NE_NUM_EXTRA = {'साठ्ठी': 60, 'बिस': 20, 'चालिस': 40, 'अस्सी': 80, 'पैंतालिस': 45}
-_NE_NUM_SMALL = {'एक': 1, 'दुई': 2, 'तीन': 3, 'चार': 4, 'पाँच': 5, 'छ': 6, 'सात': 7, 'आठ': 8, 'नौ': 9, 'दस': 10, 'दश': 10}
-_NE_NUM_UNITS = {'करोड': 10_000_000, 'लाख': 100_000, 'हजार': 1000, 'सय': 100}
-_NE_NUM_STATE = {}
-
-
-def _ne_num_tables():
-    if _NE_NUM_STATE:
-        return _NE_NUM_STATE
-    import re
-    words = {}
-    for n, ws in _NE_NUM_WORDS_11_99.items():
-        if n >= 11:
-            for w in ws.split('|'):
-                words[w] = n
-    for w, n in _NE_NUM_EXTRA.items():
-        words.setdefault(w, n)
-    anyw = dict(words)
-    for w, n in _NE_NUM_SMALL.items():
-        anyw.setdefault(w, n)
-    dev = '\u0900-\u097F'
-    alt = lambda d: '|'.join(re.escape(w) for w in sorted(d, key=len, reverse=True))
-    num = '(?:' + alt(anyw) + r'|[0-9]+(?:\.[0-9]+)?)'
-    grp = num + r'\s*(?:करोड|लाख|हजार|सय)'
-    _NE_NUM_STATE.update(
-        words=words, anyw=anyw,
-        word_re=re.compile('(?<![' + dev + '])(' + alt(words) + ')(?![' + dev + '])'),
-        frac_re=re.compile('(?<![' + dev + r'])(सवा|साढे|साढ़े|पौने)\s+(' + alt(anyw) + '|[0-9]+)(?![' + dev + r'0-9])(\s+बजे)?'),
-        big_re=re.compile('(?<![' + dev + r'0-9])(?:(?:सवा|साढे|साढ़े|पौने)\s+)?' + grp + r'(?:\s+' + grp + r')*(?:\s+' + num + ')?(?![' + dev + '0-9])'),
-        big_after=re.compile(r'^\s*(सय|हजार|लाख|करोड)'),
-        dedh=re.compile('(?<![' + dev + '])डेढ(?![' + dev + '])'),
-        adhai=re.compile('(?<![' + dev + '])अढा(?:ई|इ)(?![' + dev + '])'))
-    return _NE_NUM_STATE
-
-
-def _ne_num_dec(v: float) -> str:
-    s = repr(float(v))
-    return s[:-2] if s.endswith('.0') else s
-
-
+# [ColabMagi 2026-12-21 ユーザー選択] アプリと同じ前処理: ネパール語の数詞をアラビア数字へ（写しは pipeline/ne_numbers.py）。
+# アプリは ne->ja の入口で必ず通すので、通さずに測ると「実際には起きない数詞の誤り」で候補どうしを比べることになる。
 def _ne_numbers_to_digits(text: str) -> str:
-    """सत्तरी मिनेट -> 70 मिनेट / सवा दुई बजे -> 2:15 बजे / सवा दुई घण्टा -> 2.25 घण्टा / अठतीस करोड -> 380000000 / ०-९ -> 0-9。
-    1 桁の数の単独（छ など）と、語尾の付いた形（सत्तरीको）は変えない。"""
-    if not text:
-        return text
-    T = _ne_num_tables()
-    s = text.translate({0x0966 + i: ord('0') + i for i in range(10)})
-
-    def val(w):
-        return T['anyw'][w] if w in T['anyw'] else float(w) if '.' in w else int(w)
-
-    def big(m):
-        tok = m.group(0).split()
-        total = cur = adj = 0.0
-        i0 = 0
-        if tok[0] == 'सवा':
-            adj, i0 = 0.25, 1
-        elif tok[0].startswith('साढ'):
-            adj, i0 = 0.5, 1
-        elif tok[0] == 'पौने':
-            adj, i0 = -0.25, 1
-        for i in range(i0, len(tok)):
-            t, mult = tok[i], None
-            for u in _NE_NUM_UNITS:
-                if t == u:
-                    mult, t = u, None
-                    break
-                if t.endswith(u) and len(t) > len(u):
-                    mult, t = u, t[:-len(u)]
-                    break
-            if t is not None:
-                try:
-                    cur = val(t) + (adj if i == i0 else 0)
-                except (KeyError, ValueError):
-                    return m.group(0)
-                if mult is None and i + 1 < len(tok):
-                    continue
-            if mult is not None:
-                total += cur * _NE_NUM_UNITS[mult]
-                cur = 0.0
-        total += cur
-        return str(int(round(total))) if total >= 1e7 else _ne_num_dec(round(total * 100) / 100.0)
-
-    s = T['big_re'].sub(big, s)
-
-    def frac(m):
-        if T['big_after'].match(s[m.end():]):
-            return m.group(0)
-        q, n, clock = m.group(1), int(val(m.group(2))), m.group(3) is not None
-        if clock:
-            r = f'{n}:15' if q == 'सवा' else f'{n}:30' if q.startswith('साढ') else f'{12 if n == 1 else n - 1}:45'
-            return r + ' बजे'
-        return _ne_num_dec(n + 0.25 if q == 'सवा' else n + 0.5 if q.startswith('साढ') else n - 0.25)
-
-    s = T['frac_re'].sub(frac, s)
-    s = T['adhai'].sub('2.5', T['dedh'].sub('1.5', s))
-    return T['word_re'].sub(lambda m: m.group(0) if T['big_after'].match(s[m.end():]) else str(T['words'][m.group(1)]), s)
+    """सत्तरी मिनेट -> 70 मिनेट / सवा दुई बजे -> 2:15 बजे / अठतीस करोड -> 380000000 / ०-९ -> 0-9。
+    1 桁の数の単独（छ など）・語尾の付いた形（सत्तरीको）・時刻でない半端（सवा दुई घण्टा）は変えない。"""
+    import os
+    import sys
+    try:
+        import ne_numbers
+    except ImportError:  # パッケージとして読まれたとき（pipeline.reboot_v2_pipeline）
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import ne_numbers
+    return ne_numbers.normalize(text)
 
 
 def _app_preprocess_fn(gate: dict):
@@ -5870,10 +5835,7 @@ def run_blind_statistical_gate_2000(
     _n_pre = sum(1 for it in items if _ps(it['sl'], it['src']) != it['src'])
     if _n_pre:
         print(f'🔢 [アプリと同じ前処理] ネパール語の数詞→数字: Blind/Dev {_n_pre} 問の原文に適用（候補・本番とも同じ）')
-    prompts = [
-        f"<|plamo:tag|>dataset<|plamo:msg|>translation<|plamo:tag|>input<|plamo:msg|>{_ps(it['sl'], it['src'])}<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>{it['tl']}<|plamo:msg|>"
-        for it in items
-    ]
+    prompts = [_build_pfml3_prefix({'src_lang': it['sl'], 'tgt_lang': it['tl'], 'source': _ps(it['sl'], it['src'])}) for it in items]
 
     # [ColabMagi 2026-12-18] 同じ重み・同じ問題・同じ精度/設定の訳は再利用（貪欲デコードで決定的）。
     # 本番アダプタは毎回同じなので、2回目以降のゲートは候補ぶんの推論だけで済む。
@@ -6240,7 +6202,7 @@ def run_blind_statistical_gate_2000(
                 if _g50_items:
                     _g50_cache_path = os.path.join(work_dir, 'glossary50_cache.json')
                     _g50_cache = _read_json_safe(_g50_cache_path)
-                    _g50_prompts = [_build_pfml3_prefix({'source': _ps(x['sl'], x['src']), 'tgt_lang': x['tl'], 'glossary': x.get('glossary', [])},
+                    _g50_prompts = [_build_pfml3_prefix({'source': _ps(x['sl'], x['src']), 'src_lang': x['sl'], 'tgt_lang': x['tl'], 'glossary': x.get('glossary', [])},
                                                         drop_glossary=False) for x in _g50_items]
                     _g50_sig = _flores_items_sig([{'sl': x['sl'], 'tl': x['tl'], 'src': _ps(x['sl'], x['src']), 'ref': x.get('expected_term', '')} for x in _g50_items])
                     _g50_holder = {'bm': None}
@@ -6290,7 +6252,7 @@ def run_blind_statistical_gate_2000(
                 if _fr_items:
                     _fr_cache_path = os.path.join(work_dir, 'field_reg_cache.json')
                     _fr_cache = _read_json_safe(_fr_cache_path)
-                    _fr_prompts = [_build_pfml3_prefix({'source': _ps(x['sl'], x['src']), 'tgt_lang': x['tl'], 'glossary': x['glossary']},
+                    _fr_prompts = [_build_pfml3_prefix({'source': _ps(x['sl'], x['src']), 'src_lang': x['sl'], 'tgt_lang': x['tl'], 'glossary': x['glossary']},
                                                        drop_glossary=not x['glossary']) for x in _fr_items]
                     _fr_sig = _flores_items_sig([{'sl': x['sl'], 'tl': x['tl'], 'src': _ps(x['sl'], x['src']), 'ref': json.dumps(x['glossary'], ensure_ascii=False)} for x in _fr_items])
                     _fr_holder = {'bm': None}
@@ -6343,7 +6305,7 @@ def run_blind_statistical_gate_2000(
                 if _wa_items:
                     _wa_cache_path = os.path.join(work_dir, 'weak_area_cache.json')
                     _wa_cache = _read_json_safe(_wa_cache_path)
-                    _wa_prompts = [_build_pfml3_prefix({'source': _ps(x['sl'], x['src']), 'tgt_lang': x['tl'], 'glossary': x['glossary']},
+                    _wa_prompts = [_build_pfml3_prefix({'source': _ps(x['sl'], x['src']), 'src_lang': x['sl'], 'tgt_lang': x['tl'], 'glossary': x['glossary']},
                                                        drop_glossary=not x['glossary']) for x in _wa_items]
                     _wa_sig = _flores_items_sig([{'sl': x['sl'], 'tl': x['tl'], 'src': _ps(x['sl'], x['src']), 'ref': ''} for x in _wa_items])
 

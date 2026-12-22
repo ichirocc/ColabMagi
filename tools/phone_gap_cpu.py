@@ -19,18 +19,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'
 
 DIRS = ['ja->ne', 'ne->ja', 'ja->vi', 'vi->ja']
 SETS = {'flores': 300, 'care_ref': 10 ** 6, 'field_reg': 10 ** 6, 'weak': 10 ** 6, 'glossary': 10 ** 6, 'blind': 600}
-T, M, K, V = '<|plamo:tag|>', '<|plamo:msg|>', '<|plamo:key|>', '<|plamo:val|>'
-
-
-def app_prompt(sl: str, tl: str, text: str, glossary, turns=()) -> str:
-    """アプリ（MagiTranslator jane/PlamoPrompt.java build）が送る形。公式の PFML3 と同じ書き方。turns = 前の会話 [(原文, 訳), ...]。"""
-    p = f'{T}dataset{M}translation'
-    for a, b in turns:
-        p += f'{T}input{K}lang{V}{sl}{M}{a}{T}output{K}lang{V}{tl}{M}{b}'
-    if glossary:
-        p += f'{T}glossary' + ''.join(f'<|plamo:index|>{g[0]}<|plamo:item|>{g[1]}' for g in glossary)
-    p += f'{T}input{K}lang{V}{sl}{M}{text}{T}output{K}lang{V}{tl}'
-    return p + (f'{K}form{V}polite' if tl == 'ja' else '') + M
+TAG = '<|plamo:tag|>'
 
 
 def load_items(work: str, sizes: dict) -> list:
@@ -111,7 +100,7 @@ class Llama:
             rc = L.llama_set_adapters_lora(self.ctx, (L.llama_adapter_lora_p_ctypes * 1)(ad), 1, (ctypes.c_float * 1)(1.0))
             assert rc == 0, f'追加学習を適用できません: {rc}'
         self.batch = L.llama_batch_init(2048, 0, 1)
-        self.stop = {self.tokenize(T, False)[0], L.llama_vocab_eos(self.vocab), L.llama_vocab_bos(self.vocab)}
+        self.stop = {self.tokenize(TAG, False)[0], L.llama_vocab_eos(self.vocab), L.llama_vocab_bos(self.vocab)}
 
     def tokenize(self, text: str, special: bool = True) -> list:
         b = text.encode('utf-8')
@@ -197,11 +186,11 @@ def gen(argv: list) -> int:
         items = [x for x in items if 'vi' not in (x['sl'], x['tl'])]
     items = items[shard[0]::shard[1]]
     if form == 'train':
-        prompts = [P._build_pfml3_prefix({'source': x['in'], 'tgt_lang': x['tl'], 'glossary': x['glossary']}, drop_glossary=not x['glossary'])
-                   for x in items]
+        P._PROMPT['form'] = 'train'
+        prompts = [P._build_pfml3_prefix({'source': x['in'], 'src_lang': x['sl'], 'tgt_lang': x['tl'], 'glossary': x['glossary']}) for x in items]
     else:
         turns = history_turns(work, items) if form == 'app_hist' else [()] * len(items)
-        prompts = [app_prompt(x['sl'], x['tl'], x['in'], x['glossary'], h) for x, h in zip(items, turns)]
+        prompts = [P._app_prompt(x['sl'], x['tl'], x['in'], x['glossary'], h) for x, h in zip(items, turns)]
     t0 = time.time()
     eng = Llama(model, None if lora == 'none' else lora)
     preds = eng.translate(prompts, [256 if x['set'] in ('flores', 'care_ref') else 128 for x in items], log=200)

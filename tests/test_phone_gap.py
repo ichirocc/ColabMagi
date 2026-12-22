@@ -1,21 +1,22 @@
-"""tools/phone_gap_cpu.py: アプリの形のプロンプトと、公開ログに訳を出さないことを確かめる。"""
+"""アプリが送る形のプロンプト（rules pipeline.prompt_form）と、スマホの形での測定（tools/phone_gap_cpu.py）を確かめる。"""
 import json
 import os
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, '..', 'tools'))
+sys.path[:0] = [os.path.join(HERE, '..', 'tools'), os.path.join(HERE, '..', 'pipeline')]
 import phone_gap_cpu as Q  # noqa: E402
+import reboot_v2_pipeline as P  # noqa: E402
 
 T, M, K, V = '<|plamo:tag|>', '<|plamo:msg|>', '<|plamo:key|>', '<|plamo:val|>'
 
 
 def test_app_prompt_matches_plamo_prompt_java():
     # MagiTranslator PlamoPrompt.build("ja", "ne", ...) と同じ文字列
-    assert Q.app_prompt('ja', 'ne', '歩けます。', []) == \
+    assert P._app_prompt('ja', 'ne', '歩けます。', []) == \
         f'{T}dataset{M}translation{T}input{K}lang{V}ja{M}歩けます。{T}output{K}lang{V}ne{M}'
     # 日本語へは丁寧体の指定が付く。用語集は入力の直前、履歴は用語集の前（履歴の出力には丁寧体の指定なし）
-    assert Q.app_prompt('ne', 'ja', 'x', [['a', 'b'], ['c', 'd']], [('s', 't')]) == (
+    assert P._app_prompt('ne', 'ja', 'x', [['a', 'b'], ['c', 'd']], [('s', 't')]) == (
         f'{T}dataset{M}translation{T}input{K}lang{V}ne{M}s{T}output{K}lang{V}ja{M}t'
         f'{T}glossary<|plamo:index|>a<|plamo:item|>b<|plamo:index|>c<|plamo:item|>d'
         f'{T}input{K}lang{V}ne{M}x{T}output{K}lang{V}ja{K}form{V}polite{M}')
@@ -31,3 +32,43 @@ def test_history_turns_are_fixed_and_same_direction(tmp_path):
     a = Q.history_turns(str(tmp_path), items)
     assert a == Q.history_turns(str(tmp_path), items) and all(len(t) == 3 for t in a)
     assert all(s[0] == 's' for t in a for s, _ in t) and not any(b == 'long' for t in a for _, b in t)
+
+
+def test_prompt_form_switch(tmp_path):
+    row = {'src_lang': 'ne', 'tgt_lang': 'ja', 'source': 'x', 'glossary': [['a', 'b']], 'history': [('s', 't')]}
+    old = f'{T}dataset{M}translation{T}glossary{M}a => b{T}input{M}x{T}output{K}lang{V}ja{M}'
+    rules, items = tmp_path / 'reboot_v2_rules.json', [{'src': 'x'}]
+    try:
+        rules.write_text('{"pipeline": {}}')
+        P._load_rules_cfg(str(tmp_path))
+        assert P._build_pfml3_prefix(row) == old  # 設定が無ければ今までの形のまま
+        sig = P._flores_items_sig(items)
+        rules.write_text('{"pipeline": {"prompt_form": "app"}}')
+        P._load_rules_cfg(str(tmp_path))
+        assert P._build_pfml3_prefix(row) == P._app_prompt('ne', 'ja', 'x', [['a', 'b']], [('s', 't')])
+        assert P._build_pfml3_prefix(row, drop_glossary=True) == P._app_prompt('ne', 'ja', 'x', [], [('s', 't')])
+        assert P._flores_items_sig(items) != sig  # 形が違えば、前の形の訳を使い回さない
+    finally:
+        P._PROMPT['form'] = 'train'
+
+
+def test_app_form_uses_digits_and_adds_history():
+    rows = [{'src_lang': 'ne', 'tgt_lang': 'ja', 'source': f'सत्तरी मिनेट {i}', 'target': f'70分 {i}'} for i in range(40)]
+    rows += [{'src_lang': 'ja', 'tgt_lang': 'vi', 'source': f'七十分 {i}', 'target': f'70 phút {i}'} for i in range(10)]
+    assert P._add_prompt_history(rows, 0.5) is rows  # 学習用の形では何もしない
+    try:
+        P._PROMPT['form'] = 'app'
+        assert '70 मिनेट 3' in P._build_pfml3_prefix(rows[3])  # アプリと同じく、数詞を数字にした文で学習する
+        assert '七十分' in P._build_pfml3_prefix(rows[45])
+        got = P._add_prompt_history(rows, 0.5)
+        n = [len(r['history']) for r in got]
+        assert 8 <= sum(1 for k in n[:40] if k) <= 32 and max(n) <= 3 and not any(n[40:])
+        assert all(h[0] != r['source'] for r in got for h in r['history'])
+        tok = P._make_tokenize_fn(lambda t, add_special_tokens=False: type('E', (), {'input_ids': [ord(c) for c in t]})(), 400)
+        r = next(r for r in got if len(r['history']) == 3)
+        x = tok(r)
+        # 収まらない履歴は外し、訳は最後まで残す
+        assert ''.join(chr(c) for c in x['input_ids'][-len(r['target'] + T):]) == r['target'] + T
+        assert ''.join(chr(c) for c in x['input_ids']).count('<|plamo:tag|>input') == 1
+    finally:
+        P._PROMPT['form'] = 'train'

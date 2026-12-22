@@ -81,6 +81,29 @@ def test_care_ref_anchor_seeded_once_from_previous_gate(tmp_path):
     assert pl._care_ref_anchor(w, items[:1], 'adapter_x') is None
 
 
+def test_care_ref_anchor_prefers_older_production_in_cache(tmp_path):
+    import importlib
+    import json
+    pl = importlib.import_module('pipeline.reboot_v2_pipeline') if 'pl' not in globals() else globals()['pl']
+    items = [{'src': 'a'}, {'src': 'b'}]
+    cur = 'adapter_production_current|NEW|sig|model|bf16'
+    cache = {'adapter_production_current|OLD0|sig0|model|fp32': {'preds': ['x', 'x']},  # 問題も精度も違う
+             'adapter_reboot_v2|CAND|sig|model|bf16': {'preds': ['c', 'c']},             # 本番ではない
+             'adapter_production_current|OLD|sig|model|bf16': {'preds': ['o1', 'o2']},
+             cur: {'preds': ['n1', 'n2']}}
+    # 昇格の直後: 前回のゲートの base はもう新しい本番 → 使わず、保管にある前の本番を使う
+    json.dump({'baseline': 'adapter_production_current', 'items': [{'src': 'a', 'base': 'n1'}, {'src': 'b', 'base': 'n2'}]},
+              open(tmp_path / 'stat_eval_care_ref_outputs_x.json', 'w'))
+    no_old = {k: v for k, v in cache.items() if '|OLD|' not in k}
+    assert pl._care_ref_anchor(str(tmp_path), items, 'x', no_old, cur) is None
+    assert not (tmp_path / 'care_ref_anchor.json').exists()
+    anc = pl._care_ref_anchor(str(tmp_path), items, 'x', cache, cur)
+    assert anc['preds'] == ['o1', 'o2'] and 'OLD' in anc['label']
+    # 次の昇格のあとも、最初に決めた比較相手のまま
+    cur2 = 'adapter_production_current|NEWER|sig|model|bf16'
+    assert pl._care_ref_anchor(str(tmp_path), items, 'x', {**cache, cur2: {'preds': ['m', 'm']}}, cur2)['preds'] == ['o1', 'o2']
+
+
 def test_annealing_extra_rows_take_first_rows_and_skip_eval(tmp_path):
     import json
     import importlib

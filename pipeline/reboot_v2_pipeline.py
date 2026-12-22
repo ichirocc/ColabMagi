@@ -5727,22 +5727,30 @@ def _near_same_outputs(xs, ys) -> bool:
     return min(rs) >= 0.4 and sum(rs) / len(rs) >= 0.75 and all(bool(a.strip()) == bool(b.strip()) for a, b in zip(xs, ys))
 
 
-def _care_ref_anchor(work_dir: str, items: list, cand_name: str):
-    """累積の低下を見るための固定の比較相手（昇格前の本番の CareRef 訳）。表示専用で、合否には使わない。
-    care_ref_anchor.json が無ければ、前回のゲートの出力（stat_eval_care_ref_outputs_*.json の base 訳）から 1 回だけ作る。
+def _care_ref_anchor(work_dir: str, items: list, cand_name: str, cache: dict | None = None, cur_key: str = ''):
+    """累積の低下を見るための固定の比較相手（今の本番より前の本番の CareRef 訳）。表示専用で、合否には使わない。
+    care_ref_anchor.json が無ければ 1 回だけ作る。元は、訳の保管（care_ref_cache.json。鍵は 名前|重みの指紋|問題の指紋|モデル|精度）に残る
+    「問題と精度が同じで、重みが今の本番（cur_key）と違う本番」の最後のもの。無ければ前回のゲートの出力（base 訳）を使うが、それが今の本番の訳と
+    同じなら作らない（昇格の直後のゲートは base がもう新しい本番なので、累積の比較にならない。2026-12-22 に実際に起きた）。
     問題の並びが今の CareRef と違うときは使わない（None）。"""
     import os
-    import time
     path = os.path.join(work_dir, 'care_ref_anchor.json')
     srcs = [x['src'] for x in items]
     anc = _read_json_safe(path)
     if not (isinstance(anc, dict) and anc.get('preds')):
-        prev = _read_json_safe(os.path.join(work_dir, f'stat_eval_care_ref_outputs_{cand_name}.json'))
-        its = (prev or {}).get('items') if isinstance(prev, dict) else None
-        if not its or [x.get('src') for x in its] != srcs or not all(isinstance(x.get('base'), str) for x in its):
-            return None
-        anc = {'label': f"{prev.get('baseline', '前の本番')}（{time.strftime('%Y-%m-%d', time.gmtime())} より前の本番）",
-               'srcs': srcs, 'preds': [x['base'] for x in its]}
+        cache, cur = cache or {}, cur_key.split('|')
+        old = [(k.split('|'), v) for k, v in cache.items() if len(cur) >= 3 and k.split('|')[0] == cur[0]
+               and k.split('|')[2:] == cur[2:] and k.split('|')[1] != cur[1] and len(v.get('preds') or []) == len(srcs)]
+        if old:
+            anc = {'label': f'今の本番の前の本番 {old[-1][0][1][:8]}', 'srcs': srcs, 'preds': list(old[-1][1]['preds'])}
+        else:
+            prev = _read_json_safe(os.path.join(work_dir, f'stat_eval_care_ref_outputs_{cand_name}.json'))
+            its = (prev or {}).get('items') if isinstance(prev, dict) else None
+            if not its or [x.get('src') for x in its] != srcs or not all(isinstance(x.get('base'), str) for x in its):
+                return None
+            if [x['base'] for x in its] == (cache.get(cur_key) or {}).get('preds'):
+                return None
+            anc = {'label': f"{prev.get('baseline', '前の本番')}（前回の判定のときの本番）", 'srcs': srcs, 'preds': [x['base'] for x in its]}
         _write_json_safe(path, anc)
     if anc.get('srcs') != srcs or len(anc['preds']) != len(srcs):
         return None
@@ -6201,7 +6209,8 @@ def run_blind_statistical_gate_2000(
                         or (_cr_delta > 0.0 and float(_cr_ob['p_two_sided']) < 0.05)
                     )
                     try:  # 累積の低下の表示（合否には使わない）。出力ファイルを書き換える前に読む
-                        _anc = _care_ref_anchor(work_dir, _cr_items, cand_name)
+                        _anc = _care_ref_anchor(work_dir, _cr_items, cand_name, _cr_cache,
+                                                f"{base_name}|{_adapter_sig(work_dir, base_name)}|{_cr_sig}|{MODEL_ID}|{eval_dtype}")
                         if _anc:
                             _anc_b = _bootstrap_by_dir(_sacrebleu, _cr_keys, _crc, _anc['preds'], _cr_refs, DIRS,
                                                        n_boot=int(stat_cfg.get('bootstrap_samples', 1000)))

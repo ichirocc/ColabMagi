@@ -23,7 +23,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from asr import asr_model as am  # noqa: E402
+from asr import asr_model as am, stop_rule  # noqa: E402
 
 EXIT_OOM = 76
 EXIT_NAN = 77  # 学習が NaN/inf で壊れた（最後の正常な保存から続ける）
@@ -241,8 +241,11 @@ def main():
     if st_lc and os.path.exists(lc) and int(os.environ.get('LOCAL_RANK', '0')) == 0:  # 新しい区切りの保存ができた → 古い出発点は不要（保管場所を軽く）
         for f in glob.glob(os.path.join(a.ckpt_dir, 'layers*_last.ckpt')):
             os.remove(f)
-    if st_lc and not a.init_from and not os.path.exists(lc):  # 層を増やした直後に切れて last.ckpt がまだ無い: 同じ出発点から
-        a.init_from = os.path.join(a.ckpt_dir, f"layers{st_lc['from']}_last.ckpt")
+    if not a.init_from and not os.path.exists(lc):  # 続きの保存が無い: 層を増やした直後に切れた → 同じ出発点から。崩れてやり直す（親が消した）→ 最良から
+        for f in ([f"layers{st_lc['from']}_last.ckpt"] if st_lc else []) + ['best.ckpt']:
+            if os.path.exists(os.path.join(a.ckpt_dir, f)):
+                a.init_from = os.path.join(a.ckpt_dir, f)
+                break
     # 出発点・続きの保存に入っている重みは、今回は学習しない層のぶんも保存し続ける。全 24 層を学習したモデルから
     # 上 12 層だけの追加学習（Stage 3）をすると、下 12 層が保存から抜け、読み直したときに元の日本語モデルの層に戻ってしまうため
     carry: set[str] = set()
@@ -609,17 +612,13 @@ def main():
             hist = st.setdefault('phase_vals', [])
             hist.append(round(v, 5))
             save_state()  # 書くのは rank 0 だけ
-            ph_best = min(hist)
-            start = hist[0]
-            if len(hist) >= 3 and all(x > start + 0.03 for x in hist[-3:]) and (self.best is None or v > self.best):
-                log(f'🛑 検証の誤り率が区切りの始め（{start * 100:.1f}%）より 3 回続けて 3 ポイント以上悪い → 止めます（最良は {self.best * 100 if self.best else 0:.1f}% のまま）')
+            g0_, p0_ = st.get('sched', [0, 0.0])
+            why = stop_rule.verdict(hist, min(1.0, p0_ + (trainer.global_step - g0_) / max(1, total_steps())), self.best)
+            if why:
+                log({'DIVERGED': '🛑 検証の誤り率が 3 回続けて、最良より大きく悪い → 止めます',
+                     'PLATEAU': '⏹️ 頭打ち: 直近 6 回の検証で 0.3 ポイント以上の改善なし'}[why] + f'（この区切りの最良 {min(hist) * 100:.2f}%）')
                 if trainer.is_global_zero:
-                    open(os.path.join(a.ckpt_dir, 'DIVERGED'), 'w').write(f'{a.train_layers} {v}')
-                trainer.should_stop = True
-            elif len(hist) >= 8 and min(hist[-6:]) > min(hist[:-6]) - 0.003:
-                log(f'⏹️ 頭打ち: 直近 6 回の検証で 0.3 ポイント以上の改善なし（この区切りの最良 {ph_best * 100:.2f}%）')
-                if trainer.is_global_zero:
-                    open(os.path.join(a.ckpt_dir, 'PLATEAU'), 'w').write(f'{a.train_layers} {ph_best}')
+                    open(os.path.join(a.ckpt_dir, why), 'w').write(f'{a.train_layers} {v}')
                 trainer.should_stop = True
             if self.best is None or v < self.best:
                 self.best = v

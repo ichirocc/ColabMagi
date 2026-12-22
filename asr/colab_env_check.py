@@ -1,12 +1,13 @@
 """Colab と同じ中身（Google が配っている公開のイメージ）の中で、音声の学習の部品が入って動き出すかを確かめる。
 
-GPU の無い機械で動かすので、GPU の上のことは分からない（それは asr/gpu_trial.py で試す）。確かめるのは次の 6 つ:
+GPU の無い機械で動かすので、GPU の上のことは分からない（それは asr/gpu_trial.py で試す）。確かめるのは次の 7 つ:
   1. asr/kaggle_asr.py が作る実行プログラムの、部品を入れる所をそのまま動かして、NeMo が読めるか
   2. bitsandbytes に、この torch の CUDA 用の中身が入っているか
   3. TDT の損失（asr/tdt_loss.py）が、この torch でも、道を 1 本ずつ数え上げた答えと同じか
   4. 本物の土台モデルと作り物の小さなデータで、学習・検証・保存・再開ができるか
   5. 同じ機械で 2 回目を始めても動くか（部品はもう入っている）
   6. GPU の試運転に失敗したときの入れ直し（動いた実績のある torch に替える）をしても、学習できるか
+  7. 学習が崩れて続きの保存（last.ckpt）を捨てたとき、最良の重み（best.ckpt）からやり直せるか
 --after <翻訳のコード>: 先に翻訳の Colab と同じ部品を入れ、同じやり方で元に戻してから確かめる（翻訳に続けて始めるときの状態）。
 作り物のデータは雑音とネパール語の数の語だけ（録音や利用者のデータは使わない）。
 """
@@ -116,17 +117,18 @@ def data(d: str) -> None:
                     n += 1
 
 
-def train(d: str, base: str, steps: int, name: str = 'ck') -> bool:
+def train(d: str, base: str, steps: int, name: str = 'ck', want: str = '') -> bool:
+    """want: 記録に必ず出るはずの文"""
     ck = f'{WORK}/{name}'
     if os.path.exists(f'{ck}/DONE'):  # 1 回目は歩数の上限まで進んで終わっている → 続きから
         os.remove(f'{ck}/DONE')
     cmd = [sys.executable, '-u', f'{ROOT}/asr/train_asr.py', '--data', d, '--base', base, '--ckpt-dir', ck, '--train-layers', '2', '--batch-sec', '24',
            '--max-steps', str(steps), '--epochs', '4', '--val-every', '2', '--save-every', '1', '--warmup', '2', '--workers', '1']
     r = subprocess.run(cmd, env=dict(os.environ, PYTHONUNBUFFERED='1', CUDA_VISIBLE_DEVICES=''), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
-    keep = [ln for ln in r.stdout.splitlines() if re.search(r'📈|🔎|⭐|⚠️|🛑|⏯️|✅|📐|🧠|Traceback|Error|学習データ|バッチ:', ln)]
+    keep = [ln for ln in r.stdout.splitlines() if re.search(r'📈|🔎|⭐|⚠️|🛑|⏯️|✅|📐|🧠|Traceback|Error|学習データ|バッチ:|出発点', ln)]
     print('\n'.join(ln[:300] for ln in keep[-40:]), flush=True)
     st = json.load(open(f'{ck}/train_state.json')) if os.path.exists(f'{ck}/train_state.json') else {}
-    ok = r.returncode == 0 and st.get('gs') == steps and os.path.exists(f'{ck}/last.ckpt') and os.path.exists(f'{ck}/best.ckpt')
+    ok = r.returncode == 0 and st.get('gs') == steps and os.path.exists(f'{ck}/last.ckpt') and os.path.exists(f'{ck}/best.ckpt') and want in r.stdout
     if not ok:
         print(r.stdout[-6000:], flush=True)
     say(f'学習 {steps} 歩まで: 終了コード {r.returncode} / 記録 {st.get("gs")} / 保存', sorted(os.path.basename(p) for p in glob.glob(ck + '/*')))
@@ -179,6 +181,9 @@ def main() -> int:
     res['6 入れ直した後の損失の計算'] = 'RESULT bnb OK' in r.stdout and loss_ok()
     # 新しい置き場で始める（作り物のデータでは検証の誤りがすぐ悪化し、続きから進めると「悪化したら止める」見張りが先に止める）
     res['6 入れ直した後の学習'] = res['6 入れ直し'] and train(d, base, 2, 'ck2')
+    if res['6 入れ直した後の学習']:
+        os.remove(f'{WORK}/ck2/last.ckpt')
+        res['7 崩れたあと、最良からやり直す'] = train(d, base, 2, 'ck2', want=f'出発点: {WORK}/ck2/best.ckpt')
     print()
     for k, v in res.items():
         print('RESULT', 'OK' if v else 'NG', k, flush=True)

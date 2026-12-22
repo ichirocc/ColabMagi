@@ -1,5 +1,6 @@
 """asr/kaggle_asr.py の GPU 側プログラムのうち、学習の見張り（train_loop）の判断だけを取り出して確かめる。
 学習プロセスは偽物（印のファイルを書くだけ）に差し替える。"""
+import glob
 import json
 import os
 import sys
@@ -9,7 +10,7 @@ import time
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from asr import kaggle_asr as ka  # noqa: E402
+from asr import kaggle_asr as ka, stop_rule  # noqa: E402
 
 
 def make(tmp_path, runs, left_h=5.0, targs=None, before=()):
@@ -37,7 +38,7 @@ def make(tmp_path, runs, left_h=5.0, targs=None, before=()):
         (state / 'train_state.json').write_text(json.dumps({'best_val': best, 'batch_sec': 240}))
         return rc, 'ok'
 
-    g = {'os': os, 'sys': sys, 'json': json, 'time': time, 'supervise': supervise, 'STATE': str(state), 'W': '/w', 'data': '/d',
+    g = {'os': os, 'sys': sys, 'glob': glob, 'json': json, 'time': time, 'supervise': supervise, 'STATE': str(state), 'W': '/w', 'data': '/d',
          'base': '/b', 'hb': '/tmp/hb', 'env': {}, 'dv': {'n': 1}, 'fl': {}, 'flags': str(state / 'FLAGS.json')}
     exec(textwrap.dedent(src[a:b]), g)
     t = targs or ['--epochs', '5', '--train-layers', '12', '--warmup', '500']
@@ -91,3 +92,45 @@ def test_old_pause_mark_does_not_hide_a_crash(tmp_path):
     # Colab では 2 時間ごとの区切りを何度も空回りさせる（12-23 の GPU の試しで見つけた）
     st, calls, d = make(tmp_path, [(None, None, 1), (None, None, 1)], before=('PAUSED',))
     assert st == 'failed' and len(calls) == 2 and not (d / 'PAUSED').exists()
+
+
+def lr_of(cmd):
+    return cmd[cmd.index('--lr-enc') + 1]
+
+
+FULL = ['--epochs', '6', '--train-layers', '24', '--lr-enc', '1e-4', '--llrd', '0.9', '--warmup', '1000']
+
+
+def test_collapse_with_all_layers_is_retried_once_and_gently(tmp_path):
+    # 全 24 層で崩れたら、最良の重みから学習率を小さくして 1 回だけやり直す。もう一度崩れたら最良で判定へ
+    st, calls, d = make(tmp_path, [(['DONE', 'DIVERGED'], 0.18, 0), (['DONE', 'DIVERGED'], 0.17, 0)], targs=FULL, before=('best.ckpt', 'last.ckpt', 'layers12_last.ckpt'))
+    assert st == 'trained' and [lr_of(c) for c in calls] == ['1e-4', '3e-5']
+    assert (d / 'CALM').exists() and (d / 'best.ckpt').exists() and (d / 'DONE').read_text() == 'diverged'
+    assert not (d / 'last.ckpt').exists() and not (d / 'layers12_last.ckpt').exists()  # 次の学習は best.ckpt から始まる
+
+
+def test_gentle_retry_counts_as_newer(tmp_path):
+    # やり直すと歩数は 0 から数え直す。保管場所の見張りが「巻き戻り」と見て捨てないこと
+    st, calls, d = make(tmp_path, [(['DONE', 'DIVERGED'], 0.18, 0)], targs=FULL, before=('best.ckpt', 'last.ckpt'), left_h=0.3)
+    assert st == 'paused' and len(calls) == 1
+    g = {'os': os, 'glob': glob, 'json': json}
+    a = ka.GPU_ENTRY.index('def progress_all(store_dir):')
+    exec(ka.GPU_ENTRY[a:ka.GPU_ENTRY.index('\n\n', a)], g)
+    new = g['progress_all'](str(tmp_path))
+    old = {'state': {'gs': 3000, 'layers': 24, 'has_ckpt': True}}
+    assert ka.ahead(new, old) and not ka.ahead(old, new)
+
+
+def test_one_crash_after_the_switch_is_not_the_end(tmp_path):
+    st, calls, d = make(tmp_path, [(['DONE'], 0.24, 0), (None, None, 1), (['DONE'], 0.15, 0)])
+    assert st == 'trained' and [layers_of(c) for c in calls] == ['12', '24', '24']
+
+
+def test_stop_rule_is_patient_at_the_peak():
+    v = stop_rule.verdict
+    assert v([0.25, 0.27, 0.29, 0.30], 0.2, 0.25) is None           # 学習率の山での一時的な悪化
+    assert v([0.25, 0.27, 0.29, 0.30, 0.30, 0.30], 0.4, 0.25) == 'DIVERGED'  # 山を過ぎても戻らない
+    assert v([0.45, 0.60, 0.80], 0.1, 0.25) == 'DIVERGED'           # はっきり崩れた
+    flat = [0.20, 0.199, 0.20, 0.201, 0.2, 0.2, 0.199, 0.2, 0.2]
+    assert v(flat, 0.5, 0.199) is None and v(flat, 0.7, 0.199) == 'PLATEAU'
+    assert v([0.25, 0.22, 0.20, 0.19, 0.18, 0.175, 0.17, 0.165, 0.16], 0.9, 0.16) is None

@@ -34,7 +34,8 @@ def progress_all(store_dir):
         try:
             st = json.load(open(f'{sd}/train_state.json'))
             p['gs'] = int(st.get('gs', -1))
-            p['layers'] = int((st.get('layers_changed') or {}).get('to', 0))  # 学習する層を増やした区切り（gs は 0 から数え直す）
+            lc = st.get('layers_changed') or {}  # 学習する層を増やした・崩れてやり直した区切り（gs は 0 から数え直す。後の区切りほど大きい数にする）
+            p['layers'] = int(lc.get('to', 0)) + int(lc.get('calm', 0))
         except Exception:
             pass
         for m in ('PAUSED', 'DONE'):
@@ -293,8 +294,8 @@ try:
 
     def train_loop(sdir, targs, dl):
         """学習を見張りながら動かす（OOM → バッチ半分、NaN → やり直し、固まり → 1 枚）。'trained' / 'paused' / 'failed' を返す。"""
-        status = 'failed'
-        for attempt in range(4):
+        status, fails = 'failed', 0  # fails = 原因不明で続けて落ちた回数
+        for attempt in range(8):
             if os.path.exists(f'{sdir}/DONE'):
                 status = 'trained'; break
             for m in ('PAUSED', 'OOM', 'NAN', 'PLATEAU', 'DIVERGED'):  # 前の回の印。残すと、学習が始まる前に落ちたのに「保存して止めた」と数える
@@ -317,11 +318,20 @@ try:
                 for f in (pl_f, dv_f, done_f):
                     if os.path.exists(f):
                         os.remove(f)
+                if how == 'diverged' and layers >= 24 and sdir == STATE and os.path.exists(f'{STATE}/best.ckpt') and not os.path.exists(f'{STATE}/CALM'):
+                    calm_down()
+                    targs[:] = layer_args(targs, 24)
+                    print(f'🔁 全 24 層の学習が崩れたので、最良（CER {best * 100:.1f}%）の重みから、学習率を約 3 分の 1 にして 1 回だけやり直します', flush=True)
+                    if time.time() < dl - 1800:
+                        fails = 0
+                        continue
+                    status = 'paused'; break
                 if how != 'diverged' and layers < 24 and best > 0.20 and sdir == STATE:
                     open(f'{STATE}/LAYERS', 'w').write('24')  # FLAGS はコードが変わると消すので別ファイルに残す
                     targs[:] = layer_args(targs, 24)
                     print(f'🔁 上 {layers} 層の学習が{"頭打ち" if how == "plateau" else "最後まで終了"}（最良 CER {best * 100:.1f}% > 20%）→ 全 24 層に切り替えて続けます', flush=True)
                     if time.time() < dl - 1800:
+                        fails = 0
                         continue
                     print('⏸️ 残り時間が少ないので、全 24 層の学習は次の実行で始めます', flush=True)
                     status = 'paused'; break
@@ -345,15 +355,25 @@ try:
                 if nan_n <= 2 and time.time() < dl:
                     continue
                 status = 'failed'; break
-            if (why == 'freeze' or attempt >= 1) and dv['n'] > 1:  # 2 枚の同期で固まった・原因不明で続けて落ちた → 1 枚で続ける
-                fl['no_ddp'] = True; json.dump(fl, open(flags, 'w')); dv['n'] = 1
+            fails += 1
+            if (why == 'freeze' or fails >= 2) and dv['n'] > 1:  # 2 枚の同期で固まった・原因不明で続けて落ちた → 1 枚で続ける
+                fl['no_ddp'] = True; json.dump(fl, open(flags, 'w')); dv['n'], fails = 1, 1
                 print('🧊 2 枚の学習が固まったので 1 枚に切り替えて続きから', flush=True)
                 continue
             if time.time() > dl:
                 status = 'paused'; break
-            if attempt >= 1:
+            if fails >= 2:
                 break  # 2 回続けて原因不明の失敗 → 止める（ログを見て直す）
         return status
+
+    def calm_down():
+        """崩れた続き（last.ckpt）とこの区切りの記録を捨てる。次の学習は best.ckpt の重みから始まる（train_asr.py）。1 回だけの印を残す"""
+        open(f'{STATE}/CALM', 'w').write('1')
+        st = {k: v for k, v in json.load(open(f'{STATE}/train_state.json')).items() if k not in ('phase_vals', 'sched')}
+        json.dump({**st, 'layers_changed': {'from': 24, 'to': 24, 'calm': 1}}, open(f'{STATE}/train_state.json', 'w'))
+        for p in glob.glob(f'{STATE}/layers*_last.ckpt') + [f'{STATE}/last.ckpt']:
+            if os.path.exists(p):
+                os.remove(p)
 
     def layer_args(targs, n):
         t = list(targs)
@@ -365,7 +385,8 @@ try:
             # 全層が本番。同じ型（FastConformer 0.6B・24 層）の公開の結果に合わせる: NVIDIA が 134 時間の声（アラビア語の方言）で学び直した
             # ときは、全 24 層がいちばん良く、上 6〜8 層だけは劣った（2026-12）。知らない言語へ 100 時間から移した研究は、全層を学習率 1e-4 から
             # 下げていく形（arXiv 2606.24169）。崩れ対策: 下の層ほど学習率を小さく（最下層 1.5e-5）、立ち上がりをゆっくり
-            for k, v in (('--epochs', '6'), ('--lr-enc', '1e-4'), ('--llrd', '0.9'), ('--warmup', '1000')):
+            lr = '3e-5' if os.path.exists(f'{STATE}/CALM') else '1e-4'  # 一度崩れたら小さくする
+            for k, v in (('--epochs', '6'), ('--lr-enc', lr), ('--llrd', '0.9'), ('--warmup', '1000')):
                 if k in t:
                     t[t.index(k) + 1] = v
                 else:

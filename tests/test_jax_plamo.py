@@ -45,7 +45,7 @@ def test_pack_keeps_every_target_once():
     rows = sents(40)
     bs = M.pack(rows, 48, 3, random.Random(1))
     assert sum(b['w'].sum() for b in bs) == sum(len(i) - p for i, p in rows)
-    got = sorted(tuple(b['ids'][l][b['seg'][l] == s]) for b in bs for l in range(3) for s in range(1, b['seg'][l].max() + 1))
+    got = sorted(tuple(b['ids'][l][b['seg'][l] == s]) for b in bs for l in range(3) for s in np.unique(b['seg'][l]) if s)
     assert got == sorted(tuple(i) for i, _ in rows)
     assert np.mean([(b['seg'] > 0).mean() for b in bs[:-1]]) > .8
 
@@ -130,22 +130,71 @@ def test_polite_mark():
 
 def test_plan_is_valid():
     plan = T.read_plan()
-    names = [r['id'] for r in plan.get('runs', [])]
-    assert len(names) == len(set(names))
+    done = []
     for r in plan.get('runs', []):
+        assert r['id'] not in done and set(r.get('from_best', [])) <= set(done)
+        done.append(r['id'])
+        if 'mixes' in r:
+            assert 1 <= len(r['mixes']) <= 8 and all(set(m) <= set('pabcdef') for m in r['mixes'])
+            continue
         assert 1 <= len(r['variants']) <= 8 and len({v['name'] for v in r['variants']}) == len(r['variants'])
         for v in r['variants']:
-            assert set(v) <= set(T.DEFAULT) | {'name'} and T.merged(v)['form'] in ('train', 'app', 'mix')
-            assert all(set(v.get(p) or {}) <= set(T.DEFAULT[p]) for p in ('p1', 'p2'))
+            m = T.merged(v)
+            assert set(v) <= set(T.DEFAULT) | {'name'} and m['form'] in ('train', 'app', 'mix') and m['general'] in ('human', 'self', 'none', 'both')
+            assert all(set(v.get(p) or {}) <= set(T.DEFAULT[p] or T.OPTIONAL[p]) for p in T.PHASES)
 
 
 def test_next_run_builds_on_the_best(tmp_path, monkeypatch):
     monkeypatch.setattr(T, 'OUT', str(tmp_path))
     run = {'id': 'b', 'from_best': ['a'], 'variants': [{'name': 'x', 'p1': {'lr': 9}}, {'name': 'y', 'init': '@best', 'p1': None}]}
-    assert T.resolve(run)['variants'][1]['init'] == 'production'  # 前の run が失敗していても動く
+    assert T.resolve(run)['variants'][1]['init'] == 'adapter_production_current'  # 前の run が失敗していても動く
     os.makedirs(tmp_path / 'a')
     vs = [{'name': 'm', 'form': 'app'}, {'name': 'k', 'general': 'self', 'p1': {'epochs': 3}}]
     json.dump({'run': {'variants': vs}, 'result': {'p1': {'m': {'score': 9}, 'k': {'score': 0}}, 'p2': {'m': {'score': .1}, 'k': {'score': .4}}}}, open(tmp_path / 'a' / 'result.json', 'w'))
     r = T.resolve(run)
     assert r['best'] == ['a', 'k'] and r['variants'][0] == {'name': 'x', 'general': 'self', 'p1': {'epochs': 3, 'lr': 9}}
-    assert r['variants'][1] == {'name': 'y', 'general': 'self', 'init': 'a/k', 'p1': None} and T.merged(r['variants'][1])['p1'] is None
+    assert r['variants'][1] == {'name': 'y', 'general': 'self', 'init': 'a/k', 'scale': 1.0, 'p1': None} and T.merged(r['variants'][1])['p1'] is None
+
+
+def test_mixes_name_the_best_adapters(tmp_path, monkeypatch):
+    monkeypatch.setattr(T, 'OUT', str(tmp_path))
+    os.makedirs(tmp_path / 'a')
+    json.dump({'run': {'variants': [{'name': 'm', 'form': 'app'}, {'name': 'k'}]}, 'result': {'p2': {'m': {'score': 2}, 'k': {'score': 1}}}}, open(tmp_path / 'a' / 'result.json', 'w'))
+    r = T.resolve({'id': 'x', 'from_best': ['a'], 'mixes': [{'a': .8, 'p': .2}, {'b': 1}, {'c': 1}]})
+    assert [v['name'] for v in r['variants']] == ['a0.8+p0.2', 'b1'] and r['variants'][0]['form'] == 'app'
+    assert r['variants'][0]['mix'] == [['a/m', .8], ['adapter_production_current', .2]] and r['variants'][1]['mix'] == [['a/k', 1]]
+
+
+def test_pairs_stay_together_and_loss_matches_by_hand():
+    base, lora, ropes = model()
+    rows = sents(14, 5)
+    two = [(p[:2] + list(x), 2) for i, (x, p) in enumerate(((s[0], s[0]) for s in rows))]
+    bs = M.pack(two, 48, 3, random.Random(0), group=2, max_groups=3)
+    assert all(len(b['rows']) % 2 == 0 and len(b['rows']) <= 6 and all(b['rows'][i] + 1 == b['rows'][i + 1] and b['rows'][i] % 2 == 0 for i in range(0, len(b['rows']), 2)) for b in bs)
+    assert sorted(i for b in bs for i in b['rows']) == list(range(14))
+    b, s = bs[0], jnp.float32(2)
+    one = {}
+    for i in b['rows']:
+        q = M.pack([two[i]], 48, 1, None)[0]
+        one[i] = -float((M.pack_nll(base, lora, s, ropes, q) * q['w']).sum() / q['w'].sum())
+    c, r = np.array([one[i] for i in b['rows'][::2]]), np.array([one[i] for i in b['rows'][1::2]])
+    want = np.mean(np.log1p(np.exp(-1.5 * (c - r))) - 1.0 * c)
+    dev = {k: v for k, v in b.items() if k != 'rows'}
+    got, (win, n) = M.cpo_loss(M.pack_nll(base, lora, s, ropes, dev), dev, 5, 1.5, 1.0)
+    assert float(got) == pytest.approx(want, rel=1e-4) and int(n) == len(c) and int(win) == int((c > r).sum())
+
+
+def test_mix_adds_the_matrices():
+    a, b = ({m: (x, np.random.default_rng(s).normal(size=y.shape).astype(np.float32)) for m, (x, y) in M.lora_init(s, r=4).items()} for s in (1, 2))
+    full = lambda l, m, i: l[m][1][i] @ l[m][0][i]
+    got, kept = M.lora_mix([(a, .7), (b, .2)], r=8)
+    assert kept == pytest.approx(1) and all(np.allclose(full(got, m, 3), .7 * full(a, m, 3) + .2 * full(b, m, 3), atol=1e-4) for m in a)
+    small, kept = M.lora_mix([(a, .7), (b, .2)], r=4)
+    assert .5 < kept < 1 and small['qkv'][0].shape == a['qkv'][0].shape
+    assert np.allclose(M.lora_mix([(a, .5)])[0]['o'][1], a['o'][1] * .5)
+
+
+def test_forgotten_rows_alternate_directions():
+    rows = [{'src_lang': 'ja', 'tgt_lang': t, 'source': str(i)} for i, t in enumerate(['ne', 'ne', 'ne', 'vi', 'vi'])]
+    got = T.forgotten(rows, [.1, .5, .3, .2, .01], 3, .05)
+    assert [r['source'] for r in got] == ['1', '3', '2']

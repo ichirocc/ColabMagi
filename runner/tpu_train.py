@@ -35,7 +35,13 @@ LANES, LENGTH = 8, 384  # 1 歩で見る量 = 8 列 × 384 語 ≒ 32 文（GPU 
 BUCKETS = (96, 160, 256, 448)  # 訳すときの入力の長さ（決まった長さにそろえるほどコンパイルが少ない）
 DEFAULT = {'init': 'new', 'scale': 1.0, 'form': 'mix', 'general': 'human', 'ctx': 0.0, 'base': 'bf16', 'seed': 1,
            'p1': {'epochs': 2, 'lr': 1.2e-4, 'ratio': 4.0, 'warm': 0.06, 'wd': 0.03, 'drop': 0.05, 'neft': 5.0, 'clip': 1.0},
-           'p2': {'epochs': 2, 'lr': 2e-5, 'ratio': 2.0, 'warm': 0.1, 'wd': 0.03, 'drop': 0.05, 'neft': 0.0, 'clip': 0.5}}
+           'p2': {'epochs': 2, 'lr': 2e-5, 'ratio': 2.0, 'warm': 0.1, 'wd': 0.03, 'drop': 0.05, 'neft': 0.0, 'clip': 0.5},
+           'cpo': None, 'ann': None}
+# 強化学習（正しい訳と誤った訳の対）と仕上げ。どちらもパイプラインの Phase 3・4 と同じ値。条件に "cpo": {} のように書くと使う
+OPTIONAL = {'cpo': {'passes': 2, 'epochs': 2, 'lr': 6e-6, 'ratio': 1.0, 'warm': 0.1, 'wd': 0.01, 'drop': 0.05, 'neft': 0.0, 'clip': 1.0, 'beta': 1.5, 'nll': 1.0},
+            'ann': {'epochs': 1, 'lr': 1.5e-5, 'ratio': 1.0, 'warm': 0.1, 'wd': 0.02, 'drop': 0.05, 'neft': 0.0, 'clip': 0.5, 'forgot': 1500}}
+PHASES = ('p1', 'p2', 'cpo', 'ann')
+PAIRS = 16  # CPO の 1 歩で見る組の数（GPU の実効バッチと同じ）
 VIEWS = (('train', 'bf16'), ('app', 'q4'))  # 採点のしかた: 判定と同じ形、スマホと同じ形（アプリの書き方 ＋ 4 ビットの重み）
 
 
@@ -305,6 +311,7 @@ class Chips:
         self.jax, self.jnp, self.M = jax, jnp, M
         if os.environ.get('TPU_TINY'):  # 試験用の小さなモデル
             M.configure(**json.loads(os.environ['TPU_TINY']))
+        jax.config.update('jax_compilation_cache_dir', os.path.join(TMP, 'xla'))  # 次の run ではコンパイルを使い回す
         self.devs = jax.devices()
         self.n = len(self.devs)
         self.sh = jax.sharding.NamedSharding(jax.sharding.Mesh(self.devs, ('d',)), jax.sharding.PartitionSpec('d'))
@@ -330,32 +337,68 @@ class Chips:
             self.fns[name] = jax.jit(jax.shard_map(g, mesh=self.sh.mesh, in_specs=s, out_specs=s, check_vma=False))
         return self.fns[name]
 
-    # ---- 学習の 1 歩
-    def step(self, base, lora, opt, b, hp, s):
+    # ---- 学習の 1 歩（kind: sft = 訳の損失、cpo = 正しい訳と誤った訳の対）
+    def step(self, kind, base, lora, opt, b, hp, s):
         jax, jnp, M = self.jax, self.jnp, self.M
 
         def f(base, lora, opt, ropes, b, hp, s):
             key = jax.random.fold_in(jax.random.key(hp['seed'], impl='rbg'), s)
-            n = jnp.maximum(b['w'].sum(), 1.0)
-            loss, g = jax.value_and_grad(lambda l: (M.pack_nll(base, l, hp['scale'], ropes, b, key, hp['drop'], hp['neft'], chunk=128) * b['w']).sum() / n)(lora)
+
+            def loss(l):
+                nll = M.pack_nll(base, l, hp['scale'], ropes, b, key, hp['drop'], hp['neft'], chunk=128)
+                if kind == 'cpo':
+                    return M.cpo_loss(nll, b, PAIRS, hp['beta'], hp['nll'])[0]
+                return (nll * b['w']).sum() / jnp.maximum(b['w'].sum(), 1.0)
+            v, g = jax.value_and_grad(loss)(lora)
             r = M.lr_at(s, hp['total'], hp['warm'])
             lora, opt, gn = M.adamw(lora, g, opt, hp['lr'] * r, hp['lr'] * hp['ratio'] * r, hp['wd'], hp['clip'], on=(s < hp['total']).astype(jnp.float32))
-            return lora, opt, loss
-        return self.each('step', f)(base, lora, opt, self.ropes, b, hp, s)
+            return lora, opt, v
+        return self.each('step_' + kind, f)(base, lora, opt, self.ropes, b, hp, s)
+
+    def feed(self, batches: list, i: int):
+        """i 番目の束を各台へ。束が尽きた台には空の束を渡す。"""
+        import numpy as np
+        one = next(b for b in batches if b)[0]
+        zero = {k: np.zeros_like(v) for k, v in one.items() if k != 'rows'}
+        return self.put([{k: v for k, v in b[i].items() if k != 'rows'} if i < len(b) else zero for b in batches])
+
+    def over(self, name: str, f, base, lora, scale, batches: list) -> list:
+        """f(損失 [列, 長さ], 束) を全部の束で計算し、束の順に numpy で返す（学習はしない）。"""
+        import numpy as np
+        M = self.M
+
+        def g(base, lora, scale, ropes, b):
+            return f(M.pack_nll(base, lora, scale, ropes, b, chunk=128), b)
+        outs = [self.each(name, g)(base, lora, scale, self.ropes, self.feed(batches, i)) for i in range(max(map(len, batches)))]
+        return [self.jax.tree.map(np.asarray, o) for o in outs]
 
     def val(self, base, lora, scale, batches: list) -> list:
         """検証用の束の損失（1 語あたり）を台ごとに。batches[台] = 束のリスト。"""
-        M = self.M
-
-        def f(base, lora, scale, ropes, b):
-            return (M.pack_nll(base, lora, scale, ropes, b, chunk=128) * b['w']).sum(), b['w'].sum()
         import numpy as np
-        tot = np.zeros((self.n, 2))
-        zero = {k: np.zeros_like(v) for k, v in batches[0][0].items()}
-        outs = [self.each('val', f)(base, lora, scale, self.ropes, self.put([b[i] if i < len(b) else zero for b in batches])) for i in range(max(map(len, batches)))]
-        for o in outs:
-            tot += np.stack([np.asarray(x) for x in o], 1)
-        return [float(a / max(1.0, w)) for a, w in tot]
+        o = self.over('val', lambda nll, b: ((nll * b['w']).sum(), b['w'].sum()), base, lora, scale, batches)
+        return [float(x) for x in np.sum([a for a, _ in o], 0) / np.maximum(np.sum([w for _, w in o], 0), 1)]
+
+    def pref(self, base, lora, scale, batches: list) -> list:
+        """正しい訳のほうを高く見た組の割合を台ごとに（CPO の束）。"""
+        import numpy as np
+        if not any(batches):
+            return [None] * self.n
+        o = self.over('pref', lambda nll, b: self.M.cpo_loss(nll, b, PAIRS, 1.0, 0.0)[1], base, lora, scale, batches)
+        w, n = np.sum([a for a, _ in o], 0), np.sum([c for _, c in o], 0)
+        return [float(x) / int(c) if c else None for x, c in zip(w, n)]
+
+    def row_loss(self, base, lora, scale, encs: list) -> list:
+        """行ごとの損失（1 語あたり）。encs[台] = 行の一覧。戻り値[台] = 損失の一覧。"""
+        import numpy as np
+        batches = [self.M.pack(e, LENGTH, LANES, None) for e in encs]
+        most = 256
+        o = self.over('rows', lambda nll, b: self.M.row_logp(nll, b, most)[0], base, lora, scale, batches)
+        out = [np.zeros(len(e)) for e in encs]
+        for d, bs in enumerate(batches):
+            for i, b in enumerate(bs):
+                assert len(b['rows']) <= most
+                out[d][b['rows']] = -o[i][d][:len(b['rows'])]
+        return out
 
     def translate(self, base, lora, scale, prompts: list, stops: list, max_new: int = 256, bs: int = 64) -> list:
         """prompts[台] = 語の番号の列のリスト。戻り値[台] = 訳の語の番号のリスト（貪欲）。長さの近いものどうしでまとめる。"""
@@ -394,13 +437,14 @@ def text_of(tok, ids: list) -> str:
 
 def merged(v: dict) -> dict:
     out = {**DEFAULT, **v}
-    for p in ('p1', 'p2'):
-        out[p] = {**DEFAULT[p], **v[p]} if v.get(p) else (DEFAULT[p] if p not in v else None)
+    for p in PHASES:
+        if v.get(p) is not None:
+            out[p] = {**(DEFAULT[p] or OPTIONAL[p]), **v[p]}
     return out
 
 
-def pick_best(runs: list) -> tuple:
-    """終わった run の中で、いちばん点の高い条件。戻り値 (run の id, 条件の中身)。何も終わっていなければ (None, {})。"""
+def ranking(runs: list) -> list:
+    """終わった run の条件を点の高い順に。[(点, run の id, 条件の中身), ...]"""
     cands = []
     for rid in runs:
         p = os.path.join(OUT, rid, 'result.json')
@@ -409,23 +453,27 @@ def pick_best(runs: list) -> tuple:
                 x = json.load(f)
             last = x['result'][list(x['result'])[-1]]
             cands += [(last[v['name']]['score'], rid, v) for v in x['run']['variants'] if v['name'] in last]
-    if not cands:
-        return None, {}
-    s, rid, v = max(cands, key=lambda c: c[0])
-    log(f"いちばん良かった条件: {rid}/{v['name']}（総合 {s:+.2f}）")
-    return rid, v
+    return sorted(cands, key=lambda c: -c[0])
 
 
 def resolve(run: dict) -> dict:
     """from_best = 前の run でいちばん良かった条件の設定に、この run の条件を上書きする。init が @best なら、その重みから始める。"""
     if not run.get('from_best'):
         return run
-    rid, best = pick_best(run['from_best'])
+    top = ranking(run['from_best'])
+    rid, best = top[0][1:] if top else (None, {})
+    if top:
+        log('ここまでの上位:', ' / '.join(f"{r}/{v['name']} {x:+.2f}" for x, r, v in top[:5]))
+    if run.get('mixes'):  # 割合の表 → 条件。名前は割合そのもの
+        where = {'p': 'adapter_production_current', **{k: f"{r}/{v['name']}" for k, (_, r, v) in zip('abcdef', top)}}
+        vs = [{**best, 'name': '+'.join(f'{k}{w:g}' for k, w in m.items()), 'mix': [[where[k], w] for k, w in m.items()]} for m in run['mixes'] if all(k in where for k in m)]
+        return {**run, 'variants': vs, 'best': [rid, best.get('name')]}
+    best = {k: x for k, x in best.items() if k != 'mix'}
     out = []
     for v in run['variants']:
-        x = {**best, **v, **{p: ({**(best.get(p) or {}), **v[p]} if v.get(p) else v[p]) for p in ('p1', 'p2') if p in v}}
+        x = {**best, **v, **{p: ({**(best.get(p) or {}), **v[p]} if v.get(p) is not None else None) for p in PHASES if p in v}}
         if x.get('init') == '@best':
-            x['init'] = f"{rid}/{best['name']}" if rid else 'production'
+            x.update(init=f"{rid}/{best['name']}" if rid else 'adapter_production_current', scale=v.get('scale', 1.0))
         out.append(x)
     return {**run, 'variants': out, 'best': [rid, best.get('name')]}
 
@@ -549,96 +597,268 @@ class Session:
         log(f'元のモデル自身の訳 {len(own)} 文（使わない {bad}）{time.time() - t:.0f} 秒')
         return own
 
-    def pack(self, enc: list, seed: int) -> list:
-        return self.M.pack(enc, LENGTH, LANES, random.Random(seed) if seed is not None else None)
-
-    def phase(self, ph: str, loras: list, own: dict) -> list:
-        """1 つの段階を 8 本同時に学習する。戻り値 = 台ごとの重み（検証損失が良い 3 つの平均、または最良の 1 つ）。"""
+    def run_steps(self, tag: str, kind: str, base, loras: list, batches: list, hs: list, off: int, every: int = 0, hook=None):
+        """8 本を 1 歩ずつそろえて学習する。hs[台] = 学習の強さ。束が先に尽きた台は待つ。戻り値 = 最後の重み（台の配列）。"""
         np, c, M = self.np, self.c, self.M
-        t0, parity = time.time(), {'p1': 0, 'p2': 1}[ph]
-        batches, vals = [], []
-        for v in self.pad:
-            h = v[ph]
-            if h is None:
-                batches.append([])
-            else:
-                rows = self.general_rows(self.rows[ph], v['general'], own)
-                bs = []
-                for ep in range(int(h['epochs'])):
-                    bs += self.pack(self.enc.epoch(rows, v['form'], parity, ep, v['ctx'], v['seed']), v['seed'] * 100 + ep)
-                batches.append(bs)
-            val = [e for i, r in enumerate(self.rows['val']) for e in [self.enc.row(r, ('app', 'train')[i % 2] if v['form'] == 'mix' else v['form'], None)] if e]
-            vals.append(self.pack(val, None))
         total = [len(b) for b in batches]
         longest = max(total)
-        fill = np.mean([(b['seg'] > 0).mean() for bs in batches for b in bs[:50]])
-        log(f'[{ph}] 束 {total} | 詰まり具合 {fill:.2f} | 用意 {time.time() - t0:.0f} 秒')
-        hs = [v[ph] or {**DEFAULT[ph], 'lr': 0.0} for v in self.pad]
-        hp = c.put([{**{k: np.float32(h[k]) for k in ('lr', 'ratio', 'wd', 'drop', 'neft', 'clip')}, 'seed': np.int32(v['seed'] * 10 + parity), 'scale': np.float32(2),
+        num = lambda h, k: np.float32(h.get(k, 0.0))
+        hp = c.put([{**{k: num(h, k) for k in ('lr', 'ratio', 'wd', 'drop', 'neft', 'clip', 'beta', 'nll')}, 'seed': np.int32(v['seed'] * 10 + off), 'scale': np.float32(2),
                      'total': np.int32(n), 'warm': np.float32(max(1, round(n * h['warm'])))} for v, h, n in zip(self.pad, hs, total)])
-        bases = {k: self.base[k] for k in {v['base'] for v in self.vs}}
-        base = next(iter(bases.values())) if len(bases) == 1 else c.put([self.host[v['base']] for v in self.pad])
-        lora = c.put(loras)
-        opt = c.put([M.adamw_init(l) for l in loras])
-        scale = c.put([np.float32(2)] * c.n)
-        first = c.val(base, lora, scale, vals)
-        snaps, zero, losses, t1 = [], {k: np.zeros_like(x) for k, x in next(b for b in batches if b)[0].items()}, [], time.time()
-        every = max(10, longest // 8)
+        lora, opt, losses, t = c.put(loras), c.put([M.adamw_init(l) for l in loras]), [], time.time()
         for s in range(longest):
-            lora, opt, loss = c.step(base, lora, opt, c.put([b[s] if s < len(b) else zero for b in batches]), hp, c.put([np.int32(s)] * c.n))
+            lora, opt, loss = c.step(kind, base, lora, opt, c.feed(batches, s), hp, c.put([np.int32(s)] * c.n))
             losses.append(loss)
             if s in (0, 20):
                 np.asarray(loss)
-                log(f'[{ph}] {s + 1} 歩目まで {time.time() - t1:.0f} 秒')
-            if (s + 1) % every == 0 or s + 1 == longest:
-                val = c.val(base, lora, scale, vals)
-                snaps.append({'step': s + 1, 'val': val, 'lora': c.jax.device_get(lora)})
+                log(f'[{tag}] {s + 1} 歩目まで {time.time() - t:.0f} 秒')
+            if s + 1 == longest or (s + 1) % (every or max(50, longest // 4)) == 0:
                 tr = np.stack([np.asarray(x) for x in losses])
                 live = np.arange(s + 1 - len(losses), s + 1)[:, None] < np.array(total)[None]  # 先に終わった条件の 0 は数えない
                 tr, losses = (tr * live).sum(0) / np.maximum(live.sum(0), 1), []
-                left = (time.time() - t1) / (s + 1) * (longest - s - 1)
-                log(f'[{ph}] {s + 1}/{longest} 残り {left / 60:.1f} 分 | 学習', ' '.join(f'{x:.3f}' for x in tr[:len(self.vs)]), '| 検証', ' '.join(f'{x:.4f}' for x in val[:len(self.vs)]))
+                log(f'[{tag}] {s + 1}/{longest} 残り {(time.time() - t) / (s + 1) * (longest - s - 1) / 60:.1f} 分 | 学習', self.row_of(tr, '.3f'), hook(s + 1, lora) if hook else '')
+        return lora
+
+    def row_of(self, xs, fmt: str) -> str:
+        return ' '.join('-' if x is None else format(float(x), fmt) for x in list(xs)[:len(self.vs)])
+
+    def on_host(self, lora) -> list:
+        """台の配列 → 台ごとの重みのリスト。"""
+        h = self.c.jax.device_get(lora)
+        return [{m: tuple(x[d] for x in ab) for m, ab in h.items()} for d in range(self.c.n)]
+
+    def bases(self):
+        """学習で土台にする重み（条件ごとに、元のまま か スマホの 4 ビット版）。"""
+        kinds = [v['base'] for v in self.pad]
+        return self.base[kinds[0]] if len(set(kinds)) == 1 else self.c.put([self.host[k] for k in kinds])
+
+    def vals(self) -> list:
+        """検証用の行（val）の束。書き方は条件に合わせる（mix は半々）。"""
+        form = lambda v, i: ('app', 'train')[i % 2] if v['form'] == 'mix' else v['form']
+        return [self.M.pack([e for i, r in enumerate(self.rows['val']) for e in [self.enc.row(r, form(v, i), None)] if e], LENGTH, LANES, None) for v in self.pad]
+
+    def twos(self):
+        return self.c.put([self.np.float32(2)] * self.c.n)
+
+    def sft(self, ph: str, loras: list, own: dict) -> list:
+        """Phase 1・2（訳の学習）。戻り値 = 台ごとの重み（検証損失が良い 3 つの途中の重みの平均、または最良の 1 つ）。"""
+        np, c, t0, off = self.np, self.c, time.time(), {'p1': 0, 'p2': 1}[ph]
+        batches = []
+        for v in self.pad:
+            h, bs = v[ph], []
+            rows = self.general_rows(self.rows[ph], v['general'], own) if h else []
+            for ep in range(int(h['epochs']) if h else 0):
+                bs += self.M.pack(self.enc.epoch(rows, v['form'], off, ep, v['ctx'], v['seed']), LENGTH, LANES, random.Random(v['seed'] * 100 + ep))
+            batches.append(bs)
+        fill = np.mean([(b['seg'] > 0).mean() for bs in batches for b in bs[:50]])
+        log(f'[{ph}] 束 {[len(b) for b in batches]} | 詰まり具合 {fill:.2f} | 用意 {time.time() - t0:.0f} 秒')
+        base, vals, two, snaps = self.bases(), self.vals(), self.twos(), []
+        first = c.val(base, c.put(loras), two, vals)
+
+        def hook(step, lora):
+            snaps.append({'val': c.val(base, lora, two, vals), 'lora': c.jax.device_get(lora)})
+            return '| 検証 ' + self.row_of(snaps[-1]['val'], '.4f')
+        self.run_steps(ph, 'sft', base, loras, batches, [v[ph] or {'warm': 0.1} for v in self.pad], off, max(10, max(map(len, batches)) // 8), hook)
         best, avg, low = zip(*[average(snaps, d) for d in range(c.n)])
-        after = c.val(base, c.put(list(avg)), scale, vals)
-        out = [a if x <= l + 0.001 else b for a, b, x, l in zip(avg, best, after, low)]
-        out = [o if v[ph] else l for o, v, l in zip(out, self.pad, loras)]
-        log(f'[{ph}] 検証損失 前', ' '.join(f'{x:.4f}' for x in first[:len(self.vs)]), '→ 最良', ' '.join(f'{x:.4f}' for x in low[:len(self.vs)]), '→ 平均', ' '.join(f'{x:.4f}' for x in after[:len(self.vs)]),
-            f'| {time.time() - t0:.0f} 秒')
+        after = c.val(base, c.put(list(avg)), two, vals)
+        out = [a if x <= y + 0.001 else b for a, b, x, y in zip(avg, best, after, low)]
+        log(f'[{ph}] 検証損失', self.row_of(first, '.4f'), '→ 最良', self.row_of(low, '.4f'), '→ 平均', self.row_of(after, '.4f'), f'| {time.time() - t0:.0f} 秒')
+        return [o if v[ph] else l for o, v, l in zip(out, self.pad, loras)]
+
+    # ---- 強化学習（Phase 3 CPO）
+    def translate_all(self, lora: dict, texts: list) -> list:
+        """1 つの重みで、たくさんの文を 8 台で手分けして訳す。長すぎる入力は空の訳。"""
+        c, ids = self.c, [self.enc.ids(p, True) for p in texts]
+        ok = [i for i, x in enumerate(ids) if len(x) <= BUCKETS[-1]]
+        out = [''] * len(ids)
+        gen = c.translate(self.base['bf16'], c.put([lora] * c.n), self.twos(), [[ids[i] for i in ok[d::c.n]] for d in range(c.n)], self.stops, self.max_new)
+        for d in range(c.n):
+            for i, g in zip(ok[d::c.n], gen[d]):
+                out[i] = text_of(self.tok, g)
         return out
 
+    def pairs(self, lora: dict, form: str) -> list:
+        """パイプラインの Phase 3 と同じ順番・同じ種で、対照ペア（いまの重みの誤訳・合成・候補集）を作る。"""
+        P, cfg, cc = self.P, self.cfg, self.cfg['training']['phase3_cpo']
+        seed, t = int(cc['seed']), time.time()
+
+        class Stub:  # パイプラインの関数がモデルに触るのは学習・評価の切り替えだけ。訳すところは下で差し替える
+            training = False
+            eval = train = lambda self, *a: self
+        P._translate_batched_safe = lambda model, tok, prompts, stop_ids, **kw: self.translate_all(lora, prompts)
+        P._PROMPT['form'] = 'train' if form == 'train' else 'app'
+        src = P._pair_sources(*(os.path.join(BUILD, self.pipe[k]) for k in ('train_phase2_jsonl', 'train_phase1_jsonl')))
+        rows, info = P._load_cpo_pairs(WORK, self.pipe)
+        rows, op = P._build_on_policy_cpo_rows(Stub(), self.tok, rows, cfg)
+        rows, pool = P._select_cpo_pool(rows, cc.get('claude_pool') or {}, seed + 53)
+        have = lambda: {(r['src_lang'], r['tgt_lang'], r['source']) for r in rows}
+        n = [len(rows)]
+        rows = rows + P._build_synthetic_cpo_pairs(src, cfg.get('audit_inversion_rules', []), max_per_kind=int(cc['synthetic_pairs']['max_per_kind']), seed=seed + 11, exclude_keys=have())[0]
+        n.append(len(rows))
+        rows = rows + P._build_onpolicy_cpo_pairs(Stub(), self.tok, src, cfg, self.stops, init_bs=64, max_sources=int(cc['onpolicy_negatives']['max_sources']), seed=seed + 23, exclude_keys=have())[0]
+        n.append(len(rows))
+        rows = rows + P._care_focus_cpo_pairs(src, max_per_kind=int(P._care_focus_cfg(cfg.get('data_prep') or {}).get('cpo_per_kind', 60)), seed=seed + 41, exclude_keys=have())[0]
+        n.append(len(rows))
+        rc = cc['repetition_pairs']
+        more = P._synth_repetition_pairs(src, max_per_kind=int(rc['synth_per_kind']), seed=seed + 31, exclude_keys=have())[0]
+        rows = rows + more
+        rows = rows + P._build_repetition_onpolicy_pairs(Stub(), self.tok, src, self.stops, init_bs=64, max_sources=int(rc['onpolicy_max_sources']), seed=seed + 37, exclude_keys=have())[0]
+        n.append(len(rows))
+        real = [r for r in rows if not P._is_synthetic_chosen(r)]
+        syn = sorted((r for r in rows if P._is_synthetic_chosen(r)), key=lambda r: -float(r.get('bt_chrf') or 0))
+        rows = real + syn[:int(float(cc.get('max_synthetic_chosen_ratio', 4.0)) * len(real))]
+        log(f"[cpo] 対の用意: 候補集 {pool} 誤訳へ差し替え {op['replaced']}/{op['total']} | 積み上げ {n} → {len(rows)} 組 | {time.time() - t:.0f} 秒")
+        return rows
+
+    def pair_batches(self, rows: list, form: str, ep: int, seed: int | None) -> list:
+        enc = []
+        for r in rows:
+            f = form if form != 'mix' else ('app', 'train')[(int(hashlib.md5(r['source'].encode('utf-8')).hexdigest()[:8], 16) + ep) % 2]
+            p = self.enc.ids(self.enc.prefix({**r, 'target': r['chosen']}, f, True), True)
+            two = [(p + self.enc.ids(r[k].strip() + '<|plamo:tag|>', False), len(p)) for k in ('chosen', 'rejected')]
+            if max(len(x) for x, _ in two) <= LENGTH:
+                enc += two
+        return self.M.pack(enc, LENGTH, LANES, random.Random(seed) if seed is not None else None, group=2, max_groups=PAIRS)
+
+    def cpo(self, loras: list) -> list:
+        """passes 回まで、1 回ごとに採否を決めながら進める（採否の決まりはパイプラインと同じ。落ちたらその回の前の重みに戻して終わる）。"""
+        P, c, cc, made = self.P, self.c, self.cfg['training']['phase3_cpo'], {}
+        rows = []
+        for v, l in zip(self.pad, loras):
+            if not v['cpo']:
+                rows.append([])
+                continue
+            k = (hashlib.sha1(b''.join(x.tobytes() for ab in l.values() for x in ab)).hexdigest(), v['form'] == 'train')
+            made[k] = made[k] if k in made else self.pairs(l, v['form'])
+            rows.append(made[k])
+        seed = int(cc['seed'])
+        hold = []
+        for rs in rows:  # 禁止・数字の対の 2 割は学習に使わず、採否の確認に回す
+            ix = [i for i, r in enumerate(rs) if P._is_faith_domain(r.get('domain', ''))]
+            random.Random(seed + 7).shuffle(ix)
+            hold.append(set(ix[:max(5, min(300, int(len(ix) * float(cc['faith_holdout_frac']))))]) if len(ix) >= 25 else set())
+        train = [[r for i, r in enumerate(rs) if i not in h] for rs, h in zip(rows, hold)]
+        held = [[r for i, r in enumerate(rs) if i in h] for rs, h in zip(rows, hold)]
+        base, vals, two = self.bases(), self.vals(), self.twos()
+        tb = [self.pair_batches(r, v['form'], 0, None) for r, v in zip(train, self.pad)]
+        hb = [self.pair_batches(r, v['form'], 0, None) for r, v in zip(held, self.pad)]
+        measure = lambda ls: (c.pref(base, ls, two, tb), c.pref(base, ls, two, hb), c.val(base, ls, two, vals))
+        alive, now = [bool(v['cpo']) for v in self.pad], measure(c.put(loras))
+        start = now[2]
+        for k in range(max(v['cpo']['passes'] for v in self.pad if v['cpo'])):
+            alive = [a and k < v['cpo']['passes'] for a, v in zip(alive, self.pad)]
+            if not any(alive):
+                break
+            batches = [[b for ep in range(v['cpo']['epochs']) for b in self.pair_batches(r, v['form'], ep, seed + v['seed'] * 100 + k * 10 + ep)] if a else [] for a, r, v in zip(alive, train, self.pad)]
+            new = self.run_steps(f'cpo{k + 1}', 'cpo', base, loras, batches, [v['cpo'] or {'warm': 0.1} for v in self.pad], 2 + k)
+            got, new = measure(new), self.on_host(new)
+            for d in range(c.n):
+                if alive[d]:
+                    ok, why = P._cpo_adoption(now[0][d], got[0][d], now[1][d], got[1][d], start[d] if k == 0 else now[2][d], got[2][d], float(cc['max_val_loss_increase']), float(cc['min_pref_acc']),
+                                              n_holdout=len(held[d]) or None, holdout_tol_pairs=int(cc.get('holdout_drop_tolerance_pairs', 1)))
+                    alive[d] = ok
+                    if ok:
+                        loras[d] = new[d]
+                        for x, y in zip(now, got):
+                            x[d] = y[d]
+                    if d < len(self.vs):
+                        log(f"[cpo{k + 1}] {self.vs[d]['name']}: {'採用' if ok else '見送り ' + why} | 対の正解 {got[0][d]:.3f} 取り置き {got[1][d]} 検証 {got[2][d]:.4f}")
+        return loras
+
+    # ---- 仕上げ（Phase 4）
+    def ann(self, loras: list) -> list:
+        """人手の実対訳と「忘れた文」（本番より損失が大きい介護の行）を、小さい学習率で 1 周。検証損失が上限より悪くなった条件は元に戻す。"""
+        P, c, ac, t0 = self.P, self.c, self.cfg['training']['phase4_annealing'], time.time()
+        leak = P.leak_keys_for_annealing(WORK, self.pipe)
+        fresh = lambda r: (r['src_lang'], r['tgt_lang'], norm(r['source'])) not in leak and (r['tgt_lang'], r['src_lang'], norm(r['target'])) not in leak
+        core = [r for r in read_jsonl(os.path.join(WORK, self.pipe['annealing_file'])) if r.get('source') and r.get('target') and fresh(r)] + P._annealing_extra_rows(WORK, ac, leak)
+        base, vals, two = self.bases(), self.vals(), self.twos()
+        cur = c.put(loras)
+        care = [r for r in {(r['src_lang'], r['tgt_lang'], norm(r['source'])): r for r in self.rows['p2'] if not is_general(r) and fresh(r)}.values() if self.enc.row(r, 'train', None)
+                and self.enc.row(r, 'app', None)]
+        enc = {f: [self.enc.row(r, f, None) for r in care] for f in ('train', 'app')}
+        prod = self.M.lora_load(os.path.join(WORK, 'adapter_production_current', 'adapter_model.safetensors'))
+        was = c.row_loss(self.base['bf16'], c.put([prod] * c.n), two, [enc['train'][d::c.n] for d in range(c.n)])
+        ref = self.np.zeros(len(care))
+        for d in range(c.n):
+            ref[d::c.n] = was[d]
+        now = c.row_loss(base, cur, two, [enc['train' if v['form'] == 'train' else 'app'] for v in self.pad])
+        batches, count = [], []
+        for d, v in enumerate(self.pad):
+            h = v['ann']
+            back = forgotten(care, now[d] - ref, int(h['forgot']), float((ac.get('recover') or {}).get('min_gap', 0.05))) if h else []
+            count.append(len(back))
+            batches.append([b for ep in range(h['epochs']) for b in self.M.pack(self.enc.epoch(core + back, v['form'], 1, ep, v['ctx'], v['seed'] + 77), LENGTH, LANES, random.Random(v['seed'] * 100 + 50 + ep))] if h else [])
+        log(f'[ann] 実対訳 {len(core)} 行 ＋ 忘れた文 {count[:len(self.vs)]} | 用意 {time.time() - t0:.0f} 秒')
+        pre = c.val(base, cur, two, vals)
+        new = self.run_steps('ann', 'sft', base, loras, batches, [v['ann'] or {'warm': 0.1} for v in self.pad], 9)
+        post, new = c.val(base, new, two, vals), self.on_host(new)
+        log('[ann] 検証損失', self.row_of(pre, '.4f'), '→', self.row_of(post, '.4f'))
+        return [n if v['ann'] and y <= x + float(ac['max_val_loss_increase']) else l for n, l, v, x, y in zip(new, loras, self.pad, pre, post)]
+
+    # ---- 全体
     def start_lora(self, v: dict) -> dict:
         if v['init'] == 'new':
             return self.M.lora_init(v['seed'])
-        d = {'production': os.path.join(WORK, 'adapter_production_current')}.get(v['init']) or os.path.join(OUT, v['init'])
-        x = self.M.lora_load(os.path.join(d, 'adapter_model.safetensors'))
-        return {m: (a, b * self.np.float32(v['scale'])) for m, (a, b) in x.items()}
+        x = self.M.lora_load(os.path.join(WORK if v['init'] == 'adapter_production_current' else OUT, v['init'], 'adapter_model.safetensors'))
+        return self.M.lora_mix([(x, v['scale'])])[0]
+
+    def reference(self) -> dict:
+        """物差し: 本番・元のモデル・本番を弱めたもの・前回の Phase 1（GPU で学習したもの）の点。1 回だけ測る。"""
+        path, c = os.path.join(TMP, 'ref.json'), self.c
+        if not os.path.exists(path):
+            prod, old = (self.M.lora_load(p) if os.path.exists(p) else None for p in (os.path.join(WORK, d, 'adapter_model.safetensors') for d in ('adapter_production_current', 'adapter_reboot_v2_phase1')))
+            cand = [('production', prod, 2.0), ('元のモデル', prod, 0.0), ('本番x0.8', prod, 1.6)] + ([('GPUのPhase1', old, 2.0)] if old else [])
+            cand = (cand + [(None, prod, 2.0)] * c.n)[:c.n]
+            ref = self.score(*map(list, zip(*cand)), 'ref')
+            with open(path, 'w', encoding='utf-8') as f:
+                json.dump(ref, f, ensure_ascii=False)
+        with open(path, encoding='utf-8') as f:
+            return json.load(f)
+
+    def keep(self, res: dict, loras: list, ref: dict) -> None:
+        for v, l in zip(self.vs, loras):
+            self.M.lora_save(l, os.path.join(self.dir, v['name']), os.path.join(WORK, 'adapter_production_current', 'adapter_config.json'))
+        with open(os.path.join(self.dir, 'result.json'), 'w', encoding='utf-8') as f:
+            json.dump({'run': self.run, 'result': res, 'ref': ref}, f, ensure_ascii=False, indent=1)
 
     def go(self) -> None:
-        c = self.c
-        prod = self.M.lora_load(os.path.join(WORK, 'adapter_production_current', 'adapter_model.safetensors'))
-        path = os.path.join(TMP, 'ref.json')
-        if os.path.exists(path):
-            ref = json.load(open(path, encoding='utf-8'))
-        else:  # 物差し: 本番・元のモデル・本番を弱めたもの・前回の Phase 1（GPU で学習したもの）
-            old = os.path.join(WORK, 'adapter_reboot_v2_phase1', 'adapter_model.safetensors')
-            cand = [('production', prod, 2.0), ('元のモデル', prod, 0.0), ('本番x0.8', prod, 1.6)] + ([('GPUのPhase1', self.M.lora_load(old), 2.0)] if os.path.exists(old) else [])
-            cand += [(None, prod, 2.0)] * (c.n - len(cand))
-            ref = self.score(*map(list, zip(*cand[:c.n])), 'ref')
-            json.dump(ref, open(path, 'w', encoding='utf-8'), ensure_ascii=False)
+        c, ref, res = self.c, self.reference(), {}
         self.show(ref, ref['production'])
-        own = self.own_targets() if any(v['general'] in ('self', 'both') for v in self.vs) else {}
-        loras = [self.start_lora(v) for v in self.pad]
         names = [v['name'] for v in self.vs] + [None] * (c.n - len(self.vs))
-        res = {}
-        for ph in ('p1', 'p2'):
-            if not any(v[ph] for v in self.vs):
-                continue
-            loras = self.phase(ph, loras, own)
-            res[ph] = self.show(self.score(names, loras, [2.0] * c.n, ph), ref['production'])
-            for v, l in zip(self.vs, loras):
-                self.M.lora_save(l, os.path.join(self.dir, v['name']), os.path.join(WORK, 'adapter_production_current', 'adapter_config.json'))
-            with open(os.path.join(self.dir, 'result.json'), 'w', encoding='utf-8') as f:
-                json.dump({'run': self.run, 'result': res, 'ref': ref}, f, ensure_ascii=False, indent=1)
+        loras = [self.start_lora(v) for v in self.pad]
+        if any(v.get('mix') for v in self.vs):  # 重みの混ぜ合わせだけの run
+            loras = [self.mixed(v) for v in self.pad]
+            res['mix'] = self.show(self.score(names, loras, [2.0] * c.n, 'mix'), ref['production'])
+            return self.keep(res, loras, ref)
+        own = self.own_targets() if any(v['general'] in ('self', 'both') and (v['p1'] or v['p2']) for v in self.vs) else {}
+        for ph in PHASES:
+            if any(v[ph] is not None for v in self.vs):
+                loras = self.cpo(loras) if ph == 'cpo' else self.ann(loras) if ph == 'ann' else self.sft(ph, loras, own)
+                res[ph] = self.show(self.score(names, loras, [2.0] * c.n, ph), ref['production'])
+                self.keep(res, loras, ref)
+
+    def mixed(self, v: dict) -> dict:
+        """mix = [[アダプターの場所, 割合], ...]。足した結果を大きさ 32 の LoRA に戻す。"""
+        l, kept = self.M.lora_mix([(self.start_lora({'init': p, 'scale': 1.0}), w) for p, w in v['mix']])
+        if v is not self.pad[-1] or len(self.vs) == self.c.n:
+            log(f"[mix] {v['name']}: 残った割合 {kept:.4f}")
+        return l
+
+
+def norm(t: str) -> str:
+    import unicodedata
+    return re.sub(r'\s+', ' ', unicodedata.normalize('NFKC', t or '')).strip()
+
+
+def forgotten(rows: list, gap, cap: int, least: float) -> list:
+    """損失の差 gap が least 以上の行を、差の大きい順に cap 行まで。方向が偏らないよう 1 行ずつ取る（パイプラインの _forgotten_rows と同じ選び方）。"""
+    by = {}
+    for i, r in enumerate(rows):
+        if gap[i] >= least:
+            by.setdefault((r['src_lang'], r['tgt_lang']), []).append((float(gap[i]), i))
+    qs = [sorted(v, reverse=True) for _, v in sorted(by.items())]
+    return [rows[q[j][1]] for j in range(max(map(len, qs), default=0)) for q in qs if j < len(q)][:cap]
 
 
 def main(argv: list) -> int:

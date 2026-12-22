@@ -1,8 +1,8 @@
 {
  "ready": true,
- "n": 1,
+ "n": 2,
  "idle_min": 40,
- "note": "runs の説明は runner/tpu_train.py。form: train=判定の書き方 / app=アプリの書き方 / mix=半々。general: 一般文（TED）の訳を human=人の訳 / self=元のモデル自身の訳 / none=使わない / both=両方。ctx=日ネの行に前の会話と似た例文を付ける割合。from_best=前の run でいちばん良かった条件に上書き",
+ "note": "runs の説明は runner/tpu_train.py。form: train=判定の書き方 / app=アプリの書き方 / mix=半々。general: 一般文（TED）の訳を human=人の訳 / self=元のモデル自身の訳 / none=使わない / both=両方。ctx=日ネの行に前の会話と似た例文を付ける割合。from_best=前の run でいちばん良かった条件に上書き。cpo=強化学習（正しい訳と誤った訳の対）、ann=仕上げ（人手の実対訳と忘れた文）。mixes=上位（a・b・c…）と本番（p）の重みを割合で足す",
  "runs": [
   {"id": "r1", "variants": [
    {"name": "mix-human"},
@@ -12,27 +12,47 @@
    {"name": "mix-ctx", "ctx": 0.4},
    {"name": "train-human", "form": "train"},
    {"name": "app-q4", "form": "app", "base": "q4"},
-   {"name": "prod08", "init": "production", "scale": 0.8, "p1": {"epochs": 1, "lr": 4e-5, "ratio": 2.0, "neft": 0.0}, "p2": {"epochs": 1}}
+   {"name": "prod08", "init": "adapter_production_current", "scale": 0.8, "p1": {"epochs": 1, "lr": 4e-05, "ratio": 2.0, "neft": 0.0}, "p2": {"epochs": 1}}
   ]},
   {"id": "r2", "from_best": ["r1"], "variants": [
    {"name": "seed2", "seed": 2},
-   {"name": "lr-half", "p1": {"lr": 6e-5}},
-   {"name": "lr-more", "p1": {"lr": 2e-4}},
+   {"name": "lr-half", "p1": {"lr": 6e-05}},
+   {"name": "lr-more", "p1": {"lr": 0.0002}},
    {"name": "ep1", "p1": {"epochs": 1}},
    {"name": "ep3", "p1": {"epochs": 3}},
    {"name": "no-noise", "p1": {"neft": 0.0, "drop": 0.0}},
    {"name": "drop10", "p1": {"drop": 0.1}, "p2": {"drop": 0.1}},
-   {"name": "p2-more", "p2": {"lr": 5e-5, "epochs": 3}}
+   {"name": "p2-more", "p2": {"lr": 5e-05, "epochs": 3}}
   ]},
   {"id": "r3", "from_best": ["r1", "r2"], "variants": [
-   {"name": "p10-lr2", "init": "production", "scale": 1.0, "p1": {"epochs": 1, "lr": 2e-5, "ratio": 2.0, "neft": 0.0}, "p2": {"epochs": 1}},
-   {"name": "p10-lr5", "init": "production", "scale": 1.0, "p1": {"epochs": 1, "lr": 5e-5, "ratio": 2.0, "neft": 0.0}, "p2": {"epochs": 1}},
-   {"name": "p08-lr2", "init": "production", "scale": 0.8, "p1": {"epochs": 1, "lr": 2e-5, "ratio": 2.0, "neft": 0.0}, "p2": {"epochs": 1}},
-   {"name": "p08-lr5", "init": "production", "scale": 0.8, "p1": {"epochs": 1, "lr": 5e-5, "ratio": 2.0, "neft": 0.0}, "p2": {"epochs": 1}},
-   {"name": "p08-lr12", "init": "production", "scale": 0.8, "p1": {"epochs": 1, "lr": 1.2e-4, "ratio": 2.0, "neft": 0.0}, "p2": {"epochs": 1}},
-   {"name": "p06-lr5", "init": "production", "scale": 0.6, "p1": {"epochs": 1, "lr": 5e-5, "ratio": 2.0, "neft": 0.0}, "p2": {"epochs": 1}},
-   {"name": "p08-lr5-ep2", "init": "production", "scale": 0.8, "p1": {"epochs": 2, "lr": 5e-5, "ratio": 2.0, "neft": 0.0}, "p2": {"epochs": 1}},
-   {"name": "p08-p2only", "init": "production", "scale": 0.8, "p1": null, "p2": {"epochs": 2}}
+   {"name": "p10-lr2", "init": "adapter_production_current", "scale": 1.0, "p1": {"epochs": 1, "lr": 2e-05, "ratio": 2.0, "neft": 0.0}, "p2": {"epochs": 1}},
+   {"name": "p10-lr5", "init": "adapter_production_current", "scale": 1.0, "p1": {"epochs": 1, "lr": 5e-05, "ratio": 2.0, "neft": 0.0}, "p2": {"epochs": 1}},
+   {"name": "p08-lr2", "init": "adapter_production_current", "scale": 0.8, "p1": {"epochs": 1, "lr": 2e-05, "ratio": 2.0, "neft": 0.0}, "p2": {"epochs": 1}},
+   {"name": "p08-lr5", "init": "adapter_production_current", "scale": 0.8, "p1": {"epochs": 1, "lr": 5e-05, "ratio": 2.0, "neft": 0.0}, "p2": {"epochs": 1}},
+   {"name": "p08-lr12", "init": "adapter_production_current", "scale": 0.8, "p1": {"epochs": 1, "lr": 0.00012, "ratio": 2.0, "neft": 0.0}, "p2": {"epochs": 1}},
+   {"name": "p06-lr5", "init": "adapter_production_current", "scale": 0.6, "p1": {"epochs": 1, "lr": 5e-05, "ratio": 2.0, "neft": 0.0}, "p2": {"epochs": 1}},
+   {"name": "p08-lr5-ep2", "init": "adapter_production_current", "scale": 0.8, "p1": {"epochs": 2, "lr": 5e-05, "ratio": 2.0, "neft": 0.0}, "p2": {"epochs": 1}},
+   {"name": "p08-p2only", "init": "adapter_production_current", "scale": 0.8, "p1": null, "p2": {"epochs": 2}}
+  ]},
+  {"id": "r4", "from_best": ["r1", "r2", "r3"], "variants": [
+   {"name": "cpo2-ann", "p1": null, "p2": null, "init": "@best", "cpo": {}, "ann": {}},
+   {"name": "cpo1-ann", "p1": null, "p2": null, "init": "@best", "cpo": {"passes": 1}, "ann": {}},
+   {"name": "cpo4-ann", "p1": null, "p2": null, "init": "@best", "cpo": {"passes": 4}, "ann": {}},
+   {"name": "cpo2-only", "p1": null, "p2": null, "init": "@best", "cpo": {}, "ann": null},
+   {"name": "ann-only", "p1": null, "p2": null, "init": "@best", "cpo": null, "ann": {}},
+   {"name": "cpo2-lr2-ann", "p1": null, "p2": null, "init": "@best", "cpo": {"lr": 1.2e-05}, "ann": {}},
+   {"name": "cpo2-nll2-ann", "p1": null, "p2": null, "init": "@best", "cpo": {"nll": 2.0}, "ann": {}},
+   {"name": "cpo2-ann-lr3", "p1": null, "p2": null, "init": "@best", "cpo": {}, "ann": {"lr": 3e-05}}
+  ]},
+  {"id": "m1", "from_best": ["r1", "r2", "r3", "r4"], "mixes": [
+   {"a": 0.9},
+   {"a": 0.8},
+   {"a": 0.8, "p": 0.2},
+   {"a": 0.6, "p": 0.4},
+   {"a": 0.4, "p": 0.6},
+   {"a": 0.5, "b": 0.5},
+   {"a": 0.34, "b": 0.33, "c": 0.33},
+   {"a": 0.4, "b": 0.3, "p": 0.3}
   ]}
  ]
 }

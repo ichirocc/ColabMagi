@@ -232,46 +232,56 @@ def token_nll(base, h, targets, chunk: int = 0):
 
 # ---------------------------------------------------------------- 詰め合わせ（長さの違う文を 1 本の決まった長さに詰める）
 
-def pack(rows: list, length: int, per_batch: int, rng, max_items: int = 0) -> list:
+def pack(rows: list, length: int, per_batch: int, rng, group: int = 1, max_groups: int = 0) -> list:
     """rows = [(ids, n_prompt), ...] を、長さ length の列 per_batch 本ずつの束にする。
-    戻り値: 束のリスト。1 束 = {'ids', 'tgt', 'w', 'seg', 'pos', 'slen'}（どれも [per_batch, length]）。
-    w = 訳の語だけ 1（学習で数える所）。seg = 何番目の文か（0 = 詰め物）。文どうしは互いに見えない。
-    rng があれば順番を混ぜる。文は切らない（length より長い文は捨てずに呼び出し側で除く）。"""
-    order = list(range(len(rows)))
+    戻り値: 束のリスト。1 束 = {'ids', 'tgt', 'w', 'seg', 'pos', 'slen', 'row'}（どれも [per_batch, length]）。
+    w = 訳の語だけ 1（学習で数える所）。seg = 何番目の文か（0 = 詰め物）。文どうしは互いに見えない。row = 束の中での通し番号 + 1
+    （rows の番号は束の外の一覧 b['rows'] で引く）。group = 2 なら rows を 2 つ組（正しい訳・誤った訳）とみなし、同じ束に入れて並び順も保つ。
+    max_groups = 1 束に入れる組の上限。rng があれば組の順番を混ぜる。文は切らない（length より長い文は呼び出し側で除く）。"""
+    order = list(range(len(rows) // group))
     if rng is not None:
         rng.shuffle(order)
     batches = []
-    cur = [[0, []] for _ in range(per_batch)]
+    cur, items = [0] * per_batch, []  # 列ごとの埋まった長さ、(列, 始まり, rows の番号)
 
     def flush():
-        z = {k: np.zeros((per_batch, length), np.int32) for k in ('ids', 'tgt', 'seg', 'pos', 'slen')}
+        z = {k: np.zeros((per_batch, length), np.int32) for k in ('ids', 'tgt', 'seg', 'pos', 'slen', 'row')}
         z['w'] = np.zeros((per_batch, length), np.float32)
-        for b, (_, items) in enumerate(cur):
-            at = 0
-            for s, i in enumerate(items, 1):
-                ids, np_ = rows[i]
-                n = len(ids)
-                z['ids'][b, at:at + n] = ids
-                z['tgt'][b, at:at + n - 1] = ids[1:]
-                z['w'][b, at + np_ - 1:at + n - 1] = 1.0
-                z['seg'][b, at:at + n] = s
-                z['pos'][b, at:at + n] = np.arange(n)
-                z['slen'][b, at:at + n] = n
-                at += n
+        for s, (b, at, i) in enumerate(items, 1):
+            ids, np_ = rows[i]
+            n = len(ids)
+            z['ids'][b, at:at + n] = ids
+            z['tgt'][b, at:at + n - 1] = ids[1:]
+            z['w'][b, at + np_ - 1:at + n - 1] = 1.0
+            z['seg'][b, at:at + n] = z['row'][b, at:at + n] = s
+            z['pos'][b, at:at + n] = np.arange(n)
+            z['slen'][b, at:at + n] = n
+        z['rows'] = [i for _, _, i in items]
         batches.append(z)
 
-    for i in order:
-        n = len(rows[i][0])
-        assert n <= length, (n, length)
-        room = [c for c in cur if c[0] + n <= length]
-        if not room or (max_items and sum(len(c[1]) for c in cur) >= max_items):
+    def place(g):
+        c, out = list(cur), []
+        for i in range(g * group, g * group + group):
+            n = len(rows[i][0])
+            assert n <= length, (n, length)
+            room = [b for b in range(per_batch) if c[b] + n <= length]
+            if not room:
+                return None
+            b = max(room, key=lambda b: c[b])  # いちばん埋まっている列へ入れる（すき間を減らす）
+            out.append((b, c[b], i))
+            c[b] += n
+        return c, out
+
+    for g in order:
+        p = None if max_groups and len(items) >= max_groups * group else place(g)
+        if p is None:
             flush()
-            cur = [[0, []] for _ in range(per_batch)]
-            room = cur
-        lane = max(room, key=lambda c: c[0])  # いちばん埋まっている列へ入れる（すき間を減らす）
-        lane[0] += n
-        lane[1].append(i)
-    if any(c[1] for c in cur):
+            cur, items = [0] * per_batch, []
+            p = place(g)
+            assert p, '1 つの束に入りません'
+        cur = p[0]
+        items += p[1]
+    if items:
         flush()
     return batches
 
@@ -296,6 +306,47 @@ def pack_nll(base, lora, scale, ropes, b, key=None, p=0.0, neft=0.0, remat=False
         noise = jax.random.uniform(k2, (*b['ids'].shape, D), jnp.float32, -1, 1) * mag[..., None]
     h = hidden(base, lora, scale, b['ids'], cs, mask, key, p, noise, remat)
     return token_nll(base, h, b['tgt'], chunk)
+
+
+def row_logp(nll, b, n: int):
+    """束の中の文ごとの、訳の語の平均の対数確率 [n] と、文があるか [n]。n = 束に入る文の数の上限。"""
+    ix = jnp.where(b['w'] > 0, b['row'], 0).ravel()
+    tot = jax.ops.segment_sum((nll * b['w']).ravel(), ix, n + 1)[1:]
+    cnt = jax.ops.segment_sum(b['w'].ravel(), ix, n + 1)[1:]
+    return -tot / jnp.maximum(cnt, 1), cnt > 0
+
+
+def cpo_loss(nll, b, n_pairs: int, beta, nll_w):
+    """対照選好最適化（CPO）: −log σ(β·(正しい訳の平均対数確率 − 誤った訳の平均対数確率)) ＋ nll_w × 正しい訳の損失。パイプラインの Phase 3 と同じ式。
+    束は pack(group=2) のもの（文の並びは 正・誤・正・誤…）。戻り値 (損失, (正しい訳を選んだ組の数, 組の数))。"""
+    lp, has = row_logp(nll, b, 2 * n_pairs)
+    c, r, on = lp[0::2], lp[1::2], has[0::2]
+    n = jnp.maximum(on.sum(), 1)
+    loss = ((-jax.nn.log_sigmoid(beta * (c - r)) - nll_w * c) * on).sum() / n
+    return loss, (((c > r) & on).sum(), on.sum())
+
+
+def lora_mix(parts: list, r: int = 32) -> tuple:
+    """parts = [(重み, 割合), ...]。それぞれの追加学習が足す行列を割合どおりに足し、大きさ r の LoRA に戻す（特異値分解）。
+    戻り値 (重み, 残った割合)。割合の合計が 1 でなくてもよい（1 未満 = 全体を弱める）。"""
+    if len(parts) == 1:
+        l, w = parts[0]
+        return {m: (a, b * np.float32(w)) for m, (a, b) in l.items()}, 1.0
+    out, kept, full = {}, 0.0, 0.0
+    for m in parts[0][0]:
+        A, B = [], []
+        for i in range(N_LAYERS):
+            a = np.concatenate([np.asarray(l[m][0][i], np.float32) for l, _ in parts])
+            b = np.concatenate([np.asarray(l[m][1][i], np.float32) * np.float32(w) for l, w in parts], 1)
+            qa, ra = np.linalg.qr(a.T)
+            qb, rb = np.linalg.qr(b)
+            u, s, vt = np.linalg.svd(rb @ ra.T)
+            kept, full = kept + float((s[:r] ** 2).sum()), full + float((s ** 2).sum())
+            q = np.sqrt(s[:r])
+            A.append((q[:, None] * vt[:r]) @ qa.T)
+            B.append(qb @ (u[:, :r] * q))
+        out[m] = (np.stack(A).astype(np.float32), np.stack(B).astype(np.float32))
+    return out, kept / max(full, 1e-30)
 
 
 # ---------------------------------------------------------------- 翻訳（貪欲・控えつき）

@@ -82,6 +82,32 @@ def regate_only(work: str) -> str:
     return ''
 
 
+REGATE_DONE = 'magi_flags/regate_done.json'
+
+
+def regate_token(work: str, rules_path: str) -> str:
+    """判定の規則を変えたあと、同じ候補を判定だけやり直すための 1 回きりの合図（rules の colab.regate_token）。
+    まだ使っていない合図があり、候補が前回の判定のときのままなら、その合図を返す（'' = 当てはまらない）。"""
+    try:
+        tok = str((json.load(open(rules_path, encoding='utf-8')).get('colab') or {}).get('regate_token') or '')
+        if not tok:
+            return ''
+        done_p = os.path.join(work, REGATE_DONE)
+        done = json.load(open(done_p, encoding='utf-8')).get('token') if os.path.isfile(done_p) else ''
+        rep = os.path.join(work, 'stat_eval_2000_reboot_v2.json')
+        adp = os.path.join(work, 'adapter_reboot_v2', 'adapter_model.safetensors')
+        if tok == done or not (os.path.isfile(rep) and os.path.isfile(adp)) or os.path.getmtime(rep) < os.path.getmtime(adp):
+            return ''
+        return tok
+    except (OSError, ValueError):
+        return ''
+
+
+def mark_regate_done(work: str, tok: str) -> None:
+    os.makedirs(os.path.join(work, 'magi_flags'), exist_ok=True)
+    json.dump({'token': tok, 'ts': int(time.time())}, open(os.path.join(work, REGATE_DONE), 'w', encoding='utf-8'))
+
+
 def _code_sha() -> str:
     """いま動いているコードの版（どの修正が入った実行かをログから分かるように）。"""
     try:
@@ -219,6 +245,11 @@ def main() -> int:
             print(f'⏯️ 前回の続きから再開します: {queue}（{requested} のうち終わった分は保存済み）', flush=True)
         elif requested == ROUND:
             _why = regate_only(work)
+            _tok = '' if _why else regate_token(work, os.path.join(os.path.dirname(HERE), 'pipeline', 'reboot_v2_rules.json'))
+            if _tok:
+                mark_regate_done(work, _tok)
+                requested, queue = 'gate', ['gate']
+                print(f'🔁 判定の規則が変わりました（{_tok}）。候補は同じなので、学習はせず判定だけをやり直します', flush=True)
             if _why:
                 requested, queue = 'gate', ['gate']
                 print(f'🔁 前回の判定は測れなかった条件で止まりました（{_why[:80]}）。候補は同じなので、学習はせず判定だけをやり直します', flush=True)

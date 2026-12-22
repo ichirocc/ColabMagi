@@ -1,5 +1,6 @@
 {
   "version": "reboot_v2_stage1_clean_slate_v3_2_anti_spin",
+  "colab": {"_note": "判定の規則を変えたときだけ値を変える。Colab の次の実行は、候補が同じなら学習をせず判定だけをやり直す（1 回きり）", "regate_token": "20261222-care-ref-guard"},
   "lora": {
     "r": 32,
     "lora_alpha": 64,
@@ -8992,6 +8993,12 @@
       "flores_min_delta_guard": -0.1,
       "flores_promote_delta_ge": 0.3,
       "glossary_eval_min_pass_rate": 0.9,
+      "care_ref_guard": {
+        "_note": "ユーザー選択 2026-12-22: 介護 200 問の chrF++ は、有意に悪い（差<0 かつ p<alpha）とき、または hard_floor より悪いときだけ昇格を止める。以前は固定 -0.20（200 問では誤差で止まる）",
+        "mode": "significant",
+        "alpha": 0.05,
+        "hard_floor": -1.0
+      },
       "app_preprocess": {
         "ne_numbers": true,
         "_note": "ColabMagi 2026-12-21 ユーザー選択: 判定ではアプリと同じ前処理（ネパール語の数詞→アラビア数字, MagiTranslator NeNumberNormalizer）を原文に通す。採点は元の原文で行う。"

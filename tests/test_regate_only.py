@@ -29,3 +29,34 @@ def test_no_regate_when_candidate_changed(tmp_path):
 
 def test_no_regate_without_files(tmp_path):
     assert colab_run.regate_only(str(tmp_path)) == ''
+
+
+def test_care_ref_guard_modes():
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'pipeline'))
+    import reboot_v2_pipeline as P
+    sig = {'care_ref_guard': {'mode': 'significant', 'alpha': 0.05, 'hard_floor': -1.0}}
+    assert P._care_ref_guard_ok(-0.54, 0.254, sig)            # 誤差の範囲 → 止めない
+    assert not P._care_ref_guard_ok(-0.54, 0.01, sig)         # 有意に悪い → 止める
+    assert not P._care_ref_guard_ok(-1.2, 0.30, sig)          # 下限より悪い → 止める
+    assert P._care_ref_guard_ok(+0.3, 0.01, sig)              # 良いほうに有意 → 止めない
+    assert not P._care_ref_guard_ok(-0.54, None, sig)         # p が無ければ今までの基準
+    assert not P._care_ref_guard_ok(-0.54, 0.254, {})         # 設定なし = 固定 -0.20
+    assert P._care_ref_guard_ok(-0.10, 0.254, {})
+
+
+def test_regate_token_once(tmp_path):
+    work = _mk(tmp_path, ['CareRef'])
+    rep = tmp_path / 'stat_eval_2000_reboot_v2.json'
+    rep.write_text('{}')
+    rules = tmp_path / 'rules.json'
+    rules.write_text(json.dumps({'colab': {'regate_token': 't1'}}))
+    assert colab_run.regate_token(work, str(rules)) == 't1'
+    colab_run.mark_regate_done(work, 't1')
+    assert colab_run.regate_token(work, str(rules)) == ''            # 同じ合図は 1 回だけ
+    rules.write_text(json.dumps({'colab': {'regate_token': 't2'}}))
+    assert colab_run.regate_token(work, str(rules)) == 't2'
+    old = time.time() - 500
+    os.utime(rep, (old, old))
+    assert colab_run.regate_token(work, str(rules)) == ''            # 候補が判定より新しい（学習し直した）→ 使わない
+    rules.write_text('{}')
+    assert colab_run.regate_token(work, str(rules)) == ''

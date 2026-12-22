@@ -5686,6 +5686,23 @@ def _near_same_outputs(xs, ys) -> bool:
     return min(rs) >= 0.4 and sum(rs) / len(rs) >= 0.75 and all(bool(a.strip()) == bool(b.strip()) for a, b in zip(xs, ys))
 
 
+def _care_ref_guard_ok(delta: float, p_two_sided, gate: dict) -> bool:
+    """介護 200 問（CareRef-200）の chrF++ の守り。
+    [ユーザー選択 2026-12-22] 200 問では差が ±1 程度ぶれ、固定の -0.20 は誤差で止まる（-0.54・p=0.25 で、同じ問題の COMET は候補が上）。
+    mode='significant': 差が有意に悪い（差 < 0 かつ p < alpha）とき、または下限（hard_floor, -1.0）より悪いときだけ止める。
+    mode='fixed'（設定が無いとき）: 今までどおり care_ref_min_delta_guard（-0.20）より悪ければ止める。"""
+    g = gate.get('care_ref_guard') or {}
+    if str(g.get('mode', 'fixed')) != 'significant':
+        return float(delta) >= float(gate.get('care_ref_min_delta_guard', -0.20))
+    if float(delta) < float(g.get('hard_floor', -1.0)):
+        return False
+    try:
+        sig_worse = float(delta) < 0.0 and float(p_two_sided) < float(g.get('alpha', 0.05))
+    except (TypeError, ValueError):
+        sig_worse = float(delta) < float(gate.get('care_ref_min_delta_guard', -0.20))  # p が無いときは今までの基準
+    return not sig_worse
+
+
 def _model_is_half(model) -> bool:
     """重みのどれかが半精度（bf16/fp16）か。最初の重みだけを見ると、LoRA や埋め込みが fp32 のままのモデルで見誤る。"""
     try:
@@ -6114,7 +6131,7 @@ def run_blind_statistical_gate_2000(
                         'delta_overall': _cr_delta,
                         'delta_by_dir': {d: (round(_crc_s[d] - _crb_s[d], 3) if _crc_s.get(d) is not None and _crb_s.get(d) is not None else None) for d in DIRS},
                     }
-                    care_ref_guard_ok = (_cr_delta >= float(gate.get('care_ref_min_delta_guard', -0.20)))
+                    care_ref_guard_ok = _care_ref_guard_ok(_cr_delta, (_cr_ob or {}).get('p_two_sided'), gate)
                     _blind_ni_cr = (mcnemar_blind['net_gain'] >= 0 and reg_rate <= float(gate['max_regression_rate']))
                     care_ref_promote_ok = _blind_ni_cr and (
                         _cr_delta >= float(gate.get('care_ref_promote_delta_ge', 0.50))

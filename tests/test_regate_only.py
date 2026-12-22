@@ -60,3 +60,22 @@ def test_regate_token_once(tmp_path):
     assert colab_run.regate_token(work, str(rules)) == ''            # 候補が判定より新しい（学習し直した）→ 使わない
     rules.write_text('{}')
     assert colab_run.regate_token(work, str(rules)) == ''
+
+
+def test_care_ref_anchor_seeded_once_from_previous_gate(tmp_path):
+    import json
+    import importlib
+    pl = importlib.import_module('pipeline.reboot_v2_pipeline') if 'pl' not in globals() else globals()['pl']
+    items = [{'src': 'a', 'sl': 'ja', 'tl': 'ne', 'ref': 'x'}, {'src': 'b', 'sl': 'ja', 'tl': 'vi', 'ref': 'y'}]
+    w = str(tmp_path)
+    assert pl._care_ref_anchor(w, items, 'adapter_x') is None  # 前回の出力が無ければ作らない
+    json.dump({'baseline': 'adapter_production_current', 'items': [dict(items[0], cand='c1', base='b1'), dict(items[1], cand='c2', base='b2')]},
+              open(tmp_path / 'stat_eval_care_ref_outputs_adapter_x.json', 'w'))
+    anc = pl._care_ref_anchor(w, items, 'adapter_x')
+    assert anc['preds'] == ['b1', 'b2']
+    # 2 回目は出力ファイルが書き換わっていても、最初の訳のまま
+    json.dump({'baseline': 'z', 'items': [dict(items[0], cand='c1', base='NEW'), dict(items[1], cand='c2', base='NEW')]},
+              open(tmp_path / 'stat_eval_care_ref_outputs_adapter_x.json', 'w'))
+    assert pl._care_ref_anchor(w, items, 'adapter_x')['preds'] == ['b1', 'b2']
+    # 問題が変わったら使わない
+    assert pl._care_ref_anchor(w, items[:1], 'adapter_x') is None

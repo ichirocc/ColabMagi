@@ -5686,6 +5686,28 @@ def _near_same_outputs(xs, ys) -> bool:
     return min(rs) >= 0.4 and sum(rs) / len(rs) >= 0.75 and all(bool(a.strip()) == bool(b.strip()) for a, b in zip(xs, ys))
 
 
+def _care_ref_anchor(work_dir: str, items: list, cand_name: str):
+    """累積の低下を見るための固定の比較相手（昇格前の本番の CareRef 訳）。表示専用で、合否には使わない。
+    care_ref_anchor.json が無ければ、前回のゲートの出力（stat_eval_care_ref_outputs_*.json の base 訳）から 1 回だけ作る。
+    問題の並びが今の CareRef と違うときは使わない（None）。"""
+    import os
+    import time
+    path = os.path.join(work_dir, 'care_ref_anchor.json')
+    srcs = [x['src'] for x in items]
+    anc = _read_json_safe(path)
+    if not (isinstance(anc, dict) and anc.get('preds')):
+        prev = _read_json_safe(os.path.join(work_dir, f'stat_eval_care_ref_outputs_{cand_name}.json'))
+        its = (prev or {}).get('items') if isinstance(prev, dict) else None
+        if not its or [x.get('src') for x in its] != srcs or not all(isinstance(x.get('base'), str) for x in its):
+            return None
+        anc = {'label': f"{prev.get('baseline', '前の本番')}（{time.strftime('%Y-%m-%d', time.gmtime())} より前の本番）",
+               'srcs': srcs, 'preds': [x['base'] for x in its]}
+        _write_json_safe(path, anc)
+    if anc.get('srcs') != srcs or len(anc['preds']) != len(srcs):
+        return None
+    return anc
+
+
 def _care_ref_guard_ok(delta: float, p_two_sided, gate: dict) -> bool:
     """介護 200 問（CareRef-200）の chrF++ の守り。
     [ユーザー選択 2026-12-22] 200 問では差が ±1 程度ぶれ、固定の -0.20 は誤差で止まる（-0.54・p=0.25 で、同じ問題の COMET は候補が上）。
@@ -6137,6 +6159,20 @@ def run_blind_statistical_gate_2000(
                         _cr_delta >= float(gate.get('care_ref_promote_delta_ge', 0.50))
                         or (_cr_delta > 0.0 and float(_cr_ob['p_two_sided']) < 0.05)
                     )
+                    try:  # 累積の低下の表示（合否には使わない）。出力ファイルを書き換える前に読む
+                        _anc = _care_ref_anchor(work_dir, _cr_items, cand_name)
+                        if _anc:
+                            _anc_b = _bootstrap_by_dir(_sacrebleu, _cr_keys, _crc, _anc['preds'], _cr_refs, DIRS,
+                                                       n_boot=int(stat_cfg.get('bootstrap_samples', 1000)))
+                            _anc_s = _cr_score(_anc['preds'])
+                            care_ref_summary['vs_anchor'] = {
+                                'label': _anc.get('label'), 'anchor': _anc_s, 'bootstrap': _anc_b,
+                                'delta_overall': round(float(_anc_b['overall']['delta']), 3),
+                                'delta_by_dir': {d: (round(_crc_s[d] - _anc_s[d], 3) if _crc_s.get(d) is not None and _anc_s.get(d) is not None else None) for d in DIRS}}
+                            print(f"🧭 [CareRef-200 累積・参考] 固定の比較相手（{_anc.get('label')}）との差 {care_ref_summary['vs_anchor']['delta_overall']:+.2f} "
+                                  f"(p={_anc_b['overall']['p_two_sided']}) | by_dir={care_ref_summary['vs_anchor']['delta_by_dir']}")
+                    except Exception as _ance:
+                        print(f'ℹ️ CareRef-200 の累積比較は省略: {type(_ance).__name__}: {_ance}')
                     with open(os.path.join(work_dir, f'stat_eval_care_ref_outputs_{cand_name}.json'), 'w', encoding='utf-8') as _fcr:
                         json.dump({'candidate': cand_name, 'baseline': base_name, 'summary': care_ref_summary,
                                    'items': [dict(x, cand=_crc[i], base=_crb[i]) for i, x in enumerate(_cr_items)]},

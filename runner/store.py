@@ -92,6 +92,7 @@ PUSH_PATTERNS = [
     'flores_eval_reboot_v*.md',
     'distill_*',
     'care_ref_cache.json',           # CareRef-200 の訳（同じアダプターなら再利用）
+    'care_ref_anchor.json',          # 累積の低下を見る固定の比較相手（昇格前の本番の訳。表示専用）
     'glossary50_cache.json',
     'field_reg_cache.json',
     'semantic_cache.json',           # COMET・判定役 LLM の結果（同じ訳なら再利用）

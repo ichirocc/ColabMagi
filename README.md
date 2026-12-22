@@ -20,6 +20,7 @@ Google Drive も Hugging Face も使わずに、GitHub Actions（＋Kaggle の�
 | 本番反映 | ゲート合格分の personal_lora.gguf を反映 | Actions「本番反映（承認）」 |
 | 手動 | セル1〜5 | `notebooks/reboot_v1_colab.ipynb`（Colab・v1 のまま） |
 | Colab（Kaggle と共存） | 1 セル | `notebooks/magi_colab_run.ipynb` → `runner/colab_run.py`（同じ magi-store・札 `runner/colab_lock.py` で同時実行を防ぐ） |
+| 翻訳のあとに音声 | 自動 | `runner/colab_next.py`: 翻訳の Colab が終わったら、同じ Colab で音声の学習（`asr/colab_asr.py`、別ブランチ）を続ける。rules の `colab.then_asr.enabled` で切り替え（翻訳が終わった時点の最新の設定を見る）。翻訳が失敗で終わっていたら、音声のあとに 1 回だけやり直す |
 | ログのファイル渡し | — | Colab は実行ログの写しを 10 分ごとに非公開データセット `magi-colab-lock` に置く。読む側は `tools/fetch_client.py`（「Kaggle の状態確認」の `fetch_key`。公開鍵で暗号化して受け取り、本文は公開の場所に出ない） |
 | 追加学習の強さの調整 | — | 一から学習したとき: 改善ループの最後に、LoRA の重みを 0.5〜1.0 倍にして開発用の問題（FLORES dev・アプリの会話集の一部・検証用の人訳のうち学習に出てこないもの）で比べ、介護文を落とさずに一般文が戻る強さを焼き込む（`pipeline/lora_strength.py`、rules の `training.lora_strength`）。強化ラウンド: 始めに 1 度だけ強さを下げ（同 `round_start`。書いてある本番から始めるときだけ）、一緒に落ちる現場の言い方は CPO と仕上げで取り戻す（仕上げには、介護の学習データのうち本番より損失が大きくなった「忘れた文」を足す。rules の `phase4_annealing.recover`） |
 | 学習データの書き方 | — | OPUS の日本語字幕（空白で区切り「。」が無い）とウェブの機械翻訳は、強化ラウンドの対照ペアの正解側と改善ループの復習に使わない（`_trusted_target`）。最初からの学び直しでは、rules の `data_prep.opus_filter.clean_style` と `data_prep.human_general` を true にすると、字幕を普通の文に直し、一般文の 6 割までを人の訳で埋める（既定は切） |

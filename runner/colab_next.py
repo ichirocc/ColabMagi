@@ -1,0 +1,173 @@
+"""翻訳の Colab が終わったあと、同じ Colab で音声の学習を続けて動かす（利用者が ▶ を押すのを 1 回にするため）。
+
+- 続けるかどうかは rules の colab.then_asr で決める。翻訳が終わった時点の最新のコードと設定を取り直してから読むので、
+  翻訳が動いている間に切り替えても効く。
+- 音声の中身は音声のノートブック（asr_colab_run.ipynb）と同じ: 音声のブランチを取ってきて asr/colab_asr.py run を動かす。
+  PID とログの置き場所も同じ。画面（翻訳のノートブックのセル）にも流し、「⏹ 学習を止める」ボタンは音声にも効く。
+- 翻訳が失敗で終わっていたら、音声のあとに最新のコードで 1 回だけやり直す（途中保存から続く）。
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import colab_lock  # noqa: E402
+
+CONTENT = '/content'
+URL = 'https://github.com/ichirocc/ColabMagi.git'
+RAM_DISK = '/dev/shm/magi_fast_cache'   # 翻訳の作業場所（RAM 上）。残すと音声の学習データの先読みに使えるメモリが減る
+
+
+def pip_list() -> dict:
+    """いま入っている Python の部品と版。"""
+    r = subprocess.run([sys.executable, '-m', 'pip', 'list', '--format=json', '--disable-pip-version-check'], capture_output=True, text=True)
+    try:
+        return {re.sub(r'[-_.]+', '-', p['name']).lower(): p['version'] for p in json.loads(r.stdout)}
+    except (ValueError, KeyError, TypeError):
+        return {}
+
+
+def save_pip() -> None:
+    """何も入れていない最初の状態を 1 回だけ書き留める（同じ Colab で 2 回目に動かしたときは上書きしない）。"""
+    p = f'{CONTENT}/magi_pip_before.json'
+    try:
+        if not os.path.exists(p):
+            have = pip_list()
+            if have:
+                json.dump(have, open(p, 'w'))
+    except OSError as e:   # 書き留められなくても、翻訳の学習はそのまま始める
+        print(f'ℹ️ 部品の一覧を書き留められませんでした: {e}', flush=True)
+
+
+def pip_diff(before: dict, now: dict) -> tuple:
+    """(元の版で入れ直すもの, 消すもの)。"""
+    return [f'{k}=={v}' for k, v in sorted(before.items()) if now.get(k) != v], sorted(k for k in now if k not in before)
+
+
+def undo_pip() -> None:
+    """翻訳のために入れた・上げた部品を、始める前の版に戻す（音声がいつもと同じ環境から始められるように）。失敗しても続ける。"""
+    try:
+        before = json.load(open(f'{CONTENT}/magi_pip_before.json'))
+    except (OSError, ValueError):
+        return
+    back, gone = pip_diff(before, pip_list())
+    if len(back) > 60:   # 一覧が取れていないときなど。大量の入れ直しはしない
+        print(f'ℹ️ 部品は戻さずに進みます（違いが {len(back)} 件）', flush=True)
+        return
+    for cmd in ([['uninstall', '-y', *gone]] if gone else []) + ([['install', '-q', '--no-deps', *back]] if back else []):
+        r = subprocess.run([sys.executable, '-m', 'pip', *cmd], capture_output=True, text=True)
+        if r.returncode:
+            print(f'⚠️ 部品を元に戻せませんでした（続けます）: {r.stderr.strip()[-200:]}', flush=True)
+    print(f'🧹 部品を始める前の版に戻しました（入れ直し {len(back)}・削除 {len(gone)}）', flush=True)
+
+
+def refresh() -> bool:
+    """自分のコードを、ブランチの最新に入れ替える。取れなければ今のまま。"""
+    root = os.path.dirname(HERE)
+
+    def git(*a) -> subprocess.CompletedProcess:
+        return subprocess.run(['git', '-C', root, *a], capture_output=True, text=True, timeout=120)
+    try:
+        br = git('rev-parse', '--abbrev-ref', 'HEAD').stdout.strip()
+        return bool(br) and br != 'HEAD' and git('fetch', '-q', 'origin', br).returncode == 0 and git('reset', '-q', '--hard', 'FETCH_HEAD').returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def conf() -> dict:
+    try:
+        c = json.load(open(os.path.join(os.path.dirname(HERE), 'pipeline', 'reboot_v2_rules.json'), encoding='utf-8'))
+        return (c.get('colab') or {}).get('then_asr') or {}
+    except (OSError, ValueError):
+        return {}
+
+
+def swap(argv: list) -> None:
+    """プロセス番号はそのままで、新しいコードの colab_run.py に入れ替わる（ノートブックは番号で動作中かを見ている）。"""
+    sys.stdout.flush()
+    os.execv(sys.executable, [sys.executable, '-u', os.path.join(HERE, 'colab_run.py'), *argv])
+
+
+def hand_over(rc: int, argv: list) -> None:
+    """翻訳が終わった直後に呼ぶ。続ける設定なら、最新のコードで after() へ移る（戻らない）。"""
+    if os.environ.get('MAGI_RETRY') or rc in (2, colab_lock.BUSY_RC):   # GPU なし・ほかが使用中は、続けても同じ
+        return
+    refresh()
+    if conf().get('enabled'):
+        swap(['--after', str(rc), *argv])
+
+
+def follow(p: subprocess.Popen, log: str, poll_s: float = 3.0) -> int:
+    """子プロセスの記録を画面にも流しながら終わりを待つ。止めるボタンが押されたら、音声の後片付けが済むのを待ってから止まる。"""
+    pos, stop = 0, None
+    while True:
+        try:
+            done = p.poll() is not None
+            with open(log, 'rb') as f:
+                f.seek(pos)
+                b = f.read()
+            pos += len(b)
+            if b:
+                sys.stdout.write(b.decode('utf-8', 'replace'))
+                sys.stdout.flush()
+            elif done:
+                break
+            if stop and time.time() - stop > 600:
+                p.kill()
+            time.sleep(0 if done else poll_s)
+        except KeyboardInterrupt:
+            stop = stop or time.time()
+    if stop:
+        raise KeyboardInterrupt
+    return p.returncode
+
+
+def run_asr(cfg: dict) -> int:
+    code = f'{CONTENT}/asr_code/ColabMagi'
+    shutil.rmtree(os.path.dirname(code), ignore_errors=True)
+    os.makedirs(os.path.dirname(code))
+    if subprocess.run(['git', 'clone', '-q', '-b', cfg['branch'], cfg.get('url', URL), code]).returncode:
+        print('⚠️ 音声のコードを取れませんでした。音声のノートブックから始めてください', flush=True)
+        return 1
+    subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', '-U', 'kaggle'], check=False)
+    log, rc = f'{CONTENT}/asr_runner.log', 1
+    for k in range(4):   # 札を下ろした直後は、古い札（翻訳が使用中）が読めてしまうことがある → 少し待ってやり直す
+        colab_lock.wait_free(300, poll_s=20)
+        with open(log, 'wb') as f:
+            p = subprocess.Popen([sys.executable, '-u', f'{code}/asr/colab_asr.py', 'run', '--max-hours', str(cfg.get('max_hours', 6))],
+                                 stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=dict(os.environ))
+        with open(f'{CONTENT}/asr_runner.pid', 'w') as f:
+            f.write(str(p.pid))
+        rc = follow(p, log)
+        if rc != colab_lock.BUSY_RC or k == 3:
+            break
+        print('⏳ 1 分待ってから、もう一度始めます', flush=True)
+        time.sleep(60)
+    return rc
+
+
+def after(rc: int, argv: list) -> int:
+    cfg = conf()
+    if not cfg.get('enabled'):
+        return rc
+    free = shutil.disk_usage('/').free / 1e9
+    print(f'\n➡️ 翻訳は{"終わりました" if rc == 0 else f"途中で止まりました（終了コード {rc}。音声のあとにやり直します）"}。'
+          f'続けて同じ Colab で音声の学習を始めます（最長 {cfg.get("max_hours", 6)} 時間）。画面はこのまま開いておいてください / ディスクの空き {free:.0f} GB', flush=True)
+    shutil.rmtree(RAM_DISK, ignore_errors=True)
+    undo_pip()
+    r = run_asr(cfg)
+    print(f'🏁 音声の学習のプロセスが終わりました（終了コード {r}）', flush=True)
+    if rc and cfg.get('retry', True):
+        print('🔁 翻訳を、最新のコードでもう一度動かします（途中保存から続きます）', flush=True)
+        os.environ['MAGI_RETRY'] = '1'
+        undo_pip()
+        refresh()
+        swap(argv)
+    return rc

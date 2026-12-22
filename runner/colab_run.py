@@ -26,6 +26,7 @@ import traceback
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import colab_lock  # noqa: E402
+import colab_next  # noqa: E402
 import kaggle_gpu  # noqa: E402
 import store  # noqa: E402
 
@@ -323,4 +324,9 @@ def main() -> int:
 
 
 if __name__ == '__main__':
-    raise SystemExit(main())
+    if sys.argv[1:2] == ['--after']:   # 翻訳が終わったあとの続き（colab_next.py）
+        raise SystemExit(colab_next.after(int(sys.argv[2]), sys.argv[3:]))
+    colab_next.save_pip()
+    _rc = main()
+    colab_next.hand_over(_rc, sys.argv[1:])
+    raise SystemExit(_rc)

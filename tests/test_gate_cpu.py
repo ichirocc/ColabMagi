@@ -141,3 +141,25 @@ def test_comet_table_matches_direct_scores(tmp_path, monkeypatch):
     t = str(tmp_path / 'all.jsonl')
     _w(t, ''.join(_r(q) for q in parts))
     assert SE._score_comet_sets(SE.TableComet(t), sets, 50) == SE._score_comet_sets(Fake(), sets, 50)
+
+
+def test_candidate_can_come_from_the_tpu_results(tmp_path):
+    """TPU の結果のまとめ（top.tar）から、選んだ条件の重みだけが候補の元になる。"""
+    import tarfile
+    src = tmp_path / 'out' / 'r4' / 'cpo2-ann'
+    for n in ('cpo2-ann', 'other'):
+        d = tmp_path / 'out' / 'r4' / n
+        d.mkdir(parents=True)
+        (d / 'adapter_model.safetensors').write_bytes(n.encode())
+        (d / 'adapter_config.json').write_text('{}')
+    tar = str(tmp_path / 'top.tar')
+    with tarfile.open(tar, 'w') as t:
+        t.add(tmp_path / 'out' / 'r4', 'r4')
+    work = tmp_path / 'work'
+    work.mkdir()
+    assert C.tpu([str(work), tar, 'r4/cpo2-ann']) == 0
+    got = work / C.FROM_TPU
+    assert (got / 'adapter_model.safetensors').read_bytes() == (src / 'adapter_model.safetensors').read_bytes()
+    assert sorted(os.listdir(got)) == ['adapter_config.json', 'adapter_model.safetensors']
+    with pytest.raises(KeyError):
+        C.tpu([str(work), tar, 'r4/none'])

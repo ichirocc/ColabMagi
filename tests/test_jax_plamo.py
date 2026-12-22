@@ -132,7 +132,7 @@ def test_plan_is_valid():
     plan = T.read_plan()
     done = []
     for r in plan.get('runs', []):
-        assert r['id'] not in done and set(r.get('from_best', [])) <= set(done)
+        assert r['id'] not in done and set(r.get('from_best', [])) | {x for v in r.get('variants', []) for x in v.get('from', [])} <= set(done)
         done.append(r['id'])
         if 'mixes' in r:
             assert 1 <= len(r['mixes']) <= 8 and all(set(m) <= set('pabcdef') for m in r['mixes'])
@@ -140,7 +140,7 @@ def test_plan_is_valid():
         assert 1 <= len(r['variants']) <= 8 and len({v['name'] for v in r['variants']}) == len(r['variants'])
         for v in r['variants']:
             m = T.merged(v)
-            assert set(v) <= set(T.DEFAULT) | {'name'} and m['form'] in ('train', 'app', 'mix') and m['general'] in ('human', 'self', 'none', 'both')
+            assert set(v) <= set(T.DEFAULT) | {'name', 'from'} and m['form'] in ('train', 'app', 'mix') and m['general'] in ('human', 'self', 'none', 'both')
             assert all(set(v.get(p) or {}) <= set(T.DEFAULT[p] or T.OPTIONAL[p]) for p in T.PHASES)
 
 
@@ -154,6 +154,17 @@ def test_next_run_builds_on_the_best(tmp_path, monkeypatch):
     r = T.resolve(run)
     assert r['best'] == ['a', 'k'] and r['variants'][0] == {'name': 'x', 'general': 'self', 'p1': {'epochs': 3, 'lr': 9}}
     assert r['variants'][1] == {'name': 'y', 'general': 'self', 'init': 'a/k', 'scale': 1.0, 'p1': None} and T.merged(r['variants'][1])['p1'] is None
+
+
+def test_one_run_can_grow_two_starting_points(tmp_path, monkeypatch):
+    monkeypatch.setattr(T, 'OUT', str(tmp_path))
+    for rid, name, score in (('new', 'n', 2), ('old', 'o', 1)):
+        os.makedirs(tmp_path / rid)
+        json.dump({'run': {'variants': [{'name': name, 'form': 'app', 'seed': score}]}, 'result': {'p2': {name: {'score': score}}}}, open(tmp_path / rid / 'result.json', 'w'))
+    vs = [{'name': 'x', 'init': '@best'}, {'name': 'y', 'from': ['old'], 'init': '@best'}, {'name': 'z', 'from': ['none'], 'init': '@best'}]
+    r = T.resolve({'id': 'b', 'from_best': ['new', 'old'], 'variants': vs})
+    assert [v['init'] for v in r['variants']] == ['new/n', 'old/o', 'adapter_production_current'] and r['best'] == ['new', 'n']
+    assert [v.get('seed') for v in r['variants']] == [2, 1, None]
 
 
 def test_mixes_name_the_best_adapters(tmp_path, monkeypatch):

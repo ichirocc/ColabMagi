@@ -46,6 +46,7 @@ PHASES = ('p1', 'p2', 'cpo', 'ann')
 PAIRS = 16  # CPO の 1 歩で見る組の数（GPU の実効バッチと同じ）
 LATE = r'claude_r[4-9]_'  # 今の本番（12-22 の昇格）の学習より後に作った対の型
 VIEWS = (('train', 'bf16'), ('app', 'q4'))  # 採点のしかた: 判定と同じ形、スマホと同じ形（アプリの書き方 ＋ 4 ビットの重み）
+WEIGHT = {'general': 0.3, 'app': 0.3, 'field': 0.2, 'care': 0.2}  # 総合点での重み。問題が少なくて点がぶれやすいセットは軽くする
 
 
 def log(*a):
@@ -502,7 +503,8 @@ def ranking(runs: list) -> list:
 
 
 def resolve(run: dict) -> dict:
-    """from_best = 前の run でいちばん良かった条件の設定に、この run の条件を上書きする。init が @best なら、その重みから始める。"""
+    """from_best = 前の run でいちばん良かった条件の設定に、この run の条件を上書きする。init が @best なら、その重みから始める。
+    条件に from があれば、その条件だけ from の run から選ぶ（例: 一から学んだものと、本番から続けたものの両方を育てる）。"""
     if not run.get('from_best'):
         return run
     top = ranking(run['from_best'])
@@ -513,14 +515,16 @@ def resolve(run: dict) -> dict:
         where = {'p': 'adapter_production_current', **{k: f"{r}/{v['name']}" for k, (_, r, v) in zip('abcdef', top)}}
         vs = [{**best, 'name': '+'.join(f'{k}{w:g}' for k, w in m.items()), 'mix': [[where[k], w] for k, w in m.items()]} for m in run['mixes'] if all(k in where for k in m)]
         return {**run, 'variants': vs, 'best': [rid, best.get('name')]}
-    best = {k: x for k, x in best.items() if k != 'mix'}
-    out = []
+    out, first = [], [rid, best.get('name')]
     for v in run['variants']:
+        t = ranking(v['from']) if v.get('from') else top
+        rid, best = t[0][1:] if t else (None, {})
+        best = {k: x for k, x in best.items() if k != 'mix'}
         x = {**best, **v, **{p: ({**(best.get(p) or {}), **v[p]} if v.get(p) is not None else None) for p in PHASES if p in v}}
         if x.get('init') == '@best':
             x.update(init=f"{rid}/{best['name']}" if rid else 'adapter_production_current', scale=v.get('scale', 1.0))
         out.append(x)
-    return {**run, 'variants': out, 'best': [rid, best.get('name')]}
+    return {**run, 'variants': out, 'best': first}
 
 
 def average(snaps: list, d: int, top: int = 3):
@@ -548,7 +552,7 @@ class Session:
         self.stops = sorted({self.tok.eos_token_id, self.tok.convert_tokens_to_ids('<|plamo:tag|>')} - {None})
         self.rows = {k: read_jsonl(os.path.join(BUILD, self.pipe[f])) for k, f in (('p1', 'train_phase1_jsonl'), ('p2', 'train_phase2_jsonl'), ('val', 'val_jsonl_name'))}
         self.enc = Encoder(P, self.tok, self.rows['p1'])
-        self.dev = LS.dev_items(P, WORK, BUILD, self.pipe, {**LS.DEFAULTS, **((self.cfg['training']).get('lora_strength') or {}), 'general_per_dir': 250})
+        self.dev = LS.dev_items(P, WORK, BUILD, self.pipe, {**LS.DEFAULTS, **((self.cfg['training']).get('lora_strength') or {}), 'general_per_dir': 400})
         field = self.field_items()
         self.held = {(x['sl'], x['tl'], x['src']) for x in field}
         self.dev += field
@@ -568,16 +572,16 @@ class Session:
         log(f'{self.c.n} 台 | 開発用の問題', dict(collections.Counter(x['set'] for x in self.dev)), '| 学習', {k: len(v) for k, v in self.rows.items()})
 
     # ---- 開発用の問題
-    def field_items(self, per_dir: int = 40) -> list:
+    def field_items(self, per_dir: int = 60) -> list:
         """現場の誤りの型の問題。いまの本番が学習に使っていない Claude の対（LATE の型）を、型が偏らないよう方向ごとに取り分け、正しい訳を正解にする。
-        ここに入れた文は TPU の強化学習に使わない（本番も新しい候補も、同じように初めて見る文で比べる）。"""
+        ここに入れた文は TPU の強化学習に使わない（本番も新しい候補も、同じように初めて見る文で比べる）。どの型も 3 分の 2 は学習に残す。"""
         by = {}
         for r in self.P._load_cpo_pairs(WORK, self.pipe)[0]:
             if re.match(LATE, r.get('domain') or ''):
                 by.setdefault((r['src_lang'], r['tgt_lang']), {}).setdefault(r['domain'], []).append(r)
         out = []
         for _, kinds in sorted(by.items()):
-            qs = [sorted(v, key=lambda r: hashlib.md5(r['source'].encode('utf-8')).hexdigest()) for _, v in sorted(kinds.items())]
+            qs = [sorted(v, key=lambda r: hashlib.md5(r['source'].encode('utf-8')).hexdigest())[:-(-len(v) // 3)] for _, v in sorted(kinds.items())]
             out += [q[j] for j in range(max(map(len, qs))) for q in qs if j < len(q)][:per_dir]
         return [{'set': 'field', 'sl': r['src_lang'], 'tl': r['tgt_lang'], 'src': r['source'], 'ref': r['chosen'], 'bad': r['rejected']} for r in out]
 
@@ -612,11 +616,11 @@ class Session:
         return res
 
     def show(self, res: dict, ref: dict) -> dict:
-        """本番（ref）との差を 1 行ずつ。総合 = 2 つの見方 × 4 つのセットの平均。型 = 現場の誤りの型の問題のうち、誤った訳より正しい訳に近い数。"""
+        """本番（ref）との差を 1 行ずつ。総合 = 4 つのセットの重みつき平均（WEIGHT）を、2 つの見方で平均したもの。型 = 現場の誤りの型の問題のうち、誤った訳より正しい訳に近い数。"""
         out = {}
         for n, r in res.items():
             d = {f: {s: round(r[f]['mean'][s] - ref[f]['mean'][s], 2) for s in r[f]['mean']} for f in r}
-            out[n] = {'diff': d, 'score': round(sum(x for v in d.values() for x in v.values()) / sum(map(len, d.values())), 3), 'fatal': {f: r[f]['fatal'] for f in r}}
+            out[n] = {'diff': d, 'score': round(sum(sum(WEIGHT[s] * x for s, x in v.items()) / sum(WEIGHT[s] for s in v) for v in d.values()) / len(d), 3), 'fatal': {f: r[f]['fatal'] for f in r}}
             log(f"  {n:22} 総合 {out[n]['score']:+.2f} | " + ' | '.join(f'{f} ' + ' '.join(f'{s} {x:+.2f}' for s, x in v.items()) + f" 致命 {r[f]['fatal']} 型 {r[f]['right']}" for f, v in d.items()))
         return out
 

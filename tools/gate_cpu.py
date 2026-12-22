@@ -8,7 +8,9 @@
 段取り（.github/workflows/gate-cpu.yml が順に呼ぶ。<判定> = 保管場所の中身を展開したフォルダ）:
   begin <判定>                                     重みの指紋を残し、GPU で計算した訳の控えを外す
   make  <判定> <強さ> <llama.cpp> <元モデルの設定> [元]  追加学習を <強さ> 倍にした候補を作る（保管場所の候補をそのまま判定するときは不要）。
-                                                  元 = adapter_production_current（本番。省いたとき）か adapter_reboot_v2（保管場所の候補）
+                                                  元 = adapter_production_current（本番。省いたとき）か adapter_reboot_v2（保管場所の候補）か
+                                                       adapter_tpu（次の tpu で取り出したもの）
+  tpu   <判定> <top.tar> <run>/<条件>                TPU の学習（runner/tpu_train.py）の結果から、候補の元にする重みを取り出す
   ask   <判定> <asks.jsonl>                        判定を空回しして、訳す問題を集める
   tr    <判定> <asks.jsonl> <f16.gguf> <出力> i/n     訳す
   spec  <判定> <spec.json> <訳の表...>               判定役に聞く組を書き出す
@@ -34,6 +36,7 @@ import semantic_eval as SE  # noqa: E402
 with open(os.path.join(HERE, '..', 'pipeline', 'reboot_v2_rules.json'), encoding='utf-8') as _f:
     _PIPE = json.load(_f)['pipeline']
 CAND, PROD, STAGE_GGUF, PROD_GGUF = 'adapter_reboot_v2', 'adapter_production_current', _PIPE['stage_gguf_name'], _PIPE['latest_gguf_name']
+FROM_TPU = 'adapter_tpu'
 
 
 class Stop(BaseException):
@@ -100,12 +103,27 @@ def begin(argv: list) -> int:
     return 0
 
 
+def tpu(argv: list) -> int:
+    """TPU の学習の結果（top.tar）から 1 つの条件の重みを取り出して、<判定>/adapter_tpu に置く。"""
+    import tarfile
+    work, tar, name = argv
+    dst = os.path.join(work, FROM_TPU)
+    shutil.rmtree(dst, ignore_errors=True)
+    os.makedirs(dst)
+    with tarfile.open(tar) as t:
+        for fn in ('adapter_model.safetensors', 'adapter_config.json'):
+            with t.extractfile(f'{name}/{fn}') as r, open(os.path.join(dst, fn), 'wb') as w:
+                shutil.copyfileobj(r, w)
+    print(f'📥 TPU の学習の結果 {name} を候補の元にします')
+    return 0
+
+
 def make(argv: list) -> int:
     """候補 = 元の追加学習 × 強さ。重みに焼き込み、スマホ用のファイル（GGUF）も作り直す。"""
     import subprocess
     import lora_strength as LS
     work, s, llama, base_cfg, src = argv[0], float(argv[1]), argv[2], argv[3], (argv[4:] or [PROD])[0]
-    assert src in (PROD, CAND), f'元にできるのは {PROD} か {CAND} だけです: {src}'
+    assert src in (PROD, CAND, FROM_TPU), f'元にできるのは {PROD}・{CAND}・{FROM_TPU} だけです: {src}'
     dst = os.path.join(work, CAND)
     if src != CAND:
         shutil.rmtree(dst, ignore_errors=True)
@@ -114,8 +132,11 @@ def make(argv: list) -> int:
     env = dict(os.environ, PYTHONPATH=os.path.join(llama, 'gguf-py'))
     subprocess.run([sys.executable, os.path.join(llama, 'convert_lora_to_gguf.py'), dst, '--base', base_cfg, '--outtype', 'f16',
                     '--outfile', os.path.join(work, STAGE_GGUF)], check=True, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with open(os.path.join(HERE, 'gate_cpu_run.json'), encoding='utf-8') as f:
+        src = json.load(f).get('from') or src  # TPU の結果なら、どの条件かも残す
     with open(os.path.join(work, _PIPE['loop_report_file']), 'w', encoding='utf-8') as f:
         json.dump({'best_round': 0, 'history': [], 'lora_strength': {'strength': s, 'status': 'fixed', 'from': src}}, f, ensure_ascii=False)
+    shutil.rmtree(os.path.join(work, FROM_TPU), ignore_errors=True)
     print(f'🎚️ 候補 = {src} × {s:.2f}')
     return 0
 
@@ -340,4 +361,4 @@ def summary(argv: list) -> int:
 
 
 if __name__ == '__main__':
-    sys.exit({f.__name__: f for f in (begin, make, ask, tr, spec, judge, comet, final, save, summary)}[sys.argv[1]](sys.argv[2:]))
+    sys.exit({f.__name__: f for f in (begin, tpu, make, ask, tr, spec, judge, comet, final, save, summary)}[sys.argv[1]](sys.argv[2:]))

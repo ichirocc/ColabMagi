@@ -4,6 +4,7 @@
   python tools/tpu_ctl.py cancel <kernel>      自分で並ばせた実行を取り消す（TPU は 1 人 1 つしか並べないため、並び直すときに使う）
   python tools/tpu_ctl.py delete <kernel>      番号が分からず取り消せないとき、お試し用のノートブックごと消す（名前が magi-tpu- で始まるものだけ）
   python tools/tpu_ctl.py logs <kernel> [秒]   実行中の記録を読む（終わった後は全部の記録）
+  python tools/tpu_ctl.py fetch <kernel> <置き場所> [名前の正規表現]   終わった実行の出力を取る（省くと、点の表と上位の重みをまとめた top.tar）
 """
 import json
 import os
@@ -60,10 +61,19 @@ def session_ids(client, user: str, slug: str) -> tuple:
     return st, sorted(ids)
 
 
+def fetch(a, kernel: str, dst: str, pattern: str = r'(^|/)(top\.tar|state\.json|tpu_boot\.json)$') -> None:
+    files, _ = a.kernels_output(kernel, dst, file_pattern=pattern, force=True, quiet=True)
+    for p in sorted(files):
+        print(os.path.relpath(p, dst), os.path.getsize(p))
+
+
 def main(argv: list) -> int:
     cmd, slug = argv[0], argv[1]
     user = os.environ['KAGGLE_USERNAME']
     a = _api()
+    if cmd == 'fetch':
+        fetch(a, f'{user}/{slug}', *argv[2:4])
+        return 0
     with a.build_kaggle_client() as c:
         if cmd == 'logs':
             t0, limit = time.time(), float(argv[2]) if len(argv) > 2 else 60

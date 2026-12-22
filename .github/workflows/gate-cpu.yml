@@ -2,7 +2,7 @@
 # 起動: tools/gate_cpu_run.json を push する
 #   key      = 結果を受け取る側の公開鍵
 #   strength = 数字なら「from の追加学習 × その強さ」を候補にする。null なら保管場所の候補（adapter_reboot_v2）をそのまま判定する
-#   from     = 候補の元。adapter_production_current（本番）か adapter_reboot_v2（保管場所の候補）
+#   from     = 候補の元。adapter_production_current（本番）か adapter_reboot_v2（保管場所の候補）か tpu:<run>/<条件>（TPU の学習の結果。strength は 1 など数字にする）
 #   shards / judge_shards = 訳す・採点する分割数
 #   save     = true なら結果を保管場所に保存する（合格なら承認待ち pending_promotion/ に置く。本番には反映しない）
 # 公開リポジトリなので、問題文と訳は出さない: 受け渡しは秘密の値で暗号化し、判定の途中の表示はファイルに落とす。ログに出すのは集計だけ
@@ -63,6 +63,10 @@ jobs:
           cp pipeline/reboot_v2_rules.json /tmp/work/
           python tools/gate_cpu.py begin /tmp/work
           read -r S F <<< "$(python -c "import json; r = json.load(open('tools/gate_cpu_run.json')); print(r.get('strength') or '-', r.get('from') or '')")"
+          case "$F" in tpu:*)
+            python tools/tpu_ctl.py fetch magi-tpu-train /tmp/tpu_out '(^|/)top\.tar$'
+            python tools/gate_cpu.py tpu /tmp/work /tmp/tpu_out/top.tar "${F#tpu:}"; F=adapter_tpu;;
+          esac
           if [ "$S" != - ]; then python tools/gate_cpu.py make /tmp/work "$S" "$LLAMA" /tmp/hf $F; fi
           rm -rf /tmp/work/round_ckpt /tmp/work/resume /tmp/work/logs /tmp/work/adapter_reboot_v2_phase1 /tmp/work/personal_lora_prev_prod_backup_* /tmp/work/pending_promotion
           mkdir -p /tmp/ask && cp -a /tmp/work /tmp/ask/work

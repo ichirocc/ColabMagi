@@ -1,6 +1,6 @@
 # Kaggle の TPU（TpuV5E8・週 20 時間の別枠）で翻訳の学習をする。GPU の週枠は使わない
 # tools/tpu_queue.json を push すると順番待ちに並ぶ。動き始めたときに起動役（runner/tpu_boot.py）が GitHub の最新のコードを取る
-# 待ち時間が長いので、ここでは並ぶだけで終わりを待たない。結果は kaggle-tpu-probe.yml の collect_only（kernel を指定）で見る
+# 待ち時間が長いので、ここでは並ぶだけで終わりを待たない。終わったら action を fetch にして結果を受け取り、昇格の判定は gate-cpu.yml（from = tpu:<run>/<条件>）で行う
 name: TPU の学習に並ぶ（Kaggle）
 on:
   push:
@@ -35,8 +35,30 @@ jobs:
           kaggle quota || true
           kaggle kernels status "$KAGGLE_USERNAME/${{ steps.q.outputs.target }}" || true
       - name: 状態・取り消し・記録
-        if: ${{ steps.q.outputs.action != 'queue' }}
+        if: ${{ steps.q.outputs.action != 'queue' && steps.q.outputs.action != 'fetch' }}
         run: python tools/tpu_ctl.py ${{ contains(steps.q.outputs.action, 'delete') && 'delete' || contains(steps.q.outputs.action, 'cancel') && 'cancel' || steps.q.outputs.action }} ${{ steps.q.outputs.target }}
+      - name: 終わった実行の結果を、依頼者の公開鍵で暗号化して渡す（開発用の問題の訳を含むので、公開の記録には出さない）
+        if: ${{ steps.q.outputs.action == 'fetch' }}
+        run: |
+          pip install -q cryptography
+          python - <<'PY'
+          import io, json, os, subprocess, sys, tarfile
+          sys.path.insert(0, 'tools')
+          from drop_decrypt import encrypt
+          from fetch_drop import key_to_pem
+          q = json.load(open('tools/tpu_queue.json'))
+          subprocess.run([sys.executable, 'tools/tpu_ctl.py', 'fetch', q['target'], '/tmp/tpu_out', *([q['pattern']] if q.get('pattern') else [])], check=True)
+          b = io.BytesIO()
+          with tarfile.open(fileobj=b, mode='w') as t:
+              t.add('/tmp/tpu_out', 'tpu')
+          open('/tmp/tpu-out.bin', 'wb').write(encrypt(b.getvalue(), key_to_pem(q['key'])))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: ${{ steps.q.outputs.action == 'fetch' }}
+        with:
+          name: tpu-out
+          path: /tmp/tpu-out.bin
+          retention-days: 7
       - name: 順番待ちに並ぶ
         if: ${{ contains(steps.q.outputs.action, 'queue') }}
         run: |

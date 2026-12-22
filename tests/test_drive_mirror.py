@@ -18,7 +18,7 @@ def test_mirror_then_restore_only_when_newer_and_complete(tmp_path, capsys):
     work, drive, fresh = tmp_path / 'work', tmp_path / 'drive' / 'ckpt', tmp_path / 'fresh'
     (tmp_path / 'drive').mkdir()
     _ckpt(work, '2026-12-21T03:10:00Z', b'new' * 500)
-    assert D.mirror(str(work), D.CKPT, str(drive)) and (drive / D.CKPT / D.MANIFEST).is_file()
+    assert D.mirror(str(work), D.CKPT, str(drive)) and (drive / 'round_ckpt.a' / D.MANIFEST).is_file()
 
     fresh.mkdir()                                              # 新しい Colab: 保管場所には途中保存なし → ドライブから
     assert D.restore_ckpt(str(fresh), str(drive))
@@ -32,23 +32,41 @@ def test_mirror_then_restore_only_when_newer_and_complete(tmp_path, capsys):
     _ckpt(newer, '2026-12-21T03:18:00Z', b'store')
     assert not D.restore_ckpt(str(newer), str(drive)) and (newer / D.CKPT / 'weights.safetensors').read_bytes() == b'store'
 
-    (drive / D.CKPT / 'weights.safetensors').write_bytes(b'new' * 400)   # 切れた瞬間の欠けたファイル → 使わない
+    (drive / 'round_ckpt.a' / 'weights.safetensors').write_bytes(b'new' * 400)   # 切れた瞬間の欠けたファイル → 使わない
     part = tmp_path / 'part'
     part.mkdir()
     assert not D.restore_ckpt(str(part), str(drive)) and not (part / D.CKPT).exists()
 
     D.clear(D.CKPT, str(drive))
-    assert not (drive / D.CKPT).exists()
+    assert (drive / 'round_ckpt.a' / 'weights.safetensors').stat().st_size == 0 and not D.restore_ckpt(str(part), str(drive))
 
 
-def test_swap_interrupted_falls_back_to_previous_copy(tmp_path):
+def test_cut_while_writing_falls_back_to_the_previous_copy_and_nothing_is_deleted(tmp_path, monkeypatch):
     work, drive = tmp_path / 'work', tmp_path / 'drive'
     drive.mkdir()
-    _ckpt(work, '2026-12-21T03:10:00Z')
-    D.mirror(str(work), D.CKPT, str(drive))
-    os.rename(drive / D.CKPT, drive / (D.CKPT + '.old'))       # 入れ替えの最中に切れた
+    gone = []                                                  # 消す・名前を変えると、ドライブではごみ箱に残って空きを使い続ける
+    for f in ('remove', 'unlink', 'rename', 'replace', 'rmdir'):
+        real = getattr(os, f)
+        monkeypatch.setattr(os, f, lambda p, *a, _r=real, **k: (gone.append(str(p)) if str(drive) in str(p) else None, _r(p, *a, **k))[1])
+    for k in range(1, 5):
+        _ckpt(work, f'2026-12-21T03:1{k}:00Z', b'%d' % k * 1000)
+        assert D.mirror(str(work), D.CKPT, str(drive))
+    assert sorted(os.listdir(drive)) == ['round_ckpt.a', 'round_ckpt.b']
+    (drive / 'round_ckpt.b' / 'weights.safetensors').write_bytes(b'4' * 10)   # 4 回目を書いている途中で切れた
     fresh = tmp_path / 'fresh'
     fresh.mkdir()
+    assert D.restore_ckpt(str(fresh), str(drive)) and (fresh / D.CKPT / 'weights.safetensors').read_bytes() == b'3' * 1000
+    D.clear(D.CKPT, str(drive))
+    assert not gone
+
+
+def test_copy_made_by_the_old_way_is_still_used(tmp_path):
+    work, drive, fresh = tmp_path / 'work', tmp_path / 'drive', tmp_path / 'fresh'
+    _ckpt(work, '2026-12-21T03:10:00Z')
+    drive.mkdir()
+    fresh.mkdir()
+    D.mirror(str(work), D.CKPT, str(drive))
+    os.rename(drive / 'round_ckpt.a', drive / 'round_ckpt.old')
     assert D.restore_ckpt(str(fresh), str(drive))
 
 

@@ -1,8 +1,8 @@
 //! Care-term boosting measured: every clip decoded with several settings over one encoder run.
-//! `parakeet_terms <model dir> <terms file,...> <names file> <variants> <list file> <sound terms> <guard>`: the list has `id<TAB>16 kHz mono
+//! `parakeet_terms <model dir> <terms file,...> <names file> <variants> <list file> <sound terms> <guard> <cues>`: the list has `id<TAB>16 kHz mono
 //! f32 file` lines; a variant is `name:terms file number:start:later:ab:gap` (bonus of a term's first piece and of its
 //! later pieces, AB_MODE, CTC spotting of the terms within this gap, 0 = none, threshold of the repair by sound, 0 = none),
-//! or `none` for no words at all. One JSON object per line. The repair reads `<terms>` and `<guard>` given last.
+//! or `none` for no words at all. One JSON object per line. The repair reads `<terms>`, `<guard>` and `<cues>` given last.
 use rtranslator_native::parakeet::{Hotwords, Parakeet, AB_MODE, TERM_CONTINUE, TERM_START};
 use rtranslator_native::sound_repair::SoundTerms;
 use std::sync::atomic::Ordering::Relaxed;
@@ -19,7 +19,7 @@ fn main() {
     let as_names: Vec<Hotwords> = terms.iter().map(|t| Hotwords::new(t, &[], &p.vocab)).collect();
     let name_hw = Hotwords::new(&names, &[], &p.vocab);
     let read = |i: usize| a.get(i).map_or(String::new(), |f| std::fs::read_to_string(f).unwrap());
-    let mut sound = SoundTerms::new(&read(6), &read(7), &p.vocab);
+    let mut sound = SoundTerms::new(&read(6), &read(7), &read(8), &p.vocab);
     for l in lines(&a[5]) {
         let (id, f) = l.split_once('\t').unwrap();
         let mut pcm: Vec<f32> = std::fs::read(f).unwrap().chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
@@ -56,6 +56,12 @@ fn main() {
             spot_ms = spot_ms.max(t.elapsed().as_millis());
             out.push(format!("{}:{}", quoted(w[0]), quoted(&text)));
         }
-        println!("{{\"id\":{},\"sec\":{:.2},\"dec_ms\":{dec_ms},\"spot_ms\":{spot_ms},\"ctc_ms\":{ctc_ms},\"sound_ms\":{sound_ms:.2},\"fixes\":{{{}}},\"text\":{{{}}}}}", quoted(id), pcm.len() as f32 / 16000.0, fixes.join(","), out.join(","));
+        // every candidate for the plain decoding, for choosing the thresholds afterwards: term, from, to, difference, distance
+        let (plain, .., written) = p.decode_pieces(&enc, d, len, None).unwrap();
+        let text = SoundTerms::characters(&written, &p.vocab);
+        let cands: Vec<String> = sound.candidates(&lp, lp.len() / len, len, &text, -40.0).iter().map(|c| format!("[{},{},{},{:.2},{:.4}]", quoted(sound.word(c.term)), c.from, c.to, c.gap, c.distance)).collect();
+        let raw: String = text.iter().map(|c| c.0).collect();
+        assert_eq!(raw.trim(), plain);
+        println!("{{\"raw\":{},\"cands\":[{}],\"id\":{},\"sec\":{:.2},\"dec_ms\":{dec_ms},\"spot_ms\":{spot_ms},\"ctc_ms\":{ctc_ms},\"sound_ms\":{sound_ms:.2},\"fixes\":{{{}}},\"text\":{{{}}}}}", quoted(&raw), cands.join(","), quoted(id), pcm.len() as f32 / 16000.0, fixes.join(","), out.join(","));
     }
 }

@@ -32,6 +32,8 @@ PER_SENTENCE = 3
 SETS = {'sentences': ('静か', '雑音'), 'everyday': ('普通の言葉', '普通の言葉+雑音'),
         'sentences_b': ('B 静か', 'B 雑音'), 'everyday_b': ('B 普通の言葉', 'B 普通の言葉+雑音')}
 MARK = re.compile(r'([\[{])([^|\]}]+)\|([^\]}]+)[\]}]')
+# 実際の人の会話と読み上げ（公開の音声。asr/ja_compare.py が作る）。用語は出てこないので、余計な書き換えを数える
+SPEECH = {'conv': '会話', 'short': '短い返事', 'home0': '会話+雑音', 'read': '読み上げ', 'cafe0': '会話+人の声', 'cafe10': '会話+人の声 10 dB', 'home10': '会話+雑音 10 dB'}
 
 
 def sentences(name='sentences'):
@@ -113,7 +115,7 @@ def listing(ev, vdir, out, shard, only=''):
             x = x * (0.05 / np.sqrt(np.mean(x ** 2) + 1e-9))
             for kind, y in ((quiet, x), (noisy, mix(x, fit(rng.choice(noise), len(x), rng), 5))):
                 rows.append(({'set': kind, 'id': f'{kind}_{os.path.basename(p)[:-4]}', 'ref': sents[i][0], 'terms': sents[i][1]}, y))
-    for kind, name in (('conv', '会話'), ('short', '短い返事'), ('home0', '会話+雑音')):
+    for kind, name in SPEECH.items():
         for r in load(ev):
             if r['set'] == kind:
                 rows.append(({'set': name, 'id': f"{name}_{os.path.basename(r['wav'])[:-4]}", 'ref': r['text'], 'terms': []}, f"{ev}/{r['wav']}"))

@@ -1,5 +1,5 @@
 diff --git a/rtranslator-native/src/jni_parakeet.rs b/rtranslator-native/src/jni_parakeet.rs
-index 774a196..b4f1614 100644
+index 774a196..3b3ee6d 100644
 --- a/rtranslator-native/src/jni_parakeet.rs
 +++ b/rtranslator-native/src/jni_parakeet.rs
 @@ -12,6 +12,7 @@ use crate::parakeet::{Hotwords, Parakeet};
@@ -26,11 +26,11 @@ index 774a196..b4f1614 100644
 +/// care terms put right by their sound after the decoding (src/sound_repair.rs); `terms` null or empty: off. Returns the
 +/// number of terms kept, -1 on an error
 +#[no_mangle]
-+pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural_1networks_voice_ParakeetJa_nativeSetSoundTerms<'l>(mut env: JNIEnv<'l>, _: JClass, handle: jlong, terms: JString<'l>, guard: JString<'l>) -> jni::sys::jint {
++pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural_1networks_voice_ParakeetJa_nativeSetSoundTerms<'l>(mut env: JNIEnv<'l>, _: JClass, handle: jlong, terms: JString<'l>, guard: JString<'l>, cues: JString<'l>) -> jni::sys::jint {
 +    let Ok(n) = crate::handles::get_shared::<Native>(handle) else { return -1 };
 +    let mut read = |s: &JString| -> String { if s.is_null() { String::new() } else { env.get_string(s).map(|x| x.into()).unwrap_or_default() } };
-+    let (terms, guard) = (read(&terms), read(&guard));
-+    let Ok(t) = catch_unwind(AssertUnwindSafe(|| crate::sound_repair::SoundTerms::new(&terms, &guard, &n.p.vocab))) else { return -1 };
++    let (terms, guard, cues) = (read(&terms), read(&guard), read(&cues));
++    let Ok(t) = catch_unwind(AssertUnwindSafe(|| crate::sound_repair::SoundTerms::new(&terms, &guard, &cues, &n.p.vocab))) else { return -1 };
 +    let kept = t.len();
 +    *n.p.sound.write().unwrap_or_else(|e| e.into_inner()) = (kept > 0).then(|| std::sync::Arc::new(t));
 +    kept as jni::sys::jint
@@ -281,10 +281,10 @@ index d77350a..1b6f4dd 100644
      let mut i = 0;
 diff --git a/rtranslator-native/src/sound_repair.rs b/rtranslator-native/src/sound_repair.rs
 new file mode 100644
-index 0000000..08e1c3a
+index 0000000..02dee1e
 --- /dev/null
 +++ b/rtranslator-native/src/sound_repair.rs
-@@ -0,0 +1,279 @@
+@@ -0,0 +1,320 @@
 +//! Care terms written as another word of the same, or nearly the same, sound (体交 as 太鼓, 整容 as 静養, 誤嚥 as ご縁):
 +//! put right after the decoding. A bonus while decoding cannot do it: the transducer has already chosen the everyday
 +//! word at its first piece, and some terms have a character the model's vocabulary lacks (褥瘡, 誤嚥, 麻痺). A term takes
@@ -295,13 +295,15 @@ index 0000000..08e1c3a
 +//!  2. the sound: the distance between the term's reading and the nearest reading of the characters written at those
 +//!     frames (readings: data/kanji_yomi.tsv, from KANJIDIC2, CC BY-SA 4.0), per phoneme of the term.
 +//! difference + the term's allowance - LAMBDA * distance >= THETA; an everyday word of the guard list gives way only
-+//! above STRONG, without the allowance. Terms and names already written are never touched.
++//! above STRONG, without the allowance. What follows can tell the two apart (正式します is never said, 清拭します is): the
++//! cue table lifts the guard and adds CUE. Terms and names already written are never touched.
 +
 +use std::collections::{HashMap, HashSet};
 +
 +pub const THETA: f32 = -12.0;
 +pub const LAMBDA: f32 = 20.0;
 +pub const STRONG: f32 = -4.0;
++pub const CUE: f32 = 6.0;
 +/// the farthest sound accepted, per phoneme
 +pub const FAR: f32 = 0.3;
 +/// frames (80 ms) a character may stand outside the alignment: the transducer writes a piece later than the CTC head
@@ -324,10 +326,21 @@ index 0000000..08e1c3a
 +    pub distance: f32,
 +}
 +
++/// a term that could stand for the written characters `from..to`
++pub struct Candidate {
++    pub term: usize,
++    pub from: usize,
++    pub to: usize,
++    pub gap: f32,
++    pub distance: f32,
++}
++
 +pub struct SoundTerms {
 +    terms: Vec<Term>,
 +    readings: HashMap<char, Vec<Vec<u8>>>,
 +    guard: HashSet<String>,
++    /// (written, term): what stands right after it when the term was said
++    cues: HashMap<(String, String), Vec<String>>,
 +    pub theta: f32,
 +    pub lambda: f32,
 +    pub strong: f32,
@@ -433,14 +446,20 @@ index 0000000..08e1c3a
 +
 +impl SoundTerms {
 +    /// `terms`: lines of word, reading, spellings to align (separated by |), allowance, separated by tabs. A term whose
-+    /// spellings the vocabulary cannot write, or whose reading is too short to tell apart, is left out
-+    pub fn new(terms: &str, guard: &str, vocab: &[String]) -> SoundTerms {
++    /// spellings the vocabulary cannot write, or whose reading is too short to tell apart, is left out. `guard`: one
++    /// everyday word a line; `cues`: written words, term, what follows (lists separated by |), separated by tabs
++    pub fn new(terms: &str, guard: &str, cues: &str, vocab: &[String]) -> SoundTerms {
 +        let lines = |s: &str| -> Vec<String> { s.lines().filter(|l| !l.is_empty() && !l.starts_with('#')).map(String::from).collect() };
 +        let (ids, longest) = crate::parakeet::pieces(vocab);
-+        let mut out = SoundTerms { terms: vec![], readings: HashMap::new(), guard: lines(guard).into_iter().collect(), theta: THETA, lambda: LAMBDA, strong: STRONG };
++        let mut out = SoundTerms { terms: vec![], readings: HashMap::new(), guard: lines(guard).into_iter().collect(), cues: HashMap::new(), theta: THETA, lambda: LAMBDA, strong: STRONG };
 +        for l in lines(include_str!("../data/kanji_yomi.tsv")) {
 +            let Some((c, r)) = l.split_once('\t') else { continue };
 +            if let Some(c) = c.chars().next() { out.readings.insert(c, r.split(' ').map(phonemes).collect()); }
++        }
++        for l in lines(cues) {
++            let f: Vec<&str> = l.split('\t').collect();
++            if f.len() < 3 { continue; }
++            for w in f[0].split('|') { out.cues.insert((w.to_string(), f[1].to_string()), f[2].split('|').map(String::from).collect()); }
 +        }
 +        for l in lines(terms) {
 +            let f: Vec<&str> = l.split('\t').collect();
@@ -490,25 +509,44 @@ index 0000000..08e1c3a
 +        top.map(|t| (t.0, t.2, t.3))
 +    }
 +
++    /// the written characters with their frames
++    pub fn characters(written: &[(usize, usize)], vocab: &[String]) -> Vec<(char, usize)> {
++        written.iter().filter(|w| w.0 < vocab.len()).flat_map(|&(p, f)| vocab[p].chars().map(move |c| (if c == '\u{2581}' { ' ' } else { c }, f))).collect()
++    }
++
++    /// every term not yet written whose difference + allowance reaches `floor`, with the characters nearest to its sound
++    pub fn candidates(&self, lp: &[f32], nv: usize, len: usize, text: &[(char, usize)], floor: f32) -> Vec<Candidate> {
++        if nv == 0 || len == 0 || lp.len() < len * nv || text.is_empty() { return vec![]; }
++        let plain: String = text.iter().map(|c| c.0).collect();
++        let best: Vec<usize> = (0..len).map(|t| { let r = &lp[t * nv..(t + 1) * nv]; (0..nv).fold(0, |b, i| if r[i] > r[b] { i } else { b }) }).collect();
++        let mut out = vec![];
++        for (k, term) in self.terms.iter().enumerate().filter(|(_, t)| !plain.contains(t.word.as_str())) {
++            for (_, seq) in &term.forms {
++                let Some((gap, s, e)) = align(lp, nv, &best, seq) else { continue };
++                if gap + term.allowance < floor { continue; }
++                if let Some((distance, from, to)) = self.nearest(text, term, s, e) { out.push(Candidate { term: k, from, to, gap, distance }); }
++            }
++        }
++        out
++    }
++
++    pub fn word(&self, term: usize) -> &str { &self.terms[term].word }
++
 +    /// the text of the written pieces (piece, frame) with the terms put right, and what was changed. `keep`: words left
 +    /// as they are when written (the favoured names and terms)
 +    pub fn repair<'a>(&'a self, lp: &[f32], nv: usize, len: usize, written: &[(usize, usize)], vocab: &[String], keep: impl Iterator<Item = &'a str>) -> (String, Vec<Fix>) {
-+        let text: Vec<(char, usize)> = written.iter().filter(|w| w.0 < vocab.len()).flat_map(|&(p, f)| vocab[p].chars().map(move |c| (if c == '\u{2581}' { ' ' } else { c }, f))).collect();
++        let text = Self::characters(written, vocab);
 +        let plain: String = text.iter().map(|c| c.0).collect();
-+        if nv == 0 || len == 0 || lp.len() < len * nv || text.is_empty() { return (plain.trim().to_string(), vec![]); }
-+        let best: Vec<usize> = (0..len).map(|t| { let r = &lp[t * nv..(t + 1) * nv]; (0..nv).fold(0, |b, i| if r[i] > r[b] { i } else { b }) }).collect();
 +        let mut found: Vec<(f32, usize, usize, usize, Fix)> = vec![];
-+        for (k, term) in self.terms.iter().enumerate() {
-+            if plain.contains(term.word.as_str()) { continue; }
-+            for (_, seq) in &term.forms {
-+                let Some((gap, s, e)) = align(lp, nv, &best, seq) else { continue };
-+                if gap + term.allowance < self.theta { continue; }
-+                let Some((distance, a, z)) = self.nearest(&text, term, s, e) else { continue };
-+                let score = gap - self.lambda * distance;
-+                let from: String = text[a..z].iter().map(|c| c.0).collect();
-+                if score + term.allowance < self.theta || (score < self.strong && self.guard.contains(&from)) { continue; }
-+                found.push((score + term.allowance, k, a, z, Fix { from, to: term.word.clone(), gap, distance }));
-+            }
++        for c in self.candidates(lp, nv, len, &text, self.theta - CUE) {
++            let term = &self.terms[c.term];
++            let score = c.gap - self.lambda * c.distance;
++            let key = (text[c.from..c.to].iter().map(|c| c.0).collect::<String>(), term.word.clone());
++            let after: String = text[c.to..].iter().take(8).map(|c| c.0).collect();
++            let cued = self.cues.get(&key).is_some_and(|f| f.iter().any(|x| after.starts_with(x.as_str())));
++            let total = score + term.allowance + if cued { CUE } else { 0.0 };
++            if total < self.theta || (score < self.strong && !cued && self.guard.contains(&key.0)) { continue; }
++            found.push((total, c.term, c.from, c.to, Fix { from: key.0, to: key.1, gap: c.gap, distance: c.distance }));
 +        }
 +        if found.is_empty() { return (plain.trim().to_string(), vec![]); }
 +        let chars: Vec<char> = text.iter().map(|c| c.0).collect();
@@ -553,14 +591,17 @@ index 0000000..08e1c3a
 +        let row = |hot: usize, second: usize, gap: f32| { let mut r = vec![-30f32; nv]; r[hot] = -0.1; r[second] = -0.1 - gap; r };
 +        let lp: Vec<f32> = [row(0, 2, 3.0), row(6, 4, 30.0), row(1, 3, 2.0), row(4, 6, 9.0)].concat();
 +        let written = [(0, 0), (1, 2), (4, 3)];
-+        let t = SoundTerms::new("体交\tタイコウ\t\t0\n", "", &vocab);
++        let t = SoundTerms::new("体交\tタイコウ\t\t0\n", "", "", &vocab);
 +        assert_eq!(t.len(), 1);
 +        let (text, fixes) = t.repair(&lp, nv, 4, &written, &vocab, std::iter::empty());
 +        assert_eq!((text.as_str(), fixes.len()), ("体交を", 1));
 +        assert!((fixes[0].gap + 5.0).abs() < 1e-4, "{:?}", fixes);
 +        // an everyday word of the guard list needs stronger evidence, and a kept word is left alone
-+        let g = SoundTerms::new("体交\tタイコウ\t\t0\n", "太鼓\n", &vocab);
++        let g = SoundTerms::new("体交\tタイコウ\t\t0\n", "太鼓\n", "", &vocab);
 +        assert_eq!(g.repair(&lp, nv, 4, &written, &vocab, std::iter::empty()).0, "太鼓を");
 +        assert_eq!(t.repair(&lp, nv, 4, &written, &vocab, ["太鼓"].into_iter()).0, "太鼓を");
++        // what follows lifts the guard
++        let c = |after: &str| SoundTerms::new("体交\tタイコウ\t\t0\n", "太鼓\n", &format!("太鼓\t体交\t{after}\n"), &vocab).repair(&lp, nv, 4, &written, &vocab, std::iter::empty()).0;
++        assert_eq!((c("し|を").as_str(), c("し|を叩").as_str()), ("体交を", "太鼓を"));
 +    }
 +}

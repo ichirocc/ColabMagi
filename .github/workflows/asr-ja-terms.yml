@@ -83,8 +83,9 @@ jobs:
       - name: 文字にする
         run: |
           M=$(dirname "$(find model -name config.json | head -1)")
-          V=none,app:0:0:2.5:0,spot5:1:0:2.5:0:-5,sound12:0:0:2.5:0:0:-12,sound15:0:0:2.5:0:0:-15,only12:0:0:0:0:0:-12
-          RTRANSLATOR_THREADS=4 app/rtranslator-native/target/release/examples/parakeet_terms $M x/terms.txt,x/both.txt x/names.txt $V x/files.tsv asr/app_terms/sound_terms.tsv asr/app_terms/sound_guard.txt > x/out.jsonl
+          V=none,app:0:0:2.5:0,sound:0:0:2.5:0:0:-14
+          T=asr/app_terms
+          RTRANSLATOR_THREADS=4 app/rtranslator-native/target/release/examples/parakeet_terms $M x/terms.txt,x/both.txt x/names.txt $V x/files.tsv $T/sound_terms.tsv $T/sound_guard.txt $T/sound_context.tsv > x/out.jsonl
           wc -l < x/out.jsonl
           python3 -m asr.ja_terms report --out x
           rm x/*.f32 && python3 asr/handoff.py pack x terms-${{ matrix.k }}.bin --pub asr/HANDOFF_PUB.pem

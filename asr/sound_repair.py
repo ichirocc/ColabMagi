@@ -4,6 +4,7 @@
 1. モデルの確率: 用語の書き方を CTC の確率に当てはめ、同じ時間のいちばん確かな書き方との差を出す（0 = モデル自身の書き方）。
 2. 音: その時間に書かれた字の読み（kanji_yomi.tsv）と用語の読みとの、音素の違い（用語の音素 1 つあたり）。
 差 + 用語ごとの上乗せ − LAMBDA × 音の違い が THETA 以上なら直す。sound_guard.txt の普段の言葉は、上乗せなしで STRONG 以上のときだけ直す。
+sound_context.tsv は、すぐ後ろに続く言葉で用語のほうだと分かる組（「正式します」とは言わない）。当てはまれば CUE を足し、普段の言葉でも直す。
 """
 from __future__ import annotations
 
@@ -13,7 +14,7 @@ import os
 import numpy as np
 
 HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'app_terms')
-THETA, LAMBDA, STRONG, FAR, SLACK = -12.0, 20.0, -4.0, 0.3, 4
+THETA, LAMBDA, STRONG, CUE, FAR, SLACK = -12.0, 20.0, -4.0, 6.0, 0.3, 4
 SMALL = 'ゃゅょぁぃぅぇぉャュョァィゥェォー'
 MORA = {'シ': 'Si', 'ジ': 'Ji', 'ヂ': 'Ji', 'チ': 'Ci', 'ツ': 'cu', 'ヅ': 'zu', 'フ': 'fu', 'ヤ': 'ya', 'ユ': 'yu', 'ヨ': 'yo', 'ワ': 'wa', 'ヲ': 'o',
         'ン': 'N', 'ッ': 'Q', 'ー': 'H', 'ヴ': 'bu'}
@@ -70,7 +71,7 @@ def rows(name):
 
 
 class SoundTerms:
-    def __init__(self, vocab, terms=None, guard=None):
+    def __init__(self, vocab, terms=None, guard=None, cues=None):
         self.vocab = vocab
         ids = {}
         for i, v in enumerate(vocab):
@@ -90,6 +91,7 @@ class SoundTerms:
 
         self.readings = {r[0]: [phonemes(x) for x in r[1].split(' ')] for r in rows('kanji_yomi.tsv')}
         self.guard = {r[0] for r in (guard or rows('sound_guard.txt'))}
+        self.cues = {(x, r[1]): tuple(r[2].split('|')) for r in (cues or rows('sound_context.tsv')) for x in r[0].split('|')}
         self.terms, self.forms = [], []
         for word, kana, spell, allow in terms or rows('sound_terms.tsv'):
             seqs = [(s, q) for s, q in ((s, cut(s)) for s in (spell or word).split('|')) if q]
@@ -179,14 +181,16 @@ class SoundTerms:
         found = []
         for (k, _), gap, s, e in zip(self.forms, *self.align(lp)):
             term = self.terms[k]
-            if gap + term[3] < theta or term[0] in plain:
+            if gap + term[3] + CUE < theta or term[0] in plain:
                 continue
             near = self.nearest(text, term, s, e)
             if near:
                 d, a, z = near
                 score = gap - LAMBDA * d
-                if score + term[3] >= theta and not (score < STRONG and plain[a:z] in self.guard):
-                    found.append((score + term[3], k, a, z, (plain[a:z], term[0], float(gap), d)))
+                cued = plain[z:].startswith(self.cues.get((plain[a:z], term[0]), ('\0',)))
+                total = score + term[3] + CUE * cued
+                if total >= theta and (score >= STRONG or cued or plain[a:z] not in self.guard):
+                    found.append((total, k, a, z, (plain[a:z], term[0], float(gap), d)))
         kept = []
         for w in [*keep, *(t[0] for t in self.terms)]:
             i = plain.find(w) if len(w) > 1 else -1

@@ -41,9 +41,11 @@ jobs:
           M=https://github.com/ichirocc/MagiTranslator/releases/download/models-v1
           (curl -sSfL -o w.zip $M/Whisper_ne_v3.zip && unzip -q w.zip -d model; curl -sSfL -o init.onnx $M/Whisper_initializer.onnx
            curl -sSfL -o tokenizer.json https://huggingface.co/openai/whisper-small/resolve/main/tokenizer.json) &
-          (kaggle kernels output "$KAGGLE_USERNAME/magi-asr-ne-rl" -p rl -q --file-pattern 'manifests/eval_|shards/' > rl.log 2>&1 || tail -c 300 rl.log
-           python3 -m asr.whisper_app prep --shard ${{ matrix.shard }}/8 --out d --rl rl; rm -rf rl) &
+          # 作り直しの間は、揃っている前の版。取れなければ失敗にする
+          (python3 asr/kaggle_asr.py fetch-output magi-asr-ne-rl rl manifests/eval_noise.jsonl > rl.log 2>&1 || { tail -c 300 rl.log; touch failed; }; grep ℹ️ rl.log
+           python3 -m asr.whisper_app prep --shard ${{ matrix.shard }}/8 --out d --rl rl || touch failed; rm -rf rl) &
           wait
+          [ ! -f failed ]
       - name: 動かす
         run: |
           export RTRANSLATOR_THREADS=4

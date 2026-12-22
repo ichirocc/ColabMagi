@@ -338,6 +338,34 @@ def test_repetition_pairs():
             assert '。' not in r['rejected']
 
 
+def test_pair_sources_skip_subtitle_and_web_text(tmp_path):
+    ja = {'src_lang': 'vi', 'tgt_lang': 'ja', 'source': 's'}
+    rows = [{**ja, 'domain': 'care_core', 'target': '介護の行は 書き方に関わらず使う'},
+            {**ja, 'domain': 'opus_t1_TED2020_ja_vi', 'target': 'そこで私は 考えました'},
+            {**ja, 'domain': 'opus_t1_TED2020_ja_vi', 'target': 'そこで私は考えました'},
+            {**ja, 'domain': 'opus_t1_TED2020_ja_vi', 'target': 'そこで私は考えました。'},
+            {**ja, 'domain': 'opus_t1_ALT_ja_vi', 'target': '会議は火曜日に開かれました。'},
+            {'src_lang': 'ja', 'tgt_lang': 'ne', 'source': 's', 'domain': 'opus_t2_MultiHPLT_ja_ne', 'target': 'यो राम्रो छ।'},
+            {'src_lang': 'ja', 'tgt_lang': 'ne', 'source': 's', 'domain': 'opus_t1_TED2020_ja_ne', 'target': '- यो राम्रो छ।'},
+            {'src_lang': 'ja', 'tgt_lang': 'ne', 'source': 's', 'domain': 'opus_t1_TED2020_ja_ne', 'target': 'यो राम्रो छ।'},
+            {'src_lang': 'ja', 'tgt_lang': 'vi', 'source': 's', 'domain': 'opus_t1_TED2020_ja_vi', 'target': 'và tôi nghĩ.'},
+            {'src_lang': 'ja', 'tgt_lang': 'vi', 'source': 's', 'domain': 'opus_t1_TED2020_ja_vi', 'target': 'Và tôi nghĩ.'}]
+    f = tmp_path / 'a.jsonl'
+    f.write_text(''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in rows), encoding='utf-8')
+    assert [r['target'] for r in P._pair_sources(str(f))] == [rows[i]['target'] for i in (0, 3, 4, 7, 9)]
+
+
+def test_repetition_pairs_keep_a_share_for_japanese():
+    """文字数の多い言語だけで埋まらない（日本語の「。」抜けのペアが 3 件しか作れなかった）"""
+    long_ne = 'यो एउटा धेरै लामो वाक्य हो, जसमा धेरै शब्दहरू छन् र अन्त्यमा विराम चिन्ह छ, ' * 3
+    rows = [{'src_lang': 'ja', 'tgt_lang': 'ne', 'source': f'n{i}', 'target': f'{long_ne} {i}।'} for i in range(400)]
+    rows += [{'src_lang': 'ne', 'tgt_lang': 'ja', 'source': f'j{i}', 'target': f'利用者さんは{i}時に、お部屋で横になって休まれました、とても穏やかでした。'} for i in range(400)]
+    out, counts = P._synth_repetition_pairs(rows, max_per_kind=30, seed=1)
+    ja = [r for r in out if r['domain'] == 'synth_ja_period_dropped']
+    assert counts['ja_period_dropped'] == len(ja) == 30
+    assert any('、' not in r['rejected'] for r in ja) and any('、' in r['rejected'] for r in ja)
+
+
 def test_repetition_onpolicy(monkeypatch):
     rows = [{'src_lang': 'ne', 'tgt_lang': 'ja', 'source': 'लामो वाक्य ' * 5, 'target': '長い文の正しい訳です。とても長いです。'},
             {'src_lang': 'ne', 'tgt_lang': 'ja', 'source': 'अर्को वाक्य', 'target': '別の文です。'}]

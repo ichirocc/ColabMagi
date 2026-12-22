@@ -2461,6 +2461,39 @@ def _has_repetition_loop(text: str) -> bool:
     return any(re.search(p, text or '') for p in _REP_LOOP_RES)
 
 
+_JA_INNER_SPACE = re.compile(r'[ぁ-んァ-ヶ一-龥ー、] [ぁ-んァ-ヶ一-龥]')
+
+
+def _messy_target(tl: str, t: str) -> bool:
+    """訳文が手本にならない書き方か（字幕の切れ端・粗いウェブの訳）。文末の印が無い、日本語の文字の間に空白、
+    ネパール語にローマ字の単語や先頭の「-」、ベトナム語の小文字始まり。"""
+    t = (t or '').strip()
+    if tl == 'ja':
+        return bool(_JA_INNER_SPACE.search(t)) or not re.search(r'[。！？!?」』）)…]$', t)
+    if tl == 'ne':
+        return not re.search(r'[।?!.”"\'’)»]$', t) or t.startswith(('-', '–')) or bool(re.search(r'[A-Za-z]{3,}', t))
+    return not re.search(r'[.?!…”"\')»]$', t) or t[:1].islower()
+
+
+def _trusted_target(r: dict) -> bool:
+    """[2026-12-22] 対照ペアの正解側にしてよい行か。OPUS は人の訳（ALT・TED）で書き方の整ったものだけ。
+    字幕の訳（「。」が無く空白で区切る）を正解側にしたため、日本語の一般文の 2 割にその書き方が出ていた。介護などの行はそのまま使う。"""
+    d = str(r.get('domain') or '')
+    if not d.startswith('opus'):
+        return True
+    return ('ALT' in d or 'TED2020' in d) and not _messy_target(r.get('tgt_lang'), r.get('target'))
+
+
+def _pair_sources(*paths) -> list:
+    """対照ペアを作る元の学習データ（_trusted_target の行だけ）。"""
+    import json
+    out = []
+    for p in paths:
+        with open(p, encoding='utf-8') as f:
+            out += [r for r in (json.loads(ln) for ln in f if ln.strip()) if _trusted_target(r)]
+    return out
+
+
 def _synth_repetition_pairs(rows, max_per_kind: int, seed: int, exclude_keys=None, min_chars: int = 30):
     """[2026-12-19] 長い文で同じ句を繰り返す癖・句点が抜ける癖を直すための対照ペア（学習データの正解訳から作る）。
     - repetition_loop: 正解訳の途中の句（8〜20字）を5回繰り返して途中で切った訳を不正解側にする
@@ -2471,8 +2504,8 @@ def _synth_repetition_pairs(rows, max_per_kind: int, seed: int, exclude_keys=Non
     pool = [r for r in rows if r.get('target') and len(r['target']) >= min_chars
             and (r.get('src_lang'), r.get('tgt_lang'), r.get('source')) not in exclude_keys
             and not _has_repetition_loop(r['target'])]
-    pool.sort(key=lambda r: -len(r['target']))  # 長い文を優先
-    pool = pool[:max(1, max_per_kind * 8)]
+    pool.sort(key=lambda r: -len(r['target']))  # 長い文を優先。文字数は言語で違うので、訳の言語ごとに同じ数まで取る
+    pool = [r for tl in ('ja', 'ne', 'vi') for r in [x for x in pool if x['tgt_lang'] == tl][:max(1, max_per_kind * 4)]]
     rng.shuffle(pool)
     out, counts, seen = [], {}, set()
     for r in pool:
@@ -2491,6 +2524,8 @@ def _synth_repetition_pairs(rows, max_per_kind: int, seed: int, exclude_keys=Non
                     cands.append(('repetition_loop', rej))
         if r['tgt_lang'] == 'ja' and '。' in t and counts.get('ja_period_dropped', 0) < max_per_kind:
             rej = t.replace('。', ' ').strip()
+            if '、' in t and rng.random() < 0.5:  # 字幕の書き方: 読点も空白になる
+                rej = rej.replace('、', ' ')
             if rej != t:
                 cands.append(('ja_period_dropped', rej))
         # [ColabMagi 2026-12-22] 句をまるごと落とす癖（判定役 LLM で本番に負けた主因の一つ。日本語にする向きで多い）への対照ペア。
@@ -2557,7 +2592,8 @@ def _build_repetition_onpolicy_pairs(model, tokenizer, rows, stop_ids, init_bs: 
         why = ''
         if _has_repetition_loop(g):
             why = 'repetition_loop'
-        elif r['tgt_lang'] == 'ja' and '。' in r['target'] and '。' not in g and len(g) >= 25:
+        elif r['tgt_lang'] == 'ja' and (('。' in r['target'] and '。' not in g and len(g) >= 25)
+                                        or (_JA_INNER_SPACE.search(g) and not _JA_INNER_SPACE.search(r['target']))):
             why = 'ja_period_dropped'
         if not why:
             continue
@@ -4163,10 +4199,7 @@ def train_reboot_v1(
         # [ColabMagi 2026-12-18] 数字・禁止の対照ペアを学習データ（リーク・VAL 除外済み）から作って足す
         syn_cfg = cpo_cfg.get('synthetic_pairs') or {}
         if syn_cfg.get('enabled', True):
-            _syn_src = []
-            for _jp in (P2_JSONL, P1_JSONL):
-                with open(_jp, encoding='utf-8') as _f:
-                    _syn_src += [json.loads(_ln) for _ln in _f if _ln.strip()]
+            _syn_src = _pair_sources(P2_JSONL, P1_JSONL)
             _have = {(r['src_lang'], r['tgt_lang'], r['source']) for r in cpo_rows}
             _syn_rows, _syn_counts = _build_synthetic_cpo_pairs(
                 _syn_src, cfg.get('audit_inversion_rules', []),
@@ -4180,10 +4213,7 @@ def train_reboot_v1(
         op_cfg = cpo_cfg.get('onpolicy_negatives') or {}
         if op_cfg.get('enabled', True) and not _skip_onpol:
             try:
-                _op_src = []
-                for _jp in (P2_JSONL, P1_JSONL):
-                    with open(_jp, encoding='utf-8') as _f:
-                        _op_src += [json.loads(_ln) for _ln in _f if _ln.strip()]
+                _op_src = _pair_sources(P2_JSONL, P1_JSONL)
                 _tag_id = tokenizer.convert_tokens_to_ids('<|plamo:tag|>')
                 _stop = list({t for t in [tokenizer.eos_token_id, _tag_id] if t is not None and t >= 0})
                 _have_op = {(r['src_lang'], r['tgt_lang'], r['source']) for r in cpo_rows}
@@ -4204,10 +4234,7 @@ def train_reboot_v1(
                     torch.cuda.empty_cache()
         # [2026-12-19] 介護の重点: 部位・体位の動詞などを実際に起きた取り違えに差し替えた訳を不正解側にする（学習データのみ）
         if _care_focus_cfg(cfg.get('data_prep') or {}).get('enabled', True):
-            _cf_src = []
-            for _jp in (P2_JSONL, P1_JSONL):
-                with open(_jp, encoding='utf-8') as _f:
-                    _cf_src += [json.loads(_ln) for _ln in _f if _ln.strip()]
+            _cf_src = _pair_sources(P2_JSONL, P1_JSONL)
             _cf_rows, _cf_cnt = _care_focus_cpo_pairs(
                 _cf_src, max_per_kind=int(_care_focus_cfg(cfg.get('data_prep') or {}).get('cpo_per_kind', 60)),
                 seed=int(cpo_cfg.get('seed', 2026121803)) + 41,
@@ -4220,10 +4247,7 @@ def train_reboot_v1(
         rep_cfg = cpo_cfg.get('repetition_pairs') or {}
         if rep_cfg.get('enabled', True):
             try:
-                _rp_src = []
-                for _jp in (P2_JSONL, P1_JSONL):
-                    with open(_jp, encoding='utf-8') as _f:
-                        _rp_src += [json.loads(_ln) for _ln in _f if _ln.strip()]
+                _rp_src = _pair_sources(P2_JSONL, P1_JSONL)
                 _have_rp = {(r['src_lang'], r['tgt_lang'], r['source']) for r in cpo_rows}
                 _rs_rows, _rs_counts = _synth_repetition_pairs(
                     _rp_src, max_per_kind=int(rep_cfg.get('synth_per_kind', 150)),

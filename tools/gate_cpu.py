@@ -341,7 +341,8 @@ def _copy(src: str, dst: str, rel: str) -> None:
 
 def apply_result(work: str, fresh: str, log: str, made: bool, start_sig: dict, sig, best=None) -> bool:
     """判定の結果を、取り出し直した保管場所の中身 fresh に写す。戻り値 = 承認待ちに置くか。made = 候補をここで作ったか。
-    本番か候補が判定の間に変わっていたら写さない（別の学習の結果を消さないため）。"""
+    判定の間に本番が変わっていたら写さない。保管場所の候補が変わっていたときも、判定したのがその候補か、ほかの合格が承認待ちなら写さない。
+    ここで作った候補が合格し、承認待ちも無いときは、変わっていても置き換える（保存は学習の札が空いてからなので、置き換えるのは判定まで済んだ候補）。"""
     with open(os.path.join(work, 'stat_eval_2000_reboot_v2.json'), encoding='utf-8') as f:
         rep = json.load(f)
     ok = bool(rep.get('promoted'))
@@ -349,9 +350,12 @@ def apply_result(work: str, fresh: str, log: str, made: bool, start_sig: dict, s
     shutil.copy2(log, os.path.join(fresh, 'logs', time.strftime('%Y%m%d_%H%M', time.gmtime()) + '_gate-cpu.txt'))
     if made and not ok:
         return False  # 作った候補が不合格 → 保管場所の候補と報告はそのまま（記録はログだけ）
+    waiting = os.path.isdir(os.path.join(fresh, 'pending_promotion'))
     for a in (PROD, CAND):
         if sig(fresh, a) != start_sig[a]:
-            raise SystemExit(f'❌ 判定の間に {a} が変わりました。結果は保存しません（やり直してください）')
+            if a == PROD or not made or waiting:
+                raise SystemExit(f'❌ 判定の間に {a} が変わりました{"（ほかの候補が承認待ちです）" if waiting else ""}。結果は保存しません（やり直してください）')
+            print(f'ℹ️ 判定の間に {a} が別の学習の候補に変わっていました。合格したこの候補で置き換えます')
     for fn in os.listdir(work):
         if fn.startswith(REPORTS):
             _copy(work, fresh, fn)

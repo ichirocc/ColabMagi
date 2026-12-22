@@ -110,11 +110,20 @@ def test_store_candidate_that_fails_saves_reports_only(dirs):
     assert not ok and list(f.values()) == ['旧', '本番', '旧', '新']
 
 
-@pytest.mark.parametrize('start', [{C.PROD: '前の本番', C.CAND: '旧'}, {C.PROD: '本番', C.CAND: '前の候補'}])
-def test_result_is_not_saved_when_the_store_changed_meanwhile(dirs, start):
+@pytest.mark.parametrize('made,waiting,start', [(True, False, {C.PROD: '前の本番', C.CAND: '旧'}), (False, False, {C.PROD: '本番', C.CAND: '前の候補'}),
+                                                (True, True, {C.PROD: '本番', C.CAND: '前の候補'})])
+def test_result_is_not_saved_when_the_store_changed_meanwhile(dirs, made, waiting, start):
+    if waiting:
+        _w(f'{dirs[1]}/pending_promotion/{C.PROD_GGUF}', 'ほかの合格')
     with pytest.raises(SystemExit):
-        _apply(dirs, True, True, start)
+        _apply(dirs, True, made, start)
     assert _sig(dirs[1], C.CAND) == '旧'
+
+
+def test_passing_candidate_made_here_replaces_one_already_judged(dirs):
+    """2026-12-23: 判定の間に Colab の学習が終わり、保管場所の候補だけが変わる。合格した候補はそのまま承認待ちに置ける。"""
+    ok, f = _apply(dirs, True, True, {C.PROD: '本番', C.CAND: '前の候補'})
+    assert ok and set(f.values()) == {'新'}
 
 
 def test_public_summary_has_no_sentences():

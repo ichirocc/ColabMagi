@@ -178,3 +178,31 @@ def test_candidate_can_come_from_a_small_local_training(tmp_path):
     assert sorted(os.listdir(tmp_path / C.FROM_TPU)) == ['adapter_config.json', 'adapter_model.safetensors'] and _r(tmp_path / C.FROM_TPU / 'adapter_model.safetensors') == 'new'
     wf = {n: open(os.path.join(HERE, '..', '.github', 'workflows', n), encoding='utf-8').read() for n in ('phone-gap.yml', 'gate-cpu.yml')}
     assert 'try:*) python tools/gate_cpu.py tried' in wf['gate-cpu.yml'] and 'try_*) L="/tmp/w/$LORA.gguf"' in wf['phone-gap.yml'] and '"$W/adapter_$t.safetensors"' in wf['phone-gap.yml']
+
+
+def test_rules_can_be_tried_out_on_a_copy(tmp_path):
+    """「もし規則をこう変えたら」の試しは、写しだけを書き換え、保管場所には保存しない（公開する依頼の書き間違いは止める）。"""
+    src = os.path.join(HERE, '..', 'pipeline', 'reboot_v2_rules.json')
+    before = json.load(open(src, encoding='utf-8'))
+    copy, req = str(tmp_path / 'rules.json'), str(tmp_path / 'again.json')
+    _w(copy, before)
+    new = [{'sl': 'ne', 'tl': 'ja', 'reason': 'wound_mistranslation', 'src_any': ['a'], 'gen_none': ['b']}] * 2
+    _w(req, {'run': 1, 'try': {'pipeline.field_regression_accept_add.FR30': ['x'], 'reason:wound_mistranslation': new}})
+    C.again([copy, req])
+    r = json.load(open(copy, encoding='utf-8'))
+    assert r['pipeline']['field_regression_accept_add'] == dict(before['pipeline']['field_regression_accept_add'], FR30=['x'])
+    olds = [x for x in before['semantic_weakness_rules'] if x['reason'] != 'wound_mistranslation']
+    assert [x for x in r['semantic_weakness_rules'] if x['reason'] != 'wound_mistranslation'] == olds
+    assert [x for x in r['semantic_weakness_rules'] if x['reason'] == 'wound_mistranslation'] == new
+    assert {k: v for k, v in r.items() if k not in ('pipeline', 'semantic_weakness_rules')} == {
+        k: v for k, v in before.items() if k not in ('pipeline', 'semantic_weakness_rules')}
+    with pytest.raises(SystemExit):
+        C.patch_rules(before, {'reason:no_such_rule': []})
+    _w(copy, before), _w(req, {'run': 1})
+    C.again([copy, req])
+    assert json.load(open(copy, encoding='utf-8')) == before
+    wf = open(os.path.join(HERE, '..', '.github', 'workflows', 'gate-again.yml'), encoding='utf-8').read()
+    assert "if: steps.r.outputs.try == '0'\n        run: python tools/gate_cpu.py save" in wf
+    main = open(os.path.join(HERE, '..', '.github', 'workflows', 'gate-cpu.yml'), encoding='utf-8').read()
+    same = [ln.strip() for ln in main.split('  final:')[1].splitlines() if '/tmp/enc/' in ln or 'gate_cpu.py final' in ln or 'pip install' in ln]
+    assert len(same) == 6 and all(ln in wf for ln in same)  # 本番の判定と同じ手順のまま

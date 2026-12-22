@@ -1,0 +1,41 @@
+{
+ "n": 1,
+ "run": 51122843057,
+ "_note": "try = 試し（保存しない）。正しい訳なのに不正解になった見込みの 2 か所を直すと、合否がどう変わるかを見る。直すかどうかはユーザーが決める",
+ "try": {
+  "pipeline.field_regression_accept_add.FR30": [
+   "15時45分"
+  ],
+  "reason:wound_mistranslation": [
+   {
+    "sl": "ne",
+    "tl": "ja",
+    "domain": "t3_symptoms",
+    "reason": "wound_mistranslation",
+    "src_regex": "^(?!.*(?:पाकेर|पिप)).*घाउ",
+    "gen_none": [
+     "傷",
+     "褥瘡",
+     "床ずれ",
+     "潰瘍",
+     "できもの"
+    ]
+   },
+   {
+    "sl": "ne",
+    "tl": "ja",
+    "domain": "t3_symptoms",
+    "reason": "wound_mistranslation",
+    "src_regex": "^(?=.*(?:पाकेर|पिप)).*घाउ",
+    "gen_none": [
+     "傷",
+     "褥瘡",
+     "床ずれ",
+     "潰瘍",
+     "できもの",
+     "膿んで"
+    ]
+   }
+  ]
+ }
+}

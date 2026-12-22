@@ -21,7 +21,9 @@
   final <判定> <採点の表> <COMET の表> <訳の表...>       判定を最後まで動かす（報告は <判定> に書かれる）
 GitHub の実行ログは公開なので、判定の途中の表示（問題文を含む）は呼び出し側がファイルに落とし、公開してよい集計だけを summary で出す:
   summary <判定>
-  save    <判定> <判定のログ>                        保管場所に保存する（合格なら承認待ちに置く。本番には反映しない）"""
+  save    <判定> <判定のログ>                        保管場所に保存する（合格なら承認待ちに置く。本番には反映しない）
+訳と採点はそのままで、判定だけをやり直すとき（.github/workflows/gate-again.yml）:
+  again   <規則> <依頼>                             依頼（tools/gate_again.json）の try の分だけ、規則の写しを書き換える"""
 from __future__ import annotations
 
 import hashlib
@@ -269,6 +271,38 @@ def final(argv: list) -> int:
     return 0
 
 
+def patch_rules(rules: dict, changes: dict) -> dict:
+    """「もし規則をこう変えたら」の分を書き換える。{"pipeline.a.b": 値} は場所を指し、
+    {"reason:<名前>": [規則, ...]} は意味の規則（semantic_weakness_rules）のうち、その reason のものを差し替える。"""
+    for k, v in changes.items():
+        if k.startswith('reason:'):
+            rs = rules['semantic_weakness_rules']
+            hit = [i for i, x in enumerate(rs) if x.get('reason') == k[len('reason:'):]]
+            if not hit:
+                raise SystemExit(f'❌ {k} の規則がありません')
+            rules['semantic_weakness_rules'] = rs[:hit[0]] + list(v) + [x for i, x in enumerate(rs) if i > hit[0] and i not in hit]
+        else:
+            *head, last = k.split('.')
+            d = rules
+            for h in head:
+                d = d[h]
+            d[last] = v
+    return rules
+
+
+def again(argv: list) -> int:
+    path, req = argv
+    with open(path, encoding='utf-8') as f:
+        rules = json.load(f)
+    with open(req, encoding='utf-8') as f:
+        changes = json.load(f).get('try') or {}
+    if changes:
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump(patch_rules(rules, changes), f, ensure_ascii=False)
+        print(f'🧪 試しの判定: 規則を {len(changes)} か所だけ変えて見ます（保管場所には保存しません）')
+    return 0
+
+
 def public_summary(rep: dict) -> list:
     """公開の実行ログに出してよい集計だけ（問題文・訳は入れない）。"""
     b = lambda k: rep.get(k) or {}
@@ -379,4 +413,4 @@ def summary(argv: list) -> int:
 
 
 if __name__ == '__main__':
-    sys.exit({f.__name__: f for f in (begin, tpu, tried, make, ask, tr, spec, judge, comet, final, save, summary)}[sys.argv[1]](sys.argv[2:]))
+    sys.exit({f.__name__: f for f in (begin, tpu, tried, make, ask, tr, spec, judge, comet, final, save, summary, again)}[sys.argv[1]](sys.argv[2:]))

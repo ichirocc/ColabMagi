@@ -197,7 +197,9 @@ def test_candidate_can_come_from_a_small_local_training(tmp_path):
     assert C.tried([str(tmp_path), 'a1']) == 0
     assert sorted(os.listdir(tmp_path / C.FROM_TPU)) == ['adapter_config.json', 'adapter_model.safetensors'] and _r(tmp_path / C.FROM_TPU / 'adapter_model.safetensors') == 'new'
     wf = {n: open(os.path.join(HERE, '..', '.github', 'workflows', n), encoding='utf-8').read() for n in ('phone-gap.yml', 'gate-cpu.yml')}
-    assert 'try:*) python tools/gate_cpu.py tried' in wf['gate-cpu.yml'] and 'try_*) L="/tmp/w/$LORA.gguf"' in wf['phone-gap.yml'] and '"$W/adapter_$t.safetensors"' in wf['phone-gap.yml']
+    with open(os.path.join(HERE, '..', 'tools', 'gate_work.sh'), encoding='utf-8') as f:
+        assert 'try:*) python tools/gate_cpu.py tried' in f.read() and 'bash tools/gate_work.sh\n' in wf['gate-cpu.yml']
+    assert 'try_*) L="/tmp/w/$LORA.gguf"' in wf['phone-gap.yml'] and '"$W/adapter_$t.safetensors"' in wf['phone-gap.yml']
 
 
 def test_rules_can_be_tried_out_on_a_copy(tmp_path):
@@ -226,3 +228,7 @@ def test_rules_can_be_tried_out_on_a_copy(tmp_path):
     main = open(os.path.join(HERE, '..', '.github', 'workflows', 'gate-cpu.yml'), encoding='utf-8').read()
     same = [ln.strip() for ln in main.split('  final:')[1].splitlines() if '/tmp/enc/' in ln or 'gate_cpu.py final' in ln or 'pip install' in ln]
     assert len(same) == 6 and all(ln in wf for ln in same)  # 本番の判定と同じ手順のまま
+    # 控えが消えていたら、同じ道具（同じ版のモデルと変換）で候補を作り直す
+    assert 'bash tools/gate_work.sh\n' in wf and "if: steps.c.outputs.cache-hit != 'true'" in wf
+    pins = [ln for ln in main.splitlines() if ln.startswith(('  MODEL', '  LCP'))]
+    assert len(pins) == 3 and all(p in wf.splitlines() for p in pins)

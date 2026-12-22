@@ -3,6 +3,8 @@
 #   run = やり直す判定の実行番号（訳と採点の表は 3 日で消えるので、それまで）
 #   try = 「もし規則をこう変えたら」を見るだけの試し（書き方は tools/gate_cpu.py の patch_rules）。あるときは保管場所に保存しない
 #         無ければ、いまの規則で判定し直して保存する（合格なら承認待ちに置く。本番には反映しない）
+#   rebuild = 判定のときの控え（キャッシュ）は、あとの実行に押し出されて消えることがある。そのときに同じ候補を作り直すための元
+#             （gate_cpu_run.json と同じ from・strength・mix）。控えが残っていれば使わない
 #   replace = true なら、承認待ちの別の候補を、この合格で置き換える（ユーザーがこちらを選んだときだけ書く）
 # 公開リポジトリなので、問題文と訳は出さない: ログに出すのは集計だけ
 name: 昇格の判定（最後のまとめだけやり直す）
@@ -17,6 +19,9 @@ concurrency:
   group: gate-again  # 別の候補の判定（gate-cpu.yml、2 時間半）の終わりを待たない。保存どうしは colab_lock が 1 つずつにする
   cancel-in-progress: false
 env:
+  MODEL: pfnet/plamo-3-translate-0.8b
+  MODEL_REV: 81cf269eda669a128657aae7337fe6518eda772a
+  LCP: '0.3.38'
   KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
   KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
   ENC: openssl enc -aes-256-cbc -pbkdf2 -iter 300000 -pass env:KAGGLE_API_TOKEN
@@ -31,11 +36,28 @@ jobs:
           python-version: '3.11'
       - id: r
         run: python -c "import json; r = json.load(open('tools/gate_again.json')); print(f\"run={int(r['run'])}\ntry={int(bool(r.get('try')))}\nreplace={'replace' if r.get('replace') is True else ''}\")" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/restore@v4
+      - id: c
+        uses: actions/cache/restore@v4
         with:
           path: /tmp/gc
           key: gate-cpu-${{ steps.r.outputs.run }}
-          fail-on-cache-miss: true
+      - name: 控えが消えていたら、同じ候補の作業フォルダを作り直す
+        if: steps.c.outputs.cache-hit != 'true'
+        run: |
+          python - <<'PY'
+          import json
+          a, r = json.load(open('tools/gate_again.json')), json.load(open('tools/gate_cpu_run.json'))
+          if not a.get('rebuild'):
+              raise SystemExit('❌ 判定のときの控えが消えています。gate_again.json に rebuild（from・strength・mix）を書いてください')
+          json.dump({**r, 'mix': None, **a['rebuild']}, open('tools/gate_cpu_run.json', 'w'))
+          PY
+          pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -q -U kaggle six transformers peft sentencepiece safetensors numba sacrebleu gguf
+          mkdir -p /tmp/sd /tmp/src /tmp/hf
+          pip download -q --no-deps --no-binary :all: "llama-cpp-python==$LCP" -d /tmp/sd && tar -xzf /tmp/sd/*.tar.gz -C /tmp/src
+          for f in config.json generation_config.json model.safetensors modeling_plamo.py special_tokens_map.json tokenization_plamo.py tokenizer.jsonl tokenizer_config.json chat_template.jinja; do
+            curl -fsSL --retry 5 -o "/tmp/hf/$f" "https://huggingface.co/$MODEL/resolve/$MODEL_REV/$f"; done
+          LLAMA="$(echo /tmp/src/*/vendor/llama.cpp)" bash tools/gate_work.sh
       - uses: actions/download-artifact@v4
         with:
           pattern: gate-*
@@ -47,7 +69,7 @@ jobs:
         run: |
           pip install -q torch --index-url https://download.pytorch.org/whl/cpu
           pip install -q -U kaggle six transformers peft sentencepiece safetensors numba sacrebleu cryptography
-          $ENC -d -in /tmp/gc/work.enc | tar -xz -C /tmp
+          if [ -f /tmp/gc/work.enc ]; then $ENC -d -in /tmp/gc/work.enc | tar -xz -C /tmp; fi
           for f in /tmp/enc/tr.*.enc; do $ENC -d -in "$f"; done > /tmp/tr.jsonl
           for f in /tmp/enc/jd.*.enc; do $ENC -d -in "$f"; done > /tmp/jd.jsonl
           for f in /tmp/enc/cm.*.enc; do $ENC -d -in "$f"; done > /tmp/cm.jsonl

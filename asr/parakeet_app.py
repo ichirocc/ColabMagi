@@ -82,7 +82,7 @@ def unseal(src: str, dst: str):
 def score(data: str, raw: str, out: str, ctc: bool = False):
     got = {x[0]: x for x in (line.rstrip('\n').split('\t') for line in open(raw, encoding='utf-8'))}
     if ctc:
-        got = {k: [k, x[3], x[2]] for k, x in got.items()}
+        got = {k: [k, x[3], x[2], '', '0'] for k, x in got.items()}
     res = []
     for r in json.load(open(data + '/list.json', encoding='utf-8')):
         xs = [got[f] for f in r['files']]
@@ -91,7 +91,7 @@ def score(data: str, raw: str, out: str, ctc: bool = False):
         da, na = textnorm.cer_counts(ne_numbers.normalize(r['ref']), ne_numbers.normalize(hyp))
         hits = [h for _, h in textnorm.term_hits_v2(r['ref'], hyp)] if r['set'] == 'care' else []
         res.append({'id': r['id'], 'set': r['set'], 'side': r.get('side', ''), 'dur': r['dur'], 'd': d, 'n': n, 'da': da, 'na': na, 'chars': len(hyp),
-                    'terms': [sum(hits), len(hits)], 'exact': int(hyp == r['ref']), 'hit': 0,
+                    'terms': [sum(hits), len(hits)], 'exact': int(hyp == r['ref']), 'hit': 0, 'lp': min(float(x[4]) for x in xs),
                     'ms': [sum(int(x[2].split(',')[i]) for x in xs) for i in range(3)] + [0]})
     json.dump(res, open(out, 'w'))
     print(len(res), '本')
@@ -133,6 +133,23 @@ def compare(new: list[dict], old: list[dict]) -> bool:
     return all(ok.values()) and not missing
 
 
+def cut_line(rs: list[dict], lose: float = 0.005):
+    """自信の低い文を捨てる線（アプリが日本語の Parakeet に使っている MIN_SCORE と同じ種類の値）を、探す側の音で決め、確かめる側の音で効き目を見る。
+    lose = 捨ててよい声の割合。無音と FLEURS には側が無いので、番号が偶数の音を探す側にする。"""
+    side = lambda r: r['side'] or ('explore' if int(r['id'][-1]) % 2 == 0 else 'confirm')  # noqa: E731
+    voice, quiet = ([r for r in rs if r['chars'] and (r['set'] in ('silence', 'noise')) == q] for q in (False, True))
+    lp = np.sort([r['lp'] for r in voice if side(r) == 'explore'])
+    if not len(lp) or not quiet:
+        return
+    s = float(lp[int(lose * len(lp))])
+    n = lambda xs: (sum(r['lp'] < s for r in xs), len(xs))  # noqa: E731
+    print(f'\n== 自信の低い文を捨てる線 {s:.2f}（探す側の声の {100 * lose:.1f}% を失う値）を、確かめる側で見る ==')
+    for name in ('silence', 'noise', 'fleurs', 'care', 'short'):
+        a, b = n([r for r in (quiet if name in ('silence', 'noise') else voice) if r['set'] == name and side(r) == 'confirm'])
+        if b:
+            print(f'{name}: 書いた {b} 本のうち {a} 本を捨てる')
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest='cmd', required=True)
@@ -158,6 +175,9 @@ def main():
         score(a.data, a.raw, a.out, a.ctc)
     else:
         whisper_app.report(a.files, a.out)
+        rs = [r for f in a.files for r in json.load(open(f))]
+        if any(r.get('lp') for r in rs):
+            cut_line(rs)
         print('\n== 今の Whisper と、同じ音で比べる（左が新しいモデル）==')
         print('置き換えの線:', 'すべて満たす' if compare(json.load(open(a.out)), json.load(open(a.whisper))) else 'まだ満たさない')
 

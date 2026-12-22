@@ -3,6 +3,8 @@ import json
 import os
 import sys
 
+import pytest
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..', 'pipeline'))
 import lora_strength as LS  # noqa: E402
@@ -26,7 +28,7 @@ def test_choose_keeps_trained_strength_when_gain_is_small():
 
 
 def test_bake_scales_only_lora_b(tmp_path):
-    import torch
+    torch = pytest.importorskip('torch')
     from safetensors.torch import load_file, save_file
     sd = {'base.q_proj.lora_A.weight': torch.ones(2, 3), 'base.q_proj.lora_B.weight': torch.full((3, 2), 2.0)}
     p = str(tmp_path / 'adapter_model.safetensors')
@@ -64,7 +66,8 @@ def test_rules_turn_the_step_on_and_loop_uses_it():
 
 def test_calibrate_bakes_best_strength(tmp_path, monkeypatch):
     """偽の翻訳器で一周: 強さ 0.8 のときだけ正解を返す → 0.8 倍が焼き込まれる。"""
-    import torch
+    torch = pytest.importorskip('torch')
+    pytest.importorskip('peft')
     from safetensors.torch import load_file, save_file
     save_file({'m.lora_B.weight': torch.ones(2, 2)}, str(tmp_path / 'adapter_model.safetensors'))
     items = [{'set': s, 'sl': 'ja', 'tl': 'ne', 'src': f'{s}{i}', 'ref': f'正解の訳その {i} 番'} for s in ('general', 'app') for i in range(4)]

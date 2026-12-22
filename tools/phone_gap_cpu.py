@@ -1,0 +1,270 @@
+"""スマホで動く形（4 ビット圧縮の GGUF・アプリが送るプロンプト）と、学習・判定で使う形との差を CPU で測る。
+学習と判定は「圧縮なしのモデル ＋ 学習用のプロンプト」、アプリは「Q4_K_M ＋ アプリのプロンプト」なので、判定の点がそのまま
+スマホの点とは限らない。同じ計算エンジン（llama.cpp）・同じ問題・同じ採点で 2 つの違いを別々に測る。
+
+  訳す:   python tools/phone_gap_cpu.py gen <作業フォルダ> <モデル.gguf> <追加学習.gguf | none> <train | app | app_hist> <出力.jsonl> [flores=300 blind=600 ...] [分割 i/n]
+  比べる: python tools/phone_gap_cpu.py report <作業フォルダ> 基準=<出力.jsonl> 名前=<出力.jsonl> ...   （同じ名前を何度も書くと分割ぶんを合わせる）
+プロンプトの形: train = 学習と判定、app = アプリ（会話の履歴なし）、app_hist = アプリ（前の会話 3 組つき。アプリが履歴を付ける日本語↔ネパール語だけ）
+
+GitHub の実行ログは公開なので、問題文と訳は表示しない（点と問題番号だけ）。出力.jsonl を外へ出すときは必ず暗号化する。"""
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'pipeline'))
+
+DIRS = ['ja->ne', 'ne->ja', 'ja->vi', 'vi->ja']
+SETS = {'flores': 300, 'care_ref': 10 ** 6, 'field_reg': 10 ** 6, 'weak': 10 ** 6, 'glossary': 10 ** 6, 'blind': 600}
+T, M, K, V = '<|plamo:tag|>', '<|plamo:msg|>', '<|plamo:key|>', '<|plamo:val|>'
+
+
+def app_prompt(sl: str, tl: str, text: str, glossary, turns=()) -> str:
+    """アプリ（MagiTranslator jane/PlamoPrompt.java build）が送る形。公式の PFML3 と同じ書き方。turns = 前の会話 [(原文, 訳), ...]。"""
+    p = f'{T}dataset{M}translation'
+    for a, b in turns:
+        p += f'{T}input{K}lang{V}{sl}{M}{a}{T}output{K}lang{V}{tl}{M}{b}'
+    if glossary:
+        p += f'{T}glossary' + ''.join(f'<|plamo:index|>{g[0]}<|plamo:item|>{g[1]}' for g in glossary)
+    p += f'{T}input{K}lang{V}{sl}{M}{text}{T}output{K}lang{V}{tl}'
+    return p + (f'{K}form{V}polite' if tl == 'ja' else '') + M
+
+
+def load_items(work: str, sizes: dict) -> list:
+    """評価問題を 1 つの一覧にする。id は「セット:番号」。原文には判定と同じ前処理（ネパール語の数詞→数字）を通す。"""
+    import reboot_v2_pipeline as P
+    cfg = P._load_rules_cfg(work)
+    pipe = cfg['pipeline']
+    ps = P._app_preprocess_fn((cfg.get('stat_eval') or {}).get('blind_promotion_gate') or {})
+    out = []
+
+    def add(name, rows):
+        for i, r in enumerate(rows[:sizes.get(name, 0)] if name not in ('flores', 'blind') else rows):
+            g = [[x.get('src', ''), x.get('tgt', '')] if isinstance(x, dict) else list(x) for x in (r.get('glossary') or [])]
+            out.append({'id': f'{name}:{i}', 'set': name, 'sl': r['sl'], 'tl': r['tl'], 'src': r['src'], 'in': ps(r['sl'], r['src']),
+                        'glossary': g, 'row': r})
+
+    if sizes.get('flores'):
+        path, _ = P._find_flores_file(work, work, pipe.get('external_flores_gz', 'external_bench_flores200_devtest_4dir.jsonl.gz'))
+        if path:
+            add('flores', P._load_flores_items(path, DIRS, sizes['flores'])[0])
+    if sizes.get('care_ref'):
+        add('care_ref', P._care_ref_rows(work))
+    if sizes.get('field_reg'):
+        add('field_reg', P._field_reg_rows(work, pipe))
+    if sizes.get('weak'):
+        add('weak', P._weak_area_rows(work, pipe))
+    if sizes.get('glossary'):
+        add('glossary', P._glossary50_rows(work, pipe))
+    if sizes.get('blind'):
+        with open(os.path.join(work, 'eval_benchmark_2000.json'), encoding='utf-8') as f:
+            rows = json.load(f)['items']
+        dev = set(cfg['stat_eval']['dev_categories'])
+        rows = [r for r in rows if r['category'] not in dev]
+        step = max(1, len(rows) // sizes['blind'])  # 分野が偏らないよう等間隔に取る
+        add('blind', rows[::step][:sizes['blind']])
+    return out
+
+
+def history_turns(work: str, items: list, n: int = 3) -> list:
+    """前の会話の代わりに、学習用の介護文（評価には入っていない）から同じ方向の n 組を問題ごとに決まった選び方で取る。"""
+    import hashlib
+    pool = {}
+    with open(os.path.join(work, 'reboot_v2_care_core.jsonl'), encoding='utf-8') as f:
+        for r in map(json.loads, f):
+            if len(r['source']) <= 60:
+                pool.setdefault((r['src_lang'], r['tgt_lang']), []).append((r['source'], r['target']))
+    out = []
+    for x in items:
+        ps = pool[(x['sl'], x['tl'])]
+        h = int(hashlib.md5(x['id'].encode()).hexdigest(), 16)
+        out.append([ps[(h >> (32 * j)) % len(ps)] for j in range(n)])
+    return out
+
+
+class Llama:
+    """llama.cpp で複数の文をまとめて貪欲に訳す。止める印と 1 行目だけ使う点は判定と同じ。"""
+
+    def __init__(self, model: str, lora: str | None, seqs: int = 8, ctx_per_seq: int = 1024, threads: int | None = None):
+        import llama_cpp as L
+        self.L, self.seqs, self.ctx_per_seq = L, seqs, ctx_per_seq
+        self._quiet = L.llama_log_callback(lambda level, text, ud: None)
+        L.llama_log_set(self._quiet, ctypes.c_void_p(0))
+        L.llama_backend_init()
+        mp = L.llama_model_default_params()
+        mp.n_gpu_layers = 0
+        self.model = L.llama_model_load_from_file(model.encode(), mp)
+        assert self.model, f'モデルを読めません: {model}'
+        self.vocab = L.llama_model_get_vocab(self.model)
+        self.n_vocab = L.llama_vocab_n_tokens(self.vocab)
+        cp = L.llama_context_default_params()
+        cp.n_seq_max, cp.n_ctx, cp.n_batch, cp.n_ubatch = seqs, seqs * ctx_per_seq, 2048, 512
+        cp.n_threads = cp.n_threads_batch = threads or os.cpu_count() or 4
+        self.ctx = L.llama_init_from_model(self.model, cp)
+        assert self.ctx, 'コンテキストを作れません'
+        if lora:
+            ad = L.llama_adapter_lora_init(self.model, lora.encode())
+            assert ad, f'追加学習を読めません: {lora}'
+            rc = L.llama_set_adapters_lora(self.ctx, (L.llama_adapter_lora_p_ctypes * 1)(ad), 1, (ctypes.c_float * 1)(1.0))
+            assert rc == 0, f'追加学習を適用できません: {rc}'
+        self.batch = L.llama_batch_init(2048, 0, 1)
+        self.stop = {self.tokenize(T, False)[0], L.llama_vocab_eos(self.vocab), L.llama_vocab_bos(self.vocab)}
+
+    def tokenize(self, text: str, special: bool = True) -> list:
+        b = text.encode('utf-8')
+        n = -self.L.llama_tokenize(self.vocab, b, len(b), None, 0, special, True)
+        buf = (self.L.llama_token * max(n, 1))()
+        got = self.L.llama_tokenize(self.vocab, b, len(b), buf, n, special, True)
+        assert got == n, 'トークン化に失敗'
+        return list(buf[:n])
+
+    def detok(self, ids: list) -> str:
+        out = b''
+        for t in ids:
+            buf = ctypes.create_string_buffer(256)
+            n = self.L.llama_token_to_piece(self.vocab, t, buf, 256, 0, False)
+            out += buf.raw[:max(n, 0)]
+        return out.decode('utf-8', 'ignore')
+
+    def translate(self, prompts: list, max_new: list, log=None) -> list:
+        import re
+        import numpy as np
+        L, B = self.L, self.batch
+        mem = L.llama_get_memory(self.ctx)
+        L.llama_memory_clear(mem, True)
+        toks = [self.tokenize(p) for p in prompts]
+        order = sorted(range(len(prompts)), key=lambda i: -len(toks[i]))
+        outs, slots, done, n_gen, t0 = [None] * len(prompts), {}, 0, 0, time.time()
+
+        def put(tok, pos, sid, want):
+            i = B.n_tokens
+            B.token[i], B.pos[i], B.n_seq_id[i], B.logits[i] = tok, pos, 1, int(want)
+            B.seq_id[i][0] = sid
+            B.n_tokens = i + 1
+            return i
+
+        free = list(range(self.seqs))
+        while order or slots:
+            B.n_tokens, want = 0, {}
+            for sid, s in slots.items():
+                want[sid] = put(s['last'], s['pos'], sid, True)
+                s['pos'] += 1
+            while free and order and B.n_tokens + len(toks[order[0]]) <= 2048:
+                i, sid = order.pop(0), free.pop()
+                p = toks[i]
+                for j, t in enumerate(p):
+                    ix = put(t, j, sid, j == len(p) - 1)
+                want[sid] = ix
+                slots[sid] = {'i': i, 'pos': len(p), 'gen': [], 'cap': min(max_new[i], self.ctx_per_seq - len(p) - 1)}
+            rc = L.llama_decode(self.ctx, B)
+            assert rc == 0, f'llama_decode={rc}'
+            for sid, ix in want.items():
+                s = slots[sid]
+                t = int(np.ctypeslib.as_array(L.llama_get_logits_ith(self.ctx, ix), shape=(self.n_vocab,)).argmax())
+                n_gen += 1
+                if t not in self.stop:
+                    s['gen'].append(t)
+                    s['last'] = t
+                if t in self.stop or len(s['gen']) >= s['cap']:
+                    outs[s['i']] = re.split(r'<\|plamo:|\n', self.detok(s['gen']).strip())[0].strip()
+                    L.llama_memory_seq_rm(mem, sid, -1, -1)
+                    del slots[sid]
+                    free.append(sid)
+                    done += 1
+                    if log and done % log == 0:
+                        dt = time.time() - t0
+                        print(f'  {done}/{len(prompts)} 問 {dt:.0f} 秒 ({n_gen / dt:.0f} トークン/秒)', flush=True)
+        return outs
+
+
+def gen(argv: list) -> int:
+    work, model, lora, form, out = argv[:5]
+    sizes, shard = dict(SETS), (0, 1)
+    for a in argv[5:]:
+        if '=' in a:
+            k, v = a.split('=')
+            assert k in SETS, f'セット名が違います: {k}'
+            sizes[k] = int(v)
+        else:
+            shard = tuple(int(x) for x in a.split('/'))
+    assert form in ('train', 'app', 'app_hist'), 'プロンプトの形は train・app・app_hist'
+    import reboot_v2_pipeline as P
+    items = load_items(work, sizes)
+    if form == 'app_hist':
+        items = [x for x in items if 'vi' not in (x['sl'], x['tl'])]
+    items = items[shard[0]::shard[1]]
+    if form == 'train':
+        prompts = [P._build_pfml3_prefix({'source': x['in'], 'tgt_lang': x['tl'], 'glossary': x['glossary']}, drop_glossary=not x['glossary'])
+                   for x in items]
+    else:
+        turns = history_turns(work, items) if form == 'app_hist' else [()] * len(items)
+        prompts = [app_prompt(x['sl'], x['tl'], x['in'], x['glossary'], h) for x, h in zip(items, turns)]
+    t0 = time.time()
+    eng = Llama(model, None if lora == 'none' else lora)
+    preds = eng.translate(prompts, [256 if x['set'] in ('flores', 'care_ref') else 128 for x in items], log=200)
+    with open(out, 'w', encoding='utf-8') as f:
+        for x, p in zip(items, preds):
+            f.write(json.dumps({'id': x['id'], 'pred': p}, ensure_ascii=False) + '\n')
+    print(f'✅ {len(items)} 問 {time.time() - t0:.0f} 秒 | {os.path.basename(model)} | 追加学習 {"なし" if lora == "none" else "あり"} | プロンプト {form}')
+    return 0
+
+
+def score(work: str, items: list, runs: dict) -> dict:
+    """runs = {名前: {id: 訳}}。最初の名前を基準に、訳の近さ（chrF++ と対応ありブートストラップ）と合格数を比べる。点だけを返す。"""
+    import reboot_v2_pipeline as P
+    sb = P._import_sacrebleu()
+    cfg = P._load_rules_cfg(work)
+    names = list(runs)
+    base, out = names[0], {}
+    for st in SETS:
+        xs = [x for x in items if x['set'] == st and all(x['id'] in runs[n] for n in names)]
+        if not xs:
+            continue
+        rows, res = [x['row'] for x in xs], {}
+        keys = [f"{x['sl']}->{x['tl']}" for x in xs]
+        for n in names:
+            pr = [runs[n][x['id']] for x in xs]
+            r = {'n': len(xs), 'same_as_base': sum(a == runs[base][x['id']] for a, x in zip(pr, xs))}
+            if st in ('flores', 'care_ref'):
+                refs = [x['ref'] for x in rows]
+                ch = lambda ix: round(sb.corpus_chrf([pr[i] for i in ix], [[refs[i] for i in ix]], word_order=2).score, 2)
+                r['chrf'] = {'all': ch(range(len(xs))), **{d: ch([i for i, k in enumerate(keys) if k == d]) for d in DIRS if d in keys}}
+                if n != base:
+                    bs = P._bootstrap_by_dir(sb, keys, pr, [runs[base][x['id']] for x in xs], refs, [d for d in DIRS if d in keys])
+                    r['diff'] = {k: {'delta': v['delta'], 'ci95': v['ci95'], 'p': v['p_two_sided']} for k, v in bs.items() if v}
+            elif st in ('field_reg', 'weak'):
+                s = P._field_reg_score(rows, pr, None, 0.0, False, False)
+                r.update(hits=s['hits'], by_dir=s['by_dir'], by_category=s['by_category'], failed=[f['id'] for f in s['failures']])
+            elif st == 'glossary':
+                s = P._glossary50_score(rows, pr, None, 0.0)
+                r.update(hits=s['hits'], by_dir=s['by_dir'])
+            else:
+                s = P._score_gate_outputs(rows, pr, cfg)
+                r.update(hits=sum(s['per_pass']), errors={**s['error_counts'], **s['semantic_domain_counts']},
+                         by_dir={d: f"{sum(o for o, k in zip(s['per_pass'], keys) if k == d)}/{keys.count(d)}" for d in DIRS})
+            res[n] = r
+        out[st] = res
+    return out
+
+
+def report(argv: list) -> int:
+    work = argv[0]
+    runs = {}
+    for a in argv[1:]:
+        n, p = a.split('=', 1)
+        with open(p, encoding='utf-8') as f:
+            runs.setdefault(n, {}).update({r['id']: r['pred'] for r in map(json.loads, f)})
+    out = score(work, load_items(work, {**SETS, 'flores': int(os.environ.get('FLORES', SETS['flores'])),
+                                        'blind': int(os.environ.get('BLIND', SETS['blind']))}), runs)
+    for st, res in out.items():
+        print(f'=== {st}')
+        for n, r in res.items():
+            print(f'  {n}: ' + json.dumps(r, ensure_ascii=False))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit({'gen': gen, 'report': report}[sys.argv[1]](sys.argv[2:]))

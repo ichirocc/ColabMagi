@@ -21,7 +21,8 @@
   final <判定> <採点の表> <COMET の表> <訳の表...>       判定を最後まで動かす（報告は <判定> に書かれる）
 GitHub の実行ログは公開なので、判定の途中の表示（問題文を含む）は呼び出し側がファイルに落とし、公開してよい集計だけを summary で出す:
   summary <判定>
-  save    <判定> <判定のログ>                        保管場所に保存する（合格なら承認待ちに置く。本番には反映しない）
+  save    <判定> <判定のログ> [replace]              保管場所に保存する（合格なら承認待ちに置く。本番には反映しない）
+                                                  replace = 承認待ちの別の候補を置き換える（ユーザーがこちらを選んだときだけ）
 訳と採点はそのままで、判定だけをやり直すとき（.github/workflows/gate-again.yml）:
   again   <規則> <依頼>                             依頼（tools/gate_again.json）の try の分だけ、規則の写しを書き換える"""
 from __future__ import annotations
@@ -339,8 +340,9 @@ def _copy(src: str, dst: str, rel: str) -> None:
         shutil.copy2(a, b)
 
 
-def apply_result(work: str, fresh: str, log: str, made: bool, start_sig: dict, sig, best=None) -> bool:
+def apply_result(work: str, fresh: str, log: str, made: bool, start_sig: dict, sig, best=None, replace: bool = False) -> bool:
     """判定の結果を、取り出し直した保管場所の中身 fresh に写す。戻り値 = 承認待ちに置くか。made = 候補をここで作ったか。
+    replace = 承認待ちの別の候補を、この合格で置き換えてよいか（ユーザーがこちらを選んだときだけ、依頼に書く）。
     判定の間に本番が変わっていたら写さない。保管場所の候補が変わっていたときも、判定したのがその候補か、ほかの合格が承認待ちなら写さない。
     ここで作った候補が合格し、承認待ちも無いときは、変わっていても置き換える（保存は学習の札が空いてからなので、置き換えるのは判定まで済んだ候補）。"""
     with open(os.path.join(work, 'stat_eval_2000_reboot_v2.json'), encoding='utf-8') as f:
@@ -350,12 +352,16 @@ def apply_result(work: str, fresh: str, log: str, made: bool, start_sig: dict, s
     shutil.copy2(log, os.path.join(fresh, 'logs', time.strftime('%Y%m%d_%H%M', time.gmtime()) + '_gate-cpu.txt'))
     if made and not ok:
         return False  # 作った候補が不合格 → 保管場所の候補と報告はそのまま（記録はログだけ）
-    waiting = os.path.isdir(os.path.join(fresh, 'pending_promotion'))
+    pend = os.path.join(fresh, 'pending_promotion')
+    waiting = os.path.isdir(pend) and not replace
     for a in (PROD, CAND):
         if sig(fresh, a) != start_sig[a]:
             if a == PROD or not made or waiting:
                 raise SystemExit(f'❌ 判定の間に {a} が変わりました{"（ほかの候補が承認待ちです）" if waiting else ""}。結果は保存しません（やり直してください）')
             print(f'ℹ️ 判定の間に {a} が別の学習の候補に変わっていました。合格したこの候補で置き換えます')
+    if replace and ok and os.path.isdir(pend):
+        shutil.rmtree(pend)
+        print('ℹ️ 承認待ちだった別の候補を、この候補で置き換えます')
     for fn in os.listdir(work):
         if fn.startswith(REPORTS):
             _copy(work, fresh, fn)
@@ -373,7 +379,8 @@ def apply_result(work: str, fresh: str, log: str, made: bool, start_sig: dict, s
 def save(argv: list) -> int:
     """結果を保管場所に保存する。合格なら承認待ちに置くだけで、本番には反映しない。"""
     import subprocess
-    work, log = argv
+    work, log = argv[:2]
+    replace = argv[2:] == ['replace']
     run = os.path.join(HERE, '..', 'runner')
     sys.path.insert(0, run)
     import run_stage
@@ -403,8 +410,8 @@ def save(argv: list) -> int:
     try:
         fresh = '/tmp/fresh_store/work'
         store.pull(fresh)
-        ok = apply_result(work, fresh, log, cfg.get('strength') is not None, start, P._adapter_sig, best)
-        store.push(fresh, f"gate（CPU）: {'合格' if ok else '見送り'}", pending=ok)
+        ok = apply_result(work, fresh, log, cfg.get('strength') is not None, start, P._adapter_sig, best, replace)
+        store.push(fresh, f"gate（CPU）: {'合格' if ok else '見送り'}", pending=ok, drop_prefixes=('pending_promotion/',) if replace and ok else ())
     finally:
         subprocess.run([*lock, 'drop', holder])
     return 0

@@ -88,10 +88,10 @@ def _sig(d, a):
     return _r(f'{d}/{a}/adapter_model.safetensors')
 
 
-def _apply(dirs, promoted, made, start):
+def _apply(dirs, promoted, made, start, **kw):
     work, fresh, log = dirs
     _w(f'{work}/stat_eval_2000_reboot_v2.json', {'promoted': promoted})
-    ok = C.apply_result(work, fresh, log, made, start, _sig)
+    ok = C.apply_result(work, fresh, log, made, start, _sig, **kw)
     return ok, {k: _r(f'{fresh}/{k}') for k in (f'{C.CAND}/adapter_model.safetensors', f'{C.PROD}/adapter_model.safetensors', C.PROD_GGUF, 'stat_eval_fresh_x.json')}
 
 
@@ -124,6 +124,17 @@ def test_passing_candidate_made_here_replaces_one_already_judged(dirs):
     """2026-12-23: 判定の間に Colab の学習が終わり、保管場所の候補だけが変わる。合格した候補はそのまま承認待ちに置ける。"""
     ok, f = _apply(dirs, True, True, {C.PROD: '本番', C.CAND: '前の候補'})
     assert ok and set(f.values()) == {'新'}
+
+
+@pytest.mark.parametrize('promoted', [True, False])
+def test_waiting_candidate_is_replaced_only_by_a_passing_one_the_user_chose(dirs, promoted):
+    """2026-12-23: Colab の候補も合格して承認待ちになった。ユーザーがこちらを選んだときだけ（replace）、合格した候補で置き換える。"""
+    pend = f'{dirs[1]}/pending_promotion'
+    _w(f'{pend}/{C.PROD_GGUF}', 'ほかの合格')
+    ok, f = _apply(dirs, promoted, True, {C.PROD: '本番', C.CAND: '前の候補'}, replace=True)
+    assert ok is promoted and os.path.isdir(pend) is not promoted and (set(f.values()) == {'新'}) is promoted
+    with pytest.raises(SystemExit):  # 本番が変わっていたら、選ばれていても写さない
+        _apply(dirs, True, True, {C.PROD: '前の本番', C.CAND: '旧'}, replace=True)
 
 
 def test_public_summary_has_no_sentences():

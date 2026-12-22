@@ -1,10 +1,11 @@
 """ネパール語の数詞 -> アラビア数字（評価用の写し）。
 
-正本は MagiTranslator app/src/main/java/nie/translator/rtranslator/jane/NeNumberNormalizer.java（main 503fd4d, 2026-12-21）。
-アプリでは ne->ja 翻訳の入口で音声認識の結果にもかかるので、ASR 側のアプリには重ねて入れない（二重変換を防ぐ）。
-ここは評価（認識結果と正解の両方をそろえてから比べる）専用。表を変えるときは正本に合わせて写し直す。
+正本は MagiTranslator app/src/main/java/nie/translator/rtranslator/jane/NeNumberNormalizer.java（main 6707056, 2026-12-22）。
+アプリでは ne->ja 翻訳の入口（forNeJa）で音声認識の結果にもかかるので、ASR 側のアプリには重ねて入れない（二重変換を防ぐ）。
+ここは評価（認識結果と正解の両方をそろえてから比べる）専用。Java の走査をそのまま写している。表や規則を変えたら写し直す
+（tests/test_asr_ne_numbers.py がアプリのテストと同じ例で確かめる）。
 """
-import re
+from decimal import Decimal
 
 WORDS = [
     ('एघार', 11),
@@ -33,6 +34,7 @@ WORDS = [
     ('अट्ठाइस', 28),
     ('अठ्ठाइस', 28),
     ('अठ्ठाईस', 28),
+    ('अट्ठाईस', 28),
     ('उनन्तीस', 29),
     ('तीस', 30),
     ('एकतीस', 31),
@@ -129,88 +131,222 @@ SMALL = [
     ('दस', 10),
     ('दश', 10),
 ]
+UNITS = ['मिनेट', 'मिनट', 'घण्टा', 'घन्टा', 'घंटा', 'सेकेन्ड', 'दिन', 'हप्ता', 'वर्ष', 'बर्ष', 'साल', 'महिना', 'जना', 'वटा', 'ओटा', 'पटक', 'रुपैयाँ', 'रुपियाँ', 'बजे', 'किलो', 'ग्राम', 'लिटर', 'मिलि', 'मिटर', 'प्रतिशत', 'डिग्री', 'गते']
 NUM = {}
+WORD_11_99 = set()
 for _w, _v in WORDS:
     NUM[_w] = _v
+    WORD_11_99.add(_w)
 for _w, _v in SMALL:
     NUM.setdefault(_w, _v)
-_DEV = '\u0900-\u097F'
-_byl = lambda ws: sorted(ws, key=len, reverse=True)
-_alt = lambda ws: '|'.join(re.escape(w) for w in _byl(ws))
-_KEYS = [w for w, _ in WORDS]
-_ANY = _KEYS + [w for w, _ in SMALL]
-WORD_RE = re.compile(f'(?<![{_DEV}])({_alt(_KEYS)})(?![{_DEV}])')
-FRAC_RE = re.compile(f'(?<![{_DEV}])(सवा|साढे|साढ़े|पौने)\\s+({_alt(_ANY)}|[0-9]+)(?![{_DEV}0-9])(\\s+बजे)?')
-BIG_AFTER = re.compile(r'^\s*(सय|हजार|लाख|करोड)')
-_N = f'(?:{_alt(list(NUM))}|[0-9]+(?:\\.[0-9]+)?)'
-_G = _N + r'\s*(?:करोड|लाख|हजार|सय)'
-BIG_RE = re.compile(f'(?<![{_DEV}0-9])(?:(?:सवा|साढे|साढ़े|पौने)\\s+)?{_G}(?:\\s+{_G})*(?:\\s+{_N})?(?![{_DEV}0-9])')
-_MULT = (('करोड', 10000000), ('लाख', 100000), ('हजार', 1000), ('सय', 100))
-
-
-def _digits(s):
-    return ''.join(chr(ord('0') + ord(c) - ord('०')) if '०' <= c <= '९' else c for c in s)
-
-
-def _val(w):
-    return NUM[w] if w in NUM else int(w) if w.isdigit() else float(w)
-
-
-def _dec(v):
-    s = repr(float(v))
-    return s[:-2] if s.endswith('.0') else s
-
-
-def _big(m):
-    span = m.group()
-    tok = span.split()
-    total = cur = adj = 0.0
-    i0 = 0
-    if tok[0] == 'सवा':
-        adj, i0 = 0.25, 1
-    elif tok[0].startswith('साढ'):
-        adj, i0 = 0.5, 1
-    elif tok[0] == 'पौने':
-        adj, i0 = -0.25, 1
-    for i in range(i0, len(tok)):
-        t, mult = tok[i], None
-        for u, f in _MULT:
-            if t == u:
-                mult, t = f, None
-                break
-            if t.endswith(u) and len(t) > len(u):
-                mult, t = f, t[:-len(u)]
-                break
-        if t is not None:
-            try:
-                cur = _val(t) + (adj if i == i0 else 0)
-            except (KeyError, ValueError):
-                return span
-            if mult is None and i + 1 < len(tok):
-                continue
-        if mult is not None:
-            total += cur * mult
-            cur = 0
-    total += cur
-    return str(round(total)) if total >= 1e7 else _dec(round(total * 100) / 100.0)
-
-
-def _frac(s):
-    def rep(m):
-        if BIG_AFTER.search(s[m.end():]):
-            return m.group()
-        q, n, clock = m.group(1), int(_val(m.group(2))), m.group(3) is not None
-        if clock:
-            r = f'{n}:15' if q == 'सवा' else f'{n}:30' if q.startswith('साढ') else f'{12 if n == 1 else n - 1}:45'
-            return r + ' बजे'
-        return _dec(n + 0.25 if q == 'सवा' else n + 0.5 if q.startswith('साढ') else n - 0.25)
-    return FRAC_RE.sub(rep, s)
+SCALE_WORDS = ('करोड', 'लाख', 'हजार', 'सय')
+SCALE_VALUES = (10000000, 100000, 1000, 100)
+HUNDRED, LIMIT = Decimal(100), Decimal('1e15')
 
 
 def normalize(text):
+    """失敗しても例外を出さず、元の文を返す（アプリと同じ）。"""
     if not text:
         return text
-    s = _frac(BIG_RE.sub(_big, _digits(text)))
-    s = re.sub(f'(?<![{_DEV}])डेढ(?![{_DEV}])', '1.5', s)
-    s = re.sub(f'(?<![{_DEV}])अढा(ई|इ)(?![{_DEV}])', '2.5', s)
-    return WORD_RE.sub(lambda m: m.group() if BIG_AFTER.search(s[m.end():]) else str(NUM[m.group(1)]), s)
+    try:
+        return _normalize(text)
+    except (ArithmeticError, ValueError, RecursionError):
+        return text
+
+
+def _word_char(c):
+    return ('\u0900' <= c <= '\u097F' and c not in '\u0964\u0965') or '0' <= c <= '9'
+
+
+def _isd(c):
+    return '0' <= c <= '9'
+
+
+def _digits(s):
+    return ''.join(chr(ord('0') + ord(c) - ord('०')) if '०' <= c <= '९' else c for c in s if c not in '\u200c\u200d')
+
+
+def _all_digits(t):
+    return bool(t) and all(_isd(c) for c in t)
+
+
+def _number(t):
+    if t in NUM:
+        return Decimal(NUM[t])
+    if len(t) > 15:
+        return None
+    if '.' not in t:
+        return Decimal(t) if len(t) <= 12 and _all_digits(t) else None
+    a, b = t.split('.', 1)
+    return Decimal(t) if _all_digits(a) and _all_digits(b) else None
+
+
+def _scale(t):
+    return SCALE_VALUES[SCALE_WORDS.index(t)] if t in SCALE_WORDS else 0
+
+
+def _attached_number(t):
+    for u in SCALE_WORDS:
+        if t.endswith(u) and len(t) > len(u):
+            return _number(t[:-len(u)])
+    return None
+
+
+def _attached_scale(t):
+    for u, v in zip(SCALE_WORDS, SCALE_VALUES):
+        if t.endswith(u):
+            return v
+    return 0
+
+
+def _quarters(t):
+    return {'सवा': 1, 'साढे': 2, 'साढ़े': 2, 'पौने': -1}.get(t, 0)
+
+
+def _half(t):
+    return Decimal('1.5') if t == 'डेढ' else Decimal('2.5') if t in ('अढाई', 'अढाइ') else None
+
+
+def _unit_or_scale(t):
+    return t is not None and (_scale(t) > 0 or any(t.startswith(u) for u in UNITS))
+
+
+def _whole(v):
+    s = v.normalize()
+    return format(s, 'f') if s == s.to_integral_value() else None
+
+
+def _big(tok, joined, at, first, last):
+    total = cur = Decimal(0)
+    last_big = float('inf')
+    hundred = units = last_num = False
+    scales, end = 0, at
+    last[0] = -1
+    for k in range(at, len(tok)):
+        if k > at and not joined[k]:
+            break
+        t = tok[k]
+        sc = _scale(t)
+        if sc == 0:
+            v = first if (k == at and first is not None) else _number(t)
+            attached = 0
+            if v is None:
+                v = _attached_number(t)
+                if v is None:
+                    break
+                attached = _attached_scale(t)
+            if last_num:
+                break
+            if cur != 0:
+                if not hundred or units or v >= HUNDRED:
+                    break
+                cur += v
+                units = True
+            else:
+                cur = v
+            last_num = True
+            end = k
+            if attached == 0:
+                continue
+            sc = attached
+        if cur <= 0:
+            ok = False
+        elif sc == 100:
+            ok = not hundred and cur < HUNDRED
+        else:
+            ok = sc < last_big
+        if not ok:
+            last[0] = k
+            return None
+        if sc == 100:
+            cur *= HUNDRED
+            hundred, units = True, False
+        else:
+            total += cur * sc
+            cur = Decimal(0)
+            last_big, hundred, units = sc, False, False
+        last_num = False
+        scales += 1
+        end = k
+    if scales == 0:
+        return None
+    s = total + cur
+    last[0] = end
+    return _whole(s) if 0 < s < LIMIT else None
+
+
+def _normalize(text):
+    s = _digits(text)
+    n = len(s)
+    spans = []
+    i = 0
+    while i < n:
+        if not _word_char(s[i]):
+            i += 1
+            continue
+        j = i
+        while j < n and (_word_char(s[j]) or (s[j] == '.' and j + 1 < n and _isd(s[j - 1]) and _isd(s[j + 1]))):
+            j += 1
+        spans.append((i, j))
+        i = j
+    w = len(spans)
+    tok = [s[a:b] for a, b in spans]
+    joined = [False] + [s[spans[k - 1][1]:spans[k][0]].isspace() or spans[k - 1][1] == spans[k][0] for k in range(1, w)]
+    repl, run_end, last = [None] * w, [0] * w, [0]
+    k = 0
+    while k < w:
+        nxt = tok[k + 1] if k + 1 < w and joined[k + 1] else None
+        q, half = _quarters(tok[k]), _half(tok[k])
+        if q or half is not None:
+            num_at = k + 1 if q else k
+            v = (_number(nxt) if nxt is not None else None) if q else half
+            if v is None:
+                k += 1
+                continue
+            after = tok[num_at + 1] if num_at + 1 < w and joined[num_at + 1] else None
+            if after is not None and after.startswith('बजे'):
+                r = None
+                if not q:
+                    r = f'{int(half)}:30'
+                else:
+                    hs = _whole(v)
+                    h = int(hs) if hs is not None and len(hs) <= 2 else -1
+                    if 1 <= h <= 24:
+                        r = f'{h}:15' if q == 1 else f'{h}:30' if q == 2 else f'{12 if h == 1 else h - 1}:45'
+                if r is not None:
+                    repl[k], run_end[k] = r, num_at
+                k = num_at + 1
+                continue
+            first = v + Decimal(q) / 4 if q else v
+            r = _big(tok, joined, num_at, first, last)
+            if r is not None:
+                repl[k], run_end[k] = r, last[0]
+            k = max(num_at, last[0]) + 1
+            continue
+        if _number(tok[k]) is None and _attached_number(tok[k]) is None:
+            k += 1
+            continue
+        last[0] = -1
+        r = _big(tok, joined, k, None, last)
+        if r is not None:
+            repl[k], run_end[k] = r, last[0]
+            k = last[0] + 1
+            continue
+        if last[0] >= k:
+            k = last[0] + 1
+            continue
+        if tok[k] not in WORD_11_99 or (tok[k] == 'सत्र' and not _unit_or_scale(nxt)):
+            k += 1
+            continue
+        repl[k], run_end[k] = str(NUM[tok[k]]), k
+        k += 1
+    out, pos, k = [], 0, 0
+    while k < w:
+        if repl[k] is None:
+            k += 1
+            continue
+        out.append(s[pos:spans[k][0]] + repl[k])
+        pos = spans[run_end[k]][1]
+        k = run_end[k] + 1
+    out.append(s[pos:])
+    return ''.join(out)

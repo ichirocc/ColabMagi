@@ -1,7 +1,7 @@
 """アプリの「用語の強調」（介護の用語を聞き取りやすくする加点）の効果を測る。
 
-  python -m asr.ja_terms voice  --out voice --shard 0/3        介護の文（asr/app_terms/sentences.txt）を VOICEVOX で声にする
-  python -m asr.ja_terms list   --ev ev --voice voice --out x --shard 0/4   静か・雑音ありの音声と、普通の会話の音声を並べる
+  python -m asr.ja_terms voice  --out voice --shard 0/3        介護の文（asr/app_terms/sentences.txt）を VOICEVOX で声にする（--text everyday = 音の近い普通の言葉の文）
+  python -m asr.ja_terms list   --ev ev --voice voice --out x --shard 0/4   静か・雑音ありの音声と、普通の会話の音声を並べる（--sets 普通の言葉,… = その組だけ）
   python -m asr.ja_terms report --out x                                      用語の正解率と、普通の会話での間違い（x/list.json と x/out.jsonl）
 
 声は VOICEVOX（四国めたん、春日部つむぎ、玄野武宏、青山龍星、No.7、ナースロボ＿タイプＴ、雀松朱司、麒ヶ島宗麟）。測るためだけに使う。
@@ -26,13 +26,14 @@ SR = 16000
 HERE = os.path.dirname(os.path.abspath(__file__))
 VOICES = (2, 8, 11, 13, 29, 47, 52, 53)
 PER_SENTENCE = 3
+SETS = {'sentences': ('静か', '雑音'), 'everyday': ('普通の言葉', '普通の言葉+雑音')}      # 印を付けた言葉がそのまま出たかを数える組
 MARK = re.compile(r'([\[{])([^|\]}]+)\|([^\]}]+)[\]}]')
 
 
-def sentences():
+def sentences(name='sentences'):
     """[(正解の文, [用語の書き方…], 読みに直す部品)]"""
     out = []
-    for l in open(f'{HERE}/app_terms/sentences.txt', encoding='utf-8'):
+    for l in open(f'{HERE}/app_terms/{name}.txt', encoding='utf-8'):
         l = l.strip()
         if l and l[0] != '#':
             out.append((MARK.sub(lambda m: m[2].split('/')[0], l), [m[2].split('/') for m in MARK.finditer(l) if m[1] == '['], l))
@@ -63,7 +64,7 @@ def sound(s):
     return out.replace('ヅ', 'ズ').replace('ヂ', 'ジ')
 
 
-def voice(out, shard, url='http://127.0.0.1:50021'):
+def voice(out, shard, name, url='http://127.0.0.1:50021'):
     def post(path, body=None, **q):
         r = urllib.request.Request(f'{url}/{path}?{urllib.parse.urlencode(q)}', data=json.dumps(body).encode() if body else b'', headers={'Content-Type': 'application/json'})
         return urllib.request.urlopen(r, timeout=120).read()
@@ -71,7 +72,7 @@ def voice(out, shard, url='http://127.0.0.1:50021'):
     i0, n = map(int, shard.split('/'))
     os.makedirs(out, exist_ok=True)
     kana = 0
-    for i, (_, _, raw) in enumerate(sentences()):
+    for i, (_, _, raw) in enumerate(sentences(name)):
         for j in range(PER_SENTENCE):
             k = i * PER_SENTENCE + j
             if k % n != i0:
@@ -92,25 +93,27 @@ def voice(out, shard, url='http://127.0.0.1:50021'):
     print('片仮名で読ませた用語', kana)
 
 
-def listing(ev, vdir, out, shard):
+def listing(ev, vdir, out, shard, only=''):
     import soundfile as sf
     from asr.ja_compare import fit, load, mix
     i0, n = map(int, shard.split('/'))
     os.makedirs(out, exist_ok=True)
     rng = random.Random(1)
     noise = [sf.read(p, dtype='float32')[0] for k in ('cafe', 'home') for p in sorted(glob.glob(f'{ev}/wav/noise_{k}_*.wav'))]
-    sents, rows = sentences(), []
-    for p in sorted(glob.glob(f'{vdir}/*.wav')):
-        i = int(os.path.basename(p)[:3])
-        x = sf.read(p, dtype='float32')[0]
-        x = x * (0.05 / np.sqrt(np.mean(x ** 2) + 1e-9))
-        for kind, y in (('静か', x), ('雑音', mix(x, fit(rng.choice(noise), len(x), rng), 5))):
-            rows.append(({'set': kind, 'id': f'{kind}_{os.path.basename(p)[:-4]}', 'ref': sents[i][0], 'terms': sents[i][1]}, y))
+    rows = []
+    for name, (quiet, noisy) in SETS.items():
+        sents = sentences(name)
+        for p in sorted(glob.glob(f'{vdir}/{name}/*.wav')):
+            i = int(os.path.basename(p)[:3])
+            x = sf.read(p, dtype='float32')[0]
+            x = x * (0.05 / np.sqrt(np.mean(x ** 2) + 1e-9))
+            for kind, y in ((quiet, x), (noisy, mix(x, fit(rng.choice(noise), len(x), rng), 5))):
+                rows.append(({'set': kind, 'id': f'{kind}_{os.path.basename(p)[:-4]}', 'ref': sents[i][0], 'terms': sents[i][1]}, y))
     for kind, name in (('conv', '会話'), ('short', '短い返事'), ('home0', '会話+雑音')):
         for r in load(ev):
             if r['set'] == kind:
                 rows.append(({'set': name, 'id': f"{name}_{os.path.basename(r['wav'])[:-4]}", 'ref': r['text'], 'terms': []}, f"{ev}/{r['wav']}"))
-    keep = rows[i0::n]
+    keep = [r for r in rows if not only or r[0]['set'] in only.split(',')][i0::n]
     with open(f'{out}/files.tsv', 'w', encoding='utf-8') as f:
         for r, x in keep:
             x = sf.read(x, dtype='float32')[0] if isinstance(x, str) else x
@@ -154,8 +157,9 @@ def report(dirs, fix=None):
             g = norm(r['ref'])
             c[r['set'], 'err'] += distance(g, h)
             c[r['set'], 'len'] += len(g)
-        table[v] = {**{f'{s} 用語': 100 * c[s, 'hit'] / c[s, 'n'] for s in ('静か', '雑音') if c[s, 'n']},
-                    **{f'{s} 文字の誤り': 100 * c[s, 'err'] / c[s, 'len'] for s in ('静か', '雑音', '会話', '短い返事', '会話+雑音') if c[s, 'len']}}
+        marked = [s for pair in SETS.values() for s in pair]
+        table[v] = {**{f'{s} 言葉': 100 * c[s, 'hit'] / c[s, 'n'] for s in marked if c[s, 'n']},
+                    **{f'{s} 文字の誤り': 100 * c[s, 'err'] / c[s, 'len'] for s in (*marked, '会話', '短い返事', '会話+雑音') if c[s, 'len']}}
     return table
 
 
@@ -166,13 +170,15 @@ def main():
     ap.add_argument('--voice')
     ap.add_argument('--out', required=True)
     ap.add_argument('--shard', default='0/1')
+    ap.add_argument('--text', default='sentences', choices=list(SETS))
+    ap.add_argument('--sets', default='')
     a = ap.parse_args()
     if a.cmd == 'report':
         t = report([a.out])
         for v, r in t.items():
             print(f'{v:10s}', '  '.join(f'{k} {x:.2f}' for k, x in r.items()))
     else:
-        voice(a.out, a.shard) if a.cmd == 'voice' else listing(a.ev, a.voice, a.out, a.shard)
+        voice(a.out, a.shard, a.text) if a.cmd == 'voice' else listing(a.ev, a.voice, a.out, a.shard, a.sets)
 
 
 if __name__ == '__main__':

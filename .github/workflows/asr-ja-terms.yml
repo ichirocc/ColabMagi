@@ -12,6 +12,7 @@ permissions:
 
 env:
   BASE: 97616013f3e2b391e0c0ceb94612f0e1a1a561b8   # magi.427
+  SETS: 普通の言葉,普通の言葉+雑音      # 測る組。空なら全部（介護の文・会話は 51037690296 で測った）
 
 jobs:
   voice:
@@ -19,6 +20,7 @@ jobs:
     timeout-minutes: 30
     strategy:
       matrix:
+        text: [sentences, everyday]
         k: [0, 1, 2]
     steps:
       - uses: actions/checkout@v4
@@ -26,17 +28,17 @@ jobs:
         uses: actions/cache@v4
         with:
           path: voice
-          key: ja-terms-voice-1-${{ matrix.k }}-${{ hashFiles('asr/app_terms/sentences.txt') }}
+          key: ja-terms-voice-2-${{ matrix.text }}-${{ matrix.k }}-${{ hashFiles(format('asr/app_terms/{0}.txt', matrix.text)) }}
       - if: steps.c.outputs.cache-hit != 'true'
         run: |
           pip install -q numpy
           docker run -d -p 50021:50021 voicevox/voicevox_engine:cpu-latest > /dev/null
           for i in $(seq 60); do curl -s http://127.0.0.1:50021/version && break; sleep 2; done
-          python -m asr.ja_terms voice --out voice --shard ${{ matrix.k }}/3
-      - run: ls voice | wc -l
+          python -m asr.ja_terms voice --text ${{ matrix.text }} --out voice/${{ matrix.text }} --shard ${{ matrix.k }}/3
+      - run: ls voice/* | wc -l
       - uses: actions/upload-artifact@v4
         with:
-          name: voice-${{ matrix.k }}
+          name: voice-${{ matrix.text }}-${{ matrix.k }}
           path: voice
           retention-days: 1
 
@@ -66,7 +68,7 @@ jobs:
           (curl -sL -o m.zip https://github.com/ichirocc/MagiTranslator/releases/download/models-v1/Parakeet_ja_v4.zip; unzip -q m.zip -d model) &
           (cd app/rtranslator-native && cargo build -q --release --example parakeet_terms 2>&1 | grep -E "^error" -A9 || true) &
           pip install -q numpy soundfile cryptography
-          python3 -m asr.ja_terms list --ev ev --voice voice --out x --shard ${{ matrix.k }}/4
+          python3 -m asr.ja_terms list --ev ev --voice voice --out x --shard ${{ matrix.k }}/4 --sets "$SETS"
           mkdir cls && javac -nowarn -d cls -sourcepath app/app/src/main/java asr/app_terms/AppText.java
           J="java -cp cls:app/app/src/main/resources nie.translator.rtranslator.voice_translation.neural_networks.voice.AppText"
           $J terms app/app/src/main/assets > x/terms.txt; $J names > x/names.txt

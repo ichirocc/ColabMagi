@@ -1,0 +1,67 @@
+# アプリの実行部（rtranslator-native）の使用メモリの直し（asr/app_patches/memory.patch）を、スマホと同じ ARM の CPU で直す前と比べる。
+# 認識の結果は指紋（encoder と text の値）だけを出す。アプリのリポジトリは読むだけ。
+name: アプリの使用メモリの直しを確かめる（ARM の CPU）
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']
+    paths: ['asr/app_patches/**', '.github/workflows/asr-app-memory.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BASE: 97616013f3e2b391e0c0ceb94612f0e1a1a561b8   # 直しを作った版（magi.427）
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          git clone -q https://github.com/ichirocc/MagiTranslator app && git -C app checkout -q $BASE && git -C app apply ../asr/app_patches/memory.patch
+          cd app/rtranslator-native && cargo test --release --lib 2>&1 | grep -vE "^test .* ok$" | tail -40; exit ${PIPESTATUS[0]}
+        shell: bash
+        env:
+          CARGO_PROFILE_RELEASE_LTO: 'false'
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+
+  measure:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache/restore@v4
+        with:
+          path: ev
+          key: ja-ev-v1       # asr-ja-compare.yml が作った評価の音声
+          fail-on-cache-miss: true
+      - name: 準備（直す前と直した後を作る）
+        run: |
+          git clone -q https://github.com/ichirocc/MagiTranslator before && git -C before checkout -q $BASE
+          cp -r before after && git -C after apply ../asr/app_patches/memory.patch
+          cp after/rtranslator-native/examples/parakeet_memory.rs before/rtranslator-native/examples/
+          (pip install -q numpy soundfile; curl -sL -o m.zip https://github.com/ichirocc/MagiTranslator/releases/download/models-v1/Parakeet_ja_v4.zip; unzip -q m.zip -d model) &
+          (ls /usr/lib/llvm-*/lib/clang/*/lib/linux/libclang_rt.scudo_standalone-aarch64.so || (sudo apt-get update -q; sudo apt-get install -y -q libclang-rt-18-dev)) > scudo.log 2>&1 &
+          for d in before after; do (cd $d/rtranslator-native && cargo build -q --release --example parakeet_memory --example parakeet_bench 2>&1 | grep -E "^error" -A9 || true) & done
+          wait
+          python3 - <<'PY'
+          import glob, numpy as np, soundfile as sf
+          v = np.concatenate([sf.read(p, dtype='float32')[0] for p in sorted(glob.glob('ev/wav/read_*.wav'))[:14]])
+          for s in (3, 5, 10, 29):
+              v[:s * 16000].astype('<f4').tofile(f'{s}.f32')
+          PY
+      - name: 測る
+        run: |
+          M=$(dirname "$(find model -name config.json | head -1)")
+          S=$(ls /usr/lib/llvm-*/lib/clang/*/lib/linux/libclang_rt.scudo_standalone-aarch64.so | tail -1)
+          export RTRANSLATOR_THREADS=4
+          for d in before after; do
+            echo "== $d、Android と同じ種類のメモリ管理（scudo）"
+            LD_PRELOAD=$S $d/rtranslator-native/target/release/examples/parakeet_memory $M 3 3.f32 5.f32 10.f32 29.f32
+            echo "== $d、Linux のメモリ管理（glibc）"
+            $d/rtranslator-native/target/release/examples/parakeet_memory $M 3 3.f32 5.f32 10.f32
+          done
+          echo "== 時間の内訳（直した後、10 秒の声）"
+          LD_PRELOAD=$S RT_PROFILE=1 ENC_HASH=1 after/rtranslator-native/target/release/examples/parakeet_bench $M 10

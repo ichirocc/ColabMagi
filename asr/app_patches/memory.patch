@@ -1,0 +1,695 @@
+diff --git a/.github/workflows/release-build.yml b/.github/workflows/release-build.yml
+index 1c93528..d9c0c7d 100644
+--- a/.github/workflows/release-build.yml
++++ b/.github/workflows/release-build.yml
+@@ -306,6 +306,7 @@ jobs:
+           cargo test --release --lib --target aarch64-unknown-linux-gnu gelu
+           cargo test --release --lib --target aarch64-unknown-linux-gnu mmla_matches_sdot   # magi.190: PLaMo Q4_K with i8mm
+           cargo test --release --lib --target aarch64-unknown-linux-gnu conv_pointwise   # magi.242: Parakeet's 1x1 ConvInteger on NEON
++          cargo test --release --lib --target aarch64-unknown-linux-gnu packed_weights   # weights held in the packed form, packed copies gone with their model
+ 
+       - name: Restore release keystore from secrets (optional)
+         shell: bash
+diff --git a/rtranslator-native/examples/parakeet_memory.rs b/rtranslator-native/examples/parakeet_memory.rs
+new file mode 100644
+index 0000000..6d16dfa
+--- /dev/null
++++ b/rtranslator-native/examples/parakeet_memory.rs
+@@ -0,0 +1,44 @@
++//! Parakeet's memory over load, recognition and release, with a fingerprint of the encoder output and of the text
++//! (the same in every round and after a change that must not alter the results).
++//! `parakeet_memory <model dir> <rounds> <16 kHz mono f32 file>...`
++use rtranslator_native::parakeet::Parakeet;
++use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
++use std::time::{Duration, Instant};
++
++/// anonymous memory in MB (what the app's process holds; the mapped model file does not count)
++fn anon() -> usize {
++    let s = std::fs::read_to_string("/proc/self/status").unwrap();
++    s.lines().find_map(|l| l.strip_prefix("RssAnon:")).unwrap().trim().trim_end_matches(" kB").parse::<usize>().unwrap() / 1024
++}
++
++static PEAK: AtomicUsize = AtomicUsize::new(0);
++static STOP: AtomicBool = AtomicBool::new(false);
++
++fn hash(b: impl Iterator<Item = u8>) -> u64 { b.fold(0xcbf29ce484222325, |h, x| (h ^ x as u64).wrapping_mul(0x100000001b3)) }
++
++fn main() {
++    let a: Vec<String> = std::env::args().collect();
++    let clips: Vec<Vec<f32>> = a[3..].iter().map(|f| std::fs::read(f).unwrap().chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()).collect();
++    let watch = std::thread::spawn(|| while !STOP.load(Relaxed) { PEAK.fetch_max(anon(), Relaxed); std::thread::sleep(Duration::from_millis(5)); });
++    let peak = || PEAK.swap(0, Relaxed).max(anon());
++    println!("start: {} MB", anon());
++    for round in 1..=a[2].parse::<usize>().unwrap() {
++        let t = Instant::now();
++        let p = Parakeet::load(&a[1]).unwrap();
++        println!("round {round}: loaded in {} ms, {} MB (peak {})", t.elapsed().as_millis(), anon(), peak());
++        for pcm in &clips {
++            let (mel, frames) = p.features(pcm);
++            let enc = p.encode(mel, frames).unwrap().0;
++            peak();
++            let t = Instant::now();
++            let o = p.transcribe(pcm, None).unwrap();
++            println!("  {:.1} s: {} ms, {} MB (peak {}), encoder {:016x}, text {:016x}", pcm.len() as f32 / 16000.0, t.elapsed().as_millis(), anon(), peak(),
++                hash(enc.iter().flat_map(|x| x.to_le_bytes())), hash(o.text.bytes()));
++        }
++        drop(p);
++        println!("  released: {} MB", anon());
++        peak();
++    }
++    STOP.store(true, Relaxed);
++    watch.join().unwrap();
++}
+diff --git a/rtranslator-native/src/jni_ort.rs b/rtranslator-native/src/jni_ort.rs
+index e3a4b6b..376c357 100644
+--- a/rtranslator-native/src/jni_ort.rs
++++ b/rtranslator-native/src/jni_ort.rs
+@@ -66,7 +66,7 @@ fn tensor_from_bytes(code: i32, shape: Vec<usize>, b: &[u8]) -> Result<Tensor, S
+ fn tensor_bytes_code(t: &Tensor) -> i32 {
+     match &t.data {
+         Data::F32(_) => FLOAT, Data::I32(_) => INT32, Data::I64(_) => INT64, Data::U8(_) => UINT8,
+-        Data::I8(_) => INT8, Data::Bool(_) => BOOL, Data::Str(_) => STRING,
++        Data::I8(_) => INT8, Data::Bool(_) => BOOL, Data::Str(_) => STRING, Data::Packed(..) => unreachable!("packed weights are read by DynamicQuantizeMatMul only"),
+     }
+ }
+ 
+@@ -119,6 +119,7 @@ fn tensor_bytes(t: &Tensor) -> (i32, Vec<u8>) {
+         Data::I8(v) => (INT8, v.iter().map(|&x| x as u8).collect()),
+         Data::Bool(v) => (BOOL, v.iter().map(|&x| x as u8).collect()),
+         Data::Str(_) => (STRING, vec![]),
++        Data::Packed(..) => unreachable!("packed weights are read by DynamicQuantizeMatMul only"),
+     }
+ }
+ 
+@@ -238,7 +239,7 @@ pub extern "system" fn Java_ai_onnxruntime_OrtSession_nativeRun<'l>(
+         }
+         let flag_h = if run_options == 0 { None } else { Some(crate::handles::get_shared::<std::sync::atomic::AtomicBool>(run_options)?) };
+         let flag = flag_h.as_deref();
+-        let mut all = crate::onnx::with_shared_inputs(&shared, || crate::onnx::with_terminate_flag(flag, || s.run_all(inputs)))?;
++        let mut all = crate::onnx::with_shared_inputs(&shared, || crate::onnx::with_terminate_flag(flag, || s.run_outputs(inputs)))?;
+         let on = env.get_array_length(&out_names).map_err(|e| e.to_string())? as usize;
+         let res = env.new_object_array((3 * on) as jsize, "java/lang/Object", JObject::null()).map_err(|e| e.to_string())?;
+         for i in 0..on {
+diff --git a/rtranslator-native/src/onnx/mod.rs b/rtranslator-native/src/onnx/mod.rs
+index f39d213..2123024 100644
+--- a/rtranslator-native/src/onnx/mod.rs
++++ b/rtranslator-native/src/onnx/mod.rs
+@@ -20,27 +20,41 @@ use std::collections::HashMap;
+ use tensor::Tensor;
+ 
+ pub struct Session {
++    /// The packed copies of the model's weights live as long as the session (first field: dropped before `model`).
++    _weights: quant::Weights,
+     pub model: Model,
+     /// The model file's name (for the per-run timing log).
+     pub name: String,
+     /// Built once from this session on first use by a caller that runs the model natively (the native Whisper
+     /// decoder); empty otherwise.
+     pub ext: std::sync::OnceLock<Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>>,
++    /// What a run drops after each node (dead_after), worked out at the first run.
++    dead: std::sync::OnceLock<Vec<Vec<String>>>,
+ }
+ 
+ impl Session {
++    pub fn new(model: Model, name: String) -> Session {
++        Session { _weights: quant::Weights::new(model.graph.tensors()), model, name, ext: std::sync::OnceLock::new(), dead: std::sync::OnceLock::new() }
++    }
++
+     pub fn load(path: &str) -> Result<Session, String> {
+         let mut model = Model::load(path)?;
+         mark_position_tables(&mut model.graph);
+         mark_causal_self_attention(&mut model.graph);
+         fold_reshapes_into_matmul(&mut model.graph);
+-        Ok(Session { model, name: file_name(path), ext: std::sync::OnceLock::new() })
++        Ok(Session::new(model, file_name(path)))
+     }
+ 
+     /// Loads a model and applies the graph rewrites onnxruntime performs at
+     /// the given optimisation level (0 = NO_OPT, 1 = BASIC, 2 = EXTENDED,
+     /// 99 = ALL). Only the arithmetic-changing EXTENDED fusions are needed.
+-    pub fn load_with_level(path: &str, level: i32) -> Result<Session, String> {
++    pub fn load_with_level(path: &str, level: i32) -> Result<Session, String> { Self::load_as(path, level, false) }
++
++    /// load_with_level for a model that nothing but this interpreter reads: its int8 weights are held in the packed
++    /// form only (quant::pack_only). Parakeet's encoder: 600 MB less.
++    pub fn load_packed(path: &str, level: i32) -> Result<Session, String> { Self::load_as(path, level, true) }
++
++    fn load_as(path: &str, level: i32, packed_only: bool) -> Result<Session, String> {
+         let mut model = Model::load(path)?;
+         mark_position_tables(&mut model.graph);
+         mark_causal_self_attention(&mut model.graph);
+@@ -51,8 +65,11 @@ impl Session {
+             fuse::extended(&mut model.graph);
+         }
+         fold_reshapes_into_matmul(&mut model.graph);
+-        prepack(&model.graph);
+-        Ok(Session { model, name: file_name(path), ext: std::sync::OnceLock::new() })
++        drop_unread(&mut model.graph);
++        if packed_only { pack_weights(&mut model.graph); }
++        let s = Session::new(model, file_name(path));
++        prepack(&s.model.graph);
++        Ok(s)
+     }
+ 
+     pub fn input_names(&self) -> &[String] {
+@@ -69,14 +86,23 @@ impl Session {
+         // the base Whisper encoder / cache initializer run natively (src/whisper_native.rs: the same outputs)
+         let inputs = match crate::whisper_native::try_run(self, inputs) { Ok(out) => return out, Err(inputs) => inputs };
+         let mut env = inputs;
+-        run_graph(&self.model.graph, &mut env, &[])?;
++        run_nodes(&self.model.graph, &mut env, &[], Some(self.dead()))?;
+         let g = &self.model.graph;
+         g.outputs.iter().map(|o| env.get(o).or_else(|| g.initializers.get(o)).cloned().ok_or_else(|| format!("output {o} not produced"))).collect()
+     }
+ 
+-    /// Runs the graph and returns every intermediate value. A run longer than 300 ms logs its slowest operator
+-    /// types (tag `rt_profile`: model, total, top 6) so a device log shows where the time goes.
+-    pub fn run_all(&self, inputs: HashMap<String, Tensor>) -> Result<HashMap<String, Tensor>, String> {
++    fn dead(&self) -> &[Vec<String>] { self.dead.get_or_init(|| dead_after(&self.model.graph)) }
++
++    /// Runs the graph and returns every intermediate value (the node-by-node checks: memory grows with every node).
++    pub fn run_all(&self, inputs: HashMap<String, Tensor>) -> Result<HashMap<String, Tensor>, String> { self.run_timed(inputs, None) }
++
++    /// Runs the graph and returns its outputs by name, as the app runs its models: every other value is dropped
++    /// after the last node that reads it.
++    pub fn run_outputs(&self, inputs: HashMap<String, Tensor>) -> Result<HashMap<String, Tensor>, String> { self.run_timed(inputs, Some(self.dead())) }
++
++    /// A run longer than 300 ms logs its slowest operator types (tag `rt_profile`: model, total, top 6) so a device
++    /// log shows where the time goes.
++    fn run_timed(&self, inputs: HashMap<String, Tensor>, dead: Option<&[Vec<String>]>) -> Result<HashMap<String, Tensor>, String> {
+         let t0 = std::time::Instant::now();
+         // the app runs every model through here (jni_ort): the base Whisper encoder / cache initializer run
+         // natively as in run() (magi.47-48 checked only run(), so the app's encoder still went through the interpreter)
+@@ -93,7 +119,7 @@ impl Session {
+         };
+         let mut env = inputs;
+         let prev = RUN_PROFILE.with(|p| p.replace(Some(HashMap::new())));
+-        let r = run_graph(&self.model.graph, &mut env, &[]);
++        let r = run_nodes(&self.model.graph, &mut env, &[], dead);
+         let prof = RUN_PROFILE.with(|p| p.replace(prev)).unwrap_or_default();
+         let total = t0.elapsed().as_secs_f64();
+         if total > 0.3 {
+@@ -249,6 +275,25 @@ fn profile_enabled() -> bool {
+     *P.get_or_init(|| std::env::var("RT_PROFILE").is_ok())
+ }
+ 
++/// Drops the weights nothing reads after the rewrites (a fused convolution reads a transposed copy of its weight:
++/// 72 MB of Parakeet's encoder were held twice).
++fn drop_unread(g: &mut Graph) {
++    let read: std::collections::HashSet<String> = g.reads().iter().map(|x| x.to_string()).collect();
++    g.initializers.retain(|k, _| read.contains(k));
++}
++
++/// quant::pack_only for every weight that is read as the B of DynamicQuantizeMatMul nodes and nowhere else.
++fn pack_weights(g: &mut Graph) {
++    if std::env::var_os("RTRANSLATOR_NO_PREPACK").is_some() { return; }
++    let bs: Vec<&str> = g.nodes.iter().filter(|n| n.op_type == "DynamicQuantizeMatMul").filter_map(|n| n.inputs.get(1)).map(|x| x.as_str()).collect();
++    let mut other: HashMap<&str, isize> = HashMap::new();   // how often it is read as anything else
++    for x in g.reads() { *other.entry(x).or_default() += 1; }
++    for b in &bs { *other.entry(b).or_default() -= 1; }
++    let names: std::collections::HashSet<String> = bs.iter().filter(|b| other[*b] == 0).map(|b| b.to_string()).collect();
++    let ts: Vec<std::sync::Mutex<&mut Tensor>> = g.initializers.iter_mut().filter(|(k, _)| names.contains(*k)).map(|(_, t)| std::sync::Mutex::new(t)).collect();
++    pool::run(ts.len(), par::threads(), &|i| par::serial(|| quant::pack_only(&mut ts[i].lock().unwrap_or_else(|e| e.into_inner()))));
++}
++
+ /// Packs every constant integer weight of the graph at load, in parallel on the resident pool
+ /// (RTRANSLATOR_NO_PREPACK leaves it to the first run).
+ fn prepack(g: &model::Graph) {
+@@ -320,7 +365,27 @@ pub(crate) fn shared_input<'a>(name: &str) -> Option<&'a Tensor> {
+ /// Values are looked up in `env`, then the graph's initializers (never
+ /// copied), then the enclosing scopes `outer` (innermost first).
+ pub fn run_graph(graph: &Graph, env: &mut HashMap<String, Tensor>, outer: &[&HashMap<String, Tensor>]) -> Result<(), String> {
+-    for node in &graph.nodes {
++    run_nodes(graph, env, outer, None)
++}
++
++/// For each node, the values that nothing reads after it (its own unread results too), never an output of the graph.
++/// Without this every intermediate result stayed until the end of the run: Parakeet's encoder held 166 MB per second
++/// of audio (29 s, the longest part the app recognises at once: 6 GB).
++fn dead_after(g: &Graph) -> Vec<Vec<String>> {
++    let mut last: HashMap<&str, usize> = HashMap::new();
++    for (i, n) in g.nodes.iter().enumerate() {
++        for x in n.outputs.iter().map(|x| x.as_str()).chain(n.reads()) { last.insert(x, i); }
++    }
++    let mut dead = vec![Vec::new(); g.nodes.len()];
++    for (x, i) in last {
++        if !x.is_empty() && !g.initializers.contains_key(x) && !g.outputs.iter().any(|o| o == x) { dead[i].push(x.to_string()); }
++    }
++    dead
++}
++
++/// run_graph, dropping the values `dead[i]` after node i.
++fn run_nodes(graph: &Graph, env: &mut HashMap<String, Tensor>, outer: &[&HashMap<String, Tensor>], dead: Option<&[Vec<String>]>) -> Result<(), String> {
++    for (idx, node) in graph.nodes.iter().enumerate() {
+         if terminated() {
+             return Err("Exiting due to terminate flag being set to true.".into());
+         }
+@@ -352,6 +417,7 @@ pub fn run_graph(graph: &Graph, env: &mut HashMap<String, Tensor>, outer: &[&Has
+                 env.insert(name.clone(), t);
+             }
+         }
++        if let Some(d) = dead { for x in &d[idx] { env.remove(x); } }
+     }
+     Ok(())
+ }
+@@ -370,3 +436,39 @@ mod cancel_tests {
+         assert!(super::CANCEL.with(|c| c.get().is_null()));
+     }
+ }
++
++#[cfg(test)]
++mod dead_value_tests {
++    use super::model::{Attr, Graph, Model, Node};
++    use super::tensor::{Data, Tensor};
++    use std::collections::HashMap;
++
++    fn node(op: &str, ins: &[&str], outs: &[&str]) -> Node {
++        let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
++        Node { name: outs[0].into(), op_type: op.into(), domain: String::new(), inputs: v(ins), outputs: v(outs), attrs: HashMap::new(), const_inputs: vec![] }
++    }
++
++    /// only the outputs are left, with the values of a run that keeps everything; `b` is read by a branch only,
++    /// `s` and `z` by nothing, `c` is an output that a later node reads too
++    #[test]
++    fn run_keeps_the_outputs_only() {
++        let mut cond = node("If", &["yes"], &["c"]);
++        for b in ["then_branch", "else_branch"] {
++            cond.attrs.insert(b.into(), Attr::Graph(Box::new(Graph { nodes: vec![node("Relu", &["b"], &["i"])], outputs: vec!["i".into()], ..Graph::default() })));
++        }
++        let graph = Graph {
++            nodes: vec![node("Relu", &["x"], &["a"]), node("Identity", &["a"], &["b"]), cond, node("DynamicQuantizeLinear", &["c"], &["q", "s", "z"]), node("Identity", &["q"], &["out"])],
++            initializers: HashMap::from([("yes".to_string(), Tensor { shape: vec![], data: Data::Bool(vec![true]) })]),
++            inputs: vec!["x".into()],
++            outputs: vec!["out".into(), "c".into()],
++        };
++        let s = super::Session::new(Model { graph, opsets: HashMap::new() }, "test".into());
++        let x = || HashMap::from([("x".to_string(), Tensor::f32(vec![3], vec![-1.0, 0.5, 2.0]))]);
++        let all = s.run_all(x()).unwrap();
++        assert_eq!(all.len(), 8);
++        let out = s.run_outputs(x()).unwrap();
++        assert_eq!(out.len(), 2);
++        assert!(out["out"] == all["out"] && out["c"] == all["c"]);
++        assert_eq!(s.run(x()).unwrap(), vec![all["out"].clone(), all["c"].clone()]);
++    }
++}
+diff --git a/rtranslator-native/src/onnx/model.rs b/rtranslator-native/src/onnx/model.rs
+index b56cedb..2755235 100644
+--- a/rtranslator-native/src/onnx/model.rs
++++ b/rtranslator-native/src/onnx/model.rs
+@@ -30,6 +30,13 @@ pub struct Node {
+ }
+ 
+ impl Node {
++    /// Every name the node reads: its inputs and, with branches (If), what these read (values of the enclosing graph too).
++    pub fn reads(&self) -> Vec<&str> {
++        let mut v: Vec<&str> = self.inputs.iter().map(|x| x.as_str()).collect();
++        for a in self.attrs.values() { if let Attr::Graph(g) = a { v.extend(g.reads()); } }
++        v
++    }
++
+     pub fn attr_i(&self, k: &str, default: i64) -> i64 {
+         match self.attrs.get(k) {
+             Some(Attr::Int(v)) => *v,
+@@ -64,6 +71,20 @@ pub struct Graph {
+     pub outputs: Vec<String>,
+ }
+ 
++impl Graph {
++    /// Every initializer, those of the branches (If) too.
++    pub fn tensors(&self) -> Vec<&Tensor> {
++        let mut v: Vec<&Tensor> = self.initializers.values().collect();
++        for a in self.nodes.iter().flat_map(|n| n.attrs.values()) { if let Attr::Graph(g) = a { v.extend(g.tensors()); } }
++        v
++    }
++
++    /// Every name the graph reads: the inputs of its nodes and its outputs.
++    pub fn reads(&self) -> Vec<&str> {
++        self.nodes.iter().flat_map(|n| n.reads()).chain(self.outputs.iter().map(|x| x.as_str())).collect()
++    }
++}
++
+ #[derive(Debug, Clone)]
+ pub struct Model {
+     pub graph: Graph,
+diff --git a/rtranslator-native/src/onnx/ops.rs b/rtranslator-native/src/onnx/ops.rs
+index fae62d3..b500d58 100644
+--- a/rtranslator-native/src/onnx/ops.rs
++++ b/rtranslator-native/src/onnx/ops.rs
+@@ -616,6 +616,7 @@ fn transpose(node: &Node, ins: &[Option<&Tensor>]) -> R {
+         Data::I8(v) => fast!(v, I8),
+         Data::Bool(v) => fast!(v, Bool),
+         Data::Str(_) => {}
++        Data::Packed(..) => return Err("Transpose of packed weights".into()),
+     }
+     let mut idx = Vec::with_capacity(n);
+     let mut counter = vec![0usize; rank];
+@@ -669,6 +670,7 @@ fn concat(node: &Node, ins: &[Option<&Tensor>]) -> R {
+         Data::U8(_) => go!(U8),
+         Data::I8(_) => go!(I8),
+         Data::Str(_) => go!(Str),
++        Data::Packed(..) => return Err("Concat of packed weights".into()),
+     };
+     Ok(vec![Tensor { shape, data }])
+ }
+diff --git a/rtranslator-native/src/onnx/qgemm_neon.rs b/rtranslator-native/src/onnx/qgemm_neon.rs
+index 5600d89..e36b1c6 100644
+--- a/rtranslator-native/src/onnx/qgemm_neon.rs
++++ b/rtranslator-native/src/onnx/qgemm_neon.rs
+@@ -8,18 +8,17 @@
+ #![cfg(target_arch = "aarch64")]
+ 
+ use std::arch::aarch64::*;
+-use std::collections::HashMap;
+-use std::sync::{Arc, Mutex, OnceLock};
++use std::collections::{BTreeMap, HashMap};
++use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+ 
+ pub fn available() -> bool {
+     static A: OnceLock<bool> = OnceLock::new();
+     *A.get_or_init(|| std::arch::is_aarch64_feature_detected!("dotprod") && std::env::var_os("RTRANSLATOR_NO_SDOT").is_none())
+ }
+ 
+-/// B (k x n, row-major, as i8 after the shift) transposed to n rows of kp bytes, with column sums.
+-pub struct PackedB { pub n: usize, pub k: usize, pub kp: usize, pub data: Vec<i8>, pub colsum: Vec<i32> }
++pub use super::tensor::PackedB;
+ 
+-fn pack(b: &[i8], k: usize, n: usize) -> PackedB {
++pub fn pack(b: &[i8], k: usize, n: usize) -> PackedB {
+     let kp = (k + 15) / 16 * 16;
+     let mut data = vec![0i8; n * kp];
+     let mut colsum = vec![0i32; n];
+@@ -30,16 +29,37 @@ fn pack(b: &[i8], k: usize, n: usize) -> PackedB {
+     PackedB { n, k, kp, data, colsum }
+ }
+ 
+-/// Packed weights, cached by the address and size of the source bytes (initializers live as long as their
+-/// session; a dynamic B is packed per call by passing cache = false).
++/// The packed copies, by the address of their source bytes, k and n; and the constant weights (address, length) they
++/// may be kept for: see `keep`.
++#[derive(Default)]
++struct Store { packed: HashMap<(usize, usize, usize), Arc<PackedB>>, consts: BTreeMap<usize, usize> }
++
++fn store() -> MutexGuard<'static, Store> {
++    static S: OnceLock<Mutex<Store>> = OnceLock::new();
++    S.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner())
++}
++
++/// The bytes at `ranges` (address, length) are constant weights: `packed` keeps their packed copies until `forget`.
++pub fn keep(ranges: &[(usize, usize)]) { store().consts.extend(ranges.iter().copied()); }
++
++/// The weights at `ranges` are about to be freed: their packed copies go too. A copy that stayed behind was memory
++/// lost for good (a model released and loaded again: 600 MB a time for Parakeet), and the next model's weight at the
++/// same address would have been computed with it.
++pub fn forget(ranges: &[(usize, usize)]) {
++    let mut s = store();
++    for (a, _) in ranges { s.consts.remove(a); }
++    s.packed.retain(|k, _| !ranges.iter().any(|&(a, len)| (a..a + len).contains(&k.0)));
++}
++
++/// Packed weights, cached by the address and size of the source bytes when these are constant weights (`keep`); any
++/// other B is packed per call, as with cache = false.
+ pub fn packed(src_addr: usize, b: impl FnOnce() -> Vec<i8>, k: usize, n: usize, cache: bool) -> Arc<PackedB> {
+-    static C: OnceLock<Mutex<HashMap<(usize, usize, usize), Arc<PackedB>>>> = OnceLock::new();
+     if !cache { return Arc::new(pack(&b(), k, n)); }
+     let key = (src_addr, k, n);
+-    let c = C.get_or_init(|| Mutex::new(HashMap::new()));
+-    if let Some(p) = c.lock().unwrap_or_else(|e| e.into_inner()).get(&key) { return p.clone(); }
++    if let Some(p) = store().packed.get(&key) { return p.clone(); }
+     let p = Arc::new(pack(&b(), k, n));
+-    c.lock().unwrap_or_else(|e| e.into_inner()).insert(key, p.clone());
++    let mut s = store();
++    if s.consts.range(..=src_addr).next_back().is_some_and(|(&a, &len)| src_addr < a + len) { s.packed.insert(key, p.clone()); }
+     p
+ }
+ 
+diff --git a/rtranslator-native/src/onnx/quant.rs b/rtranslator-native/src/onnx/quant.rs
+index bd6da5d..e79c96e 100644
+--- a/rtranslator-native/src/onnx/quant.rs
++++ b/rtranslator-native/src/onnx/quant.rs
+@@ -137,7 +137,7 @@ pub fn dequantize_linear(axis: i64, ins: &[Option<&Tensor>]) -> R {
+ /// Integer matmul A(u8/i8, zp scalar) x B(u8/i8, per-column zp) -> f32 with
+ /// output = acc * (a_scale * b_scale[j]) (+ bias[j]). a_scale / a_zp: one, or one per row of A (all its matrices).
+ fn qgemm(a: &Tensor, aq: &[i32], azps: &[i32], ascales: &[f32], b: &Tensor, bzp: &[i32], bscale: &[f32], bias: Option<&[f32]>) -> R {
+-    if !matches!(b.data, Data::U8(_) | Data::I8(_)) {
++    if !matches!(b.data, Data::U8(_) | Data::I8(_) | Data::Packed(..)) {
+         return Err(format!("expected 8-bit tensor, got {}", b.type_name()));
+     }
+     let (ar, br) = (a.shape.len(), b.shape.len());
+@@ -176,7 +176,7 @@ fn qgemm(a: &Tensor, aq: &[i32], azps: &[i32], ascales: &[f32], b: &Tensor, bzp:
+     if super::qgemm_neon::available() && aq.iter().all(|&v| (0..=255).contains(&v)) {   // u8 activations
+         use super::qgemm_neon as q;
+         // B as i8 (u8 weights shifted by 128, their zero points too), packed once per initializer
+-        let b_u8 = matches!(b.data, Data::U8(_));
++        let b_u8 = matches!(b.data, Data::U8(_) | Data::Packed(_, true));
+         let shift = if b_u8 { 128 } else { 0 };
+         let bz8: Vec<i32> = bz.iter().map(|&z| z - shift).collect();
+         let za8: Vec<i32> = azps.iter().map(|&z| z - 128).collect();
+@@ -186,11 +186,14 @@ fn qgemm(a: &Tensor, aq: &[i32], azps: &[i32], ascales: &[f32], b: &Tensor, bzp:
+             // B converted only when it is packed (once per initializer): converting the whole of B to i32 on every
+             // call cost a Whisper decoder step ~200 ms for its 768 x 51,865 output projection (device log magi.29:
+             // 17 tokens took 3.6 s), although the packed copy was cached
+-            let p = q::packed(addr + pb, || match &b.data {
+-                Data::U8(v) => v[pb * k * n..(pb + 1) * k * n].iter().map(|&x| (x as i32 - shift) as i8).collect(),
+-                Data::I8(v) => v[pb * k * n..(pb + 1) * k * n].to_vec(),
+-                _ => unreachable!(),
+-            }, k, n, cacheable);
++            let p = match &b.data {
++                Data::Packed(p, _) => p.clone(),   // pack_only
++                _ => q::packed(addr + pb, || match &b.data {
++                    Data::U8(v) => v[pb * k * n..(pb + 1) * k * n].iter().map(|&x| (x as i32 - shift) as i8).collect(),
++                    Data::I8(v) => v[pb * k * n..(pb + 1) * k * n].to_vec(),
++                    _ => unreachable!(),
++                }, k, n, cacheable),
++            };
+             let kp = p.kp;
+             let mut a8 = vec![0i8; m * kp];
+             let mut rowsum = vec![0i32; m];
+@@ -281,8 +284,31 @@ fn opt_ints(t: Option<&Tensor>) -> Result<Vec<i32>, String> {
+     t.map(ints).unwrap_or(Ok(vec![0]))
+ }
+ 
++/// Constant weights whose packed copies (arm64: qgemm_neon) are kept while this lives. The owner of the weights holds
++/// it and drops it before them.
++pub struct Weights(#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))] Vec<(usize, usize)>);
++
++impl Weights {
++    pub fn new<'a>(ts: impl IntoIterator<Item = &'a Tensor>) -> Weights {
++        let w = Weights(ts.into_iter().filter_map(|t| match &t.data {
++            Data::U8(v) => Some((v.as_ptr() as usize, v.len())),
++            Data::I8(v) => Some((v.as_ptr() as usize, v.len())),
++            _ => None,
++        }).collect());
++        #[cfg(target_arch = "aarch64")]
++        super::qgemm_neon::keep(&w.0);
++        w
++    }
++}
++
++#[cfg(target_arch = "aarch64")]
++impl Drop for Weights {
++    fn drop(&mut self) { super::qgemm_neon::forget(&self.0); }
++}
++
+ /// Packs a constant B of DynamicQuantizeMatMul / MatMulIntegerToFloat at load (the same cache entry qgemm
+-/// looks up), so the first inference does not pay for it: about 2/3 of a cold decoder step on arm64.
++/// looks up; B belongs to a `Weights`), so the first inference does not pay for it: about 2/3 of a cold decoder step
++/// on arm64.
+ pub fn prepack(b: &Tensor) {
+     #[cfg(target_arch = "aarch64")]
+     {
+@@ -297,6 +323,25 @@ pub fn prepack(b: &Tensor) {
+     let _ = b;
+ }
+ 
++/// Leaves a constant B [k, n] in its packed form only: the product reads nothing else on arm64 (A is always uint8),
++/// and the source bytes beside it were as much memory again. For a B that only DynamicQuantizeMatMul reads. Unchanged
++/// where the packed kernels are not used.
++pub fn pack_only(b: &mut Tensor) {
++    #[cfg(target_arch = "aarch64")]
++    {
++        if b.shape.len() != 2 || !super::qgemm_neon::available() { return; }
++        let (k, n) = (b.shape[0], b.shape[1]);
++        let (p, u8_) = match &b.data {
++            Data::I8(v) => (super::qgemm_neon::pack(v, k, n), false),
++            Data::U8(v) => (super::qgemm_neon::pack(&v.iter().map(|&x| (x as i32 - 128) as i8).collect::<Vec<_>>(), k, n), true),
++            _ => return,
++        };
++        b.data = Data::Packed(std::sync::Arc::new(p), u8_);
++    }
++    #[cfg(not(target_arch = "aarch64"))]
++    let _ = b;
++}
++
+ /// com.microsoft.DynamicQuantizeMatMul: A f32, B, b_scale, b_zero_point?, bias?
+ /// `last_rows` > 0 (a cached decoder's logits, rows quantized on their own): only the last `last_rows` rows of each
+ /// A matrix are computed, the others are left 0 (their values would be those of the full product, unused).
+@@ -1320,3 +1365,53 @@ mod depthwise_tests {
+         }
+     }
+ }
++
++#[cfg(all(test, target_arch = "aarch64"))]
++mod packed_weights_tests {
++    use super::super::model::Node;
++    use super::super::tensor::{Data, Tensor};
++    use std::collections::HashMap;
++
++    const K: usize = 37;
++    const N: usize = 21;
++
++    fn product(b: &Tensor) -> Tensor {
++        let node = Node { name: String::new(), op_type: "DynamicQuantizeMatMul".into(), domain: "com.microsoft".into(), inputs: vec![], outputs: vec![], attrs: HashMap::new(), const_inputs: vec![] };
++        let a = Tensor::f32(vec![9, K], (0..9 * K).map(|i| ((i * 131) % 97) as f32 * 0.03 - 1.1).collect());
++        let zp = Tensor { shape: vec![], data: if matches!(b.data, Data::U8(_) | Data::Packed(_, true)) { Data::U8(vec![131]) } else { Data::I8(vec![-3]) } };
++        super::dynamic_quantize_matmul(&node, &[Some(&a), Some(b), Some(&Tensor::f32(vec![], vec![0.5])), Some(&zp), None], 0).unwrap().remove(0)
++    }
++
++    fn weight(uint8: bool) -> Tensor {
++        let v = (0..K * N).map(|i| ((i * 7919) % 255) as i32 - 127);
++        Tensor { shape: vec![K, N], data: if uint8 { Data::U8(v.map(|x| (x + 128) as u8).collect()) } else { Data::I8(v.map(|x| x as i8).collect()) } }
++    }
++
++    /// the packed form alone gives the product of the source bytes
++    #[test]
++    fn packed_weights_only() {
++        for uint8 in [false, true] {
++            let mut b = weight(uint8);
++            let want = product(&b);
++            super::pack_only(&mut b);
++            assert_eq!(matches!(b.data, Data::Packed(..)), super::super::qgemm_neon::available());
++            assert!(b.len() == K * N && product(&b) == want);
++        }
++    }
++
++    /// kept while their owner lives; after it (and without one) other bytes at the same address are not taken for them
++    #[test]
++    fn packed_weights_go_with_their_owner() {
++        let mut b = weight(false);
++        let turn = |b: &mut Tensor| if let Data::I8(v) = &mut b.data { v.iter_mut().for_each(|x| *x = -*x) };
++        let want = product(&b);
++        let owner = super::Weights::new([&b]);
++        super::prepack(&b);
++        assert_eq!(product(&b), want);
++        drop(owner);
++        turn(&mut b);
++        assert_ne!(product(&b), want);
++        turn(&mut b);
++        assert_eq!(product(&b), want);
++    }
++}
+diff --git a/rtranslator-native/src/onnx/tensor.rs b/rtranslator-native/src/onnx/tensor.rs
+index af21971..d756907 100644
+--- a/rtranslator-native/src/onnx/tensor.rs
++++ b/rtranslator-native/src/onnx/tensor.rs
+@@ -9,8 +9,15 @@ pub enum Data {
+     I8(Vec<i8>),
+     Bool(Vec<bool>),
+     Str(Vec<Vec<u8>>),
++    /// An 8-bit B [k, n] of DynamicQuantizeMatMul in its packed form only (quant::pack_only); true: it was uint8,
++    /// packed as b - 128.
++    Packed(std::sync::Arc<PackedB>, bool),
+ }
+ 
++/// B (k x n, row-major, as i8 after the shift) transposed to n rows of kp bytes, with column sums (qgemm_neon).
++#[derive(Debug, PartialEq)]
++pub struct PackedB { pub n: usize, pub k: usize, pub kp: usize, pub data: Vec<i8>, pub colsum: Vec<i32> }
++
+ #[derive(Debug, Clone, PartialEq)]
+ pub struct Tensor {
+     pub shape: Vec<usize>,
+@@ -33,6 +40,7 @@ impl Tensor {
+             Data::I8(v) => v.len(),
+             Data::Bool(v) => v.len(),
+             Data::Str(v) => v.len(),
++            Data::Packed(p, _) => p.k * p.n,
+         }
+     }
+     pub fn is_empty(&self) -> bool {
+@@ -47,6 +55,7 @@ impl Tensor {
+             Data::I8(_) => "int8",
+             Data::Bool(_) => "bool",
+             Data::Str(_) => "string",
++            Data::Packed(..) => "packed int8",
+         }
+     }
+     pub fn as_f32(&self) -> Result<&[f32], String> {
+@@ -81,6 +90,7 @@ impl Tensor {
+             Data::I8(v) => t!(v, I8),
+             Data::Bool(v) => t!(v, Bool),
+             Data::Str(v) => t!(v, Str),
++            Data::Packed(..) => unreachable!("packed weights are read by DynamicQuantizeMatMul only"),
+         };
+         Tensor { shape, data }
+     }
+@@ -106,6 +116,7 @@ impl Tensor {
+             Data::I8(v) => t!(v, I8),
+             Data::Bool(v) => t!(v, Bool),
+             Data::Str(v) => t!(v, Str),
++            Data::Packed(..) => unreachable!("packed weights are read by DynamicQuantizeMatMul only"),
+         };
+         Tensor { shape, data }
+     }
+diff --git a/rtranslator-native/src/parakeet.rs b/rtranslator-native/src/parakeet.rs
+index d77350a..17c5296 100644
+--- a/rtranslator-native/src/parakeet.rs
++++ b/rtranslator-native/src/parakeet.rs
+@@ -103,7 +103,7 @@ impl Parakeet {
+         let vocab: Vec<String> = std::fs::read_to_string(d.join("vocab.txt")).map_err(|e| format!("vocab.txt: {e}"))?.split('\n').map(|s| s.to_string()).collect();
+         let durations = json_ints(&cfg, "durations").filter(|v| !v.is_empty()).unwrap_or(vec![0, 1, 2, 3, 4]);
+         let path = |f: &str| d.join(f).to_string_lossy().into_owned();
+-        let encoder = Session::load_with_level(&path("encoder.int8.onnx"), 1)?;
++        let encoder = Session::load_packed(&path("encoder.int8.onnx"), 1)?;
+         let pred_net = Session::load_with_level(&path("decoder.int8.onnx"), 1)?;
+         let joint = Session::load_with_level(&path("joint.int8.onnx"), 1)?;
+         let ctc = match (floats(&d.join("ctc_w.bin")), floats(&d.join("ctc_b.bin"))) {
+@@ -219,8 +219,8 @@ impl Parakeet {
+         let pick = |want: &str, pos: usize| names.iter().find(|n| *n == want).cloned().unwrap_or_else(|| names[pos].clone());
+         inp.insert(pick("audio_signal", 0), Tensor::f32(vec![1, self.features, frames], mel));
+         inp.insert(pick("length", 1), Tensor::i64(vec![1], vec![frames as i64]));
+-        // run_all: a run over 300 ms logs its slowest operators (rt_profile), as the sessions did through jni_ort
+-        let mut all = self.encoder.run_all(inp)?;
++        // run_outputs: a run over 300 ms logs its slowest operators (rt_profile), as the sessions did through jni_ort
++        let mut all = self.encoder.run_outputs(inp)?;
+         let g = &self.encoder.model.graph;
+         let out: Vec<Tensor> = g.outputs.iter().map(|o| all.remove(o).or_else(|| g.initializers.get(o).cloned()).ok_or_else(|| format!("output {o} not produced"))).collect::<Result<_, _>>()?;
+         drop(all);
+diff --git a/rtranslator-native/src/whisper_native.rs b/rtranslator-native/src/whisper_native.rs
+index dd0bd5c..2083e8a 100644
+--- a/rtranslator-native/src/whisper_native.rs
++++ b/rtranslator-native/src/whisper_native.rs
+@@ -10,6 +10,7 @@
+ //! base export (the fine-tuned Nepali one names its nodes differently and stays on the interpreter).
+ 
+ use crate::onnx::model::{Attr, Node};
++use crate::onnx::quant::Weights;
+ use crate::onnx::tensor::{Data, Tensor};
+ use crate::onnx::Session;
+ use std::collections::HashMap;
+@@ -33,6 +34,7 @@ pub fn profile_take() -> [f64; 8] { std::mem::replace(&mut *PROFILE.lock().unwra
+ 
+ /// An int8 projection [k, n] as DynamicQuantizeMatMul computes it (A quantized by row when `per_row`).
+ struct Lin {
++    _packed: Weights,   // first: dropped before `w`
+     w: Tensor,
+     scale: Tensor,
+     zp: Tensor,
+@@ -49,8 +51,9 @@ impl Lin {
+         // first run: these are new tensors (q|k|v joined, copies), not the initializers packed when the model was
+         // loaded. Device log magi.53: the first recognition's encoder 938 ms (then 735), first decoder step 272 ms
+         // (then 15). The buffer does not move with the Tensor, so qgemm finds this cache entry by its address.
++        let packed = Weights::new([&w]);
+         crate::onnx::quant::prepack(&w);
+-        Lin { w, scale, zp, node }
++        Lin { _packed: packed, w, scale, zp, node }
+     }
+     fn n(&self) -> usize { *self.w.shape.last().unwrap() }
+     /// x [rows, k] -> [rows, n]
+@@ -532,7 +535,7 @@ impl NativeEncoder {
+         let initializers: HashMap<String, Tensor> = g.initializers.iter().filter(|(k, _)| used.contains(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+         let front_out = g.nodes[end].outputs[0].clone();
+         let graph = crate::onnx::model::Graph { nodes, initializers, inputs: g.inputs.clone(), outputs: vec![front_out.clone()] };
+-        let front = Session { model: crate::onnx::model::Model { graph, opsets: s.model.opsets.clone() }, name: format!("{} (front)", s.name), ext: std::sync::OnceLock::new() };
++        let front = Session::new(crate::onnx::model::Model { graph, opsets: s.model.opsets.clone() }, format!("{} (front)", s.name));
+         // magi.210: the Nepali fine-tune (Whisper_ne, exported by export-nepali-whisper.yml) is the plain dynamic int8
+         // export: MatMulInteger with its weight scale in a separate Mul, LayerNormalization nodes, the q scale a Constant
+         if gg.node("/layers.0/self_attn/q_proj/MatMul_quant").map(|n| n.op_type == "MatMulInteger").unwrap_or(false) {

@@ -25,14 +25,14 @@ NEG = -1e6  # 「通れない」。−inf だと引き算で NaN になるので
 class _Small(torch.autograd.Function):
     """大きな出力 acts[B,T,U,V+1+D] → 小さな表 3 つ: 空白の対数確率 [B,T,U]、次の正解の文字の対数確率 [B,T,U−1]、
     進む長さの対数確率 [B,T,U,D]。普通に log_softmax と gather で書くと、勾配を作るときに acts の何倍もの VRAM を使う。
-    ここでは勾配そのもの（acts と同じ大きさ 1 つ）だけで済ませる。"""
+    ここでは勾配そのもの（acts と同じ大きさ 1 つ）だけで済ませる。n = 進む長さの出力の数（0 = 進む長さの出力が無い、ふつうの RNN-T）"""
 
     @staticmethod
     def forward(ctx, acts, labels, blank, n):
-        tok = acts[..., :-n]
+        tok = acts[..., :-n] if n else acts
         den = torch.logsumexp(tok, -1)
         idx = labels[:, None, :, None].expand(-1, acts.shape[1], -1, 1)
-        ld = torch.log_softmax(acts[..., -n:], -1)
+        ld = torch.log_softmax(acts[..., -n:], -1) if n else acts.new_zeros(*acts.shape[:-1], 2)
         ctx.blank, ctx.n = blank, n
         ctx.save_for_backward(acts, den, idx, ld)
         return tok[..., blank] - den, tok[:, :, :-1].gather(-1, idx).squeeze(-1) - den[:, :, :-1], ld
@@ -44,12 +44,13 @@ class _Small(torch.autograd.Function):
         total = g_blank.clone()
         total[:, :, :-1] += g_label
         g = torch.empty_like(acts)
-        tok = g[..., :-n]
-        torch.sub(acts[..., :-n], den.unsqueeze(-1), out=tok)
+        tok = g[..., :-n] if n else g
+        torch.sub(acts[..., :-n] if n else acts, den.unsqueeze(-1), out=tok)
         tok.exp_().mul_(total.neg_().unsqueeze(-1))
         tok[..., ctx.blank] += g_blank
         tok[:, :, :-1].scatter_add_(-1, idx, g_label.unsqueeze(-1))
-        g[..., -n:] = g_dur - ld.exp() * g_dur.sum(-1, keepdim=True)
+        if n:
+            g[..., -n:] = g_dur - ld.exp() * g_dur.sum(-1, keepdim=True)
         return g, None, None, None
 
 
@@ -166,13 +167,22 @@ class TDTLossTorch(torch.nn.Module):
     def __init__(self, blank: int, durations, sigma: float = 0.0, omega: float = 0.0):
         super().__init__()
         self.blank, self.durations = int(blank), [int(d) for d in durations]
+        self.extra = len(self.durations)  # 出力のうち、進む長さの分
         self.sigma, self.omega, self.reduction = float(sigma), float(omega), None
         assert 0 in self.durations and 1 in self.durations, '進む長さには 0 と 1 が要ります'
 
     def forward(self, acts, labels, act_lens, label_lens):
-        small = _Small.apply(acts.float(), labels[:, :acts.shape[2] - 1], self.blank, len(self.durations))
+        small = _Small.apply(acts.float(), labels[:, :acts.shape[2] - 1], self.blank, self.extra)
         return self.paths(*small, act_lens, label_lens)
 
     def paths(self, lb, le, ld, act_lens, label_lens):
         plain = torch.tensor([random.random() < self.omega for _ in range(lb.shape[0])], device=lb.device)
         return _Paths.apply(lb, le, ld, act_lens, label_lens + 1, self.durations, self.sigma, plain)
+
+
+class RNNTLossTorch(TDTLossTorch):
+    """進む長さの出力を持たない、ふつうの RNN-T の損失（空白で 1 フレーム進み、文字は同じフレームに書く）。IndicConformer 用。"""
+
+    def __init__(self, blank: int):
+        super().__init__(blank, [0, 1], omega=1.0)
+        self.extra = 0

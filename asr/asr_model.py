@@ -1,6 +1,6 @@
 """parakeet_ne のモデル組み立て・データ読み込み・推論の共通部品（学習・評価の両方で使う）。
 
-  build_model(base_nemo, tokenizer_dir)  日本語 Parakeet を読み、語彙をネパール語 BPE に差し替える
+  build_model(base_nemo, tokenizer_dir)  日本語 Parakeet を読み、語彙をネパール語 BPE に差し替える（IndicConformer は自分の語彙のまま）
   apply_freeze(model, n_train_layers)    エンコーダ下位を凍結（BatchNorm の統計も固定）し、学習対象を返す
   load_trainable(model, path)            学習済み部分（凍結していない層）だけを読み込む
   ShardAudio / DurationBatchSampler      shards/*.bin（FLAC の塊）からの読み込みと、長さ別バッチ
@@ -33,7 +33,8 @@ def build_model(base_nemo: str, tokenizer_dir: str, spec_aug_strength: float = 1
     model = nemo_asr.models.ASRModel.restore_from(base_nemo, map_location='cpu')
     with open_dict(model.cfg):
         model.cfg.use_cer = True  # 指標は文字誤り率（CER）
-    model.change_vocabulary(new_tokenizer_dir=tokenizer_dir, new_tokenizer_type='bpe')
+    if not model.cfg.get('asr_keep_vocab', False):  # もとからネパール語のモデル（asr/indic.py）は、自分の語彙のまま使う
+        model.change_vocabulary(new_tokenizer_dir=tokenizer_dir, new_tokenizer_type='bpe')
     # change_vocabulary は WER の設定を古い値（use_cer=False）で作り直す → ここで文字誤り率に切り替える
     # （12-20 の実行は「CER」と表示しつつ実際は単語誤り率 WER を出していた）
     for name in ('wer', 'ctc_wer'):
@@ -79,18 +80,28 @@ def build_model(base_nemo: str, tokenizer_dir: str, spec_aug_strength: float = 1
 
 
 def fix_tdt_loss(model) -> bool:
-    """NeMo の change_vocabulary は、損失を設定（cfg.loss = tdt）を見ずに普通の RNNT 損失で作り直す
+    """損失を、設定どおりの式で、numba を使わない自前の計算（asr/tdt_loss.py）に差し替える。差し替えたら True。
+
+    TDT（Parakeet）: NeMo の change_vocabulary は、損失を設定（cfg.loss = tdt）を見ずに普通の RNNT 損失で作り直す
     （`self.loss = RNNTLoss(num_classes=joint.num_classes_with_blank - 1)`）。その結果、
       学習: 出力 1030 個のうち最後（1029 番）を blank とする RNNT。1024〜1028 番は使わない
       推論: 1024 番が blank、1025〜1029 番が「何フレーム進むか」の TDT
     と食い違い、TDT 側の文字起こしが崩れる（12-20 の Stage 1 は CTC 側 CER 31% に対し TDT 側 62%、無音の幻覚 100%）。
-    ここで設定どおりの TDT 損失に作り直す。作り直したら True。
-    式は NeMo のものと同じで、計算は asr/tdt_loss.py（PyTorch だけ。GPU でも CPU でも動く）。NeMo の GPU 用は numba に頼っていて、
-    Colab の版の部品では動かない（12-23 に確認）。"""
+    ここで設定どおりの TDT 損失に作り直す。
+    ふつうの RNN-T（IndicConformer。進む長さの出力が無い）も同じ理由で差し替える。
+    式は NeMo のものと同じ（PyTorch だけ。GPU でも CPU でも動く）。NeMo の GPU 用は numba に頼っていて、Colab の版の部品では動かない
+    （12-23 に確認）。"""
     from nemo.collections.asr.losses.rnnt import RNNTLoss
-    from asr.tdt_loss import TDTLossTorch
+    from asr.tdt_loss import RNNTLossTorch, TDTLossTorch
     loss_name, kw = model.extract_rnnt_loss_cfg(model.cfg.get('loss', None))
     extra = int(getattr(model.joint, 'num_extra_outputs', 0) or 0)
+    if not extra and loss_name in ('default', 'warprnnt_numba'):
+        n = model.joint.num_classes_with_blank - 1
+        model.loss = RNNTLoss(num_classes=n, loss_name='pytorch')
+        model.loss._loss = RNNTLossTorch(n)
+        if model.joint.fuse_loss_wer:
+            model.joint.set_loss(model.loss)
+        return True
     if loss_name != 'tdt' or not extra:
         return False
     assert not float(kw.get('fastemit_lambda') or 0) and float(kw.get('clamp', -1)) <= 0, f'未対応の設定: {dict(kw)}'

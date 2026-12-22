@@ -6,7 +6,7 @@ import pytest
 
 torch = pytest.importorskip('torch')
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from asr.tdt_loss import TDTLossTorch  # noqa: E402
+from asr.tdt_loss import RNNTLossTorch, TDTLossTorch  # noqa: E402
 
 V, STEPS, SIGMA = 4, [0, 1, 2, 3, 4], 0.05  # 文字 4 個、5 番目が blank
 
@@ -47,6 +47,17 @@ def test_equals_sum_over_all_paths(omega):
     (want * w).sum().backward()
     (got * w).sum().backward()
     assert torch.allclose(got, want, atol=1e-5) and torch.allclose(x1.grad, x0.grad, atol=1e-5)
+
+
+def test_plain_transducer_equals_sum_over_all_paths():
+    a, y, T, L = batch(5)
+    x0, x1 = a.clone().requires_grad_(True), a[..., :V + 1].clone().requires_grad_(True)  # 進む長さの出力が無い形
+    want = torch.stack([by_hand(x0[b], y[b], int(T[b]), int(L[b]), True) for b in range(len(T))])
+    got = RNNTLossTorch(V)(x1, y, T, L)
+    w = torch.arange(1.0, len(T) + 1)
+    (want * w).sum().backward()
+    (got * w).sum().backward()
+    assert torch.allclose(got, want, atol=1e-5) and torch.allclose(x1.grad, x0.grad[..., :V + 1], atol=1e-5)
 
 
 def test_all_empty_labels():

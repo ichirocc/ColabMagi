@@ -9,6 +9,8 @@ rtranslator-native src/parakeet.rs がそのまま読める形）。
   mel_fb.bin / window.bin / config.json   アプリが自前で前処理（プリエンファシス・STFT・mel・log・正規化）をするための表
   ctc_w.bin [V+1][D] f32 / ctc_b.bin      CTC ヘッド（Parakeet_ja_v4 と同じ。名前の CTC スポッティング・CTC チェック用）
 量子化: encoder は全体、decoder / joint は MatMul だけ（アプリの ONNX インタプリタに DynamicQuantizeLSTM が無いため）。
+IndicConformer の encoder だけは、始めの 2 つの畳み込みと、層ごとの短い畳み込みを元の精度のまま残し、行列は行ごとに目盛りを取る。
+全部を 8 ビットにすると文字の誤りが 8.1% から 10.1% に増え、この形なら 8.3%（FLEURS 40 本、12-23）。大きさは 9MB 増えるだけ。
 opset 17、外部データなし（1 ファイル）。日本語モデル（Parakeet_ja）のファイルには一切触れない。
 
 確認（--verify-*）: アプリと同じ処理を numpy + onnxruntime で再現（MagiTranslator tools/parakeet_ja/reference_decode.py の
@@ -57,6 +59,31 @@ def load_model(base: str, tok: str | None, ckpt: str | None, n_train_layers: int
     if bad:
         raise RuntimeError(f'重みに NaN/inf があるので書き出しません: {bad[:3]}')
     return model
+
+
+class ConvAsMatMul(torch.nn.Module):
+    """2 次元の畳み込み（group 1）を、「切り出して並べる → 行列の積」で書いたもの。出てくる値は同じ。
+    アプリの実行部は、2 次元の畳み込みを 8 ビットの整数でしか動かせず、しかも行列の積より遅い。IndicConformer の始めの 2 つは
+    8 ビットにすると精度が落ちるので（12-23 に測定）、この形にして元の精度のまま動かす。
+    入力の種類が多いとき（2 つ目。512 種類）は、カーネルの 1 マスずつ積を取って足す。全部を並べてからの積では、10 秒の声で
+    同じ大きさ（92MB）の写しが 2 つ要る。"""
+
+    def __init__(self, c: torch.nn.Conv2d):
+        super().__init__()
+        assert c.groups == 1 and tuple(c.dilation) == (1, 1) and c.padding_mode == 'zeros'
+        self.kernel_size, self.stride, self.padding = c.kernel_size, c.stride, c.padding  # NeMo がマスクの長さを数えるのに見る
+        self.register_buffer('w', c.weight.detach().permute(2, 3, 1, 0).flatten(0, 1).clone())  # [マス, 入力の種類, 出力の種類]
+        self.register_buffer('b', c.bias.detach().clone())
+
+    def forward(self, x):
+        (kh, kw), (sh, sw), (ph, pw) = self.kernel_size, self.stride, self.padding
+        x = torch.nn.functional.pad(x, (pw, pw, ph, ph))
+        cut = [x[:, :, i:(i + 1 - kh) or None:sh, j:(j + 1 - kw) or None:sw] for i in range(kh) for j in range(kw)]
+        if self.w.shape[1] < 8:
+            y = torch.cat(cut, 1).permute(0, 2, 3, 1) @ self.w.flatten(0, 1)
+        else:
+            y = sum(c.permute(0, 2, 3, 1) @ w for c, w in zip(cut, self.w))
+        return (y + self.b).permute(0, 3, 1, 2)
 
 
 @torch.no_grad()
@@ -111,6 +138,12 @@ def export(m, out: str, source: str, keep_fp32: bool = False) -> dict:
         del m.encoder.pos_enc.pe  # 広げることしかできない作りなので、消してから作る
     m.encoder.set_max_audio_length(round(120 * int(pre.sample_rate) / f.hop_length / conf['subsampling']))
     log('書き出し: encoder')
+    careful = str(cfg.encoder.get('subsampling', '')) == 'striding'  # IndicConformer（上の「量子化」）
+    if careful:
+        first = m.encoder.pre_encode.conv
+        for i, c in enumerate(first):
+            if isinstance(c, torch.nn.Conv2d):
+                first[i] = ConvAsMatMul(c)
     m.export(os.path.join(tmp, 'model.onnx'), onnx_opset_version=17, check_trace=False)
     os.replace(os.path.join(tmp, 'encoder-model.onnx'), os.path.join(tmp, 'encoder.onnx'))
 
@@ -144,6 +177,13 @@ def export(m, out: str, source: str, keep_fp32: bool = False) -> dict:
     for name in ('encoder', 'decoder', 'joint'):
         log(f'int8 量子化: {name}')
         kw = {'op_types_to_quantize': ['MatMul']} if name in ('decoder', 'joint') else {}
+        if name == 'encoder' and careful:
+            import onnx
+            nodes = onnx.load(os.path.join(tmp, name + '.onnx')).graph.node
+            keep = [n.name for n in nodes if n.op_type == 'MatMul' and '/pre_encode/conv/' in n.name
+                    or n.op_type == 'Conv' and any(a.name == 'group' and a.i > 1 for a in n.attribute)]
+            assert len(keep) == 1 + 9 + len(m.encoder.layers), keep
+            kw = {'per_channel': True, 'nodes_to_exclude': keep}
         quantize_dynamic(os.path.join(tmp, name + '.onnx'), os.path.join(out, name + '.int8.onnx'),
                          weight_type=QuantType.QInt8, use_external_data_format=False, **kw)
     if not keep_fp32:

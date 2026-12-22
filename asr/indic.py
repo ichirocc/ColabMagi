@@ -45,6 +45,7 @@ def convert(src: str, out: str):
                     part.pop(k)
             cfg.decoder.vocab_size = cfg.joint.num_classes = cfg.aux_ctc.decoder.num_classes = n
             cfg.joint.vocabulary = cfg.aux_ctc.decoder.vocabulary = voc
+            cfg.asr_keep_vocab = True  # 学習でも、この語彙のまま使う（asr_model.build_model）
         model = nemo_asr.models.EncDecHybridRNNTCTCBPEModel(cfg=cfg, trainer=None)
         rows = {'ctc_decoder.decoder_layers.0.weight': range(first, first + n), 'ctc_decoder.decoder_layers.0.bias': range(first, first + n),
                 'decoder.prediction.embed.weight': range(n)}

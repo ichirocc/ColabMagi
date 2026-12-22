@@ -279,7 +279,8 @@ def main():
     # その保存から続ける場合は、結合ネットワークの出力の並びを TDT 用に直してから再開する（文字の行・エンコーダ・
     # 予測ネットワークは引き継ぐ）。物差しが変わるので最良の記録は取り直し、バッチの大きさも TDT 損失で測り直す
     ckpt_m = os.path.join(a.ckpt_dir, 'last.ckpt')
-    if os.path.exists(ckpt_m) and int(os.environ.get('LOCAL_RANK', '0')) == 0:
+    loss_kind = 'tdt' if int(getattr(model.joint, 'num_extra_outputs', 0) or 0) else 'rnnt'  # IndicConformer はもとからふつうの RNNT
+    if loss_kind == 'tdt' and os.path.exists(ckpt_m) and int(os.environ.get('LOCAL_RANK', '0')) == 0:
         ck_m = torch.load(ckpt_m, map_location='cpu', weights_only=False, mmap=True)
         if ck_m.get('asr_meta', {}).get('loss') != 'tdt':
             ck_m['state_dict'] = am.migrate_rnnt_rows(ck_m['state_dict'], model.tokenizer.vocab_size,
@@ -467,7 +468,7 @@ def main():
 
     def on_save_checkpoint(checkpoint):  # 凍結部分（元のモデルから変わらない重み）は保存しない
         checkpoint['state_dict'] = {k: v for k, v in checkpoint['state_dict'].items() if k.startswith(prefixes) or k in carry}
-        checkpoint['asr_meta'] = {'tokenizer_vocab': tok.vocab_size, 'train_layers': a.train_layers, 'batch_sec': batch_sec, 'loss': 'tdt'}
+        checkpoint['asr_meta'] = {'tokenizer_vocab': tok.vocab_size, 'train_layers': a.train_layers, 'batch_sec': batch_sec, 'loss': loss_kind}
         ema = ema_box['ema']
         if ema is not None and ema.swapped:  # 平均した重みでの保存（best.ckpt）: 重みだけ。再開には使わない
             checkpoint['asr_meta']['ema'] = True

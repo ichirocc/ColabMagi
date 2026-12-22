@@ -337,10 +337,11 @@ def lineage_ok(drive_store: str, cur: dict | None) -> bool:
     return int(lin.get('gen', -1)) == int(cur['gen']) and ka._prog_key(lin.get('progress')) == ka._prog_key(cur['progress'])
 
 
-# 写しに要るドライブの大きさ（今ある写しを含む）。上 12 層で last 約 2.5GB ＋ best 約 1.3GB、全 24 層ではその約 2 倍。夜の間に 24 層へ
-# 切り替わることがあるので、24 層の大きさで決める。写すたびにも空きを確かめる（使い切るとメールや写真にも響く）
-DRIVE_ONE_GB = 8     # last の置き場 1 つ。これより少なければ写さず、LEG_H ごとに保管場所へ戻す
-DRIVE_TWO_GB = 13    # last の置き場 2 つ
+# 写しに要るドライブの大きさ（今ある写しを含む）: (last の置き場 1 つ, 2 つ)。1 つぶんにも足りなければ写さず、LEG_H ごとに保管場所へ戻す。
+#   日本語のモデルから: 上 12 層で last 約 2.5GB ＋ best 約 1.3GB、全 24 層ではその約 2 倍。夜の間に 24 層へ切り替わることがあるので、24 層で決める
+#   もとからネパール語のモデル（119.6M・全 17 層）: last 約 1.9GB（重み・更新の記録 2 つ・平均）＋ best と採用モデル 約 0.5GB ずつ ＋ スマホ用
+# 写すたびにも空きを確かめる（使い切るとメールや写真にも響く）
+DRIVE_ONE_GB, DRIVE_TWO_GB = (4.5, 6.5) if ka.NATIVE else (8, 13)
 DRIVE_KEEP_GB = 1.5  # 写した後もこれだけは残す
 LOCAL_KEEP_GB = 20   # ドライブへ送るものは Colab のディスクにも一度たまる。学習の保存に要る分を残す
 
@@ -436,19 +437,20 @@ def run(max_hours: float, sha: str, use_drive: bool = True, after: str = '') -> 
         log('🛑 GPU がないので始めません（ランタイムのタイプを L4 か A100 に変えてから実行してください）')
         return 1
     # 1) 同時に動かさない
-    r = kaggle_asr_running()
-    if r is None:
-        log('🛑 Kaggle 側の状態を確かめられないので始めません（少し待ってもう一度実行してください）')
+    def ask():
+        r = kaggle_asr_running()
+        if r is None:
+            raise RuntimeError('Kaggle 側の状態を確かめられません')
+        return r, read_lock(SHARED_SLUG)[0]
+    try:
+        r, sh_lock = again('始める前の確認', ask)
+    except Exception as e:  # noqa: BLE001
+        log('🛑 Kaggle 側の状態か共通の札を確かめられないので始めません（少し待ってもう一度実行してください）:', repr(e)[:200])
         return 1
     if r:
         log('🛑 Kaggle で ASR の学習が動いています。同じ保管場所を同時に書き換えないよう、Colab では始めません')
         return BUSY_RC
     # 翻訳の Colab が動いていれば始めない（無料の Colab は GPU を同時に 1 つまで。共通の札で順番に使う）
-    try:
-        sh_lock, _ = read_lock(SHARED_SLUG)
-    except Exception as e:  # noqa: BLE001
-        log('🛑 共通の札を読めないので始めません（少し待ってもう一度実行してください）:', repr(e)[:200])
-        return 1
     if others(sh_lock) and not others(sh_lock).startswith('upload'):  # データの取り込み（数分）は GPU を使わないので待たない
         log(f"🛑 翻訳の Colab が使用中です（{sh_lock.get('holder')}・期限 {sh_lock.get('until_utc')}）。終わってから実行してください")
         return BUSY_RC

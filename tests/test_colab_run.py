@@ -312,6 +312,14 @@ def test_missing_store_is_not_replaced(colab, monkeypatch):
     assert colab.run('end') == 1 and not [c for c in colab.kaggle.calls if c.endswith(ca.ka.STORE_SLUG) and c.startswith('create')]
 
 
+def test_first_question_fails_once(colab):
+    """始める前の問い合わせが 1 回失敗しても、取った GPU を手放さずにやり直す。続けて失敗するなら、始めない。"""
+    colab.kaggle.fail['status ' + ca.ka.GPU_SLUG] = 1
+    assert colab.run('end') == 0 and colab.store() == (8, 12, 100)
+    colab.kaggle.fail['status ' + ca.ka.GPU_SLUG] = 9
+    assert colab.run('end') == 1 and colab.left() == ['end'] and colab.store() == (8, 12, 100)
+
+
 def test_no_gpu(colab, monkeypatch):
     monkeypatch.setattr(ca, 'gpu_name', lambda: '')
     assert colab.run('end') == 1 and not [c for c in colab.kaggle.calls if c.startswith('version')]

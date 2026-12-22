@@ -113,8 +113,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh run download "$(head -1 asr/app_parakeet/WHISPER_RUN)" -R "$GITHUB_REPOSITORY" -n whisper_ne_app -D old
-          pip install -q numpy scipy soundfile && python3 -m asr.parakeet_app report parts/p*.json --whisper old/whisper_ne_app.json --out parakeet_ne_app.json
+          gh run download "$(head -1 asr/app_parakeet/WHISPER_RUN)" -R "$GITHUB_REPOSITORY" -p 's*' -D old
+          pip install -q numpy scipy soundfile && python3 -m asr.whisper_app report old/s*/s*.json --out old/whisper_ne_app.json > /dev/null
+          python3 -m asr.parakeet_app report parts/p*.json --whisper old/whisper_ne_app.json --out parakeet_ne_app.json
       - uses: actions/upload-artifact@v4
         with:
           name: parakeet_ne_app

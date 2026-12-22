@@ -56,24 +56,6 @@ def make_recognizer(spec: str, base: str, data: str, with_ctc: bool = False):
         q = 'int8' if os.path.exists(os.path.join(path, 'model.int8.onnx')) else None
         m = onnx_asr.load_model('nemo-conformer-ctc', path, quantization=q)
         return lambda arrays: [m.recognize(x, sample_rate=am.SR) for x in arrays]
-    if kind == 'hf-whisper':  # 比較用: アプリが今使っているネパール語の Whisper（Whisper_ne_v3 の元 devrahulbanjara/whisper-small-nepali）
-        import torch
-        from transformers import WhisperForConditionalGeneration, WhisperProcessor
-        proc = WhisperProcessor.from_pretrained(path)
-        wm = WhisperForConditionalGeneration.from_pretrained(path).eval()
-        dev = 'cuda' if torch.cuda.is_available() else 'cpu'
-        wm.to(dev)
-        torch.set_num_threads(max(1, os.cpu_count() or 1))
-
-        def run(arrays, bs=16):
-            out = []
-            for i in range(0, len(arrays), bs):
-                feats = proc([x for x in arrays[i:i + bs]], sampling_rate=am.SR, return_tensors='pt').input_features.to(dev)
-                with torch.inference_mode():
-                    ids = wm.generate(feats, language='ne', task='transcribe', max_new_tokens=200, num_beams=1)
-                out += proc.batch_decode(ids, skip_special_tokens=True)
-            return [t.strip() for t in out]
-        return run
     raise ValueError(spec)
 
 
@@ -261,7 +243,7 @@ def summary(res: dict) -> dict:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--data', required=True)
-    ap.add_argument('--model', required=True, help='nemo:CKPT / onnx-ctc:DIR / hf-whisper:REPO')
+    ap.add_argument('--model', required=True, help='nemo:CKPT / onnx-ctc:DIR')
     ap.add_argument('--base', default='')
     ap.add_argument('--out', required=True)
     ap.add_argument('--prev', default='', help='前回の採用モデルの評価結果（json）')

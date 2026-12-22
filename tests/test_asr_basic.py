@@ -190,7 +190,7 @@ def test_handoff_roundtrip(tmp_path):
         h.decrypt(open(priv, 'rb').read(), bytes(bad))
 
 
-def test_colab_coexist(tmp_path):
+def test_colab_coexist(tmp_path, monkeypatch):
     """Colab と Kaggle の共立: 札の期限、ドライブの途中経過が「今の保管場所の続き」のときだけ使うこと、写しの規則。"""
     import json, os, time, zipfile
     from asr import colab_asr as ca
@@ -215,15 +215,44 @@ def test_colab_coexist(tmp_path):
     open(so / 'state' / 'train_state.json', 'w').write('{"gs": 5}')
     open(so / 'state' / 'PAUSED', 'w').write('5')
     dd = tmp_path / 'd2'; seen = {}
+    monkeypatch.setattr(ca, 'LOCAL_KEEP_GB', 0)                                                   # 試験の機械はディスクが狭い
     open(so / 'state' / 'last.ckpt.tmp', 'wb').write(b'x')                                       # 学習側の書きかけは写さない
     (dd / 'state').mkdir(parents=True)
-    open(dd / 'state' / 'layers6_last.ckpt', 'wb').write(b'x')                                   # 役目を終えた出発点は消す
+    open(dd / 'state' / 'layers6_last.ckpt', 'wb').write(b'x')                                   # 役目を終えた出発点は中身を空にする
+    assert ca.mirror_to_drive(str(so), str(dd), seen) == 0                                       # 塊を開いている途中の重み → 記録も写さない
+    def weights(p, n, at):
+        with zipfile.ZipFile(p, 'w') as z:
+            z.writestr('gs', str(n)); z.writestr('w', b'x' * 60_000_000)
+        os.utime(p, (at, at))
+    weights(so / 'state' / 'last.ckpt', 5, 1000)
     assert ca.mirror_to_drive(str(so), str(dd), seen) == 3
-    assert sorted(os.listdir(dd / 'state')) == ['PAUSED', 'last.ckpt', 'train_state.json']
+    assert sorted(os.listdir(dd / 'state')) == ['PAUSED', 'last.ckpt', 'layers6_last.ckpt', 'train_state.json']
+    assert os.path.getsize(dd / 'state' / 'layers6_last.ckpt') == 0
     assert ca.mirror_to_drive(str(so), str(dd), seen) == 0
     os.remove(so / 'state' / 'PAUSED')
+    # 再開用の重みは 2 つの置き場に交互に。書きかけのほうは使わない
+    gs = lambda f: int(zipfile.ZipFile(f).read('gs'))
+    last = str(dd / 'state' / 'last.ckpt')
+    os.utime(last, (1000, 1000))
+    weights(so / 'state' / 'last.ckpt', 6, 2000)
     ca.mirror_to_drive(str(so), str(dd), seen)
     assert not (dd / 'state' / 'PAUSED').exists()
+    assert (gs(last), gs(last + '.b')) == (5, 6) and ca.newest(last) == last + '.b'
+    ino = os.stat(last).st_ino
+    weights(so / 'state' / 'last.ckpt', 7, 3000)
+    ca.mirror_to_drive(str(so), str(dd), seen)
+    assert (gs(last), gs(last + '.b')) == (7, 6) and ca.newest(last) == last
+    assert os.stat(last).st_ino == ino                                                           # 上書き（入れ替えると古いほうがゴミ箱に残る）
+    open(last, 'r+b').truncate(1000)
+    assert ca.newest(last) == last + '.b'
+    # ドライブの空きが無い: 重みも、その記録も写さない（記録だけ新しいと、古い重みを新しいと思って使ってしまう）
+    monkeypatch.setattr(ca.shutil, 'disk_usage', lambda p: type('U', (), {'free': 0 if str(p).startswith(str(dd)) else 1e12})())
+    weights(so / 'state' / 'last.ckpt', 8, 4000)
+    open(so / 'state' / 'train_state.json', 'w').write('{"gs": 888}')
+    ca.mirror_to_drive(str(so), str(dd), seen)
+    assert '888' not in open(dd / 'state' / 'train_state.json').read()
+    ca.empty(str(dd))                                                                            # 片付け: 大きいファイルは残して中身だけ空に
+    assert os.path.getsize(last) == 0 and not (dd / 'state' / 'train_state.json').exists() and not ca.newest(last)
     assert 'wer:3' not in ca.key_lines('x wer:319] WER reference:abc\n10:00 📈 epoch 0 step 5\n') and '📈' in ca.key_lines('10:00 📈 epoch')
 
 
@@ -252,3 +281,78 @@ def test_write_pack(tmp_path):
     src = build('nolast', with_last=False)  # 層を増やした直後に切れた: 出発点だけが頼り → 残す
     ka.write_pack(str(src), str(tmp_path / 'n.pack'))
     assert any(m.name.endswith('layers12_last.ckpt') for m in tarfile.open(tmp_path / 'n.pack'))
+
+
+def test_colab_takes_turns(tmp_path, monkeypatch):
+    """共通の札: 翻訳と取り込みの札は書き換えない。続けて始めるときは、終わった翻訳の札（--after）を空きとみなす。"""
+    import json, os, shutil, time
+    from asr import colab_asr as ca
+    box = tmp_path / 'ds'; box.mkdir()                                                            # 偽の Kaggle（データセット 1 つ = フォルダ 1 つ）
+
+    def kaggle(*a, **k):
+        p = a[a.index('-p') + 1] if '-p' in a else ''
+        if a[1] == 'list':
+            return 0, '\n'.join(f'u/{d},x' for d in os.listdir(box))
+        if a[1] == 'download':
+            shutil.copytree(box / a[2].split('/')[1], p, dirs_exist_ok=True)
+        else:
+            shutil.rmtree(box / json.load(open(p + '/dataset-metadata.json'))['id'].split('/')[1], ignore_errors=True)
+            shutil.copytree(p, box / json.load(open(p + '/dataset-metadata.json'))['id'].split('/')[1])
+        return 0, ''
+    monkeypatch.setenv('KAGGLE_USERNAME', 'u')
+    monkeypatch.setattr(ca.ka, '_kaggle', kaggle)
+    monkeypatch.setattr(ca, 'ME', str(tmp_path / 'me'))
+    monkeypatch.setattr(ca, 'ALIVE', str(tmp_path / 'alive.json'))
+
+    def lock(slug, holder, **k):
+        (box / slug).mkdir(exist_ok=True)
+        json.dump(dict({'held': True, 'holder': holder, 'written': time.time(), 'until': time.time() + 999}, **k), open(box / slug / 'lock.json', 'w'))
+        json.dump({'id': f'u/{slug}'}, open(box / slug / 'dataset-metadata.json', 'w'))
+    now = lambda slug: json.load(open(box / slug / 'lock.json'))
+    lock(ca.SHARED_SLUG, 'colab-1')
+    assert ca.others(now(ca.SHARED_SLUG)) == 'colab-1'
+    assert not ca.write_lock(True, slug=ca.SHARED_SLUG) and not ca.write_lock(False, slug=ca.SHARED_SLUG)
+    assert now(ca.SHARED_SLUG)['holder'] == 'colab-1'
+    monkeypatch.setattr(ca, 'AFTER', 'colab-1')
+    assert not ca.others(now(ca.SHARED_SLUG)) and ca.write_lock(True, slug=ca.SHARED_SLUG)
+    assert now(ca.SHARED_SLUG)['holder'] == 'asr-colab' and now(ca.SHARED_SLUG)['runtime'] == ca.runtime_id()
+    lock(ca.SHARED_SLUG, 'upload-3')
+    assert not ca.write_lock(True, slug=ca.SHARED_SLUG) and now(ca.SHARED_SLUG)['holder'] == 'upload-3'
+    # 別の Colab: 印が古ければ切れている。新しければ、書き直されるかを見る
+    monkeypatch.setattr(ca, 'ALIVE_S', 1); monkeypatch.setattr(ca, 'BEAT_LOST_S', 1)
+    assert not ca.other_colab(0.05)                                                                # 印が無い
+    json.dump({'runtime': 'other', 't': time.time() - 5}, open(ca.ALIVE, 'w'))
+    lock(ca.LOCK_SLUG, 'asr-colab', runtime='other', written=time.time() - 5)
+    t0 = time.time()
+    assert not ca.other_colab(0.05) and time.time() - t0 < 0.5
+    json.dump({'runtime': 'other', 't': time.time()}, open(ca.ALIVE, 'w'))
+    assert not ca.other_colab(0.05)                                                                # 切れた直後: 待っても書き直されない
+    lock(ca.LOCK_SLUG, 'asr-colab', runtime='other', written=time.time() + 300)                     # ドライブの印は止まったが、Kaggle の札は続いている
+    import threading
+    monkeypatch.setattr(ca, 'BEAT_LOST_S', 999)
+    threading.Timer(0.3, lambda: lock(ca.LOCK_SLUG, 'asr-colab', runtime='other', written=time.time() + 400)).start()
+    assert ca.other_colab(0.05)
+    ca.mark_alive()
+    assert ca.alive_mark()['runtime'] == ca.runtime_id()
+
+
+def test_second_run_on_same_machine(tmp_path):
+    """同じ Colab で 2 回目を始めても、前のコードが残っていて止まったり、前の段の古い印で「固まった」と数えたりしない。"""
+    import subprocess, time
+    from asr import kaggle_asr as ka
+    git = lambda *a, cwd: subprocess.check_output(['git', '-c', 'user.name=t', '-c', 'user.email=t@t', *a], cwd=cwd, text=True).strip()
+    repo = tmp_path / 'repo'; repo.mkdir(); (repo / 'a.txt').write_text('1')
+    git('init', '-q', cwd=repo); git('add', '-A', cwd=repo); git('commit', '-qm', 'a', cwd=repo)
+    src = ka.COMMON.replace('__SHA__', repr(git('rev-parse', 'HEAD', cwd=repo))).replace('__REPO__', repr(str(repo)))
+    assert src.count("W = '/tmp/asr'") == 1 and src.count('time.sleep(30)') == 1
+    ns = {}
+    old_path = list(sys.path)
+    try:
+        exec(src.replace("W = '/tmp/asr'", f'W = {str(tmp_path / "w")!r}').replace('time.sleep(30)', 'time.sleep(0.1)').replace('20 * (i + 1)', '0'), ns)
+        ns['clone'](); ns['clone']()
+    finally:
+        sys.path[:] = old_path
+    assert (tmp_path / 'w' / 'code' / 'a.txt').read_text() == '1'
+    hb = tmp_path / 'hb'; hb.write_text('x'); os.utime(hb, (1, 1))
+    rc, why = ns['supervise']([sys.executable, '-c', 'import time; time.sleep(0.6)'], wall_ts=time.time() + 99, hb=str(hb))
+    assert (rc, why) == (0, 'ok')

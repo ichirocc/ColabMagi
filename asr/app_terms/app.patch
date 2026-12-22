@@ -388,10 +388,10 @@ index d77350a..fabbea9 100644
      let mut i = 0;
 diff --git a/rtranslator-native/src/sound_repair.rs b/rtranslator-native/src/sound_repair.rs
 new file mode 100644
-index 0000000..ac10af6
+index 0000000..22704b2
 --- /dev/null
 +++ b/rtranslator-native/src/sound_repair.rs
-@@ -0,0 +1,352 @@
+@@ -0,0 +1,356 @@
 +//! Care terms written as another word of the same, or nearly the same, sound (体交 as 太鼓, 整容 as 静養, 誤嚥 as ご縁):
 +//! put right after the decoding. A bonus while decoding cannot do it: the transducer has already chosen the everyday
 +//! word at its first piece, and some terms have a character the model's vocabulary lacks (褥瘡, 誤嚥, 麻痺). A term takes
@@ -579,7 +579,7 @@ index 0000000..ac10af6
 +            let f: Vec<&str> = l.split('\t').collect();
 +            if f.len() < 2 { continue; }
 +            let sound = joined(&phonemes(f[1]));
-+            let forms: Vec<(String, Vec<usize>)> = f.get(2).filter(|s| !s.is_empty()).unwrap_or(&f[0]).split('|')
++            let forms: Vec<(String, Vec<usize>)> = f.get(2).filter(|s| !s.is_empty()).unwrap_or(&f[0]).split('|').filter(|s| !s.is_empty())
 +                .filter_map(|s| crate::parakeet::cut(s, &ids, longest).map(|q| (s.to_string(), q))).collect();
 +            if sound.len() < 4 || forms.is_empty() { continue; }
 +            out.terms.push(Term { word: f[0].to_string(), sound, kana: f[1].chars().count(), allowance: f.get(3).and_then(|x| x.parse().ok()).unwrap_or(0.0), forms });
@@ -737,6 +737,10 @@ index 0000000..ac10af6
 +        let g = SoundTerms::new("体交\tタイコウ\t\t0\n", "太鼓\n", "", &vocab);
 +        assert_eq!(g.repair(&lp, nv, 4, &written, &vocab, std::iter::empty()).0, "太鼓を");
 +        assert_eq!(t.repair(&lp, nv, 4, &written, &vocab, ["太鼓"].into_iter()).0, "太鼓を");
++        // a row ending in | has no empty spelling, a row that cannot be used is left out
++        let r = SoundTerms::new("体交\tタイコウ\t体交|\t0\n褥瘡\tジョクソウ\n体交\n\tタイコウ\n", "", "", &vocab);
++        assert_eq!((r.len(), r.terms[0].forms.len()), (1, 1));
++        assert_eq!(r.repair(&lp, nv, 4, &written, &vocab, std::iter::empty()).0, "体交を");
 +        // nor is a piece of an everyday word: 鼓を reaches over the end of 太鼓
 +        assert_eq!(SoundTerms::new("体交\tタイコウ\t\t0\n", "鼓を\n", "", &vocab).repair(&lp, nv, 4, &written, &vocab, std::iter::empty()).0, "太鼓を");
 +        // what follows lifts the guard

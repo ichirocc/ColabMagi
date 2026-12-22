@@ -74,6 +74,7 @@ def sh(cmd, tries=3):
 
 
 def clone():
+    shutil.rmtree(f'{W}/code', ignore_errors=True)  # 同じ Colab で 2 回目の実行（前のコードが残っていると clone が失敗する）
     sh(['git', 'clone', '-q', __REPO__, f'{W}/code'])
     subprocess.check_call(['git', '-C', f'{W}/code', 'checkout', '-q', SHA])
     sys.path.insert(0, f'{W}/code')
@@ -86,6 +87,8 @@ def supervise(cmd, wall_ts, hb='', hb_stale_s=2700, idle_s=3600, env=None):
     """子プロセスを見張る。12時間より前の非常ブレーキ（wall_ts）・heartbeat が hb_stale_s 秒止まる（DDP の
     相互待ちで CPU だけ回る固まり方も拾う）・出力が idle_s 秒ない、のどれかで打ち切る。"""
     import threading
+    if hb and os.path.exists(hb):  # 前の子プロセスの古い印を残すと、始めた直後に「固まった」と数えて止めてしまう
+        os.remove(hb)
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
                          errors='replace', start_new_session=True, env=env)
     last = {'t': time.time()}
@@ -703,10 +706,14 @@ def _base_url() -> str:
     return BASES[base_name()]
 
 
-def _kaggle(*args: str, tries: int = 3) -> tuple[int, str]:
+def _kaggle(*args: str, tries: int = 3, timeout: float | None = None) -> tuple[int, str]:
     out = ''
     for i in range(tries):
-        r = subprocess.run(['kaggle', *args], capture_output=True, text=True)
+        try:
+            r = subprocess.run(['kaggle', *args], capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            out = f'{timeout:.0f} 秒待っても終わりません'
+            continue
         out = (r.stdout or '') + (r.stderr or '')
         if r.returncode == 0:
             return 0, out

@@ -65,7 +65,7 @@ index fabbea9..1b6f4dd 100644
      }
  
 diff --git a/rtranslator-native/src/sound_repair.rs b/rtranslator-native/src/sound_repair.rs
-index ac10af6..a3786ce 100644
+index 22704b2..faa2199 100644
 --- a/rtranslator-native/src/sound_repair.rs
 +++ b/rtranslator-native/src/sound_repair.rs
 @@ -14,15 +14,15 @@

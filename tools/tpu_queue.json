@@ -1,5 +1,7 @@
 {
  "queue": "magi-tpu-train",
- "n": 1,
- "note": "この番号を変えて push すると、Kaggle の TPU の順番待ちに並び直す（起動役 runner/tpu_boot.py）"
+ "action": "inspect",
+ "target": "magi-tpu-test2",
+ "n": 2,
+ "note": "action: queue=順番待ちに並ぶ / inspect=状態を見る / cancel=target を取り消す / logs=target の記録を読む。n を変えて push すると動く"
 }

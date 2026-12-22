@@ -1,0 +1,73 @@
+"""Kaggle の TPU の実行を操作する（GitHub Actions の kaggle-tpu-train.yml から）。
+
+  python tools/tpu_ctl.py inspect <kernel>     状態と、取り消しに使う実行番号を調べる（中身や秘密の値は表示しない）
+  python tools/tpu_ctl.py cancel <kernel>      自分で並ばせた実行を取り消す（TPU は 1 人 1 つしか並べないため、並び直すときに使う）
+  python tools/tpu_ctl.py logs <kernel> [秒]   実行中の記録を読む（終わった後は全部の記録）
+"""
+import json
+import os
+import re
+import sys
+import time
+
+
+def _api():
+    from kaggle.api.kaggle_api_extended import KaggleApi
+    a = KaggleApi()
+    a.authenticate()
+    return a
+
+
+def _raw(client, method: str, body: dict) -> dict:
+    """kagglesdk が捨てる項目（実行番号など）も見えるように、返ってきた JSON をそのまま読む。"""
+    http = client._http_client
+    http._init_session()
+    url = http._get_request_url('kernels.KernelsApiService', method)
+    r = http._session.post(url, json=body, headers=http._session.headers, auth=http._session.auth, timeout=60)
+    try:
+        return {'http': r.status_code, 'json': r.json()}
+    except ValueError:
+        return {'http': r.status_code, 'text': r.text[:300]}
+
+
+def session_ids(client, user: str, slug: str) -> tuple:
+    st = _raw(client, 'GetKernelSessionStatus', {'userName': user, 'kernelSlug': slug})
+    gk = _raw(client, 'GetKernel', {'userName': user, 'kernelSlug': slug})
+    out = _raw(client, 'ListKernelSessionOutput', {'userName': user, 'kernelSlug': slug, 'pageSize': 5})
+    meta = (gk.get('json') or {}).get('metadata') or {}
+    print('status', st.get('http'), json.dumps(st.get('json') or st.get('text'), ensure_ascii=False)[:600])
+    print('metadata', gk.get('http'), json.dumps({k: v for k, v in meta.items() if isinstance(v, (int, str, bool))}, ensure_ascii=False)[:900])
+    print('output', out.get('http'), 'keys', list((out.get('json') or {}).keys()))
+    text = json.dumps(st) + json.dumps(out)
+    ids = {int(x) for x in re.findall(r'kf/(\d+)', text)} | {int(x) for x in re.findall(r'"\w*[sS]ession\w*[iI]d"\s*:\s*"?(\d+)', text)}
+    return st, sorted(ids)
+
+
+def main(argv: list) -> int:
+    cmd, slug = argv[0], argv[1]
+    user = os.environ['KAGGLE_USERNAME']
+    a = _api()
+    with a.build_kaggle_client() as c:
+        if cmd == 'logs':
+            t0, limit = time.time(), float(argv[2]) if len(argv) > 2 else 60
+            try:
+                for ev in a.kernels_logs_stream(f'{user}/{slug}'):
+                    print((ev.get('data') or '').rstrip('\n'), flush=True)
+                    if time.time() - t0 > limit:
+                        break
+            except Exception as e:  # noqa: BLE001
+                print(f'記録を読めません: {type(e).__name__}: {str(e)[:300]}')
+            return 0
+        st, ids = session_ids(c, user, slug)
+        print('実行番号の候補', ids)
+        if cmd == 'cancel':
+            for i in ids:
+                r = _raw(c, 'CancelKernelSession', {'kernelSessionId': i})
+                print('取り消し', i, r.get('http'), json.dumps(r.get('json') or r.get('text'), ensure_ascii=False)[:300])
+            time.sleep(8)
+            print('取り消し後', a.kernels_status(f'{user}/{slug}').status)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

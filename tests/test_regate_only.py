@@ -101,3 +101,32 @@ def test_annealing_extra_rows_take_first_rows_and_skip_eval(tmp_path):
     rules = json.load(open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'pipeline', 'reboot_v2_rules.json'), encoding='utf-8'))
     ex = rules['training']['phase4_annealing']['extra_files']
     assert sum(x['max_rows'] for x in ex) <= 600 and all(store._match(x['file'], store.PULL_PATTERNS) for x in ex)
+
+
+def test_stale_pending_promotion_is_dropped(tmp_path):
+    import tarfile
+    import store
+    work = tmp_path / 'w'
+    (work / 'pending_promotion').mkdir(parents=True)
+    (work / 'personal_lora.gguf').write_bytes(b'PROD')
+    (work / 'pending_promotion' / 'personal_lora.gguf').write_bytes(b'PROD')  # 本番と同じ = 反映済みの残り
+    os.makedirs(store._side(str(work)), exist_ok=True)
+    prev = tmp_path / 'prev.pack'
+    with tarfile.open(prev, 'w') as t:
+        t.add(work / 'personal_lora.gguf', arcname='personal_lora.gguf')
+        t.add(work / 'pending_promotion' / 'personal_lora.gguf', arcname='pending_promotion/personal_lora.gguf')
+    store._drop_stale_pending(str(work))
+    assert not (work / 'pending_promotion').exists()
+    out = tmp_path / 'out.pack'
+    store._build_pack(str(work), str(prev), str(out), False, False)
+    with tarfile.open(out) as t:
+        names = t.getnames()
+    assert 'personal_lora.gguf' in names and not any(n.startswith('pending_promotion/') for n in names)
+    # 本番と違う候補（本物の承認待ち）は消さない
+    work2 = tmp_path / 'w2'
+    (work2 / 'pending_promotion').mkdir(parents=True)
+    (work2 / 'personal_lora.gguf').write_bytes(b'PROD')
+    (work2 / 'pending_promotion' / 'personal_lora.gguf').write_bytes(b'NEWC')
+    os.makedirs(store._side(str(work2)), exist_ok=True)
+    store._drop_stale_pending(str(work2))
+    assert (work2 / 'pending_promotion' / 'personal_lora.gguf').exists()

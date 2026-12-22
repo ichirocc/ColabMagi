@@ -243,6 +243,24 @@ def pull(work: str, sleep=None) -> None:
     with tarfile.open(pack) as t:
         t.extractall(work)  # mtime も復元される
     print(f'⬇️ {_dataset()} → {work}')
+    _drop_stale_pending(work)
+
+
+def _stale_pending(work: str) -> bool:
+    """承認待ちの候補が、いまの本番と同じ中身か（= すでに反映済みの残り）。"""
+    a, b = os.path.join(work, 'pending_promotion', 'personal_lora.gguf'), os.path.join(work, 'personal_lora.gguf')
+    return os.path.isfile(a) and os.path.isfile(b) and os.path.getsize(a) == os.path.getsize(b) and _sha(a) == _sha(b)
+
+
+def _drop_stale_pending(work: str) -> None:
+    """[2026-12-22] 反映済みの承認待ち（pending_promotion/）が残っていたら消す。
+    実測: 本番反映のあと、同じ Colab のランタイムに残っていた pending_promotion/ が次の保存で保管場所に戻った。
+    中身は本番と同じなので害は無いが、「承認待ちがある」と誤って読めるので、取り出しのたびに確かめて消し、次の保存でも落とす。"""
+    flag = os.path.join(_side(work), 'drop_pending')
+    if _stale_pending(work):
+        shutil.rmtree(os.path.join(work, 'pending_promotion'), ignore_errors=True)
+        open(flag, 'w').close()
+        print('🧹 反映済みの承認待ち（pending_promotion/）が残っていたので消しました', flush=True)
 
 
 def _download_pack(work: str) -> str:
@@ -275,8 +293,11 @@ def _build_pack(work: str, prev_pack: str | None, out_pack: str, allow_promote: 
     added = []
     with tarfile.open(out_pack, 'w') as out:
         names = sorted(set(prev_names) | {r for r in work_files if _match(r, KEEP_PATTERNS)})
+        _drop_pend = (not pending) and os.path.isfile(os.path.join(_side(work), 'drop_pending'))
         for rel in names:
             if any(rel.startswith(p) for p in drop_prefixes):
+                continue
+            if _drop_pend and rel.startswith('pending_promotion/'):
                 continue
             if rel not in work_files and any(rel.startswith(p) for p in replace_prefixes):
                 continue

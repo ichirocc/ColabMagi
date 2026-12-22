@@ -363,14 +363,20 @@ class Chips:
             r = M.lr_at(s, hp['total'], hp['warm'])
             lora, opt, gn = M.adamw(lora, g, opt, hp['lr'] * r, hp['lr'] * hp['ratio'] * r, hp['wd'], hp['clip'], on=(s < hp['total']).astype(jnp.float32))
             return lora, opt, v
-        # 途中の値を残すほど速い。空いているメモリに収まる作りのうち、いちばん速いものを使う
+        # 途中の値を残すほど速い。空いているメモリに収まる作りのうち、いちばん速いものを使う（全部残すと 16GB を超えるので、16GB の台では試さない）
         st = [d.memory_stats() or {} for d in self.devs]
         free = min(m.get('bytes_limit', 1 << 60) - m.get('bytes_in_use', 0) for m in st)
-        for remat in ('', 'dots', 'full'):
+        for remat in ('', 'dots', 'full') if free > 20 * 2**30 else ('dots', 'full'):
             t = time.time()
-            fn = self.each(name + remat, functools.partial(f, remat)).lower(*args).compile()
+            try:
+                fn = self.each(name + remat, functools.partial(f, remat)).lower(*args).compile()
+            except Exception as e:  # noqa: BLE001  TPU は、メモリに収まらない計算をコンパイルの時点で断る
+                if remat == 'full' or 'RESOURCE_EXHAUSTED' not in str(e):
+                    raise
+                log(f'[{kind}] 作り方 {remat or "none"}: メモリに収まらない')
+                continue
             need = getattr(fn.memory_analysis(), 'temp_size_in_bytes', None) or 1 << 60  # 分からないときは、いちばん控えめな作りにする
-            log(f"[{kind}] 作り方 {remat or 'none'}: 作業用 {need / 2**30:.1f} GB・空き {min(free / 2**30, 999):.1f} GB・コンパイル {time.time() - t:.0f} 秒")
+            log(f"[{kind}] 作り方 {remat or 'none'}: 作業用 {min(need / 2**30, 999):.1f} GB・空き {min(free / 2**30, 999):.1f} GB・コンパイル {time.time() - t:.0f} 秒")
             if need < 0.9 * free or remat == 'full':
                 self.fns[name] = fn
                 return fn(*args)

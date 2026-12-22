@@ -3,7 +3,7 @@
   "conds": [
     "f16-try_a5-train"
   ],
-  "shards": 3,
+  "shards": 1,
   "sizes": {
     "flores": 0,
     "care_ref": 0,
@@ -19,6 +19,6 @@
     "words": 0,
     "ask": 10000
   },
-  "run": "ask-a5",
+  "run": "ask-q-a5",
   "metricx": false
 }

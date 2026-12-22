@@ -5697,9 +5697,11 @@ def _care_ref_anchor(work_dir: str, items: list, cand_name: str, cache: dict | N
     care_ref_anchor.json が無ければ 1 回だけ作る。元は、訳の保管（care_ref_cache.json。鍵は 名前|重みの指紋|問題の指紋|モデル|精度）に残る
     「問題と精度が同じで、重みが今の本番（cur_key）と違う本番」の最後のもの。無ければ前回のゲートの出力（base 訳）を使うが、それが今の本番の訳と
     同じなら作らない（昇格の直後のゲートは base がもう新しい本番なので、累積の比較にならない。2026-12-22 に実際に起きた）。
-    問題の並びが今の CareRef と違うときは使わない（None）。"""
+    問題の並びが今の CareRef と違うときは使わない（None）。
+    プロンプトの形（_PROMPT['form']）を変えると訳の条件がそろわないので、比較相手は形ごとに別のファイルに持ち、別の形の出力からは作らない。"""
     import os
-    path = os.path.join(work_dir, 'care_ref_anchor.json')
+    form = _PROMPT['form']
+    path = os.path.join(work_dir, 'care_ref_anchor.json' if form == 'train' else f'care_ref_anchor_{form}.json')
     srcs = [x['src'] for x in items]
     anc = _read_json_safe(path)
     if not (isinstance(anc, dict) and anc.get('preds')):
@@ -5710,7 +5712,7 @@ def _care_ref_anchor(work_dir: str, items: list, cand_name: str, cache: dict | N
             anc = {'label': f'今の本番の前の本番 {old[-1][0][1][:8]}', 'srcs': srcs, 'preds': list(old[-1][1]['preds'])}
         else:
             prev = _read_json_safe(os.path.join(work_dir, f'stat_eval_care_ref_outputs_{cand_name}.json'))
-            its = (prev or {}).get('items') if isinstance(prev, dict) else None
+            its = (prev or {}).get('items') if isinstance(prev, dict) and prev.get('prompt_form', 'train') == form else None
             if not its or [x.get('src') for x in its] != srcs or not all(isinstance(x.get('base'), str) for x in its):
                 return None
             if [x['base'] for x in its] == (cache.get(cur_key) or {}).get('preds'):
@@ -6186,7 +6188,7 @@ def run_blind_statistical_gate_2000(
                     except Exception as _ance:
                         print(f'ℹ️ CareRef-200 の累積比較は省略: {type(_ance).__name__}: {_ance}')
                     with open(os.path.join(work_dir, f'stat_eval_care_ref_outputs_{cand_name}.json'), 'w', encoding='utf-8') as _fcr:
-                        json.dump({'candidate': cand_name, 'baseline': base_name, 'summary': care_ref_summary,
+                        json.dump({'candidate': cand_name, 'baseline': base_name, 'prompt_form': _PROMPT['form'], 'summary': care_ref_summary,
                                    'items': [dict(x, cand=_crc[i], base=_crb[i]) for i, x in enumerate(_cr_items)]},
                                   _fcr, ensure_ascii=False, indent=2)
                     print(f"🏥 [Triple-Gate CareRef-200] delta={_cr_delta:+.2f} (95%CI {_cr_ob['ci95'][0]:+.2f}〜{_cr_ob['ci95'][1]:+.2f}, "

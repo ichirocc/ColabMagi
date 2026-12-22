@@ -93,7 +93,7 @@ PUSH_PATTERNS = [
     'flores_eval_reboot_v*.md',
     'distill_*',
     'care_ref_cache.json',           # CareRef-200 の訳（同じアダプターなら再利用）
-    'care_ref_anchor.json',          # 累積の低下を見る固定の比較相手（昇格前の本番の訳。表示専用）
+    'care_ref_anchor*.json',         # 累積の低下を見る固定の比較相手（昇格前の本番の訳。表示専用。プロンプトの形ごとに 1 つ）
     'glossary50_cache.json',
     'field_reg_cache.json',
     'semantic_cache.json',           # COMET・判定役 LLM の結果（同じ訳なら再利用）
@@ -396,7 +396,8 @@ SOURCE_PATTERNS = ['care_*.jsonl', 'eval_benchmark_care_ref_*.jsonl', 'eval_benc
 MIRROR_PREFIXES = ('adapter_production_current/',)
 # 学習データ（build/）を作り直さなくてよい追加ファイル。Phase 3 が実行時に直接読む（Claude 作成の強化学習ペア）。
 # SOURCE_PATTERNS に無い名前は取り込み時に黙って捨てられるので、届けるファイルは必ずどちらかに載せる
-SIDE_PATTERNS = ['distill_cpo_claude.jsonl', 'eval_benchmark_field_regression_weak.jsonl', 'pivot_human_*.jsonl']  # 弱点評価は判定の参考だけ（prepare のやり直し不要）
+SIDE_PATTERNS = ['distill_cpo_claude.jsonl', 'eval_benchmark_field_regression_weak.jsonl', 'pivot_human_*.jsonl',
+                 'care_ref_anchor_*.json']  # 弱点評価と累積の比較相手は判定の参考だけ（prepare のやり直し不要）
 
 
 def _sha(p: str) -> str:

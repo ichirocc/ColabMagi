@@ -104,6 +104,28 @@ def test_care_ref_anchor_prefers_older_production_in_cache(tmp_path):
     assert pl._care_ref_anchor(str(tmp_path), items, 'x', {**cache, cur2: {'preds': ['m', 'm']}}, cur2)['preds'] == ['o1', 'o2']
 
 
+def test_care_ref_anchor_is_separate_per_prompt_form(tmp_path, monkeypatch):
+    import importlib
+    import json
+    import store
+    pl = importlib.import_module('pipeline.reboot_v2_pipeline')
+    items = [{'src': 'a'}, {'src': 'b'}]
+    out = tmp_path / 'stat_eval_care_ref_outputs_x.json'
+    rows = [{'src': 'a', 'base': 'b1'}, {'src': 'b', 'base': 'b2'}]
+    json.dump({'baseline': 'old', 'items': rows}, open(out, 'w'))
+    assert pl._care_ref_anchor(str(tmp_path), items, 'x')['preds'] == ['b1', 'b2']  # 今までの形
+    monkeypatch.setitem(pl._PROMPT, 'form', 'app')
+    # 形を変えた直後: 前回の出力は別の形で訳したものなので、比較相手にしない（今までの形のファイルも使わない）
+    assert pl._care_ref_anchor(str(tmp_path), items, 'x') is None
+    # 同じ形で訳した前回の出力なら使う。今までの形の比較相手はそのまま残る
+    json.dump({'baseline': 'old', 'prompt_form': 'app', 'items': [dict(r, base=r['base'] + '-app') for r in rows]}, open(out, 'w'))
+    assert pl._care_ref_anchor(str(tmp_path), items, 'x')['preds'] == ['b1-app', 'b2-app']
+    assert json.load(open(tmp_path / 'care_ref_anchor.json'))['preds'] == ['b1', 'b2']
+    for name in ('care_ref_anchor.json', 'care_ref_anchor_app.json'):
+        assert store._match(name, store.PUSH_PATTERNS)
+    assert store._match('care_ref_anchor_app.json', store.SIDE_PATTERNS)
+
+
 def test_annealing_extra_rows_take_first_rows_and_skip_eval(tmp_path):
     import json
     import importlib

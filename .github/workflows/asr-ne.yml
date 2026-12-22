@@ -173,7 +173,7 @@ jobs:
       - name: 保管場所 magi-asr-store に新バージョンとして保存
         if: steps.collect.outputs.store_ready == '1'
         run: |
-          if kaggle datasets status "$KAGGLE_USERNAME/magi-asr-store" 2>&1 | grep -qiE 'ready|pending'; then
+          if kaggle datasets status "$KAGGLE_USERNAME/$(python -c "import json; print(json.load(open('/tmp/store/dataset-metadata.json'))['title'])")" 2>&1 | grep -qiE 'ready|pending'; then
             kaggle datasets version -p /tmp/store -m "asr ${{ github.run_id }}" -q -d  # 古い版は消す（共有の保存容量を守る。新版は前回の中身を全部含む）
           else
             kaggle datasets create -p /tmp/store -q

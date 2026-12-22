@@ -3,7 +3,8 @@
 考え方:
   ・中身は Kaggle の GPU ノートブックと同じプログラム（kaggle_asr.GPU_ENTRY）をそのまま動かす。Kaggle の /kaggle/input と
     /kaggle/working にあたるフォルダを ROOT の下に作るので、学習・OOM 時のやり直し・合否判定・書き出しは同じ道を通る。
-  ・保管場所は Kaggle の magi-asr-store のまま（正本は 1 つ）。Colab は始めに取り込み、終わりに新しい版として戻す。
+  ・保管場所は Kaggle の magi-asr-store のまま（正本は 1 つ。元モデルがネパール語のモデルなら magi-asr-store-indic。kaggle_asr.STORE_SLUG）。
+    Colab は始めに取り込み、終わりに新しい版として戻す。
     戻すときは Kaggle 側と同じ検査（今の保管場所の続きとして作った結果だけを保存）を通す。
   ・Google ドライブ（マイドライブ/MagiASR）には途中経過を約 10 分ごとに写す。Colab は突然切れるので、次に同じセルを
     実行したとき、ドライブの途中経過が「今の保管場所の続き」なら、そこから再開する（切れても失うのは最大 15 分ぶん）。
@@ -53,7 +54,8 @@ DRIVE_DIR = '/content/drive/MyDrive/MagiASR'
 # 公開イメージには無い。そこに書こうとして、12-22 の最初の実行は 33 秒で止まった（理由は推定）→ 自分専用のフォルダを使う
 ROOT = '/content/asr_io'
 KIN, KOUT = f'{ROOT}/input', f'{ROOT}/working'
-LEFT = '/content/asr_left'   # 前の回が保管場所へ戻せないまま終わったときの途中経過（この Colab が生きている間だけ残る）
+TAG = ka.STORE_SLUG[len('magi-asr-store'):]  # 保管場所ごとの目印（'' か '-indic'）。元モデルを替えても、手元とドライブの途中経過が混ざらないように
+LEFT = f'/content/asr_left{TAG}'   # 前の回が保管場所へ戻せないまま終わったときの途中経過（この Colab が生きている間だけ残る）
 KERNEL, OVERLAY = '/content/asr_k', '/content/overlay'                  # 学習の実行プログラム / 途中経過を重ねた保管場所
 STORE_NOW, STORE_NEW = '/content/store_now', '/content/store_new'       # 戻すときの、今の保管場所 / 新しい版
 LOG = '/content/asr_colab.log'
@@ -109,7 +111,7 @@ def is_held(lock: dict | None, now: float | None = None) -> bool:
     return not (w and now - w > STALE_S)
 
 
-LAST_PUSH = '/content/asr_last_push.json'  # この Colab が最後に保管場所へ戻した世代
+LAST_PUSH = f'/content/asr_last_push{TAG}.json'  # この Colab が最後に保管場所へ戻した世代
 SHARED_SLUG = 'magi-colab-lock'  # 翻訳と共通の札（無料の Colab は GPU を同時に 1 つしか使えない → 翻訳と音声で順番に使う）
 AFTER = ''           # 同じ Colab で先に終わった翻訳の holder。札を下ろした版が Kaggle で見えるまで時間がかかるので、立って見えても終わったものとする
 
@@ -450,7 +452,7 @@ def run(max_hours: float, sha: str, use_drive: bool = True, after: str = '') -> 
         time.sleep(TICK_S / 2)
     shared = write_lock(True, 'start', '', slug=SHARED_SLUG)
     stop = threading.Event()
-    drive_store = os.path.join(DRIVE_DIR, 'store') if use_drive and os.path.isdir('/content/drive/MyDrive') else ''
+    drive_store = os.path.join(DRIVE_DIR, 'store' + TAG) if use_drive and os.path.isdir('/content/drive/MyDrive') else ''
     store_out = f'{KOUT}/store'
     seen: dict = {}
     state = {'entry_started': False, 'two': True, 'moved': False}
@@ -481,6 +483,12 @@ def run(max_hours: float, sha: str, use_drive: bool = True, after: str = '') -> 
         except Exception as e:  # noqa: BLE001
             log('録音の調べは始められませんでした（学習は続けます）:', repr(e)[:200])
 
+    def fetch(dst: str, min_gen: int | None) -> str:
+        """今の保管場所の塊。無ければ ''（もとからネパール語のモデルの、最初の 1 回だけ。無いことは、自分のデータセットの一覧で確かめる）。"""
+        if ka.NATIVE and not lock_exists(ka.STORE_SLUG):
+            return ''
+        return ka.fetch_store(dst, min_gen=min_gen)
+
     def prepare() -> tuple[dict, dict]:
         """保管場所と学習データを取り込む。(今の保管場所の様子, 学習プログラムに渡す塊の様子) を返す。失敗しても、もう一度呼べば続きから進む。"""
         nonlocal drive_store
@@ -490,7 +498,8 @@ def run(max_hours: float, sha: str, use_drive: bool = True, after: str = '') -> 
             shutil.move(store_out, LEFT)
             shutil.copyfile(f'{KOUT}/LINEAGE.json', f'{LEFT}/LINEAGE.json')
         # 2) 保管場所（正本は Kaggle）を取り込む
-        shutil.rmtree(f'{KIN}/{ka.STORE_SLUG}', ignore_errors=True)  # 学習データ（約 10GB）は同じ Colab の中では取り直さない
+        for d in glob.glob(f'{KIN}/magi-asr-store*'):  # 学習データ（約 10GB）は同じ Colab の中では取り直さない
+            shutil.rmtree(d, ignore_errors=True)
         shutil.rmtree(KOUT, ignore_errors=True)
         os.makedirs(f'{KIN}/{ka.STORE_SLUG}', exist_ok=True)
         os.makedirs(KOUT, exist_ok=True)
@@ -503,9 +512,17 @@ def run(max_hours: float, sha: str, use_drive: bool = True, after: str = '') -> 
                 g = None
             if g is not None:
                 min_gen = g if min_gen is None else max(min_gen, g)
-        pack = ka.fetch_store(f'{KIN}/{ka.STORE_SLUG}', min_gen=min_gen)
-        if not pack:
+        pack = fetch(f'{KIN}/{ka.STORE_SLUG}', min_gen)
+        if not pack and not ka.NATIVE:
             raise RuntimeError('保管場所がありません（最初の学習は Kaggle 側で始める）')
+        if not pack:  # 空の保管場所（世代 0）から始める。学習前のモデルを測るところから（kaggle_asr.GPU_ENTRY）
+            log(f'🆕 保管場所 {ka.STORE_SLUG} はまだ無いので、新しく作ります')
+            shutil.rmtree(OVERLAY, ignore_errors=True)
+            os.makedirs(OVERLAY)
+            open(f'{OVERLAY}/STORE_GEN', 'w').write('0')
+            pack = f'{KIN}/{ka.STORE_SLUG}/asr_store.pack'
+            ka.write_pack(OVERLAY, pack)
+            shutil.rmtree(OVERLAY, ignore_errors=True)
         cur = ka.pack_info(pack)
         log('保管場所:', json.dumps(cur, ensure_ascii=False))
         # 3) ドライブか、この Colab に残っている途中経過が今の保管場所の続きなら、そこから再開する
@@ -583,7 +600,7 @@ def run(max_hours: float, sha: str, use_drive: bool = True, after: str = '') -> 
 
     def save(cur: dict) -> bool:
         """保管場所へ戻す。戻せたら True。戻してはいけない・戻す物が無いときは False。通信などの失敗は例外（もう一度呼べばやり直す）。"""
-        now_pack = ka.fetch_store(STORE_NOW, min_gen=int(cur['gen']))
+        now_pack = fetch(STORE_NOW, int(cur['gen']))
         new = ka.pack_info(now_pack) if now_pack else None
         if not (new and new['gen'] == int(cur['gen']) + 1 and ka._prog_key(new['progress']) == ka._prog_key(ka.progress_all(store_out))):
             res = ka.collect(KOUT, STORE_NEW, current_pack=now_pack or '', run_id='colab')
@@ -593,7 +610,8 @@ def run(max_hours: float, sha: str, use_drive: bool = True, after: str = '') -> 
             if not res.get('store_ready'):
                 log('🛑 保存できる成果がありません（保管場所はそのまま）')
                 return False
-            rcv, out = ka._kaggle('datasets', 'version', '-p', STORE_NEW, '-m', 'asr colab', '-q', '-d', tries=5)
+            how = ('version', '-p', STORE_NEW, '-m', 'asr colab', '-q', '-d') if now_pack else ('create', '-p', STORE_NEW, '-q')  # 作ると非公開になる
+            rcv, out = ka._kaggle('datasets', *how, tries=5)
             if rcv != 0:
                 raise RuntimeError(f'保管場所へ戻せませんでした（途中経過はこの Colab に残っています）: {out[-300:]}')
             if ka.store_state() != 'ready':

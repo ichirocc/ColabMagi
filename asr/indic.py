@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import shutil
 import subprocess
@@ -17,6 +18,7 @@ import tarfile
 import tempfile
 
 URL = 'https://objectstore.e2enetworks.net/indicconformer/models/indicconformer_stt_ne_hybrid_rnnt_large.nemo'  # github.com/AI4Bharat/IndicConformerASR の表
+SHA256 = '8c75fee5d82e61d31ddc4e891875617f730b4dfef0f4b226ff1e576bf4143039'  # 12-23 に中身を確かめて測った版（別物に替わっていたら使わない）
 LANG = 'ne'
 
 
@@ -70,6 +72,11 @@ def main():
     src = a.src or a.out + '.download'
     if not a.src:
         subprocess.check_call(['curl', '-sSL', '--fail', '--retry', '5', '--retry-all-errors', '-C', '-', '-o', src, URL])
+        with open(src, 'rb') as f:
+            got = hashlib.file_digest(f, 'sha256').hexdigest()
+        if got != SHA256:
+            os.remove(src)
+            raise SystemExit(f'配布ファイルが、確かめた版と違います: {got}')
     convert(src, a.out)
     if not a.src:
         os.remove(src)

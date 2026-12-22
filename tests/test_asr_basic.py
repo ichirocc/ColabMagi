@@ -356,3 +356,15 @@ def test_second_run_on_same_machine(tmp_path):
     hb = tmp_path / 'hb'; hb.write_text('x'); os.utime(hb, (1, 1))
     rc, why = ns['supervise']([sys.executable, '-c', 'import time; time.sleep(0.6)'], wall_ts=time.time() + 99, hb=str(hb))
     assert (rc, why) == (0, 'ok')
+
+
+def test_unknown_chars():
+    """IndicConformer の語彙には英字が無い。英字のある文は学習から外す（asr/train_asr.py）"""
+    from asr import asr_model as am
+
+    class Tok:
+        vocab_size = 4
+
+        def ids_to_tokens(self, ids):
+            return [['<unk>', '▁क', 'ो', 'भ'][i] for i in ids]
+    assert am.unknown_chars(Tok(), 'को भ') == set() and am.unknown_chars(Tok(), 'को covid भ') == set('covid')

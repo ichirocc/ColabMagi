@@ -24,7 +24,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        start: [音声だけ, 翻訳のあとに続けて]
+        include:
+          - {start: 音声だけ, base: nvidia}
+          - {start: 翻訳のあとに続けて, base: nvidia}
+          - {start: 音声だけ, base: indic}   # 元モデルをネパール語のモデルに替えたとき（asr/BASE）
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -52,5 +55,5 @@ jobs:
           df -h / /mnt | cat
       - name: 部品を入れて、学習の始めから保存と再開まで
         run: |
-          docker run --rm --shm-size=4g --entrypoint /bin/bash -v "$PWD:/content/asr_code/ColabMagi" -w /content "$IMAGE" -lc \
+          docker run --rm --shm-size=4g --entrypoint /bin/bash -e ASR_BASE=${{ matrix.base }} -v "$PWD:/content/asr_code/ColabMagi" -w /content "$IMAGE" -lc \
             'python3 --version; df -h /content | tail -1; ls -d /usr/local/cuda* 2>/dev/null; cat /etc/os-release | head -2; python3 -u /content/asr_code/ColabMagi/asr/colab_env_check.py ${{ matrix.start != '音声だけ' && '--after /content/asr_code/ColabMagi/translation' || '' }}'

@@ -33,7 +33,10 @@ def build_model(base_nemo: str, tokenizer_dir: str, spec_aug_strength: float = 1
     model = nemo_asr.models.ASRModel.restore_from(base_nemo, map_location='cpu')
     with open_dict(model.cfg):
         model.cfg.use_cer = True  # 指標は文字誤り率（CER）
-    if not model.cfg.get('asr_keep_vocab', False):  # もとからネパール語のモデル（asr/indic.py）は、自分の語彙のまま使う
+    if native(model):  # もとからネパール語のモデル（asr/indic.py）は、自分の語彙のまま使う
+        model.joint.set_fused_batch_size(64)  # 元の設定は 4 件ずつ。損失の計算は時間の 1 コマごとに回るので、小分けにするほど遅い
+        model.ctc_loss.config_reduction = 'mean_volume'  # 損失のまとめ方は Parakeet と同じ（1 文字あたり）にそろえる（学習率の意味が変わらないように）
+    else:
         model.change_vocabulary(new_tokenizer_dir=tokenizer_dir, new_tokenizer_type='bpe')
     # change_vocabulary は WER の設定を古い値（use_cer=False）で作り直す → ここで文字誤り率に切り替える
     # （12-20 の実行は「CER」と表示しつつ実際は単語誤り率 WER を出していた）
@@ -79,6 +82,18 @@ def build_model(base_nemo: str, tokenizer_dir: str, spec_aug_strength: float = 1
     return model
 
 
+def native(model) -> bool:
+    """もとからネパール語のモデル（IndicConformer）か。asr/indic.py が付けた印を見る。"""
+    return bool(model.cfg.get('asr_keep_vocab', False))
+
+
+def unknown_chars(tokenizer, text: str) -> set[str]:
+    """トークナイザが書けない文字（IndicConformer の語彙には英字が無い）。"""
+    if not hasattr(tokenizer, '_asr_chars'):
+        tokenizer._asr_chars = set(''.join(tokenizer.ids_to_tokens([i])[0] for i in range(1, tokenizer.vocab_size))) | {' '}  # 0 番は「知らない文字」
+    return set(text) - tokenizer._asr_chars
+
+
 def fix_tdt_loss(model) -> bool:
     """損失を、設定どおりの式で、numba を使わない自前の計算（asr/tdt_loss.py）に差し替える。差し替えたら True。
 
@@ -97,7 +112,7 @@ def fix_tdt_loss(model) -> bool:
     extra = int(getattr(model.joint, 'num_extra_outputs', 0) or 0)
     if not extra and loss_name in ('default', 'warprnnt_numba'):
         n = model.joint.num_classes_with_blank - 1
-        model.loss = RNNTLoss(num_classes=n, loss_name='pytorch')
+        model.loss = RNNTLoss(num_classes=n, reduction='mean_volume', loss_name='pytorch')
         model.loss._loss = RNNTLossTorch(n)
         if model.joint.fuse_loss_wer:
             model.joint.set_loss(model.loss)
@@ -134,6 +149,8 @@ def migrate_rnnt_rows(state: dict, vocab: int, extra: int = 5) -> dict:
 def apply_freeze(model, n_train_layers: int = 6):
     """エンコーダ全層のうち上位 n_train_layers 層＋decoder＋joint＋ctc_decoder だけを学習する。
     凍結部分は eval のまま（BatchNorm の統計・Dropout を固定）。model.train() されても凍結部分は eval に戻す。
+    もとからネパール語のモデルは、学習する層でも BatchNorm の統計だけは固定する（自然な声に合っている統計を、短い読み上げと
+    無音の多い学習データのものに置き換えない）。
     戻り値: (上位エンコーダ層のパラメータ, 出力側のパラメータ, 学習するモジュール名の接頭辞)"""
     layers = model.encoder.layers
     n = len(layers)
@@ -155,6 +172,8 @@ def apply_freeze(model, n_train_layers: int = 6):
     frozen = [model.preprocessor, model.encoder.pre_encode] + [layers[i] for i in range(k)]
     if hasattr(model.encoder, 'pos_enc'):
         frozen.append(model.encoder.pos_enc)
+    if native(model):
+        frozen += [m for m in model.encoder.modules() if isinstance(m, torch.nn.modules.batchnorm._BatchNorm)]
     cls_train = type(model).train
 
     def train(mode: bool = True):

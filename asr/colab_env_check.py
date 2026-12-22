@@ -9,6 +9,7 @@ GPU の無い機械で動かすので、GPU の上のことは分からない（
   6. GPU の試運転に失敗したときの入れ直し（動いた実績のある torch に替える）をしても、学習できるか
   7. 学習が崩れて続きの保存（last.ckpt）を捨てたとき、最良の重み（best.ckpt）からやり直せるか
 --after <翻訳のコード>: 先に翻訳の Colab と同じ部品を入れ、同じやり方で元に戻してから確かめる（翻訳に続けて始めるときの状態）。
+環境変数 ASR_BASE=indic を付けると、元モデルを IndicConformer に替えて同じことを確かめる。
 作り物のデータは雑音とネパール語の数の語だけ（録音や利用者のデータは使わない）。
 """
 from __future__ import annotations
@@ -168,8 +169,7 @@ def main() -> int:
     res['3 損失の計算'] = loss_ok()
     d, base = f'{WORK}/data', f'{WORK}/base.nemo'
     subprocess.run([sys.executable, '-c', f'import sys; sys.path.insert(0, {ROOT!r}); from asr import colab_env_check as c; c.data({d!r})'], check=True)
-    from asr import kaggle_asr as ka
-    subprocess.run(['curl', '-sSL', '--fail', '--retry', '3', '-o', base, ka._base_url()], check=True)
+    subprocess.run([sys.executable, '-u', f'{ROOT}/asr/kaggle_asr.py', 'base', base], check=True)
     say('土台のモデル', round(os.path.getsize(base) / 1e9, 2), 'GB')
     res['4 学習・検証・保存'] = train(d, base, 3)
     res['4 再開'] = res['4 学習・検証・保存'] and train(d, base, 5)

@@ -40,12 +40,13 @@ def log(*a):
 
 def make_recognizer(spec: str, base: str, data: str, with_ctc: bool = False):
     kind, _, path = spec.partition(':')
-    if kind == 'nemo':
+    if kind in ('nemo', 'base'):  # base = 元モデルのまま（もとからネパール語のモデルの、学習前の実力）
         import torch
         model = am.build_model(base, f'{data}/tokenizer', spec_aug_strength=1.0)
         am.apply_freeze(model, int(os.environ.get('ASR_TRAIN_LAYERS', '6')))
-        ck = torch.load(path, map_location='cpu', weights_only=False)
-        am.load_trainable(model, am.ckpt_weights(ck))
+        if kind == 'nemo':
+            ck = torch.load(path, map_location='cpu', weights_only=False)
+            am.load_trainable(model, am.ckpt_weights(ck))
         dev = 'cuda' if torch.cuda.is_available() else 'cpu'
         model.to(dev).eval()
         if with_ctc:  # (TDT の結果, CTC 側の結果)
@@ -167,6 +168,15 @@ def run(data: str, recog, limit: int = 0, sets: list[str] | None = None, detail:
     return res
 
 
+def save_base(base: str, data: str, path: str) -> None:
+    """元モデルの重みを、学習した重み（best.ckpt）と同じ形で残す（全部の層）。"""
+    import torch
+    model = am.build_model(base, f'{data}/tokenizer')
+    n = len(model.encoder.layers)
+    am.apply_freeze(model, n)
+    torch.save({'state_dict': am.trainable_state(model), 'asr_meta': {'train_layers': n, 'untrained': True}}, path)
+
+
 GUARD = 0.01  # これ以上の悪化（1 ポイント）は不採用
 
 
@@ -243,7 +253,8 @@ def summary(res: dict) -> dict:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--data', required=True)
-    ap.add_argument('--model', required=True, help='nemo:CKPT / onnx-ctc:DIR')
+    ap.add_argument('--model', required=True, help='nemo:CKPT / onnx-ctc:DIR / base:（--base のモデルを学習前のまま）')
+    ap.add_argument('--save', default='', help='base: のとき、その重みを学習した重みと同じ形で書く場所')
     ap.add_argument('--base', default='')
     ap.add_argument('--out', required=True)
     ap.add_argument('--prev', default='', help='前回の採用モデルの評価結果（json）')
@@ -265,6 +276,8 @@ def main():
             prev['model'] = a.prev_model
             if a.prev_out:
                 json.dump(prev, open(a.prev_out, 'w'), ensure_ascii=False)
+    if a.save:
+        save_base(a.base, a.data, a.save)
     res['decision'] = decide(res, prev)
     res['model'] = a.model
     res['time'] = time.strftime('%Y-%m-%d %H:%M:%S')

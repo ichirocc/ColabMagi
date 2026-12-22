@@ -3,6 +3,8 @@
 12-22 に本物の Colab で始めて 33 秒で止まった（準備の所は、それまで一度も通しで動かしていなかった）ため。
   python asr/colab_start_check.py <コードの版>           取り込みと、戻す塊を作る所まで（学習は 1 歩進んだことにする。約 10 分）
   python asr/colab_start_check.py <コードの版> --train   学習も本当に動かす（CPU で 2 歩ずつ。上 6 層の続き → 12 層 → 全 24 層）
+環境変数 ASR_BASE=indic を付けると、元モデルを IndicConformer に替えたときの道を通す（保管場所が無い所から → 学習前のモデルを測る →
+全 17 層 → 仕上げの学習 2 段と合否判定 → スマホ用の書き出し）。
 
   ・Colab と同じ中身のイメージの中で、/kaggle/input を読むだけのマウントにして動かす（本物の Colab がそうなっているという推定）。
   ・colab_asr.run() と kaggle_asr.GPU_ENTRY をそのまま使う。偽物に替えるのは、札の読み書き、保管場所への書き込み（中身だけ見て送らない）、
@@ -41,10 +43,12 @@ WHOLE = r'''
 '''
 PRETEND = r'''
     # 学習が 1 歩進んだことにする（層を増やした直後は、ステップ数を 0 から数え直す）
-    st = json.load(open(f'{STATE}/train_state.json'))
+    sf = f'{STATE}/train_state.json'
+    st = json.load(open(sf)) if os.path.exists(sf) else {}
     st['layers_changed'], st['gs'] = {'from': 6, 'to': 12}, 1
-    json.dump(st, open(f'{STATE}/train_state.json', 'w'))
-    os.remove(f'{STATE}/PAUSED')  # 本物の学習も、始めに前の印を消す
+    json.dump(st, open(sf, 'w'))
+    if os.path.exists(f'{STATE}/PAUSED'):
+        os.remove(f'{STATE}/PAUSED')  # 本物の学習も、始めに前の印を消す
     res['status'], res['ok'] = 'paused', True
 '''
 
@@ -63,7 +67,10 @@ def edit(src: str, train: bool) -> str:
     swap(' assert torch.cuda.is_available();', '')
     short = ['--batch-sec', '24', '--max-steps', '2', '--val-every', '1', '--val-limit', '4', '--save-every', '1', '--workers', '1']
     swap("    if os.path.exists(f'{STATE}/LAYERS'):\n", f"    targs_s1 += {short}\n    if os.path.exists(f'{{STATE}}/LAYERS'):\n")
-    swap('layers < 24 and best > 0.20', 'layers < 24')  # 4 件だけの検証では、線（20%）を切ることがある
+    swap('layers < FULL and best > 0.20', 'layers < FULL')  # 4 件だけの検証では、線（20%）を切ることがある
+    swap("'--out', f'{ADOPTED}/eval.json']", "'--out', f'{ADOPTED}/eval.json', '--limit', '6']")
+    swap("f'{ADOPTED}/model.ckpt'] + extra + more\n", f"f'{{ADOPTED}}/model.ckpt'] + extra + more + {short}\n")
+    swap("'--prev-out', prev3]", "'--prev-out', prev3, '--limit', '4']")
     swap("    if (status == 'trained' and os.path.exists(f'{STATE}/best.ckpt')", "    if (False and os.path.exists(f'{STATE}/best.ckpt')")
     return src
 
@@ -109,7 +116,8 @@ def main() -> int:
     ram = os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES')
     print(f'一番大きいプログラムが使ったメモリ {resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * 1024 / 1e9:.1f}GB / この機械の RAM {ram / 1e9:.1f}GB')
     now = sent[0][1]['progress']['state'] if len(sent) == 1 and sent[0][0] == ca.ka.STORE_SLUG else {}
-    good = rc == 0 and not left and (now.get('layers'), now.get('gs')) == ((24, 2) if train else (12, 1))
+    want = (12, 1) if not train else (0, 2) if ca.ka.NATIVE else (24, 2)  # 全部の層から始めるときは、層を増やす区切りが無い（0）
+    good = rc == 0 and not left and (now.get('layers'), now.get('gs')) == want
     if not good:
         print('--- 終わりの 80 行 ---\n' + clean('\n'.join(ln[:300] for ln in open(whole, encoding='utf-8').read().split('\n')[-80:])))
     print('✅ 始めから戻す直前まで通りました' if good else '❌ 通りませんでした')

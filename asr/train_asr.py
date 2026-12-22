@@ -346,12 +346,16 @@ def main():
     else:
         entries, mix = build_entries(a.data, a.silence_frac, a.tts_frac, a.seed, a.limit or None,
                                      drop_voices=set(a.drop_voice.split(',')) - {''}, extra=a.extra_data, fleurs_rep=a.fleurs_rep)
+    tok = model.tokenizer
+    if am.native(model):  # 書けない文字（英字）のある文は外す。「知らない文字」の印を書くことを覚えさせない
+        n0 = len(entries)
+        entries = [e for e in entries if not am.unknown_chars(tok, e.get('text') or '')]
+        mix['unknown_chars_dropped'] = n0 - len(entries)
     log('学習データ:', mix, f'合計 {sum(e["dur"] for e in entries) / 3600:.1f} 時間')
     val = am.read_manifest(f'{a.data}/manifests/eval_explore.jsonl')
     if a.val_limit:
         val = val[:a.val_limit]
     shard_root = f'{a.data}/shards'
-    tok = model.tokenizer
 
     world = a.devices if cuda else 1
     ncpu = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else (os.cpu_count() or 2)
@@ -613,6 +617,12 @@ def main():
             if v is None:
                 return
             v = float(trainer.strategy.broadcast(float(v), src=0))  # 最良かどうかを全 rank で同じに判断する
+            if trainer.state.fn != 'fit':  # 学習前の実力。これより良くなった重みだけを「最良」にする
+                log(f'🔎 学習前: 探索セット（FLEURS dev）CER {v * 100:.2f}%')
+                self.best = st['best_val'] = v
+                st['best_step'], st['metric'] = 0, METRIC
+                save_state()
+                return
             log(f'🔎 探索セット（FLEURS dev）CER {v * 100:.2f}%  step {trainer.global_step}')
             if not math.isfinite(v) or not safe_save(trainer, 'last.ckpt'):
                 return
@@ -678,6 +688,9 @@ def main():
 
     model.train()  # 凍結した層は評価の形に（apply_freeze）。Lightning は始めに呼ばないので、続きからの学習では凍結した層の統計が動いていた
     try:
+        if am.native(model) and not a.init_from and not os.path.exists(ckpt) and st.get('best_val') is None:
+            trainer.validate(model, datamodule=dm, verbose=False)
+            model.train()
         trainer.fit(model, datamodule=dm, ckpt_path=ckpt if os.path.exists(ckpt) else None)
     except torch.cuda.OutOfMemoryError as e:
         oom_exit(repr(e)[:200])

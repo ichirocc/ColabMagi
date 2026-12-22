@@ -62,7 +62,7 @@ def edit(src: str) -> str:
     print('🔎 1 歩で止める:', train_loop(STATE, targs_s1, time.time() + 30), sorted(os.listdir(STATE)), flush=True)
     status = train_loop(STATE, targs_s1, deadline)
 ''')
-    swap('layers < 24 and best > 0.20', 'layers < 24')
+    swap('layers < FULL and best > 0.20', 'layers < FULL')
     swap("'--out', cand_eval, '--prev', prev_eval]", "'--out', cand_eval, '--prev', prev_eval, '--limit', '48']")
     swap("'--prev-out', prev3]", "'--prev-out', prev3, '--limit', '48']")
     swap("f'{ADOPTED}/model.ckpt'] + extra + more\n", f"f'{{ADOPTED}}/model.ckpt'] + extra + more + {SHORT3!r}\n")

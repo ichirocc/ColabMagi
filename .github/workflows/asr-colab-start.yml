@@ -25,6 +25,7 @@ jobs:
       fail-fast: false
       matrix:
         mode: ['', '--train']
+        base: [nvidia, indic]   # indic = 元モデルをネパール語のモデルに替えたとき（asr/BASE）
     steps:
       - uses: actions/checkout@v4
       - name: 空きを作る（イメージは約 20GB、開くとその 2〜3 倍）
@@ -46,6 +47,6 @@ jobs:
           KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
         run: |
           mkdir -p /tmp/ro
-          docker run --rm --entrypoint /bin/bash -e KAGGLE_API_TOKEN -e KAGGLE_USERNAME -v /tmp/ro:/kaggle/input:ro \
+          docker run --rm --entrypoint /bin/bash -e KAGGLE_API_TOKEN -e KAGGLE_USERNAME -e ASR_BASE=${{ matrix.base }} -v /tmp/ro:/kaggle/input:ro \
             -v "$PWD:/content/asr_code/ColabMagi" -w /content "$IMAGE" -lc \
             'python3 -m pip install -q -U kaggle; kaggle --version; python3 -u /content/asr_code/ColabMagi/asr/colab_start_check.py ${{ github.sha }} ${{ matrix.mode }}'

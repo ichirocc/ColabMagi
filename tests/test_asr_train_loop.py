@@ -3,6 +3,7 @@
 import glob
 import json
 import os
+import shutil
 import sys
 import tarfile
 import textwrap
@@ -14,7 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from asr import kaggle_asr as ka, stop_rule  # noqa: E402
 
 
-def make(tmp_path, runs, left_h=5.0, targs=None, before=()):
+def make(tmp_path, runs, left_h=5.0, targs=None, before=(), native=False):
     """runs: 学習 1 回ごとに (書く印の一覧, best_val, rc)。印が None = 始まる前に落ちた。戻り値: (状態, 使われた引数の一覧, 保存場所)"""
     src = ka.GPU_ENTRY
     a = src.index('    def train_loop(sdir, targs, dl):')
@@ -26,6 +27,10 @@ def make(tmp_path, runs, left_h=5.0, targs=None, before=()):
     calls = []
 
     def supervise(cmd, wall_ts, hb=None, env=None):
+        if 'eval_asr.py' in cmd[2]:  # もとからネパール語のモデルを、学習前に測る所
+            for k in ('--save', '--out'):
+                open(cmd[cmd.index(k) + 1], 'w').write('x')
+            return 0, 'ok'
         marks, best, rc = runs[len(calls)]
         calls.append(cmd)
         if marks is None:  # 学習が始まる前に落ちた（印にも保存にも触れない）
@@ -40,7 +45,12 @@ def make(tmp_path, runs, left_h=5.0, targs=None, before=()):
         return rc, 'ok'
 
     g = {'os': os, 'sys': sys, 'glob': glob, 'json': json, 'time': time, 'supervise': supervise, 'STATE': str(state), 'W': '/w', 'data': '/d',
-         'base': '/b', 'hb': '/tmp/hb', 'env': {}, 'dv': {'n': 1}, 'fl': {}, 'flags': str(state / 'FLAGS.json')}
+         'base': '/b', 'hb': '/tmp/hb', 'env': {}, 'dv': {'n': 1}, 'fl': {}, 'flags': str(state / 'FLAGS.json'), 'with_args': ka.with_args,
+         'NATIVE': native, 'FULL': 17 if native else 24, 'FULL_ARGS': ka.FULL_ARGS, 'CALM_LR': ka.CALM_LR, 'deadline': 0}
+    if native:
+        g.update(ADOPTED=str(tmp_path / 'adopted'), data=str(tmp_path / 'data'), shutil=shutil)
+        (tmp_path / 'adopted').mkdir()
+        (tmp_path / 'data' / 'tokenizer').mkdir(parents=True)
     exec(textwrap.dedent(src[a:b]), g)
     t = targs or ['--epochs', '5', '--train-layers', '12', '--warmup', '500']
     return g['train_loop'](str(state), t, time.time() + left_h * 3600), calls, state
@@ -110,6 +120,22 @@ def test_collapse_with_all_layers_is_retried_once_and_gently(tmp_path):
     assert not (d / 'last.ckpt').exists() and not (d / 'layers12_last.ckpt').exists()  # 次の学習は best.ckpt から始まる
 
 
+def test_nepali_base_starts_with_all_layers(tmp_path):
+    # もとからネパール語のモデル: 学習の前に、元のモデルを「今の採用モデル」として測る。始めから全部の層なので、層を増やす切り替えはしない
+    t = ['--epochs', '4', '--train-layers', '17', '--lr-enc', '5e-5']
+    st, calls, d = make(tmp_path, [(['DONE'], 0.24, 0)], targs=t, native=True)
+    assert st == 'trained' and len(calls) == 1 and not (d / 'LAYERS').exists()
+    assert (tmp_path / 'adopted' / 'model.ckpt').exists() and (tmp_path / 'adopted' / 'eval.json').exists()
+    # 学習前より良い重みが 1 つもできないうちに崩れても（best.ckpt が無い）、学習率を下げて 1 回だけやり直す
+    (tmp_path / 'b').mkdir()
+    st, calls, d = make(tmp_path / 'b', [(['DONE', 'DIVERGED'], 0.09, 0), (['DONE'], 0.08, 0)], targs=t, native=True, before=('last.ckpt',))
+    assert st == 'trained' and lr_of(calls[1]) == ka.CALM_LR and (d / 'CALM').exists()
+
+
+def test_with_args():
+    assert ka.with_args(['--a', '1', '--b', '2'], {'--b': '3', '--c': '4'}) == ['--a', '1', '--b', '3', '--c', '4']
+
+
 def test_gentle_retry_counts_as_newer(tmp_path):
     # やり直すと歩数は 0 から数え直す。保管場所の見張りが「巻き戻り」と見て捨てないこと
     st, calls, d = make(tmp_path, [(['DONE', 'DIVERGED'], 0.18, 0)], targs=FULL, before=('best.ckpt', 'last.ckpt'), left_h=0.3)
@@ -153,3 +179,7 @@ def test_stop_rule_is_patient_at_the_peak():
     flat = [0.20, 0.199, 0.20, 0.201, 0.2, 0.2, 0.199, 0.2, 0.2]
     assert v(flat, 0.5, 0.199) is None and v(flat, 0.7, 0.199) == 'PLATEAU'
     assert v([0.25, 0.22, 0.20, 0.19, 0.18, 0.175, 0.17, 0.165, 0.16], 0.9, 0.16) is None
+    # 誤りが 1 割を切るモデルでは、幅も小さくなる
+    assert v([0.100, 0.105, 0.110], 0.2, 0.095) is None and v([0.135, 0.14, 0.15], 0.2, 0.095) == 'DIVERGED'
+    assert v([0.095, 0.115, 0.116, 0.114], 0.5, 0.095) == 'DIVERGED'
+    assert v([0.095, 0.092, 0.090, 0.089, 0.0885, 0.088, 0.0875, 0.087], 0.9, 0.087) is None

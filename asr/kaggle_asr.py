@@ -52,12 +52,52 @@ def progress_all(store_dir):
     return out
 
 
+NEMO_VERSION = '3.0.0'
+# 学習の元にするモデル（どれも公開・ログイン不要）。版を固定。asr/BASE の 1 語で選ぶ（環境変数 ASR_BASE があれば、そちら。試しのため）
+BASES = {
+    # 仕様書の元モデル（2025-02-18 のコミット。日本語、CC BY 4.0）
+    'nvidia': ('https://huggingface.co/nvidia/parakeet-tdt_ctc-0.6b-ja/resolve/'
+               '44edb27eea9317daf89333e75eb830db4b1cc298/parakeet-tdt_ctc-0.6b-ja.nemo'),
+    # MagiTranslator アプリの parakeet_ja の中身（nvidia 版を雑音と話し言葉に強く追加学習したもの。CC BY 4.0）
+    'dena': ('https://huggingface.co/dena-ai/parakeet-tdt_ctc-0.6b-ja-dialogue/resolve/'
+             '839ce2508439c6865394a18f0e0899eec925fe3d/parakeet-tdt_ctc-0.6b-ja-dialogue.nemo'),
+    # もとからネパール語のモデル（AI4Bharat、MIT）。場所と、読める形への直し方は asr/indic.py
+    'indic': '',
+}
+BASE_SOURCES = {'nvidia': 'nvidia/parakeet-tdt_ctc-0.6b-ja (CC BY 4.0)', 'dena': 'dena-ai/parakeet-tdt_ctc-0.6b-ja-dialogue (CC BY 4.0)',
+                'indic': 'ai4bharat/indicconformer_stt_ne_hybrid_rnnt_large (MIT)'}
+
+
+def base_name() -> str:
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'BASE')
+    name = os.environ.get('ASR_BASE') or (open(p).read().split()[0] if os.path.exists(p) else 'nvidia')
+    if name not in BASES:
+        raise SystemExit(f'asr/BASE が不明: {name}（{list(BASES)}）')
+    return name
+
+
+# もとからネパール語のモデルは、進め方が違う:
+#   ・始めから全部の層を、小さめの学習率で学ぶ（日本語のモデルは、上の 12 層で足ならしをしてから全部の層へ）
+#   ・学習前のモデルを「今の採用モデル」として測っておく。学習した結果は、それに勝ったときだけ入れ替える
+#   ・保管場所を分ける（日本語のモデルから学んだ途中の学習は、そのまま残る。戻すときは asr/BASE を書き換えるだけ）
+NATIVE = base_name() == 'indic'
+FULL_LAYERS = 17 if NATIVE else 24
+
+
+def fetch_base(out: str) -> None:
+    """asr/BASE で選んだ元モデルを、NeMo が読める 1 つのファイルとして out に置く。"""
+    if NATIVE:
+        subprocess.check_call([sys.executable, '-u', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'indic.py'), '--out', out])
+    else:
+        subprocess.check_call(['curl', '-sSL', '--fail', '--retry', '3', '-o', out, BASES[base_name()]])
+
+
 DATA_SLUG = 'magi-asr-ne-data'
 GPU_SLUG = 'magi-asr-ne-gpu'
 CPU_SLUG = 'magi-asr-ne-cpu'  # 誤りの書き出し（CPU。GPU 枠を使わない）
 RL_SLUG = 'magi-asr-ne-rl'    # Stage 3（仕上げ・強化学習）用のデータ作り（CPU）。データ準備（magi-asr-ne-data）とは別の出力
 EXTRA_SLUG = 'magi-asr-ne-extra'  # 12 秒を超えて使っていなかった録音を切り分けた学習データ（CPU。long_clips.py）
-STORE_SLUG = 'magi-asr-store'
+STORE_SLUG = 'magi-asr-store-indic' if NATIVE else 'magi-asr-store'
 TRANSLATION_STORE = 'magi-store'  # 読み取り専用（介護文のネパール語側を TTS 原稿にする）
 INDIC_NE = 'https://huggingface.co/OpenVoiceOS-Model-Exports/ai4bharat-indicconformer-ne-onnx/resolve/main'
 
@@ -134,7 +174,18 @@ def supervise(cmd, wall_ts, hb='', hb_stale_s=2700, idle_s=3600, env=None):
     return rc, reason
 '''
 
-COMMON = COMMON.replace('__PROGRESS_ALL__', inspect.getsource(progress_all).rstrip())
+def with_args(args: list, more: dict) -> list:
+    """学習の設定の並び args のうち、more にある項目を置き換える（無ければ足す）。"""
+    out = list(args)
+    for k, v in more.items():
+        if k in out:
+            out[out.index(k) + 1] = v
+        else:
+            out += [k, v]
+    return out
+
+
+COMMON = COMMON.replace('__PROGRESS_ALL__', inspect.getsource(progress_all).rstrip() + '\n\n\n' + inspect.getsource(with_args).rstrip())
 
 DATA_ENTRY = COMMON + r'''
 try:
@@ -174,6 +225,8 @@ sys.exit(0)
 GPU_ENTRY = COMMON + r'''
 BUDGET_H = __BUDGET_H__
 EXPECT_STORE = __EXPECT_STORE__     # True: 保管場所に前回の続きがあるはず（無ければ最初からやり直さずに止める）
+NATIVE = __NATIVE__                 # 元モデルが、もとからネパール語のモデルか（進め方の違いは kaggle_asr.py の NATIVE の説明）
+FULL, FULL_ARGS, CALM_LR = __FULL__  # 全部の層の数 / 全部の層を学ぶ段の設定 / 崩れてやり直すときの学習率
 STORE_OUT = f'{OUT}/store'          # → Actions が magi-asr-store の新バージョンにする
 STATE = f'{STORE_OUT}/state'        # 再開用（last.ckpt / best.ckpt / train_state.json）
 ADOPTED = f'{STORE_OUT}/adopted'    # 採用モデル（学習済み部分＋評価結果）
@@ -280,8 +333,11 @@ try:
     except Exception as e:
         print('⚠️ 直し表を作れませんでした:', repr(e)[:200], flush=True)
     os.environ['ASR_LABEL_FIX'] = '/tmp/label_fix.json'
-    base = '/tmp/parakeet_ja.nemo'
-    sh(['curl', '-sSL', '--fail', '-o', base, __BASE_URL__])
+    # もとからネパール語のモデル（0.5GB）は、作者の置き場所が止まっても続けられるように、保管場所にも残す
+    base = f'{STORE_OUT}/base.nemo' if NATIVE else '/tmp/base_' + __BASE_NAME__ + '.nemo'
+    if not os.path.exists(base):
+        sh([sys.executable, '-u', f'{W}/code/asr/kaggle_asr.py', 'base', base + '.part'])
+        os.replace(base + '.part', base)
     ngpu = int(subprocess.run([sys.executable, '-c', 'import torch;print(torch.cuda.device_count())'], capture_output=True, text=True).stdout.strip() or 0)
     flags = f'{STATE}/FLAGS.json'
     fl = json.load(open(flags)) if os.path.exists(flags) else {}
@@ -319,24 +375,25 @@ try:
                 for f in (pl_f, dv_f, done_f):
                     if os.path.exists(f):
                         os.remove(f)
-                if how == 'diverged' and layers >= 24 and sdir == STATE and os.path.exists(f'{STATE}/best.ckpt') and not os.path.exists(f'{STATE}/CALM'):
+                if (how == 'diverged' and layers >= FULL and sdir == STATE and (NATIVE or os.path.exists(f'{STATE}/best.ckpt'))
+                        and not os.path.exists(f'{STATE}/CALM')):
                     calm_down()
-                    targs[:] = layer_args(targs, 24)
-                    print(f'🔁 全 24 層の学習が崩れたので、最良（CER {best * 100:.1f}%）の重みから、学習率を約 3 分の 1 にして 1 回だけやり直します', flush=True)
+                    targs[:] = layer_args(targs, FULL)
+                    print(f'🔁 全 {FULL} 層の学習が崩れたので、最良（CER {best * 100:.1f}%）の重みから、学習率を約 3 分の 1 にして 1 回だけやり直します', flush=True)
                     if time.time() < dl - 1800:
                         fails = 0
                         continue
                     status = 'paused'; break
-                if how != 'diverged' and layers < 24 and best > 0.20 and sdir == STATE:
-                    open(f'{STATE}/LAYERS', 'w').write('24')  # FLAGS はコードが変わると消すので別ファイルに残す
-                    targs[:] = layer_args(targs, 24)
-                    print(f'🔁 上 {layers} 層の学習が{"頭打ち" if how == "plateau" else "最後まで終了"}（最良 CER {best * 100:.1f}% > 20%）→ 全 24 層に切り替えて続けます', flush=True)
+                if how != 'diverged' and layers < FULL and best > 0.20 and sdir == STATE:
+                    open(f'{STATE}/LAYERS', 'w').write(str(FULL))  # FLAGS はコードが変わると消すので別ファイルに残す
+                    targs[:] = layer_args(targs, FULL)
+                    print(f'🔁 上 {layers} 層の学習が{"頭打ち" if how == "plateau" else "最後まで終了"}（最良 CER {best * 100:.1f}% > 20%）→ 全 {FULL} 層に切り替えて続けます', flush=True)
                     if time.time() < dl - 1800:
                         fails = 0
                         continue
-                    print('⏸️ 残り時間が少ないので、全 24 層の学習は次の実行で始めます', flush=True)
+                    print(f'⏸️ 残り時間が少ないので、全 {FULL} 層の学習は次の実行で始めます', flush=True)
                     status = 'paused'; break
-                # 24 層まで終わった・悪化した・線を切った: 学習はここまで。最良（best.ckpt。悪化した区切りでは上書きされない）で判定へ
+                # 全部の層まで終わった・悪化した・線を切った: 学習はここまで。最良（best.ckpt。悪化した区切りでは上書きされない）で判定へ
                 print({'plateau': '⏹️ 頭打ち', 'diverged': '↩️ 悪化したので止めました', 'finished': '✅ 最後まで学習しました'}[how]
                       + f'（上 {layers} 層・最良 CER {best * 100:.1f}%）→ 最良で判定へ', flush=True)
                 open(done_f, 'w').write(how)
@@ -371,28 +428,26 @@ try:
         """崩れた続き（last.ckpt）とこの区切りの記録を捨てる。次の学習は best.ckpt の重みから始まる（train_asr.py）。1 回だけの印を残す"""
         open(f'{STATE}/CALM', 'w').write('1')
         st = {k: v for k, v in json.load(open(f'{STATE}/train_state.json')).items() if k not in ('phase_vals', 'sched')}
-        json.dump({**st, 'layers_changed': {'from': 24, 'to': 24, 'calm': 1}}, open(f'{STATE}/train_state.json', 'w'))
+        json.dump({**st, 'layers_changed': {'from': FULL, 'to': FULL, 'calm': 1}}, open(f'{STATE}/train_state.json', 'w'))
         for p in glob.glob(f'{STATE}/layers*_last.ckpt') + [f'{STATE}/last.ckpt']:
             if os.path.exists(p):
                 os.remove(p)
 
     def layer_args(targs, n):
-        t = list(targs)
-        if '--train-layers' in t:
-            t[t.index('--train-layers') + 1] = str(n)
-        else:
-            t += ['--train-layers', str(n)]
-        if n >= 24:
-            # 全層が本番。同じ型（FastConformer 0.6B・24 層）の公開の結果に合わせる: NVIDIA が 134 時間の声（アラビア語の方言）で学び直した
-            # ときは、全 24 層がいちばん良く、上 6〜8 層だけは劣った（2026-12）。知らない言語へ 100 時間から移した研究は、全層を学習率 1e-4 から
-            # 下げていく形（arXiv 2606.24169）。崩れ対策: 下の層ほど学習率を小さく（最下層 1.5e-5）、立ち上がりをゆっくり
-            lr = '3e-5' if os.path.exists(f'{STATE}/CALM') else '1e-4'  # 一度崩れたら小さくする
-            for k, v in (('--epochs', '6'), ('--lr-enc', lr), ('--llrd', '0.9'), ('--warmup', '1000')):
-                if k in t:
-                    t[t.index(k) + 1] = v
-                else:
-                    t += [k, v]
-        return t
+        more = {'--train-layers': str(n)}
+        if n >= FULL:
+            more.update(FULL_ARGS)
+            if os.path.exists(f'{STATE}/CALM'):  # 一度崩れたら小さくする
+                more['--lr-enc'] = CALM_LR
+        return with_args(targs, more)
+
+    if NATIVE and not os.path.exists(f'{ADOPTED}/model.ckpt'):
+        print('📏 学習前のモデルを測って、「今の採用モデル」にします（学習した結果は、これに勝ったときだけ入れ替える）', flush=True)
+        rc, why = supervise([sys.executable, '-u', f'{W}/code/asr/eval_asr.py', '--data', data, '--base', base, '--model', 'base:',
+                             '--save', f'{ADOPTED}/model.ckpt', '--out', f'{ADOPTED}/eval.json'], wall_ts=deadline, env=env)
+        if rc != 0:
+            raise RuntimeError(f'学習前のモデルを測れませんでした rc={rc} {why}')
+        shutil.copytree(f'{data}/tokenizer', f'{ADOPTED}/tokenizer', dirs_exist_ok=True)
 
     targs_s1 = list(__TRAIN_ARGS__)
     ex = [os.path.dirname(os.path.dirname(p)) for p in glob.glob('/kaggle/input/**/manifests/train_extra.jsonl', recursive=True)]
@@ -406,6 +461,10 @@ try:
         targs_s1 = layer_args(targs_s1, int(open(f'{STATE}/LAYERS').read().strip()))
     status = train_loop(STATE, targs_s1, deadline)
     res['train_status'] = status
+    if NATIVE and status == 'trained' and not os.path.exists(f'{STATE}/best.ckpt') and not os.path.exists(f'{STATE}/GATED'):
+        print('↩️ 学習前のモデルより良い重みはできませんでした（学習前のモデルのまま、仕上げの段へ）', flush=True)
+        open(f'{STATE}/GATED', 'w').write(json.dumps({'adopt': False, 'reason': '学習前のモデルより良くならなかった'}, ensure_ascii=False))
+        status = 'evaluated'
     if (status == 'trained' and os.path.exists(f'{STATE}/best.ckpt') and not os.path.exists(f'{STATE}/GATED')
             and time.time() < T_START + (BUDGET_H - 0.3) * 3600):
         prev_eval = f'{ADOPTED}/eval.json'
@@ -509,7 +568,7 @@ try:
                 env_x = dict(env, PYTHONPATH=lib + os.pathsep + env.get('PYTHONPATH', ''), CUDA_VISIBLE_DEVICES='')
                 rc, why = supervise([sys.executable, '-u', f'{W}/code/asr/export_onnx.py', '--base', base,
                                      '--tok', f'{ADOPTED}/tokenizer', '--ckpt', ad_ck, '--out', tmp_dir,
-                                     '--source', __BASE_SOURCE__ + ' (CC BY 4.0) fine-tuned for Nepali (parakeet_ne)',
+                                     '--source', __BASE_SOURCE__ + ' fine-tuned for Nepali (parakeet_ne)',
                                      '--verify-data', data, '--verify-n', '30'],
                                     wall_ts=T_START + BUDGET_H * 3600, env=env_x)
                 if rc == 0 and os.path.exists(f'{tmp_dir}/encoder.int8.onnx'):
@@ -587,8 +646,8 @@ try:
     except Exception as e:
         print('⚠️ 直し表を作れませんでした:', repr(e)[:200], flush=True)
     os.environ['ASR_LABEL_FIX'] = '/tmp/label_fix.json'
-    base = '/tmp/parakeet_ja.nemo'
-    sh(['curl', '-sSL', '--fail', '-o', base, __BASE_URL__])
+    base = '/tmp/base.nemo'
+    sh([sys.executable, '-u', f'{W}/code/asr/kaggle_asr.py', 'base', base])
     second = []
     try:  # 別系統のモデル（IndicConformer ネパール語, MIT）。学習データの抜き取りにだけかける（正解ラベルの怪しさを見る）
         d = '/tmp/indic_ne'
@@ -689,28 +748,6 @@ finally:
 sys.exit(0)
 '''
 
-NEMO_VERSION = '3.0.0'
-# 学習の元にする日本語 Parakeet（どちらも CC BY 4.0, 公開・ログイン不要）。版を固定。asr/BASE の 1 語で選ぶ
-BASES = {
-    # 仕様書の元モデル（2025-02-18 のコミット）
-    'nvidia': ('https://huggingface.co/nvidia/parakeet-tdt_ctc-0.6b-ja/resolve/'
-               '44edb27eea9317daf89333e75eb830db4b1cc298/parakeet-tdt_ctc-0.6b-ja.nemo'),
-    # MagiTranslator アプリの parakeet_ja の中身（nvidia 版を雑音と話し言葉に強く追加学習したもの）
-    'dena': ('https://huggingface.co/dena-ai/parakeet-tdt_ctc-0.6b-ja-dialogue/resolve/'
-             '839ce2508439c6865394a18f0e0899eec925fe3d/parakeet-tdt_ctc-0.6b-ja-dialogue.nemo'),
-}
-BASE_SOURCES = {'nvidia': 'nvidia/parakeet-tdt_ctc-0.6b-ja', 'dena': 'dena-ai/parakeet-tdt_ctc-0.6b-ja-dialogue'}
-
-
-def base_name() -> str:
-    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'BASE')
-    name = open(p).read().split()[0] if os.path.exists(p) else 'nvidia'
-    if name not in BASES:
-        raise SystemExit(f'asr/BASE が不明: {name}（{list(BASES)}）')
-    return name
-
-
-BASE_URL = BASES['nvidia']  # 互換（手元試験用）
 # Stage 1 の学習設定（仕様書 §2 の表どおり。VRAM はユーザー選択で T4 の約15GBまで＝測定で自動決定）
 # 上 12 層は 1 周だけ（全 24 層へ進む前の足ならし）。12-20〜22 の上 6 層の学習は、始めの半周で頭打ちになり、その後の 4 周では検証が
 # 下がらなかった。学習データと同じ種類の声（OpenSLR54 の別の話者）でも 23% 誤る ＝ 周を重ねるより、学ぶ層を増やすほうが効く
@@ -720,6 +757,15 @@ TRAIN_ARGS = ['--epochs', '1', '--train-layers', '12', '--lr-head', '3e-4', '--l
               '--drop-voice', 'google-x_low',
               # 自然な声の文（FLEURS）は、切り分けた分を足しても 11 時間。短い読み上げ 151 時間に埋もれないよう、1 周に 3 回聞かせる
               '--fleurs-rep', '3']
+# 全部の層を学ぶ段の設定。同じ型（FastConformer 0.6B・24 層）の公開の結果に合わせる: NVIDIA が 134 時間の声（アラビア語の方言）で
+# 学び直したときは、全 24 層がいちばん良く、上 6〜8 層だけは劣った（2026-12）。知らない言語へ 100 時間から移した研究は、全層を学習率 1e-4 から
+# 下げていく形（arXiv 2606.24169）。崩れ対策: 下の層ほど学習率を小さく（最下層 1.5e-5）、立ち上がりをゆっくり
+FULL_ARGS, CALM_LR = {'--epochs': '6', '--lr-enc': '1e-4', '--llrd': '0.9', '--warmup': '1000'}, '3e-5'
+if NATIVE:
+    # もうネパール語を話すモデル（FLEURS で文字の誤り 1 割弱）なので、動かしすぎない: 学習率は半分、周も少なく。
+    # 参考: AI Lab Nepal が同じモデルを 153 時間・6 周で学び直した設定は、エンコーダ 1e-4・出力側 1e-3
+    FULL_ARGS, CALM_LR = {'--epochs': '4', '--lr-enc': '5e-5', '--lr-head': '2e-4', '--llrd': '0.9', '--warmup': '1000'}, '1.5e-5'
+    TRAIN_ARGS = with_args(TRAIN_ARGS, {'--train-layers': str(FULL_LAYERS), **FULL_ARGS})
 
 
 def _user() -> str:
@@ -751,7 +797,7 @@ def cpu_kernel(kdir: str, sha: str, ckpt: str = 'last', mine_args: list[str] | N
     """誤りの書き出し（CPU）。保管場所とデータ準備の出力を読むだけで、どちらも書き換えない。"""
     u = _user()
     code = (CPU_ENTRY.replace('__SHA__', repr(sha)).replace('__REPO__', repr(REPO_URL)).replace('__NEMO__', NEMO_VERSION)
-            .replace('__BASE_URL__', repr(_base_url())).replace('__INDIC__', INDIC_NE)
+            .replace('__INDIC__', INDIC_NE)
             .replace('__MINE_ARGS__', repr(list(mine_args or []))).replace('__CKPT_NAME__', repr(ckpt)))
     _write(kdir, code, {
         'id': f'{u}/{CPU_SLUG}', 'title': CPU_SLUG, 'code_file': 'entry.py', 'language': 'python',
@@ -790,7 +836,7 @@ def gpu_kernel(kdir: str, sha: str, with_store: bool, budget_h: float = 10.8, wi
     code = (GPU_ENTRY.replace('__SHA__', repr(sha)).replace('__REPO__', repr(REPO_URL))
             .replace('__BUDGET_H__', repr(float(budget_h))).replace('__NEMO__', NEMO_VERSION)
             .replace('__EXPECT_STORE__', repr(bool(with_store)))
-            .replace('__BASE_URL__', repr(_base_url())).replace('__BASE_NAME__', repr(base_name()))
+            .replace('__BASE_NAME__', repr(base_name())).replace('__NATIVE__', repr(NATIVE)).replace('__FULL__', repr((FULL_LAYERS, FULL_ARGS, CALM_LR)))
             .replace('__BASE_SOURCE__', repr(BASE_SOURCES[base_name()])).replace('__TRAIN_ARGS__', repr(TRAIN_ARGS))
             .replace('/kaggle/', f'{root}/'))
     _write(kdir, code, {
@@ -802,10 +848,6 @@ def gpu_kernel(kdir: str, sha: str, with_store: bool, budget_h: float = 10.8, wi
         'kernel_sources': [f'{u}/{DATA_SLUG}'] + [f'{u}/{x}' for x, on in ((RL_SLUG, with_rl), (EXTRA_SLUG, with_extra)) if on],
         'model_sources': [],
     })
-
-
-def _base_url() -> str:
-    return BASES[base_name()]
 
 
 def _kaggle(*args: str, tries: int = 3, timeout: float | None = None) -> tuple[int, str]:
@@ -1156,6 +1198,7 @@ def main():
     a5.add_argument('--ckpt', default='last', choices=['last', 'best', 'adopted'])
     a5.add_argument('--mine-args', default='', help='mine_asr.py への追加引数（空白区切り）')
     sub.add_parser('store-state')
+    a11 = sub.add_parser('base', help='asr/BASE で選んだ元モデルを取ってくる'); a11.add_argument('out')
     a7 = sub.add_parser('fetch-store'); a7.add_argument('dst')
     a8 = sub.add_parser('bundle'); a8.add_argument('dst')
     for k in ('gpu-out', 'cpu-out', 'data-out', 'store-pack', 'rl-out'):
@@ -1177,6 +1220,8 @@ def main():
             with open(gh, 'a') as f:
                 f.write(f'store={st}\n')
         sys.exit(0 if st in ('ready', 'none') else 1)
+    elif a.cmd == 'base':
+        fetch_base(a.out)
     elif a.cmd == 'fetch-store':
         print(fetch_store(a.dst))
     elif a.cmd == 'bundle':

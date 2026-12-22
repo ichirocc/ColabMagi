@@ -42,7 +42,8 @@ if act == 'nothing':
 for m in ('PAUSED', 'DONE'):
     if os.path.exists(f'{ST}/{m}'):
         os.remove(f'{ST}/{m}')
-st = json.load(open(f'{ST}/train_state.json'))
+st = json.load(open(f'{ST}/train_state.json')) if os.path.exists(f'{ST}/train_state.json') else {}
+open(f'{S}/STORE_ID', 'w').write('x')
 st['gs'] = st['gs'] + 100 if st.get('layers_changed') else 100
 st['layers_changed'] = {'from': 6, 'to': 12}
 json.dump(st, open(f'{ST}/train_state.json', 'w'))
@@ -227,6 +228,22 @@ def test_upload_reported_as_failed_but_arrived(colab):
         return r
     ca.ka._kaggle = kaggle
     assert colab.run('pause', 'end') == 0 and colab.store() == (9, 12, 200)
+
+
+def test_nepali_base_makes_its_own_store(colab, monkeypatch):
+    """もとからネパール語のモデルの 1 回目: 保管場所がまだ無ければ、空の所から始めて新しく作る。2 回目の区切りからは、その続き。"""
+    monkeypatch.setattr(ca.ka, 'NATIVE', True)
+    shutil.rmtree(colab.kaggle.box / ca.ka.STORE_SLUG)
+    colab.kaggle.fail['create ' + ca.ka.STORE_SLUG] = 1  # 送るのに 1 回失敗しても、やり直す
+    assert colab.run('pause', 'end') == 0 and colab.store() == (2, 12, 200)
+    assert [c for c in colab.kaggle.calls if c.split()[0] in ('create', 'version') and c.endswith(ca.ka.STORE_SLUG)] == [
+        'create ' + ca.ka.STORE_SLUG, 'create ' + ca.ka.STORE_SLUG, 'version ' + ca.ka.STORE_SLUG]
+
+
+def test_missing_store_is_not_replaced(colab):
+    """日本語のモデルから学んでいるときに保管場所が見つからなければ、作り直さずに止まる（前の学習を消さない）。"""
+    shutil.rmtree(colab.kaggle.box / ca.ka.STORE_SLUG)
+    assert colab.run('end') == 1 and not [c for c in colab.kaggle.calls if c.endswith(ca.ka.STORE_SLUG) and c.startswith('create')]
 
 
 def test_no_gpu(colab, monkeypatch):

@@ -280,6 +280,27 @@ try:
             print(f'学習プロセス終了 rc={rc} 理由={why}（{attempt + 1} 回目）', flush=True)
             if os.path.exists(f'{sdir}/DONE'):
                 status = 'trained'; break
+            pl_f, dv_f = f'{sdir}/PLATEAU', f'{sdir}/DIVERGED'
+            if os.path.exists(pl_f) or os.path.exists(dv_f):
+                # 頭打ち/悪化（ユーザー決定 12-22: 上 12 層で検証 CER 20% を切れなければ全 24 層。崩れたら 12 層の最良に戻す）
+                layers = int(targs[targs.index('--train-layers') + 1]) if '--train-layers' in targs else 6
+                try:
+                    best = json.load(open(f'{sdir}/train_state.json')).get('best_val') or 1.0
+                except Exception:
+                    best = 1.0
+                plateau = os.path.exists(pl_f)
+                for f in (pl_f, dv_f):
+                    if os.path.exists(f):
+                        os.remove(f)
+                if plateau and layers < 24 and best > 0.20 and sdir == STATE and time.time() < dl - 1800:
+                    open(f'{STATE}/LAYERS', 'w').write('24')  # FLAGS はコードが変わると消すので別ファイルに残す
+                    targs[:] = layer_args(targs, 24)
+                    print(f'🔁 上 {layers} 層で頭打ち（最良 CER {best * 100:.1f}% > 20%）→ 全 24 層に切り替えて続けます', flush=True)
+                    continue
+                # 24 層で頭打ち・悪化、または線を切った: 学習はここまで。最良（best.ckpt。悪化した区切りでは上書きされない）で判定へ
+                print(('⏹️ 頭打ち' if plateau else '↩️ 悪化したので止めました') + f'（上 {layers} 層・最良 CER {best * 100:.1f}%）→ 最良で判定へ', flush=True)
+                open(f'{sdir}/DONE', 'w').write('plateau' if plateau else 'diverged')
+                status = 'trained'; break
             if os.path.exists(f'{sdir}/PAUSED') or why == 'wall':
                 status = 'paused'; break
             if rc == 76 or os.path.exists(f'{sdir}/OOM'):  # OOM → バッチを半分にして続きから（2 枚のまま）
@@ -305,7 +326,24 @@ try:
                 break  # 2 回続けて原因不明の失敗 → 止める（ログを見て直す）
         return status
 
-    status = train_loop(STATE, __TRAIN_ARGS__, deadline)
+    def layer_args(targs, n):
+        t = list(targs)
+        if '--train-layers' in t:
+            t[t.index('--train-layers') + 1] = str(n)
+        else:
+            t += ['--train-layers', str(n)]
+        if n >= 24:  # 全層: 下の層ほど学習率を小さく、立ち上がりをゆっくり（崩れ対策）
+            for k, v in (('--llrd', '0.9'), ('--warmup', '1000')):
+                if k in t:
+                    t[t.index(k) + 1] = v
+                else:
+                    t += [k, v]
+        return t
+
+    targs_s1 = list(__TRAIN_ARGS__)
+    if os.path.exists(f'{STATE}/LAYERS'):
+        targs_s1 = layer_args(targs_s1, int(open(f'{STATE}/LAYERS').read().strip()))
+    status = train_loop(STATE, targs_s1, deadline)
     res['train_status'] = status
     if (status == 'trained' and os.path.exists(f'{STATE}/best.ckpt') and not os.path.exists(f'{STATE}/GATED')
             and time.time() < T_START + (BUDGET_H - 0.3) * 3600):

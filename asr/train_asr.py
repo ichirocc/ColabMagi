@@ -199,7 +199,7 @@ def main():
             sp = os.path.join(a.ckpt_dir, 'train_state.json')
             if os.path.exists(sp):
                 st0 = json.load(open(sp))
-                for k in ('spe', 'legacy_batch_sec', 'batch_sec', 'batch_gpu_gib'):
+                for k in ('spe', 'legacy_batch_sec', 'batch_sec', 'batch_gpu_gib', 'phase_vals', 'sched'):
                     st0.pop(k, None)
                 st0['layers_changed'] = {'from': int(old_l), 'to': a.train_layers}
                 json.dump(st0, open(sp + '.tmp', 'w')); os.replace(sp + '.tmp', sp)
@@ -524,6 +524,24 @@ def main():
             log(f'🔎 探索セット（FLEURS dev）CER {v * 100:.2f}%  step {trainer.global_step}')
             if not math.isfinite(v) or not safe_save(trainer, 'last.ckpt'):
                 return
+            # 頭打ち・悪化の見張り（この区切り＝今の層の数での学習の中だけで数える）
+            hist = st.setdefault('phase_vals', [])
+            if trainer.is_global_zero:
+                hist.append(round(v, 5))
+                save_state()
+            ph_best = min(hist)
+            start = hist[0]
+            if len(hist) >= 3 and all(x > start + 0.03 for x in hist[-3:]) and (self.best is None or v > self.best):
+                log(f'🛑 検証の誤り率が区切りの始め（{start * 100:.1f}%）より 3 回続けて 3 ポイント以上悪い → 止めます（最良は {self.best * 100 if self.best else 0:.1f}% のまま）')
+                if trainer.is_global_zero:
+                    open(os.path.join(a.ckpt_dir, 'DIVERGED'), 'w').write(f'{a.train_layers} {v}')
+                trainer.should_stop = True
+            elif len(hist) >= 8 and min(hist[-6:]) > min(hist[:-6]) - 0.003:
+                log(f'⏹️ 頭打ち: 直近 6 回の検証で 0.3 ポイント以上の改善なし（この区切りの最良 {ph_best * 100:.2f}%）')
+                if trainer.is_global_zero:
+                    open(os.path.join(a.ckpt_dir, 'PLATEAU'), 'w').write(f'{a.train_layers} {ph_best}')
+                    safe_save(trainer, 'last.ckpt')
+                trainer.should_stop = True
             if self.best is None or v < self.best:
                 self.best = v
                 if safe_save(trainer, 'best.ckpt') and trainer.is_global_zero:
@@ -542,7 +560,7 @@ def main():
         num_sanity_val_steps=0, logger=False, enable_checkpointing=False, enable_progress_bar=False,
         use_distributed_sampler=False, callbacks=[Guard()], log_every_n_steps=50,
     )
-    for mark in ('PAUSED', 'OOM', 'NAN'):
+    for mark in ('PAUSED', 'OOM', 'NAN', 'PLATEAU', 'DIVERGED'):
         if os.path.exists(os.path.join(a.ckpt_dir, mark)) and int(os.environ.get('LOCAL_RANK', '0')) == 0:
             os.remove(os.path.join(a.ckpt_dir, mark))
     ckpt = os.path.join(a.ckpt_dir, 'last.ckpt')

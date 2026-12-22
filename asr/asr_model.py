@@ -359,6 +359,8 @@ class ShardAudio(torch.utils.data.Dataset):
             p = self.p_tts if e.get('src', '').startswith('tts') else self.p_real
             if rng.random() < p:
                 x = augment.simulate(x, rng, self.cfg)
+            if rng.random() < 0.5:      # 学習のときだけ（評価用の音声は simulate で作るので、そちらは変えない）
+                x = augment.change_volume(x, rng)
         if self.train:  # 学習は上限 12 秒（§2）。評価・検証は切らない（切ると後半が脱落して誤り率が水増しされる）
             x = x[: int(augment.AugConfig().max_seconds * SR)]
         ids = self.tok.text_to_ids(e['text']) if e.get('text') else []

@@ -156,6 +156,12 @@ def simulate(x: np.ndarray, rng: np.random.Generator, cfg: AugConfig | None = No
     return y.astype(np.float32)
 
 
+def change_volume(x: np.ndarray, rng: np.random.Generator, db: tuple = (-35.0, 5.0)) -> np.ndarray:
+    """音量だけを変える（割れる手前で止める）。小さい声を「何も無い」と扱わせないため。幅は DeNA の対話向け追加学習と同じ。"""
+    g = 10 ** (float(rng.uniform(*db)) / 20)
+    return (x * min(g, 0.99 / (float(np.max(np.abs(x))) + 1e-9))).astype(np.float32)
+
+
 def silence_chunk(rng: np.random.Generator, seconds: float | None = None) -> np.ndarray:
     """正解が空文字の無音・環境音チャンク（§3.2-3）。小さな部屋の音・ハム・ベッド駆動音・ピッ音を混ぜる。"""
     s = float(seconds if seconds is not None else rng.uniform(0.6, 8.0))

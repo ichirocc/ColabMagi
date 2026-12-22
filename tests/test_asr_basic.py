@@ -38,6 +38,9 @@ def test_augment_safety():
         assert len(y) <= 12 * 16000 and np.max(np.abs(y)) <= 0.99 + 1e-6
     s = augment.silence_chunk(rng, 2.0)
     assert len(s) == 32000
+    lv = [np.max(np.abs(augment.change_volume(x, rng))) / 0.3 for _ in range(300)]     # 音量の揺らし: −35〜+5 dB、割れない
+    assert 10 ** (-35 / 20) * 0.99 < min(lv) < 0.03 and 1.5 < max(lv) < 10 ** (5 / 20) * 1.01
+    assert np.max(np.abs(augment.change_volume(x * 3.3, rng, (5.0, 5.0)))) <= 0.99 + 1e-6
 
 
 # ---- 保管場所の巻き戻り防止・受け渡し（kaggle_asr / handoff）----

@@ -61,6 +61,7 @@ STORE_NOW, STORE_NEW = '/content/store_now', '/content/store_new'       # 戻す
 LOG = '/content/asr_colab.log'
 FETCHED = '.asr_fetched'  # 学習データが最後まで届いた印（.complete は、前の版を取る kagglehub が取り込みの途中で作るフォルダの名前）
 LEG_H = 2.0          # ドライブに写せないときに、保管場所へ戻す間隔
+REBUILD_MIN = 60     # 学習データの作り直しを待つ長さ（待つ間も GPU の枠は減る）
 MARKS = ('PAUSED', 'DONE', 'OOM', 'NAN', 'PLATEAU', 'DIVERGED')  # 学習側が残す印（再開すると消える）
 LEG_MIN_H = 1.2      # 残りがこれより短ければ、次の区切りは始めない（準備と、最後の判定のための時間が要る）
 T0 = time.time()
@@ -206,7 +207,7 @@ def read_lock(slug: str = LOCK_SLUG) -> tuple[dict | None, str]:
 
 def key_lines(text: str, n: int = 200) -> str:
     """ログの要点（進み具合・警告・結果）。文字起こしの中身（正解文・認識文）は載せない。"""
-    marks = ('VRAM', '📈', '🔎', '⭐', '⚠️', '🛑', '💥', '🧊', '⏸️', '⏯️', '✅', '↩️', '📦', '❌', '🔧', '🔁', '⏹️', '📐', '🧠', '▶️', '📥', 'RESULT',
+    marks = ('VRAM', '📈', '🔎', '⭐', '⚠️', '🛑', '💥', '🧊', '⏸️', '⏯️', '✅', '↩️', '📦', '❌', '🔧', '🔁', '⏹️', '📐', '🧠', '▶️', '📥', '⏳', 'RESULT',
              '学習プロセス', '固定', 'Traceback', 'Error', '学習データ', 'バッチ:', '保管場所', 'ドライブ', '出発点', '層ごと')
     text = re.sub(r'(https?://[^\s?\'"]+)\?[^\s\'"]+', r'\1?…', text)  # 期限付きの URL は鍵と同じ。公開の記録（asr-status.yml）に出さない
     out = [ln[:400] for ln in text.replace('\r', '\n').split('\n')
@@ -273,6 +274,20 @@ def write_lock(held: bool, note: str = '', log_path: str = '', slug: str = LOCK_
         if rc != 0:
             log('⚠️ 札を書けませんでした:', out[-200:])
         return rc == 0
+
+
+def wait_rebuild(slug: str, what: str) -> None:
+    """学習データを作り直している途中なら、終わるまで待つ（最長 REBUILD_MIN 分。それを過ぎたら、揃っている前の版で始める）。"""
+    for i in range(REBUILD_MIN // 2 + 1):
+        rc, out = ka._kaggle('kernels', 'status', f'{ka._user()}/{slug}')
+        if rc != 0 or not any(w in out.lower() for w in ('running', 'queued')):
+            return
+        if i == REBUILD_MIN // 2:
+            break
+        if not i:
+            log(f'⏳ {what}は作り直しの途中です。終わるまで待ちます（最長 {REBUILD_MIN} 分。それを過ぎたら前の版で始めます）')
+        time.sleep(120)
+    log(f'⏳ {what}の作り直しが終わらないので、揃っている前の版で始めます')
 
 
 def kaggle_asr_running() -> bool | None:
@@ -596,11 +611,13 @@ def run(max_hours: float, sha: str, use_drive: bool = True, after: str = '') -> 
             shutil.rmtree(tmp, ignore_errors=True)
         # 4) 学習データ（Kaggle のデータ準備ノートブックの出力）を Colab のディスクへ。最後まで届いた印（FETCHED）が無ければ続きから取る
         #    （prep_report.json は音声より先に届くので、それだけでは揃ったと言えない）
-        for slug, what, must in ((ka.DATA_SLUG, '学習データ（約 10GB）', 'prep_report.json'), (ka.RL_SLUG, 'Stage 3 用データ（約 2GB）', 'rl_report.json'),
-                                 (ka.EXTRA_SLUG, '長い録音を切り分けたデータ（約 0.5GB）', 'extra_report.json')):
+        for slug, what, must in ((ka.DATA_SLUG, '学習データ（約 10GB）', 'prep_report.json'),
+                                 (ka.EXTRA_SLUG, '長い録音を切り分けたデータ（約 0.5GB）', 'extra_report.json'),
+                                 (ka.RL_SLUG, 'Stage 3 用データ（約 2GB）', 'rl_report.json')):
             d, tq = f'{KIN}/{slug}', time.time()
             if os.path.exists(f'{d}/{FETCHED}'):
                 continue
+            wait_rebuild(slug, what)
             log(f'📥 {what}を取り込みます')
             why = ka.fetch_output(slug, d, must)
             if not why:

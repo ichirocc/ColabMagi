@@ -100,6 +100,7 @@ def main() -> int:
     print('Kaggle で音声の学習が動いているか:', ca.kaggle_asr_running())
     ca.ka._kaggle, ca.ka.gpu_kernel = kaggle, kernel
     ca.kaggle_asr_running, ca.other_colab, ca.gpu_name = lambda: False, lambda: False, lambda: '（確認用。GPU なし）'
+    ca.REBUILD_MIN = 0  # 作り直しの途中でも待たず、揃っている前の版で確かめる
     ca.read_lock = lambda slug='': (None, '')
     notes = []
     ca.write_lock = lambda held, note='', *a, **k: notes.append((held, note)) or True

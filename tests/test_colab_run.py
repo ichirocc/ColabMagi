@@ -287,6 +287,24 @@ def test_data_from_an_older_version(colab, monkeypatch):
     assert colab.run('end') == 0 and '取り込めませんでした' not in colab.lock()[1]
 
 
+@pytest.mark.parametrize('polls, waited', [(3, True), (99, False)])
+def test_waits_for_data_being_rebuilt(colab, polls, waited):
+    """仕上げ用データを作り直している途中なら、終わるのを待ってから取る。長すぎるときは、待つのをやめて始める。"""
+    real, asked = colab.kaggle.__call__, []
+
+    def kaggle(*a, **k):
+        if a[:2] == ('kernels', 'status') and a[2].endswith(ca.ka.RL_SLUG):
+            asked.append(1)
+            return 0, 'KernelWorkerStatus.RUNNING' if len(asked) <= polls else 'KernelWorkerStatus.COMPLETE'
+        if a[:2] == ('kernels', 'output') and a[2].endswith(ca.ka.RL_SLUG):
+            asked.append('fetch')
+        return real(*a, **k)
+    ca.ka._kaggle = kaggle
+    assert colab.run('end') == 0 and asked.index('fetch') == (4 if waited else ca.REBUILD_MIN // 2 + 1)
+    text = colab.lock()[1]
+    assert '作り直しの途中です' in text and ('作り直しが終わらない' in text) != waited
+
+
 def test_half_fetched_older_version_is_not_enough(colab, monkeypatch):
     """前の版は kagglehub で取る。kagglehub は、取り込みの途中から .complete というフォルダを置く。それを「揃った」の印と間違えない。"""
     tries = []

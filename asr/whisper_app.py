@@ -1,0 +1,141 @@
+"""アプリが今使っているネパール語の Whisper（Whisper_ne_v3）を、アプリの実行部のまま、学習の採否と同じ試験の音声で測る。
+
+  python -m asr.whisper_app prep --shard 0/8 --out d          FLEURS test（採否の CER と同じ 726 本）と無音 400 本の、自分の分を作る
+  python -m asr.whisper_app run  --data d --bin 実行ファイル --model Whisper_ne --init Whisper_initializer.onnx --out d/raw.tsv
+  python -m asr.whisper_app score --data d --raw d/raw.tsv --out s0.json    文に戻し、アプリの決まり（無音・壊れた字・長すぎ）を当てて数える
+  python -m asr.whisper_app report s*.json --out whisper_ne_app.json        まとめ
+
+発話ごとの文は出さない（確認用の試験は、見て直すと判定が甘くなる）。書き出すのは、発話ごとの誤りの数と字数だけ（後で新しいモデルと対で比べるため）。
+アプリと違う所: 録音の区切り（VAD）を通さず 1 本を丸ごと渡す。30 秒より後ろは Whisper の作りで聞かれない。同じ文の繰り返しを 1 つにする後段は通さない。
+"""
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import os
+import re
+import statistics
+import subprocess
+import sys
+import tarfile
+
+import numpy as np
+
+from asr import augment, ne_numbers, prep_data as pd, textnorm
+
+SR, NE = 16000, 50313            # <|ne|>
+SILENT, UNSURE = 0.6, -1.0       # Recognizer.NO_SPEECH_THRESHOLD / LOGPROB_THRESHOLD
+
+
+def prep(shard: str, out: str):
+    import soundfile as sf
+    k, n = map(int, shard.split('/'))
+    os.makedirs(out, exist_ok=True)
+    text = {}
+    for line in open(pd.download(f'{pd.FLEURS}/test.tsv', out + '/test.tsv'), encoding='utf-8'):
+        p = line.rstrip('\n').split('\t')
+        if len(p) >= 3:
+            text[p[1]] = textnorm.normalize(p[2])
+    tgz, rows, i = pd.download(f'{pd.FLEURS}/audio/test.tar.gz', out + '/test.tar.gz'), [], 0
+
+    def add(name, x, ref, kind):
+        p = os.path.abspath(f'{out}/{kind}_{name}.f32')
+        np.clip(x, -1, 1).astype('<f4').tofile(p)
+        rows.append({'file': p, 'id': name, 'set': kind, 'ref': ref, 'dur': round(len(x) / SR, 3)})
+
+    with tarfile.open(tgz) as t:             # prep_data.fleurs と同じ選び方（wav で、文があるもの）
+        for m in t:
+            name = os.path.basename(m.name)
+            if m.isfile() and name.endswith('.wav') and text.get(name):
+                if i % n == k:
+                    x, sr = sf.read(io.BytesIO(t.extractfile(m).read()), dtype='float32')
+                    add(name[:-4], pd.to16k(x, sr), text[name], 'fleurs')
+                i += 1
+    os.remove(tgz)
+    rng = np.random.default_rng(99)          # prep_data.build_eval_silence と同じ 400 本
+    for j in range(400):
+        y = augment.silence_chunk(rng)
+        if j % n == k:
+            add(f'{j:03d}', y, '', 'silence')
+    json.dump(rows, open(out + '/list.json', 'w', encoding='utf-8'), ensure_ascii=False)
+    open(out + '/list.txt', 'w').write('\n'.join(r['file'] for r in rows) + '\n')
+    print('FLEURS test', i, '本のうち', sum(r['set'] == 'fleurs' for r in rows), '本、無音', sum(r['set'] == 'silence' for r in rows), '本')
+
+
+def final_text(tok, x: list[str]) -> str:
+    """Recognizer の、ネパール語 1 言語のときの決まり。"""
+    ids = [int(t) for t in x[1].split(',') if t]
+    score, no_speech, hit = float(x[2]) / max(1, int(x[3])), float(x[4]), x[5] == '1'
+    s = re.sub(r'<\|[^>]*\|>\s*', '', tok.decode(ids, skip_special_tokens=True)).strip()
+    if (no_speech > SILENT and score < UNSURE) or hit or '\ufffd' in s:
+        return ''
+    return s.replace('...', '')
+
+
+def score(data: str, raw: str, out: str, tokenizer: str):
+    from tokenizers import Tokenizer
+    tok = Tokenizer.from_file(tokenizer)
+    rows = {r['file']: r for r in json.load(open(data + '/list.json', encoding='utf-8'))}
+    res = []
+    for line in open(raw, encoding='utf-8'):
+        x = line.rstrip('\n').split('\t')
+        r = rows[x[0]]
+        hyp = textnorm.normalize(final_text(tok, x))
+        d, n = textnorm.cer_counts(r['ref'], hyp)
+        da, na = textnorm.cer_counts(ne_numbers.normalize(r['ref']), ne_numbers.normalize(hyp))
+        res.append({'id': r['id'], 'set': r['set'], 'dur': r['dur'], 'd': d, 'n': n, 'da': da, 'na': na, 'chars': len(hyp),
+                    'hit': int(x[5]), 'ms': [int(m) for m in x[6].split(',')]})
+    json.dump(res, open(out, 'w'))
+    print(len(res), '本')
+
+
+def report(files: list[str], out: str):
+    rows = sorted((r for f in files for r in json.load(open(f))), key=lambda r: (r['set'], r['id']))
+    fl, sil = [r for r in rows if r['set'] == 'fleurs'], [r for r in rows if r['set'] == 'silence']
+    print('本数', len(fl), len(sil))
+    cer = lambda rs, a='d', b='n': 100 * sum(r[a] for r in rs) / max(1, sum(r[b] for r in rs))  # noqa: E731
+    rng = np.random.default_rng(0)
+    for name, a, b in (('文字の誤り率（学習の採否と同じ数え方）', 'd', 'n'), ('文字の誤り率（アプリで見える形、数字はアラビア数字）', 'da', 'na')):
+        v = np.array([[r[a], r[b]] for r in fl], float)
+        i = rng.integers(0, len(fl), (2000, len(fl)))
+        q = 100 * v[i, 0].sum(1) / v[i, 1].sum(1)
+        print(f'{name}: {cer(fl, a, b):.2f}%（95% の幅 {np.percentile(q, 2.5):.2f}〜{np.percentile(q, 97.5):.2f}）')
+    for lo, hi in ((0, 8), (8, 12), (12, 20), (20, 29), (29, 1e9)):
+        rs = [r for r in fl if lo <= r['dur'] < hi]
+        if rs:
+            print(f'  {lo}〜{hi if hi < 1e8 else ""} 秒 {len(rs)} 本: {cer(rs):.2f}%')
+    print('何も書かなかった FLEURS', sum(not r['chars'] for r in fl), '本、上限まで書いた', sum(r['hit'] for r in fl), '本')
+    print(f"無音・雑音だけの音に何か書いた: {sum(r['chars'] > 0 for r in sil)} / {len(sil)}（{100 * sum(r['chars'] > 0 for r in sil) / max(1, len(sil)):.1f}%）")
+    for lo, hi in ((4, 6), (9, 11), (18, 22)):
+        ms = [r['ms'] for r in fl if lo <= r['dur'] < hi]
+        if ms:
+            print(f'  {lo}〜{hi} 秒の声 {len(ms)} 本、かかった時間の中央 {statistics.median(sum(m) for m in ms):.0f} ms'
+                  f'（音の特徴 {statistics.median(m[0] for m in ms):.0f}、encoder {statistics.median(m[1] for m in ms):.0f}、準備 {statistics.median(m[2] for m in ms):.0f}、文字 {statistics.median(m[3] for m in ms):.0f}）')
+    json.dump(rows, open(out, 'w'))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest='cmd', required=True)
+    p = sub.add_parser('prep'); p.add_argument('--shard', default='0/1'); p.add_argument('--out', required=True)
+    p = sub.add_parser('run')
+    for x in ('--data', '--bin', '--model', '--init', '--out'):
+        p.add_argument(x, required=True)
+    p = sub.add_parser('score')
+    for x in ('--data', '--raw', '--out', '--tokenizer'):
+        p.add_argument(x, required=True)
+    p = sub.add_parser('report'); p.add_argument('files', nargs='+'); p.add_argument('--out', required=True)
+    a = ap.parse_args()
+    if a.cmd == 'prep':
+        prep(a.shard, a.out)
+    elif a.cmd == 'run':
+        sys.exit(subprocess.run([a.bin, a.model, a.init, str(NE), a.data + '/list.txt', a.out]).returncode)
+    elif a.cmd == 'score':
+        score(a.data, a.raw, a.out, a.tokenizer)
+    else:
+        report(a.files, a.out)
+
+
+if __name__ == '__main__':
+    main()

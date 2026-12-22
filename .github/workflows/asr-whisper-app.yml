@@ -1,0 +1,63 @@
+# アプリが今使っているネパール語の Whisper（Whisper_ne_v3）を、アプリの実行部のまま、スマホと同じ種類の ARM の CPU で測る。
+# 試験の音声は、音声の学習の採否と同じ FLEURS test 726 本と、無音 400 本。中身は asr/whisper_app.py。文は出さず、数字だけを出す。
+name: 今のアプリの Whisper（ネパール語）を測る（ARM の CPU）
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']
+    paths: ['asr/whisper_app.py', 'asr/app_whisper/**', '.github/workflows/asr-whisper-app.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: asr-whisper-app
+  cancel-in-progress: true
+
+jobs:
+  run:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    strategy:
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: 準備
+        run: |
+          pip install -q numpy scipy soundfile tokenizers
+          git clone -q --depth 1 https://github.com/ichirocc/MagiTranslator app && git -C app log --oneline -1
+          cp asr/app_whisper/whisper_ne_clips.rs app/rtranslator-native/examples/
+          (cd app/rtranslator-native && cargo build -q --release --example whisper_ne_clips 2>&1 | grep -E "^error" -A9 || true) &
+          M=https://github.com/ichirocc/MagiTranslator/releases/download/models-v1
+          (curl -sSfL -o w.zip $M/Whisper_ne_v3.zip && unzip -q w.zip -d model; curl -sSfL -o init.onnx $M/Whisper_initializer.onnx
+           curl -sSfL -o tokenizer.json https://huggingface.co/openai/whisper-small/resolve/main/tokenizer.json) &
+          python3 -m asr.whisper_app prep --shard ${{ matrix.shard }}/8 --out d &
+          wait
+      - name: 動かす
+        run: |
+          export RTRANSLATOR_THREADS=4
+          time python3 -m asr.whisper_app run --data d --bin app/rtranslator-native/target/release/examples/whisper_ne_clips --model model/Whisper_ne --init init.onnx --out d/raw.tsv
+          python3 -m asr.whisper_app score --data d --raw d/raw.tsv --tokenizer tokenizer.json --out s${{ matrix.shard }}.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: s${{ matrix.shard }}
+          path: s${{ matrix.shard }}.json
+
+  report:
+    needs: run
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          path: parts
+      - run: pip install -q numpy scipy soundfile && python3 -m asr.whisper_app report parts/s*.json --out whisper_ne_app.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: whisper_ne_app
+          path: whisper_ne_app.json

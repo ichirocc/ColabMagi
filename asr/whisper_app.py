@@ -155,7 +155,7 @@ def report(files: list[str], out: str):
             print(f'{name}: 介護の用語が正しい {100 * t[:, 0].sum() / t[:, 1].sum():.1f}%（{t[:, 1].sum():.0f} 語、95% の幅 '
                   f'{np.percentile(100 * q[:, 0] / q[:, 1], 2.5):.1f}〜{np.percentile(100 * q[:, 0] / q[:, 1], 97.5):.1f}）、介護の文の誤り率 {cer(care):.1f}%（{len(care)} 本）')
             print(f'{name}: 短い言葉をそのまま書けた {100 * sum(r["exact"] for r in short) / len(short):.1f}%（{len(short)} 本）、誤り率 {cer(short):.1f}%')
-            print(f'{name}: 本物の環境音だけに何か書いた {100 * sum(r["chars"] > 0 for r in noise) / len(noise):.1f}%（{len(noise)} 本）')
+            print(f'{name}: 本物の環境音だけに何か書いた', f'{100 * sum(r["chars"] > 0 for r in noise) / len(noise):.1f}%（{len(noise)} 本）' if noise else '測れません（試験の音が 0 本）')
     for lo, hi in ((4, 6), (9, 11), (18, 22)):
         ms = [r['ms'] for r in fl if lo <= r['dur'] < hi]
         if ms:

@@ -3,7 +3,7 @@
   "conds": [
     "f16-try_a5-train"
   ],
-  "shards": 2,
+  "shards": 3,
   "sizes": {
     "flores": 0,
     "care_ref": 0,
@@ -12,13 +12,13 @@
     "glossary": 0,
     "blind": 0,
     "fresh": 0,
-    "dev": 5000,
+    "dev": 0,
     "care_new": 0,
-    "field": 1000,
+    "field": 0,
     "draw": 0,
-    "words": 1000,
-    "ask": 0
+    "words": 0,
+    "ask": 10000
   },
-  "run": "try-a5",
-  "metricx": true
+  "run": "ask-a5",
+  "metricx": false
 }

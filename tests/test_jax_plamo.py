@@ -254,6 +254,44 @@ def test_pairs_stay_together_and_loss_matches_by_hand():
     assert float(got) == pytest.approx(want, rel=1e-4) and int(n) == len(c) and int(win) == int((c > r).sum())
 
 
+def test_change_from_the_first_weights_is_measured_by_hand():
+    """「変えたくない文」の損失 = 学習前の重みの確率からの離れ方（KL）。同じ重みなら 0、違えば手計算と同じ。"""
+    base, lora, ropes = model()
+    other = {m: (a, b * 1.5) for m, (a, b) in lora.items()}
+    b = {k: v for k, v in M.pack(sents(), 48, 2, None)[0].items() if k != 'rows'}
+    s, w = jnp.float32(2), b['w'] > 0
+    assert float(jnp.abs(M.pack_kl(base, lora, lora, s, ropes, b, chunk=16)[w]).max()) < 1e-5
+    cs, mask = M.pack_ctx(b, ropes)
+    q, p = (jax.nn.log_softmax(M.logits(base, M.hidden(base, l, s, b['ids'], cs, mask)), -1) for l in (other, lora))
+    np.testing.assert_allclose(M.pack_kl(base, other, lora, s, ropes, b, chunk=16)[w], (jnp.exp(p) * (p - q)).sum(-1)[w], atol=1e-5)
+
+
+def test_holding_other_sentences_limits_the_change(tmp_path, monkeypatch):
+    """対と一緒に「変えたくない文」を流すと、その文での確率が、流さないときより学習前に近いまま残る。強さ 0 なら、流さない学習と同じ重みになる。"""
+    monkeypatch.setattr(T, 'TMP', str(tmp_path))
+    base, lora, ropes = model()
+    c = T.Chips()
+    pairs = M.pack([(p, 2) for p, _ in sents(14, 5)], 128, 3, None, group=2, max_groups=8)[0]
+    still = M.pack([(p, 1) for p, _ in sents(9, 11)], 128, 2, None)[0]
+    both = {**pairs, **{'a_' + k: v for k, v in still.items() if k != 'rows'}}
+    num = {'lr': 3e-3, 'ratio': 1.0, 'wd': 0.0, 'drop': 0.0, 'neft': 0.0, 'clip': 1.0, 'beta': 1.5, 'nll': 0.2}
+
+    def train(kind, batch, hold):
+        hp = c.put([{**{k: np.float32(v) for k, v in num.items()}, 'hold': np.float32(hold), 'seed': np.int32(1), 'scale': np.float32(2), 'total': np.int32(12), 'warm': np.float32(1), **({'ref': lora} if kind == 'cpo_hold' else {})}] * c.n)
+        l, o = c.put([lora] * c.n), c.put([M.adamw_init(lora)] * c.n)
+        for i in range(12):
+            l, o, _ = c.step(kind, c.put([base] * c.n), l, o, c.feed([[batch]] * c.n, 0), hp, c.put([np.int32(i)] * c.n))
+        l = jax.tree.map(lambda x: np.asarray(x)[0], l)
+        b = {k: v for k, v in still.items() if k != 'rows'}
+        return l, float((M.pack_kl(base, l, lora, jnp.float32(2), ropes_long, b) * b['w']).sum() / b['w'].sum())
+    ropes_long = jnp.asarray(M.rope_tables(128))
+    plain, free = train('cpo', pairs, 0.0)
+    same, _ = train('cpo_hold', both, 0.0)
+    jax.tree.map(lambda x, y: np.testing.assert_allclose(x, y, atol=2e-5), plain, same)
+    _, kept = train('cpo_hold', both, 5.0)
+    assert kept < 0.6 * free, (kept, free)
+
+
 def test_only_pairs_not_yet_told_apart_are_learned(tmp_path, monkeypatch):
     monkeypatch.setattr(T, 'TMP', str(tmp_path))
     base, lora, _ = model()

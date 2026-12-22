@@ -44,9 +44,11 @@ DEFAULT = {'init': 'new', 'scale': 1.0, 'form': 'mix', 'general': 'human', 'ctx'
 # 強化学習（正しい訳と誤った訳の対）と仕上げ。どちらもパイプラインの Phase 3・4 と同じ値。条件に "cpo": {} のように書くと使う
 # usual = パイプラインと同じ対（候補集・合成・いまの誤訳）を使う。rank = 自分の訳を並べて作る対も使う（RANK の値を上書きする辞書。None なら使わない）
 # hard = 正しい訳と誤った訳の差（1 語あたりの対数確率）がこの値より小さい対、つまりまだ見分けられていない対だけを学ばせる（毎回選び直す。残りは easy の割合だけ混ぜる）。
+# hold = 対と一緒に「変えたくない文」（学習用の人の訳から hold_rows 文）を流し、その文での語の確率を学習前の重みに近いままにする力の強さ（KL）。0 なら使わない。
+#   苦手な型だけを hard で学ばせて hold で残りを守るのが、12-23 に手元で本番の訳をいちばん良くした学ばせ方（一般文 +1.5・現場の型も本番より上）
 #   もう見分けられる対まで何周も学ばせると、正しい訳そのものの丸暗記が進んで、一般文と介護文の訳が悪くなる（12-22 の候補: 学習の前より、開発用の 3 セットとも意味の近さが悪化）
 OPTIONAL = {'cpo': {'passes': 2, 'epochs': 2, 'lr': 6e-6, 'ratio': 1.0, 'warm': 0.1, 'wd': 0.01, 'drop': 0.05, 'neft': 0.0, 'clip': 1.0, 'beta': 1.5, 'nll': 1.0,
-                    'usual': True, 'rank': None, 'hard': None, 'easy': 0.1},
+                    'usual': True, 'rank': None, 'hard': None, 'easy': 0.1, 'hold': 0.0, 'hold_rows': 2000},
             'ann': {'epochs': 1, 'lr': 1.5e-5, 'ratio': 1.0, 'warm': 0.1, 'wd': 0.02, 'drop': 0.05, 'neft': 0.0, 'clip': 0.5, 'forgot': 1500}}
 # 自分の訳を並べて作る対: 方向ごとに src 文を、1 文 n 通りずつ抽選で訳し、人の訳に近いものを正・遠いものを誤にする。by = 近さの測り方（both / chrf / mx）。
 # 誤が「いまの訳」の対はすべて使い（合わせて most 組まで）、「遠い訳」の対はその far 倍まで足す。val_up = 検証損失の悪化の上限（limits を見よ）。
@@ -54,6 +56,7 @@ OPTIONAL = {'cpo': {'passes': 2, 'epochs': 2, 'lr': 6e-6, 'ratio': 1.0, 'warm': 
 RANK = {'src': 3000, 'n': 8, 'temp': 0.6, 'top_p': 0.95, 'seed': 1, 'by': 'both', 'gap': 0.1, 'far': 1.0, 'most': 8000, 'val_up': 0.06}
 PHASES = ('p1', 'p2', 'cpo', 'ann')
 PAIRS = 16  # CPO の 1 歩で見る組の数（GPU の実効バッチと同じ）
+HOLD_LANES = 4  # 「変えたくない文」を 1 歩に流す量（列の数）
 VIEWS = (('train', 'bf16'), ('app', 'q4'))  # 採点のしかた: 判定と同じ形、スマホと同じ形（アプリの書き方 ＋ 4 ビットの重み）
 # 総合点での重み。問題が少なくて点がぶれやすいセットは軽くする。care（val）は学習データに似た文が多いので、新しく書いた介護の文（care_new）を重くみる
 WEIGHT = {'general': 0.25, 'app': 0.25, 'field': 0.15, 'care': 0.1, 'care_new': 0.25}
@@ -402,7 +405,7 @@ class Chips:
             self.fns[name] = jax.jit(jax.shard_map(g, mesh=self.sh.mesh, in_specs=s, out_specs=s, check_vma=False))
         return self.fns[name]
 
-    # ---- 学習の 1 歩（kind: sft = 訳の損失、cpo = 正しい訳と誤った訳の対）
+    # ---- 学習の 1 歩（kind: sft = 訳の損失、cpo = 正しい訳と誤った訳の対、cpo_hold = 対 ＋ 変えたくない文）
     def step(self, kind, base, lora, opt, b, hp, s):
         jax, jnp, M = self.jax, self.jnp, self.M
         name, args = 'step_' + kind, (base, lora, opt, self.ropes, b, hp, s)
@@ -413,9 +416,13 @@ class Chips:
             key = jax.random.fold_in(jax.random.key(hp['seed'], impl='rbg'), s)
 
             def loss(l):
-                nll = M.pack_nll(base, l, hp['scale'], ropes, b, key, hp['drop'], hp['neft'], remat, chunk=128)
+                nll = M.pack_nll(base, l, hp['scale'], ropes, {k: x for k, x in b.items() if k[:2] != 'a_'}, key, hp['drop'], hp['neft'], remat, chunk=128)
                 if kind == 'cpo':
                     return M.cpo_loss(nll, b, PAIRS, hp['beta'], hp['nll'])[0]
+                if kind == 'cpo_hold':
+                    a = {k[2:]: x for k, x in b.items() if k[:2] == 'a_'}
+                    kl = M.pack_kl(base, l, hp['ref'], hp['scale'], ropes, a, remat)
+                    return M.cpo_loss(nll, b, PAIRS, hp['beta'], hp['nll'])[0] + hp['hold'] * (kl * a['w']).sum() / jnp.maximum(a['w'].sum(), 1.0)
                 return (nll * b['w']).sum() / jnp.maximum(b['w'].sum(), 1.0)
             v, g = jax.value_and_grad(loss)(lora)
             r = M.lr_at(s, hp['total'], hp['warm'])
@@ -729,14 +736,14 @@ class Session:
         log(f'元のモデル自身の訳 {len(own)} 文（使わない {bad}）{time.time() - t:.0f} 秒')
         return own
 
-    def run_steps(self, tag: str, kind: str, base, loras: list, batches: list, hs: list, off: int, every: int = 0, hook=None):
-        """8 本を 1 歩ずつそろえて学習する。hs[台] = 学習の強さ。束が先に尽きた台は待つ。戻り値 = 最後の重み（台の配列）。"""
+    def run_steps(self, tag: str, kind: str, base, loras: list, batches: list, hs: list, off: int, every: int = 0, hook=None, ref: list | None = None):
+        """8 本を 1 歩ずつそろえて学習する。hs[台] = 学習の強さ。束が先に尽きた台は待つ。ref[台] = 「変えたくない文」の手本にする重み。戻り値 = 最後の重み（台の配列）。"""
         np, c, M = self.np, self.c, self.M
         total = [len(b) for b in batches]
         longest = max(total)
         num = lambda h, k: np.float32(h.get(k, 0.0))
-        hp = c.put([{**{k: num(h, k) for k in ('lr', 'ratio', 'wd', 'drop', 'neft', 'clip', 'beta', 'nll')}, 'seed': np.int32(v['seed'] * 10 + off), 'scale': np.float32(2),
-                     'total': np.int32(n), 'warm': np.float32(max(1, round(n * h['warm'])))} for v, h, n in zip(self.pad, hs, total)])
+        hp = c.put([{**{k: num(h, k) for k in ('lr', 'ratio', 'wd', 'drop', 'neft', 'clip', 'beta', 'nll', 'hold')}, **({'ref': ref[d]} if ref else {}), 'seed': np.int32(v['seed'] * 10 + off), 'scale': np.float32(2),
+                     'total': np.int32(n), 'warm': np.float32(max(1, round(n * h['warm'])))} for d, (v, h, n) in enumerate(zip(self.pad, hs, total))])
         lora, opt, losses, t = c.put(loras), c.put([M.adamw_init(l) for l in loras]), [], time.time()
         for s in range(longest):
             lora, opt, loss = c.step(kind, base, lora, opt, c.feed(batches, s), hp, c.put([np.int32(s)] * c.n))
@@ -928,6 +935,13 @@ class Session:
         enc = [x for _, two in self.pair_ids(rows, form, ep) for x in two]
         return self.M.pack(enc, LENGTH, LANES, random.Random(seed) if seed is not None else None, group=2, max_groups=PAIRS)
 
+    def held_still(self, n: int, form: str, avoid: set) -> list:
+        """「変えたくない文」の束。学習用の人の訳から、一般文・会話・介護を取り混ぜて n 文（対に使う文は除く）。"""
+        rows = [r for r in {(r['src_lang'], r['tgt_lang'], r['source']): r for ph in ('p1', 'p2') for r in self.rows[ph]}.values() if r['source'] not in avoid and 8 <= len(r['source']) <= 150]
+        rows = random.Random(5).sample(rows, min(n, len(rows)))
+        enc = [self.enc.row(r, form if form != 'mix' else ('app', 'train')[i % 2], None) for i, r in enumerate(rows)]
+        return self.M.pack([x for x in enc if x], LENGTH, HOLD_LANES, random.Random(6))
+
     def cpo(self, loras: list) -> list:
         """passes 回まで、1 回ごとに採否を決めながら進める（採否の決まりはパイプラインと同じ。落ちたらその回の前の重みに戻して終わる）。"""
         P, c, cc, made = self.P, self.c, self.cfg['training']['phase3_cpo'], {}
@@ -964,6 +978,11 @@ class Session:
             return share(g), share(c.gaps(base, ls, two, hb)), c.val(base, ls, two, vals), g
         alive, now = [bool(v['cpo'] and t) for v, t in zip(self.pad, train)], measure(c.put(loras))  # 対が 1 つも作れなかった条件は、そのまま返す
         start = now[2]
+        first, still = list(loras), [[] for _ in self.pad]  # first = 「変えたくない文」の手本（この段の始めの重み）
+        if any(v['cpo'] and v['cpo'].get('hold') for v in self.pad):
+            still = [once(('hold', v['form'], int((v['cpo'] or {}).get('hold_rows') or OPTIONAL['cpo']['hold_rows'])),
+                          lambda: self.held_still(int((v['cpo'] or {}).get('hold_rows') or OPTIONAL['cpo']['hold_rows']), v['form'], {r['source'] for rs in rows for r in rs})) for v in self.pad]
+            log(f"[cpo] 変えたくない文 {self.row_of([sum(len(b['rows']) for b in s) for s in still], '.0f')}")
         for k in range(max(v['cpo']['passes'] for v in self.pad if v['cpo'])):
             learn = [unlearned(r, g, v['cpo'], seed + k) if a and k < v['cpo']['passes'] else [] for a, r, g, v in zip(alive, train, now[3], self.pad)]
             alive = [bool(r) for r in learn]
@@ -971,7 +990,9 @@ class Session:
                 break
             log(f'[cpo{k + 1}] 学ばせる対', self.row_of(list(map(len, learn)), '.0f'))
             batches = [[b for ep in range(v['cpo']['epochs']) for b in self.pair_batches(r, v['form'], ep, seed + v['seed'] * 100 + k * 10 + ep)] if a else [] for a, r, v in zip(alive, learn, self.pad)]
-            new = self.run_steps(f'cpo{k + 1}', 'cpo', base, loras, batches, [v['cpo'] or {'warm': 0.1} for v in self.pad], 2 + k)
+            if any(still):  # 1 歩ごとに「変えたくない文」を 1 束ずつ付ける（足りなければ繰り返す）
+                batches = [[{**b, **{'a_' + n: x for n, x in s[i % len(s)].items() if n != 'rows'}} for i, b in enumerate(bs)] for bs, s in zip(batches, still)]
+            new = self.run_steps(f'cpo{k + 1}', 'cpo_hold' if any(still) else 'cpo', base, loras, batches, [v['cpo'] or {'warm': 0.1} for v in self.pad], 2 + k, ref=first if any(still) else None)
             got, new = measure(new), self.on_host(new)
             for d in range(c.n):
                 if alive[d]:
@@ -1096,8 +1117,8 @@ def unlearned(rows: list, gaps, h: dict, seed: int) -> list:
 def limits(h: dict, cc: dict) -> tuple:
     """強化学習の採否の決まりのうち (検証損失の悪化の上限, 対の正解率の下限)。自分の訳を並べた対は「いまの訳」が誤なので、正解率は低くて当たり前で、
     人の訳での損失も上がりやすい → 下限は置かず、上限もゆるめる（訳の良し悪しは、すぐあとの採点で見る）。"""
-    if h['rank'] is not None:
-        return float({**RANK, **h['rank']}['val_up']), 0.0
+    if h['rank'] is not None or h.get('hold'):
+        return float({**RANK, **(h['rank'] or {})}['val_up']), 0.0
     return float(cc['max_val_loss_increase']), float(cc['min_pref_acc'])
 
 

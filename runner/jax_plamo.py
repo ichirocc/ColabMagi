@@ -315,6 +315,20 @@ def pack_nll(base, lora, scale, ropes, b, key=None, p=0.0, neft=0.0, remat='', c
     return token_nll(base, h, b['tgt'], chunk)
 
 
+def pack_kl(base, lora, ref, scale, ropes, b, remat='', chunk: int = 128):
+    """束の各位置での、重み ref の確率からの離れ方 KL(ref ‖ lora) [B, T]。「変えたくない文」を、もとの訳し方のまま保つための損失に使う。"""
+    cs, mask = pack_ctx(b, ropes)
+    new = hidden(base, lora, scale, b['ids'], cs, mask, remat=remat)
+    old = jax.lax.stop_gradient(hidden(base, ref, scale, b['ids'], cs, mask))
+
+    def f(hs):
+        q, p = (jax.nn.log_softmax(logits(base, h), -1) for h in hs)
+        return (jnp.exp(p) * (p - q)).sum(-1)
+    B, T, d = new.shape
+    cut = lambda h: h.reshape(B, T // chunk, chunk, d).swapaxes(0, 1)  # 語彙が大きいので区切って計算する
+    return jax.lax.map(jax.checkpoint(f), (cut(new), cut(old))).swapaxes(0, 1).reshape(B, T)
+
+
 def row_logp(nll, b, n: int):
     """束の中の文ごとの、訳の語の平均の対数確率 [n] と、文があるか [n]。n = 束に入る文の数の上限。"""
     ix = jnp.where(b['w'] > 0, b['row'], 0).ravel()

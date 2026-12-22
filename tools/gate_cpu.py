@@ -7,9 +7,10 @@
 
 段取り（.github/workflows/gate-cpu.yml が順に呼ぶ。<判定> = 保管場所の中身を展開したフォルダ）:
   begin <判定>                                     重みの指紋を残し、GPU で計算した訳の控えを外す
-  make  <判定> <強さ> <llama.cpp> <元モデルの設定> [元]  追加学習を <強さ> 倍にした候補を作る（保管場所の候補をそのまま判定するときは不要）。
+  make  <判定> <強さ> <llama.cpp> <元モデルの設定> [元 [割合]]  追加学習を <強さ> 倍にした候補を作る（保管場所の候補をそのまま判定するときは不要）。
                                                   元 = adapter_production_current（本番。省いたとき）か adapter_reboot_v2（保管場所の候補）か
                                                        adapter_tpu（次の tpu で取り出したもの）
+                                                  割合 = 0〜1。渡すと、元 × 割合 ＋ 本番 × (1 − 割合) を候補にする（新しい学習の良さと本番の良さの釣り合いを取る）
   tpu   <判定> <top.tar> <run>/<条件>                TPU の学習（runner/tpu_train.py）の結果から、候補の元にする重みを取り出す
   ask   <判定> <asks.jsonl>                        判定を空回しして、訳す問題を集める
   tr    <判定> <asks.jsonl> <f16.gguf> <出力> i/n     訳す
@@ -123,11 +124,15 @@ def make(argv: list) -> int:
     import subprocess
     import lora_strength as LS
     work, s, llama, base_cfg, src = argv[0], float(argv[1]), argv[2], argv[3], (argv[4:] or [PROD])[0]
+    part = float((argv[5:] or [1])[0])
     assert src in (PROD, CAND, FROM_TPU), f'元にできるのは {PROD}・{CAND}・{FROM_TPU} だけです: {src}'
     dst = os.path.join(work, CAND)
     if src != CAND:
         shutil.rmtree(dst, ignore_errors=True)
         shutil.copytree(os.path.join(work, src), dst, copy_function=shutil.copy)  # copy = 更新時刻を今にする
+    if part != 1:
+        assert 0 < part < 1 and src != PROD, f'混ぜる割合か元が違います: {part} {src}'
+        print(f'🥣 本番 × {1 - part:.2f} ＋ {src} × {part:.2f}（元の大きさに戻して残った割合 {LS.mix(dst, os.path.join(work, PROD), 1 - part):.5f}）')
     LS.bake(dst, s)
     env = dict(os.environ, PYTHONPATH=os.path.join(llama, 'gguf-py'))
     subprocess.run([sys.executable, os.path.join(llama, 'convert_lora_to_gguf.py'), dst, '--base', base_cfg, '--outtype', 'f16',
@@ -135,7 +140,7 @@ def make(argv: list) -> int:
     with open(os.path.join(HERE, 'gate_cpu_run.json'), encoding='utf-8') as f:
         src = json.load(f).get('from') or src  # TPU の結果なら、どの条件かも残す
     with open(os.path.join(work, _PIPE['loop_report_file']), 'w', encoding='utf-8') as f:
-        json.dump({'best_round': 0, 'history': [], 'lora_strength': {'strength': s, 'status': 'fixed', 'from': src}}, f, ensure_ascii=False)
+        json.dump({'best_round': 0, 'history': [], 'lora_strength': {'strength': s, 'status': 'fixed', 'from': src, 'mix': part}}, f, ensure_ascii=False)
     shutil.rmtree(os.path.join(work, FROM_TPU), ignore_errors=True)
     print(f'🎚️ 候補 = {src} × {s:.2f}')
     return 0

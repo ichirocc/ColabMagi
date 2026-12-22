@@ -125,3 +125,34 @@ def calibrate(P, model, tokenizer, stop_ids, adapter_dir: str, work_dir: str, ou
         bake(adapter_dir, best)
     print(f"🎚️ [強さの調整] {best:.2f} 倍に決めました（{info['n']}、差は学習したままとの chrF++ の差）", flush=True)
     return info
+
+
+def mix(dst: str, other: str, w: float) -> float:
+    """dst の追加学習を「dst × (1 − w) ＋ other × w」に置き換える。それぞれが足す行列を割合どおりに足し、元と同じ大きさの A・B に戻す（特異値分解）。
+    戻り値 = 元の大きさに戻したあとに残った割合（1 に近いほど、足した行列そのもの）。"""
+    import torch
+    from safetensors.torch import load_file, save_file
+    cfg = []
+    for d in (dst, other):
+        with open(os.path.join(d, 'adapter_config.json'), encoding='utf-8') as f:
+            c = json.load(f)
+        cfg.append([c.get(k) for k in ('r', 'lora_alpha', 'use_rslora', 'use_dora')])
+    a, b = (load_file(os.path.join(d, 'adapter_model.safetensors')) for d in (dst, other))
+    if cfg[0] != cfg[1] or {k: v.shape for k, v in a.items()} != {k: v.shape for k, v in b.items()}:
+        raise ValueError('形の違う追加学習は混ぜられません')
+    out, kept, full = {}, 0.0, 0.0
+    for ka in (k for k in a if '.lora_A.' in k):
+        kb, r = ka.replace('.lora_A.', '.lora_B.'), a[ka].shape[0]
+        qa, ra = torch.linalg.qr(torch.cat([a[ka], b[ka]]).double().T)
+        qb, rb = torch.linalg.qr(torch.cat([a[kb] * (1.0 - w), b[kb] * w], 1).double())
+        u, s, vt = torch.linalg.svd(rb @ ra.T)
+        q = s[:r].sqrt()
+        out[ka] = ((q[:, None] * vt[:r]) @ qa.T).to(a[ka].dtype).contiguous()
+        out[kb] = (qb @ (u[:, :r] * q)).to(a[kb].dtype).contiguous()
+        kept, full = kept + float((s[:r] ** 2).sum()), full + float((s ** 2).sum())
+    if set(out) != set(a):
+        raise ValueError(f'混ぜ方の分からない重みがあります: {sorted(set(a) - set(out))[:3]}')
+    p = os.path.join(dst, 'adapter_model.safetensors')
+    save_file(out, p + '.tmp', metadata={'format': 'pt'})
+    os.replace(p + '.tmp', p)
+    return kept / max(full, 1e-30)

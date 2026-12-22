@@ -3,6 +3,7 @@
 #   key      = 結果を受け取る側の公開鍵
 #   strength = 数字なら「from の追加学習 × その強さ」を候補にする。null なら保管場所の候補（adapter_reboot_v2）をそのまま判定する
 #   from     = 候補の元。adapter_production_current（本番）か adapter_reboot_v2（保管場所の候補）か tpu:<run>/<条件>（TPU の学習の結果。strength は 1 など数字にする）
+#   mix      = 0〜1。数字なら「from × その割合 ＋ 本番 × 残り」を候補にする（strength も数字にする。ふつうは 1）。省くか null なら混ぜない
 #   shards / judge_shards = 訳す・採点する分割数
 #   save     = true なら結果を保管場所に保存する（合格なら承認待ち pending_promotion/ に置く。本番には反映しない）
 # 公開リポジトリなので、問題文と訳は出さない: 受け渡しは秘密の値で暗号化し、判定の途中の表示はファイルに落とす。ログに出すのは集計だけ
@@ -62,12 +63,12 @@ jobs:
           python -c "import sys; sys.path.insert(0, 'runner'); import store; store.pull('/tmp/work')"
           cp pipeline/reboot_v2_rules.json /tmp/work/
           python tools/gate_cpu.py begin /tmp/work
-          read -r S F <<< "$(python -c "import json; r = json.load(open('tools/gate_cpu_run.json')); print(r.get('strength') or '-', r.get('from') or '')")"
+          read -r S X F <<< "$(python -c "import json; r = json.load(open('tools/gate_cpu_run.json')); print(r.get('strength') or '-', r.get('mix') or 1, r.get('from') or 'adapter_production_current')")"
           case "$F" in tpu:*)
             python tools/tpu_ctl.py fetch magi-tpu-train /tmp/tpu_out '(^|/)top\.tar$'
             python tools/gate_cpu.py tpu /tmp/work /tmp/tpu_out/top.tar "${F#tpu:}"; F=adapter_tpu;;
           esac
-          if [ "$S" != - ]; then python tools/gate_cpu.py make /tmp/work "$S" "$LLAMA" /tmp/hf $F; fi
+          if [ "$S" != - ]; then python tools/gate_cpu.py make /tmp/work "$S" "$LLAMA" /tmp/hf "$F" "$X"; fi
           rm -rf /tmp/work/round_ckpt /tmp/work/resume /tmp/work/logs /tmp/work/adapter_reboot_v2_phase1 /tmp/work/personal_lora_prev_prod_backup_* /tmp/work/pending_promotion
           mkdir -p /tmp/ask && cp -a /tmp/work /tmp/ask/work
           python tools/gate_cpu.py ask /tmp/ask/work /tmp/work/asks.jsonl > /tmp/ask.log 2>&1 || { tail -c 600 /tmp/ask.log | grep -aE 'Error|❌' ; exit 1; }

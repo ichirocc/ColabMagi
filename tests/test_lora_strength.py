@@ -40,6 +40,51 @@ def test_bake_scales_only_lora_b(tmp_path):
     assert torch.allclose(out['base.q_proj.lora_B.weight'], torch.full((3, 2), 1.5)) and sorted(os.listdir(tmp_path)) == ['adapter_model.safetensors']
 
 
+def _adapter(d, sd, **cfg):
+    from safetensors.torch import save_file
+    os.makedirs(d)
+    save_file(sd, os.path.join(d, 'adapter_model.safetensors'))
+    with open(os.path.join(d, 'adapter_config.json'), 'w') as f:
+        json.dump({'r': 4, 'lora_alpha': 8, **cfg}, f)
+    return str(d)
+
+
+def test_mix_adds_what_the_two_adapters_add(tmp_path):
+    torch = pytest.importorskip('torch')
+    from safetensors.torch import load_file
+    g = torch.Generator().manual_seed(0)
+    a, b = 'm.0.q_proj.lora_A.weight', 'm.0.q_proj.lora_B.weight'
+    # どちらも同じ 2 次元の中で動く → 足しても大きさ 4 に収まるので、混ぜた結果は割合どおりの和そのもの
+    base_a, base_b = torch.randn(2, 10, generator=g), torch.randn(12, 2, generator=g)
+    sd = [{a: torch.randn(4, 2, generator=g) @ base_a, b: base_b @ torch.randn(2, 4, generator=g)} for _ in range(2)]
+    x, y = _adapter(tmp_path / 'x', sd[0]), _adapter(tmp_path / 'y', sd[1])
+    kept = LS.mix(x, y, 0.25)
+    out = load_file(os.path.join(x, 'adapter_model.safetensors'))
+    want = 0.75 * sd[0][b] @ sd[0][a] + 0.25 * sd[1][b] @ sd[1][a]
+    assert abs(kept - 1) < 1e-9 and out[a].shape == (4, 10) and out[b].shape == (12, 4) and out[a].dtype == torch.float32
+    assert torch.allclose(out[b] @ out[a], want, atol=1e-5)
+    assert sorted(os.listdir(x)) == ['adapter_config.json', 'adapter_model.safetensors']
+
+
+def test_mix_reports_what_did_not_fit_and_refuses_other_shapes(tmp_path):
+    torch = pytest.importorskip('torch')
+    from safetensors.torch import load_file
+    g = torch.Generator().manual_seed(1)
+    a, b = 'm.0.q_proj.lora_A.weight', 'm.0.q_proj.lora_B.weight'
+    sd = [{a: torch.randn(4, 10, generator=g), b: torch.randn(12, 4, generator=g)} for _ in range(2)]
+    x, y = _adapter(tmp_path / 'x', sd[0]), _adapter(tmp_path / 'y', sd[1])
+    want = (0.5 * sd[0][b] @ sd[0][a] + 0.5 * sd[1][b] @ sd[1][a]).double()
+    kept = LS.mix(x, y, 0.5)
+    out = load_file(os.path.join(x, 'adapter_model.safetensors'))
+    lost = float(((want - out[b].double() @ out[a].double()) ** 2).sum() / (want ** 2).sum())
+    assert 0.5 < kept < 1 and abs(1 - kept - lost) < 1e-5
+    with pytest.raises(ValueError):
+        LS.mix(x, _adapter(tmp_path / 'z', sd[1], lora_alpha=16), 0.5)
+    odd = {**sd[1], 'm.0.lora_magnitude_vector': torch.ones(3)}
+    with pytest.raises(ValueError):
+        LS.mix(_adapter(tmp_path / 'p', odd), _adapter(tmp_path / 'q', odd), 0.5)
+
+
 def test_dev_items_skip_questions_seen_in_training(tmp_path):
     def w(name, rows):
         os.makedirs(os.path.dirname(tmp_path / name), exist_ok=True)

@@ -42,10 +42,10 @@ jobs:
           (curl -sSfL -o w.zip $M/Whisper_ne_v3.zip && unzip -q w.zip -d model; curl -sSfL -o init.onnx $M/Whisper_initializer.onnx
            curl -sSfL -o tokenizer.json https://huggingface.co/openai/whisper-small/resolve/main/tokenizer.json) &
           # 作り直しの間は、揃っている前の版。取れなければ失敗にする
-          (python3 asr/kaggle_asr.py fetch-output magi-asr-ne-rl rl manifests/eval_noise.jsonl > rl.log 2>&1 || { tail -c 300 rl.log; touch failed; }; grep ℹ️ rl.log
+          (python3 asr/kaggle_asr.py fetch-output magi-asr-ne-rl rl manifests/eval_noise.jsonl > rl.log 2>&1 || { tail -c 300 rl.log; touch failed; }; grep ℹ️ rl.log || true
            python3 -m asr.whisper_app prep --shard ${{ matrix.shard }}/8 --out d --rl rl || touch failed; rm -rf rl) &
           wait
-          [ ! -f failed ]
+          [ ! -f failed ] && [ -s d/list.txt ]
       - name: 動かす
         run: |
           export RTRANSLATOR_THREADS=4

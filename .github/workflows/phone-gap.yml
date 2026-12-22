@@ -49,7 +49,7 @@ jobs:
           mkdir w && tar -xf store.pack -C w --wildcards '*personal_lora.gguf' '*reboot_v2_care_core.jsonl' '*eval_benchmark_2000.json' \
             '*eval_benchmark_care_ref_200.jsonl' '*eval_benchmark_field_regression.jsonl' '*eval_benchmark_field_regression_weak.jsonl' \
             '*eval_benchmark_glossary_50.jsonl' '*eval_benchmark_fresh_judge.jsonl' '*external_bench_flores200_devtest_4dir.jsonl.gz' \
-            '*personal_lora_v2_candidate.gguf' '*external_bench_flores200_dev_4dir.jsonl.gz' '*human_phrases_dev_ja_ne.jsonl' \
+            '*personal_lora_reboot_v2.gguf' '*external_bench_flores200_dev_4dir.jsonl.gz' '*human_phrases_dev_ja_ne.jsonl' \
             '*build/reboot_v2_val.jsonl' '*build/reboot_v2_phase1_train.jsonl' '*build/reboot_v2_phase2_train.jsonl'
           W=$(dirname "$(find w -name personal_lora.gguf | head -1)")
           cp "$GITHUB_WORKSPACE/pipeline/reboot_v2_rules.json" "$W/"
@@ -108,7 +108,7 @@ jobs:
           set -eo pipefail
           pip install -q /tmp/pg/wheel/*.whl numpy sacrebleu cryptography
           mkdir -p /tmp/w && openssl enc -d -aes-256-cbc -pbkdf2 -iter 300000 -pass env:KAGGLE_API_TOKEN -in /tmp/pg/in.enc | tar -xz -C /tmp/w
-          L=none; case "$LORA" in lora*) L=/tmp/w/personal_lora.gguf;; cand*) L=/tmp/w/personal_lora_v2_candidate.gguf;; esac
+          L=none; case "$LORA" in lora*) L=/tmp/w/personal_lora.gguf;; cand*) L=/tmp/w/personal_lora_reboot_v2.gguf;; esac
           case "$LORA" in *[0-9]) L="$L@0.${LORA//[a-z]/}";; esac
           ARGS=$(python -c "import json; r = json.load(open('tools/phone_gap_run.json')); print(' '.join(f'{k}={v}' for k, v in r['sizes'].items()), '$I/' + str(r['shards']))")
           grep -m1 'model name' /proc/cpuinfo

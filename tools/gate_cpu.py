@@ -30,7 +30,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.path.join(HERE, '..', 'pipeline')]
 import semantic_eval as SE  # noqa: E402
 
-CAND, PROD, STAGE_GGUF, PROD_GGUF = 'adapter_reboot_v2', 'adapter_production_current', 'personal_lora_v2_candidate.gguf', 'personal_lora.gguf'
+with open(os.path.join(HERE, '..', 'pipeline', 'reboot_v2_rules.json'), encoding='utf-8') as _f:
+    _PIPE = json.load(_f)['pipeline']
+CAND, PROD, STAGE_GGUF, PROD_GGUF = 'adapter_reboot_v2', 'adapter_production_current', _PIPE['stage_gguf_name'], _PIPE['latest_gguf_name']
 
 
 class Stop(BaseException):
@@ -109,7 +111,7 @@ def make(argv: list) -> int:
     env = dict(os.environ, PYTHONPATH=os.path.join(llama, 'gguf-py'))
     subprocess.run([sys.executable, os.path.join(llama, 'convert_lora_to_gguf.py'), dst, '--base', base_cfg, '--outtype', 'f16',
                     '--outfile', os.path.join(work, STAGE_GGUF)], check=True, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    with open(os.path.join(work, 'loop_report_reboot_v2.json'), 'w', encoding='utf-8') as f:
+    with open(os.path.join(work, _PIPE['loop_report_file']), 'w', encoding='utf-8') as f:
         json.dump({'best_round': 0, 'history': [], 'lora_strength': {'strength': s, 'status': 'fixed', 'from': PROD}}, f, ensure_ascii=False)
     print(f'🎚️ 候補 = 本番の追加学習 × {s:.2f}')
     return 0
@@ -249,7 +251,7 @@ def public_summary(rep: dict) -> list:
 
 
 REPORTS = ('stat_eval_2000_reboot_v2', 'stat_eval_care_ref_outputs_', 'stat_eval_semantic_', 'stat_eval_weak_area_', 'stat_eval_fresh_')
-MADE = (CAND, STAGE_GGUF, 'loop_report_reboot_v2.json')
+MADE = (CAND, STAGE_GGUF, _PIPE['loop_report_file'])
 
 
 def _copy(src: str, dst: str, rel: str) -> None:

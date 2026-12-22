@@ -22,6 +22,17 @@ def _r(p):
         return f.read()
 
 
+def test_file_names_are_the_ones_the_gate_and_store_use():
+    """候補の GGUF の名前が違うと、判定は「GGUF未生成」で必ず不合格になる（2026-12-22 に実際に取り違えた）。"""
+    sys.path.insert(0, os.path.join(HERE, '..', 'runner'))
+    import store
+    pipe = json.load(open(os.path.join(HERE, '..', 'pipeline', 'reboot_v2_rules.json'), encoding='utf-8'))['pipeline']
+    assert (C.CAND, C.STAGE_GGUF, C.PROD_GGUF) == (pipe['output_adapter_name'], pipe['stage_gguf_name'], pipe['latest_gguf_name'])
+    assert C.STAGE_GGUF in store.PULL_PATTERNS and C.PROD_GGUF in store.PULL_PATTERNS
+    wf = open(os.path.join(HERE, '..', '.github', 'workflows', 'phone-gap.yml'), encoding='utf-8').read()
+    assert wf.count(C.STAGE_GGUF) == 2
+
+
 def test_missing_translation_stops_the_gate(tmp_path):
     p = str(tmp_path / 't.jsonl')
     C.write_jsonl(p, [{'k': C.ask_key('a', 128, 'x'), 't': '訳'}])

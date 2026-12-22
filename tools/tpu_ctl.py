@@ -39,6 +39,18 @@ def session_ids(client, user: str, slug: str) -> tuple:
     print('metadata', gk.get('http'), json.dumps({k: v for k, v in meta.items() if isinstance(v, (int, str, bool))}, ensure_ascii=False)[:900])
     print('output', out.get('http'), 'keys', list((out.get('json') or {}).keys()))
     text = json.dumps(st) + json.dumps(out)
+    # 並んでいる間は番号が返らないことがある。記録の入口・一覧・1 つ前の版からも探す
+    http = client._http_client
+    base = http._endpoint
+    for path in (f'/api/v1/kernels/logs/stream/{user}/{slug}', f'/api/v1/kernels/output/{user}/{slug}?pageSize=1',
+                 f'/api/v1/kernels/list?user={user}&search={slug}'):
+        try:
+            r = http._session.get(base + path, headers=http._session.headers, auth=http._session.auth, timeout=25, stream=True)
+            t = next(r.iter_content(1500), b'').decode('utf-8', 'ignore')
+        except Exception as e:  # noqa: BLE001
+            r, t = None, f'{type(e).__name__}: {str(e)[:120]}'
+        print('  ', path.split('?')[0].split('/')[4], getattr(r, 'status_code', '-'), re.sub(r'https?://\S+', '<url>', t)[:500].replace('\n', ' '))
+        text += t
     ids = {int(x) for x in re.findall(r'kf/(\d+)', text)} | {int(x) for x in re.findall(r'"\w*[sS]ession\w*[iI]d"\s*:\s*"?(\d+)', text)}
     return st, sorted(ids)
 

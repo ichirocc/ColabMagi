@@ -2,6 +2,6 @@
  "queue": "magi-tpu-train",
  "action": "inspect",
  "target": "magi-tpu-test2",
- "n": 2,
+ "n": 3,
  "note": "action: queue=順番待ちに並ぶ / inspect=状態を見る / cancel=target を取り消す / logs=target の記録を読む。n を変えて push すると動く"
 }

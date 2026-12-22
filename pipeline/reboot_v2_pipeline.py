@@ -1846,7 +1846,36 @@ def prepare_reboot_v1_data(
             if j < cap:
                 res_list[j] = item
 
+    # 3.8) [ColabMagi 2026-12-22] 一般文の枠を、まず人の訳で埋める（会話集・SMOL・ALT）。残りを OPUS で埋める
+    human_by_dir = collections.defaultdict(list)
+    HG = prep.get('human_general') or {}
+    for fn in (HG.get('files') or []) if HG.get('enabled') else []:
+        p = os.path.join(work_dir, fn)
+        if not os.path.isfile(p):
+            print(f'⚠️ 人訳の一般文 {fn} が見つかりません（この分は OPUS で埋めます）')
+            continue
+        with open(p, encoding='utf-8') as f:
+            for r in (json.loads(ln) for ln in f if ln.strip()):
+                sl, tl, s, t = r['src_lang'], r['tgt_lang'], r['source'].strip(), r['target'].strip()
+                if FAITH_ON:
+                    s, t = _norm_digits(s), _norm_digits(t)
+                kf = (sl, tl, s)
+                if (not passes_quality_gate(sl, tl, s, t) or is_short_lexical(s, t) or _messy_target(tl, t) or kf in seen_train_keys
+                        or (sl, tl, _norm_leak(s)) in leak_block_set or (tl, sl, _norm_leak(t)) in leak_block_set
+                        or kf in val_fwd or kf in val_rev or (tl, sl, t) in val_fwd or _is_holdout_key(sl, tl, s) or _is_holdout_key(tl, sl, t)):
+                    continue
+                seen_train_keys.add(kf)
+                human_by_dir[f'{sl}->{tl}'].append(enrich_glossary({'src_lang': sl, 'tgt_lang': tl, 'source': s, 'target': t, 'glossary': [],
+                                                                    'domain': 'human_' + fn.replace('.jsonl', '')}))
+    _hg_rng = random.Random(prep['train_seed'] + 91)
+    for d, rows in human_by_dir.items():
+        _hg_rng.shuffle(rows)
+        del rows[int(float(HG.get('max_share', 0.6)) * max(0, TARGET_PER_DIR.get(d, 0) - len(domain_by_dir[d]))):]
+    if human_by_dir:
+        print(f"🤝 一般文に人の訳を使用: { {d: len(v) for d, v in human_by_dir.items()} }")
+
     # 4) Expand each direction up to TARGET_PER_DIR (~8,333 each -> 33,333 total) using 4-pillar tiered OPUS reservoir sampling
+    CLEAN_OPUS = bool(OPUS_F.get('clean_style'))  # 人の訳（ALT・TED）で書き方の整ったものだけ。日本語の字幕は普通の文に直す
     opus_by_dir = collections.defaultdict(list)
     opus_tier_stats = collections.Counter()
     if enable_opus_download:
@@ -1857,8 +1886,8 @@ def prepare_reboot_v1_data(
         for pair_key, src_list in prep.get('opus_sources', {}).items():
             l1, l2 = pair_key.split('-')  # l1='ja', l2='ne'|'vi'
             d12, d21 = f'{l1}->{l2}', f'{l2}->{l1}'
-            need_12 = max(0, TARGET_PER_DIR.get(d12, 0) - len(domain_by_dir[d12]))
-            need_21 = max(0, TARGET_PER_DIR.get(d21, 0) - len(domain_by_dir[d21]))
+            need_12 = max(0, TARGET_PER_DIR.get(d12, 0) - len(domain_by_dir[d12]) - len(human_by_dir[d12]))
+            need_21 = max(0, TARGET_PER_DIR.get(d21, 0) - len(domain_by_dir[d21]) - len(human_by_dir[d21]))
             if need_12 == 0 and need_21 == 0:
                 continue
             tier_buckets = {
@@ -1873,6 +1902,8 @@ def prepare_reboot_v1_data(
             for src_info in src_list:
                 if len(tier_buckets[d12][1]) >= need_12 and len(tier_buckets[d21][1]) >= need_21:
                     break
+                if CLEAN_OPUS and not ('ALT' in src_info['name'] or 'TED2020' in src_info['name']):
+                    continue
                 z_local = os.path.join(opus_cache_dir, f"{src_info['name']}.zip")
                 if os.path.isfile(z_local) and not zipfile.is_zipfile(z_local):
                     try:
@@ -1918,6 +1949,8 @@ def prepare_reboot_v1_data(
                                 s2 = raw2.decode('utf-8', errors='ignore').strip()
                                 if FAITH_ON:
                                     s1, s2 = _norm_digits(s1), _norm_digits(s2)
+                                if CLEAN_OPUS:
+                                    s1, s2 = _subtitle_to_text(s1), re.sub(r'\s+(?=[।?!])', '', s2)
                                 if not s1 or not s2:
                                     continue
                                 tier = _opus_register_tier(s1, s2)
@@ -1934,6 +1967,8 @@ def prepare_reboot_v1_data(
                                     sl, tl, s, t, d = l2, l1, s2, s1, d21
                                 else:
                                     break
+                                if CLEAN_OPUS and (_messy_target(tl, t) or (tl == 'ja' and 'ALT' in src_info['name'])):
+                                    continue  # ALT の日本語はニュースの「だ・である」なので、日本語への訳の手本にはしない
                                 if not passes_quality_gate(sl, tl, s, t, strict_opus=True):
                                     continue
                                 if is_short_lexical(s, t):
@@ -1978,7 +2013,7 @@ def prepare_reboot_v1_data(
     rng = random.Random(prep['train_seed'])
     phase1_rows = []
     for d, cap in TARGET_PER_DIR.items():
-        dom_list = list(domain_by_dir[d])
+        dom_list = list(domain_by_dir[d]) + human_by_dir[d]
         op_list = list(opus_by_dir[d])
         rng.shuffle(op_list)
         if len(dom_list) >= cap:
@@ -2473,6 +2508,21 @@ def _messy_target(tl: str, t: str) -> bool:
     if tl == 'ne':
         return not re.search(r'[।?!.”"\'’)»]$', t) or t.startswith(('-', '–')) or bool(re.search(r'[A-Za-z]{3,}', t))
     return not re.search(r'[.?!…”"\')»]$', t) or t[:1].islower()
+
+
+def _subtitle_to_text(t: str) -> str:
+    """日本語の字幕（句読点を使わず、空白で区切る）を普通の書き方に直す。文の途中で切れている行は空文字を返す。"""
+    parts = re.split(r'(?<=[ぁ-んァ-ヶ一-龥々ー、。」』）)])[ \u3000]+(?=[ぁ-んァ-ヶ一-龥々「『（(])', (t or '').strip())
+    out = parts[0]
+    for p in parts[1:]:
+        if re.search(r'(です|ます|でした|ました|ません|ください|でしょう|ましょう)$', out):
+            out += '。'
+        elif re.search(r'[はがてでとばらしも]$', out):
+            out += '、'
+        out += p
+    if re.search(r'[。！？!?」』）)…]$', out):
+        return out
+    return out + '。' if re.search(r'(です|ます|ません|ください|[ただるいうくねよか])$', out) else ''
 
 
 def _trusted_target(r: dict) -> bool:

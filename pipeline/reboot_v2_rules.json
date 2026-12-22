@@ -107,7 +107,15 @@
         }
       ]
     },
+    "human_general": {
+      "enabled": false,
+      "files": ["human_phrases_app_ja_ne.jsonl", "pivot_human_smol_ja_ne.jsonl", "pivot_human_alt_ja_vi.jsonl"],
+      "max_share": 0.6,
+      "_note": "最初からの学び直し用（まだ切）。一般文の枠のうち max_share までを人の訳で埋め、残りを OPUS で埋める。opus_filter.clean_style と一緒に入れる"
+    },
     "opus_filter": {
+      "clean_style": false,
+      "_comment_clean_style": "最初からの学び直し用（まだ切）。true で、OPUS は人の訳（ALT・TED）の書き方の整ったものだけにし、日本語の字幕（空白区切り・「。」なし）は普通の文に直す。学習データの日本語への訳の 3 分の 1 がこの字幕で、一般文の訳にその書き方が出ていた（2026-12-22 測定）",
       "min_chars": 10,
       "max_chars": 120,
       "min_len_ratio": 0.35,

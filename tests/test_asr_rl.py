@@ -61,3 +61,45 @@ def test_grpo_reward():
     assert 0 < grpo.reward('खुट्टा दुख्छ', 'कुटा दुख्छ') < 1.0                   # 重要語を落とすとボーナスなし
     a = grpo.advantages(torch.tensor([[1., 1., 1.], [1., -2., 1.]]))
     assert a[0].abs().sum() == 0 and a[1, 1] < 0 < a[1, 0]                    # 全員同じ報酬の群は 0（アンカーだけが効く）
+
+
+def test_resumed_download(monkeypatch):
+    """配布元が途中で切る・止まっている・続きからの読み出しに対応していない、が混ざっても、元と同じ中身を読み切る。"""
+    import http.server
+    import threading
+    import pytest
+    pytest.importorskip('soundfile')
+    from asr import rl_data
+    monkeypatch.setattr(rl_data.time, 'sleep', lambda s: None)
+    data = os.urandom(3_000_000)
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            r = self.headers.get('Range')
+            pos = int(r.split('=')[1].split('-')[0]) if r else 0
+            if self.path == '/down':
+                return self.send_error(503)
+            if self.path == '/norange':  # 続きからと言われても、いつも頭から返す
+                pos, r = 0, None
+            self.send_response(206 if r else 200)
+            if r:
+                self.send_header('Content-Range', f'bytes {pos}-{len(data) - 1}/{len(data)}')
+            self.send_header('Content-Length', str(len(data) - pos))
+            self.end_headers()
+            self.wfile.write(data[pos:pos + 1_000_000])  # 途中で切る
+
+    srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f'http://127.0.0.1:{srv.server_port}'
+    monkeypatch.setenv('no_proxy', '127.0.0.1')
+    try:
+        s = rl_data.Resumed([base + p for p in ('/down', '/cut', '/norange')], len(data))
+        got = b''.join(iter(lambda: s.read(65536), b''))
+        assert got == data and s.n == 8  # 止まっている 3 回・切れながら 3 回・続きに対応しない 2 回
+        with pytest.raises(OSError):
+            rl_data.Resumed([base + '/down'], len(data), tries=3).read(10)
+    finally:
+        srv.shutdown()

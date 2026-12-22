@@ -53,6 +53,7 @@ FLEURS_JA = 'https://huggingface.co/datasets/google/fleurs/resolve/main/data/ja_
 PIPER_JA = 'https://huggingface.co/rhasspy/piper-voices/resolve/main/ja/ja_JP/kokoro/medium/ja_JP-kokoro-medium'  # CC0
 # 本家と、その写し 2 つ（中身は同じ 11GB）。12-21 の 2 回目の作り直しでは本家が止まっていて、環境音が 1 本も入らなかった
 MUSAN = [f'https://{h}/resources/17/musan.tar.gz' for h in ('www.openslr.org', 'openslr.trmal.net', 'openslr.magicdatatech.com')]
+MUSAN_BYTES = 11086114085
 # 息を伴う音・鼻母音を出せる声だけ（google-x_low は出せない: खुट्टा が「कुटा」に聞こえる。12-21 の机上検証）
 NE_VOICES = ('google-medium', 'chitwan-medium')
 HELDOUT_SPK = pd.HELDOUT_TTS_SPEAKERS  # {16, 17}: 評価だけに使う話者（Stage 1 と同じ）
@@ -302,32 +303,47 @@ def fleurs_ja(tmp: str, sw: pd.ShardWriter, report: dict, seed: int = 51, splits
     return neg, ev
 
 
+class Resumed:
+    """大きなファイルを保存せずに流し読みする。途中で切れたら、同じファイルを置いた次の配布元につなぎ、続きの位置から読む。"""
+
+    def __init__(self, urls: list[str], size: int, tries: int = 20):
+        self.urls, self.size, self.tries, self.pos, self.n, self.p = urls, size, tries, 0, 0, None
+
+    def read(self, n: int) -> bytes:
+        while self.pos < self.size:
+            b = self.p.stdout.read(min(n, self.size - self.pos)) if self.p else b''
+            if b:
+                self.pos += len(b)
+                return b
+            self.close()
+            if self.n >= self.tries:
+                raise OSError(f'{self.n} 回つないでも読み切れませんでした（{self.pos:,} / {self.size:,} バイト）')
+            if self.n:
+                log(f'⚠️ 途中で切れたので、続きから読みます（{self.pos:,} / {self.size:,} バイト）')
+                time.sleep(min(60, 3 * self.n))
+            # -C: 続きの位置から（配布元が対応していなければ失敗する）。-Y / -y: 1 分のあいだ毎秒 100kB を下回ったら見切る
+            self.p = subprocess.Popen(['curl', '-sSL', '--fail', '-Y', '100000', '-y', '60', *(['-C', str(self.pos)] if self.pos else []),
+                                       self.urls[self.n % len(self.urls)]], stdout=subprocess.PIPE)
+            self.n += 1
+        return b''
+
+    def close(self):
+        if self.p:
+            self.p.kill()
+            self.p.wait()
+            self.p = None
+
+
 def musan_noise(tmp: str, sw: pd.ShardWriter, report: dict, seed: int = 61, per_file: int = 4, max_files: int = 0):
-    """本物の環境音（MUSAN の noise。約 6 時間・930 ファイル）。取れなければ別の配布元から取り直し、いちばん多く取れたものを使う。"""
-    best: tuple = ([], [], 0)
-    for url in MUSAN:
-        got = _musan_once(url, sw, report, seed, per_file, max_files)
-        best = max(best, got, key=lambda g: g[2])
-        if best[2] >= 800 or max_files and best[2]:
-            break
-        log(f'⚠️ 環境音を取り切れませんでした（{got[2]} ファイル）:', url)
-    neg, ev, n = best
-    if n >= 800:
-        report.pop('musan_partial', None)  # 前の配布元でのつまずき
-    report['musan'] = {**report.get('musan', {}), 'files': n, 'neg': len(neg), 'eval': len(ev), 'hours': round(sum(r['dur'] for r in neg) / 3600, 2)}
-    log('MUSAN noise:', report['musan'])
-    return neg, ev
-
-
-def _musan_once(url: str, sw: pd.ShardWriter, report: dict, seed: int, per_file: int, max_files: int) -> tuple[list, list, int]:
-    """約 11GB の書庫を保存せずに流し読みして noise/ だけ取り出す。ファイル名で 15% を取り置いて eval_noise にする（探索 / 確認は名前で半々）。"""
+    """本物の環境音（MUSAN の noise。約 6 時間・930 ファイル）。約 11GB の書庫を保存せずに流し読みして noise/ だけ取り出す。
+    ファイル名で 15% を取り置いて eval_noise にする（探索 / 確認は名前で半々）。"""
     rng = np.random.default_rng(seed)
     neg, ev = [], []
     n = 0
     t0 = time.time()
-    p = subprocess.Popen(['curl', '-sSL', '--fail', '-m', '4800', url], stdout=subprocess.PIPE)  # 80 分で打ち切る（写しは毎秒 5MB ほどのことがある）
+    src = Resumed(MUSAN, MUSAN_BYTES)
     try:
-        with tarfile.open(fileobj=p.stdout, mode='r|gz') as t:
+        with tarfile.open(fileobj=src, mode='r|gz') as t:
             for m in t:
                 if not m.isfile() or '/noise/' not in m.name or not m.name.endswith('.wav'):
                     continue
@@ -355,10 +371,11 @@ def _musan_once(url: str, sw: pd.ShardWriter, report: dict, seed: int, per_file:
     except (tarfile.TarError, EOFError, OSError) as e:  # 途中で切れても、そこまでに取れた分は使う
         report['musan_partial'] = repr(e)[:200]
     finally:
-        p.kill()
-        p.wait()
-    report['musan'] = {'url': url, 'sec': round(time.time() - t0)}
-    return neg, ev, n
+        src.close()
+    report['musan'] = {'files': n, 'neg': len(neg), 'eval': len(ev), 'sec': round(time.time() - t0),
+                       'hours': round(sum(r['dur'] for r in neg) / 3600, 2)}
+    log('MUSAN noise:', report['musan'])
+    return neg, ev
 
 
 # ---------------------------------------------------------------- 仕上げの確認

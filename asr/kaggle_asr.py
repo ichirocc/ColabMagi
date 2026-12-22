@@ -30,9 +30,11 @@ def progress_all(store_dir):
     for sd in sorted(glob.glob(f'{store_dir}/state*')):
         if not os.path.isdir(sd):
             continue
-        p = {'gs': -1, 'status': '', 'data_id': '', 'has_ckpt': os.path.exists(f'{sd}/last.ckpt')}
+        p = {'gs': -1, 'layers': 0, 'status': '', 'data_id': '', 'has_ckpt': os.path.exists(f'{sd}/last.ckpt')}
         try:
-            p['gs'] = int(json.load(open(f'{sd}/train_state.json')).get('gs', -1))
+            st = json.load(open(f'{sd}/train_state.json'))
+            p['gs'] = int(st.get('gs', -1))
+            p['layers'] = int((st.get('layers_changed') or {}).get('to', 0))  # 学習する層を増やした区切り（gs は 0 から数え直す）
         except Exception:
             pass
         for m in ('PAUSED', 'DONE'):
@@ -97,32 +99,33 @@ def supervise(cmd, wall_ts, hb='', hb_stale_s=2700, idle_s=3600, env=None):
         for line in p.stdout:
             sys.stdout.write(line); sys.stdout.flush(); last['t'] = time.time()
     threading.Thread(target=pump, daemon=True).start()
+    import signal
     reason = 'ok'
-    while p.poll() is None:
-        time.sleep(30)
-        now = time.time()
-        hb_t = os.path.getmtime(hb) if hb and os.path.exists(hb) else None
-        if now > wall_ts:
-            reason = 'wall'
-        elif hb_t is not None and now - hb_t > hb_stale_s:
-            reason = 'freeze'
-        elif now - last['t'] > idle_s:
-            reason = 'idle'
-        else:
-            continue
-        print(f'🛑 [番犬] 打ち切り: {reason}', flush=True)
-        import signal
-        try:
-            os.killpg(p.pid, signal.SIGTERM); p.wait(timeout=120)
-        except Exception:
+    try:
+        while p.poll() is None:
+            time.sleep(30)
+            now = time.time()
+            hb_t = os.path.getmtime(hb) if hb and os.path.exists(hb) else None
+            if now > wall_ts:
+                reason = 'wall'
+            elif hb_t is not None and now - hb_t > hb_stale_s:
+                reason = 'freeze'
+            elif now - last['t'] > idle_s:
+                reason = 'idle'
+            else:
+                continue
+            print(f'🛑 [番犬] 打ち切り: {reason}', flush=True)
+            try:
+                os.killpg(p.pid, signal.SIGTERM); p.wait(timeout=120)
+            except Exception:
+                os.killpg(p.pid, signal.SIGKILL)
+            break
+        rc = p.wait()
+    finally:  # 子が残していった孫プロセス（DDP の相手の rank など）も片付ける（GPU メモリを握ったまま次に進まない）。
+        try:  # Colab で ⏹ を押したとき（KeyboardInterrupt）も、学習の子を残さない（次の実行と GPU を取り合う）
             os.killpg(p.pid, signal.SIGKILL)
-        break
-    rc = p.wait()
-    try:  # 子が残していった孫プロセス（DDP の相手の rank など）も片付ける（GPU メモリを握ったまま次に進まない）
-        import signal
-        os.killpg(p.pid, signal.SIGKILL)
-    except Exception:
-        pass
+        except Exception:
+            pass
     return rc, reason
 '''
 
@@ -197,7 +200,9 @@ try:
     need = sum(os.path.getsize(p) for p in glob.glob(f'{data}/**', recursive=True) if os.path.isfile(p))
     free = shutil.disk_usage('/tmp').free
     print(f'データ {need / 1e9:.1f}GB / ローカルディスク空き {free / 1e9:.1f}GB', flush=True)
-    if free > need + 8e9:
+    if os.stat(data).st_dev == os.stat('/tmp').st_dev:  # Colab: 取り込んだ時点でもうローカルディスクにある
+        print('📦 データはローカルディスクにあるので、そのまま読みます', flush=True)
+    elif free > need + 8e9:
         t0 = time.time()
         shutil.copytree(data, '/tmp/asr_data', dirs_exist_ok=True)
         data = '/tmp/asr_data'
@@ -697,13 +702,15 @@ def rl_kernel(kdir: str, sha: str, rl_args: list[str] | None = None):
     })
 
 
-def gpu_kernel(kdir: str, sha: str, with_store: bool, budget_h: float = 10.8, with_rl: bool = False):
+def gpu_kernel(kdir: str, sha: str, with_store: bool, budget_h: float = 10.8, with_rl: bool = False, root: str = '/kaggle'):
+    """root: 入力（input/）と出力（working/）の置き場。Kaggle では /kaggle。Colab では自分専用のフォルダ（colab_asr.ROOT）。"""
     u = _user()
     code = (GPU_ENTRY.replace('__SHA__', repr(sha)).replace('__REPO__', repr(REPO_URL))
             .replace('__BUDGET_H__', repr(float(budget_h))).replace('__NEMO__', NEMO_VERSION)
             .replace('__EXPECT_STORE__', repr(bool(with_store)))
             .replace('__BASE_URL__', repr(_base_url())).replace('__BASE_NAME__', repr(base_name()))
-            .replace('__BASE_SOURCE__', repr(BASE_SOURCES[base_name()])).replace('__TRAIN_ARGS__', repr(TRAIN_ARGS)))
+            .replace('__BASE_SOURCE__', repr(BASE_SOURCES[base_name()])).replace('__TRAIN_ARGS__', repr(TRAIN_ARGS))
+            .replace('/kaggle/', f'{root}/'))
     _write(kdir, code, {
         'id': f'{u}/{GPU_SLUG}', 'title': GPU_SLUG, 'code_file': 'entry.py', 'language': 'python',
         'kernel_type': 'script', 'is_private': True, 'enable_gpu': True, 'enable_internet': True,
@@ -821,6 +828,17 @@ def pack_info(pack_path: str) -> dict:
     info = {'gen': gen, 'progress': progress_all(tmp)}
     shutil.rmtree(tmp, ignore_errors=True)
     return info
+
+
+def ahead(new: dict | None, old: dict | None) -> bool:
+    """new は old より先まで学習しているか（どれかの段が進んでいて、戻っている段が無い）。学習する層を増やすとステップ数は 0 から
+    数え直すので、層の数を先に比べる（ステップ数だけで比べると、増やした後の途中経過が古いものに見えて捨ててしまう）。"""
+    def pos(p: dict | None) -> tuple[int, int]:
+        p = p or {}
+        just_changed = p.get('layers') and not p.get('has_ckpt')  # 増やした直後（新しい区切りの保存がまだ無い）
+        return p.get('layers', 0), 0 if just_changed else p.get('gs', -1)
+    both = [(pos((new or {}).get(k)), pos((old or {}).get(k))) for k in {*(new or {}), *(old or {})}]
+    return any(a > b for a, b in both) and not any(a < b for a, b in both)
 
 
 def _prog_key(progress: dict | None) -> dict:

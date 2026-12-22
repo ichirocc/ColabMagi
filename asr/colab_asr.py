@@ -1,12 +1,15 @@
 """ネパール語 ASR の学習を Colab の GPU で動かす（Kaggle と共立させる）。notebooks/asr_colab_run.ipynb から呼ぶ。
 
 考え方:
-  ・中身は Kaggle の GPU ノートブックと同じプログラム（kaggle_asr.GPU_ENTRY）をそのまま動かす。Colab 上に Kaggle と同じ
-    フォルダ（/kaggle/input, /kaggle/working）を作るので、学習・OOM 時のやり直し・合否判定・書き出しは同じ道を通る。
+  ・中身は Kaggle の GPU ノートブックと同じプログラム（kaggle_asr.GPU_ENTRY）をそのまま動かす。Kaggle の /kaggle/input と
+    /kaggle/working にあたるフォルダを ROOT の下に作るので、学習・OOM 時のやり直し・合否判定・書き出しは同じ道を通る。
   ・保管場所は Kaggle の magi-asr-store のまま（正本は 1 つ）。Colab は始めに取り込み、終わりに新しい版として戻す。
     戻すときは Kaggle 側と同じ検査（今の保管場所の続きとして作った結果だけを保存）を通す。
   ・Google ドライブ（マイドライブ/MagiASR）には途中経過を約 10 分ごとに写す。Colab は突然切れるので、次に同じセルを
     実行したとき、ドライブの途中経過が「今の保管場所の続き」なら、そこから再開する（切れても失うのは最大 15 分ぶん）。
+  ・ドライブが無くても、同じ Colab の中に残っている途中経過（前の回が戻せないまま終わったもの）からは再開する。
+  ・準備（保管場所と学習データの取り込み）と、保管場所へ戻す所は、失敗したら理由を記録して 3 回まで試す。理由は札に載るので、
+    画面を見ていなくても、あとから分かる（asr-status.yml が表示する）。
   ・同時に動かさない: Kaggle の ASR ノートブックが動いていれば Colab は始めない。Colab が動いている間は札
     （非公開データセット magi-asr-colab-lock）を立て、Actions（asr-ne.yml）はそれを見て Kaggle を起動しない。
   ・別の Colab で音声がもう動いていれば始めない（ドライブの印 alive.json。動いている間は 1 分ごとに書き直す）。
@@ -23,12 +26,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
@@ -43,7 +48,13 @@ MIRROR_S = 10 * 60   # ドライブへ途中経過を写す間隔（学習側の
 BUSY_RC = 6
 CLI_S = 180          # 札の読み書きで kaggle コマンドを待つ上限（固まると、裏の見回りが止まってドライブへも写せなくなる）
 DRIVE_DIR = '/content/drive/MyDrive/MagiASR'
-KIN, KOUT = '/kaggle/input', '/kaggle/working'
+# Kaggle の /kaggle の代わり。本物の Colab の /kaggle/input は、Colab 自身が Kaggle のデータを見せるためのマウント（kagglehub が使う）で、
+# 公開イメージには無い。そこに書こうとして、12-22 の最初の実行は 33 秒で止まった（理由は推定）→ 自分専用のフォルダを使う
+ROOT = '/content/asr_io'
+KIN, KOUT = f'{ROOT}/input', f'{ROOT}/working'
+LEFT = '/content/asr_left'   # 前の回が保管場所へ戻せないまま終わったときの途中経過（この Colab が生きている間だけ残る）
+KERNEL, OVERLAY = '/content/asr_k', '/content/overlay'                  # 学習の実行プログラム / 途中経過を重ねた保管場所
+STORE_NOW, STORE_NEW = '/content/store_now', '/content/store_new'       # 戻すときの、今の保管場所 / 新しい版
 LOG = '/content/asr_colab.log'
 LEG_H = 2.0          # ドライブに写せないときに、保管場所へ戻す間隔
 LEG_MIN_H = 1.2      # 残りがこれより短ければ、次の区切りは始めない（準備と、最後の判定のための時間が要る）
@@ -51,7 +62,39 @@ T0 = time.time()
 
 
 def log(*a):
-    print(time.strftime('%H:%M:%S'), *a, flush=True)
+    line = ' '.join(str(x) for x in (time.strftime('%H:%M:%S'), *a))
+    print(line, flush=True)
+    try:  # 札に載せる記録にも残す（画面にしか出ないと、早く止まった理由があとから分からない）
+        with open(LOG, 'a', encoding='utf-8') as f:
+            f.write(line + '\n')
+    except OSError:
+        pass
+
+
+def reason(e: BaseException) -> str:
+    """止まった理由を 1 行に（何が・どこで）。"""
+    at = [f'{os.path.basename(x.filename)}:{x.lineno} {x.name}' for x in traceback.extract_tb(e.__traceback__)[-3:]]
+    return f'{repr(e)[:300]} @ ' + ' < '.join(reversed(at))
+
+
+def again(what: str, step, tries: int = 3, wait_s: float = 60):
+    """step() を動かす。失敗したら理由を記録し、少し待ってやり直す（通信の途切れなどで、取った GPU を手放さないように）。"""
+    for i in range(tries):
+        try:
+            return step()
+        except (Exception, SystemExit) as e:  # ⏹（KeyboardInterrupt）は、やり直さずに外へ
+            log(f'🛑 {what}で止まりました（{i + 1}/{tries} 回目）:', reason(e))
+            if i + 1 == tries:
+                raise
+        time.sleep(wait_s)
+
+
+def gpu_name() -> str:
+    try:
+        r = subprocess.run(['nvidia-smi', '--query-gpu=name,memory.total', '--format=csv,noheader'], capture_output=True, text=True)
+        return r.stdout.strip() if r.returncode == 0 else ''
+    except OSError:
+        return ''
 
 
 # ------------------------------------------------------------------ 札（同時に動かさない）
@@ -158,9 +201,10 @@ def read_lock(slug: str = LOCK_SLUG) -> tuple[dict | None, str]:
 
 def key_lines(text: str, n: int = 200) -> str:
     """ログの要点（進み具合・警告・結果）。文字起こしの中身（正解文・認識文）は載せない。"""
-    marks = ('VRAM', '📈', '🔎', '⭐', '⚠️', '🛑', '💥', '🧊', '⏸️', '⏯️', '✅', '↩️', '📦', '❌', '🔧', '🔁', '⏹️', '📐', '🧠', 'RESULT',
+    marks = ('VRAM', '📈', '🔎', '⭐', '⚠️', '🛑', '💥', '🧊', '⏸️', '⏯️', '✅', '↩️', '📦', '❌', '🔧', '🔁', '⏹️', '📐', '🧠', '▶️', '📥', 'RESULT',
              '学習プロセス', '固定', 'Traceback', 'Error', '学習データ', 'バッチ:', '保管場所', 'ドライブ', '出発点', '層ごと')
-    out = [ln[:300] for ln in text.replace('\r', '\n').split('\n')
+    text = re.sub(r'(https?://[^\s?\'"]+)\?[^\s\'"]+', r'\1?…', text)  # 期限付きの URL は鍵と同じ。公開の記録（asr-status.yml）に出さない
+    out = [ln[:400] for ln in text.replace('\r', '\n').split('\n')
            if any(m in ln for m in marks) and 'wer:3' not in ln and 'nemo_logging' not in ln]
     return '\n'.join(out[-n:])
 
@@ -369,6 +413,11 @@ def run(max_hours: float, sha: str, use_drive: bool = True, after: str = '') -> 
     AFTER = after
     t0 = time.time()
     user = ka._user()
+    gpu = gpu_name()
+    log(f'▶️ 音声の学習 {sha[:7]} / GPU: {gpu or "なし"} / ディスクの空き {shutil.disk_usage("/").free / 1e9:.0f}GB')
+    if not gpu:
+        log('🛑 GPU がないので始めません（ランタイムのタイプを L4 か A100 に変えてから実行してください）')
+        return 1
     # 1) 同時に動かさない
     r = kaggle_asr_running()
     if r is None:
@@ -402,7 +451,7 @@ def run(max_hours: float, sha: str, use_drive: bool = True, after: str = '') -> 
     drive_store = os.path.join(DRIVE_DIR, 'store') if use_drive and os.path.isdir('/content/drive/MyDrive') else ''
     store_out = f'{KOUT}/store'
     seen: dict = {}
-    state = {'entry_started': False, 'two': True}
+    state = {'entry_started': False, 'two': True, 'moved': False}
 
     def beat():
         last_m, late, ok = time.time(), 0, shared
@@ -421,7 +470,7 @@ def run(max_hours: float, sha: str, use_drive: bool = True, after: str = '') -> 
                 n = mirror_to_drive(store_out, drive_store, seen, state['two'])
                 if n:
                     log(f'💾 ドライブへ途中経過を写しました（{n} ファイル）')
-    beat.last = time.time()
+    beat.last = time.time() - BEAT_S + 180  # 最初の記録は 3 分後に載せる（始まり方を早く確かめられるように）。そのあとは 10 分ごと
     th = threading.Thread(target=beat, daemon=True)
     th.start()
     if use_drive:
@@ -430,10 +479,14 @@ def run(max_hours: float, sha: str, use_drive: bool = True, after: str = '') -> 
         except Exception as e:  # noqa: BLE001
             log('録音の調べは始められませんでした（学習は続けます）:', repr(e)[:200])
 
-    def leg(hours: float) -> tuple[int, bool]:
-        """1 区切り: 保管場所を取り込み、学習し、保管場所へ戻す。(終了コード, 学習の続きがあるか) を返す。"""
+    def prepare() -> tuple[dict, dict]:
+        """保管場所と学習データを取り込む。(今の保管場所の様子, 学習プログラムに渡す塊の様子) を返す。失敗しても、もう一度呼べば続きから進む。"""
         nonlocal drive_store
-        state['entry_started'] = False
+        # 前の回が保管場所へ戻せないまま終わっていたら、その途中経過を取っておく（下で、今の保管場所の続きかを確かめてから使う）
+        if os.path.exists(f'{KOUT}/LINEAGE.json') and newest(f'{store_out}/state/last.ckpt'):
+            shutil.rmtree(LEFT, ignore_errors=True)
+            shutil.move(store_out, LEFT)
+            shutil.copyfile(f'{KOUT}/LINEAGE.json', f'{LEFT}/LINEAGE.json')
         # 2) 保管場所（正本は Kaggle）を取り込む
         shutil.rmtree(f'{KIN}/{ka.STORE_SLUG}', ignore_errors=True)  # 学習データ（約 10GB）は同じ Colab の中では取り直さない
         shutil.rmtree(KOUT, ignore_errors=True)
@@ -449,13 +502,12 @@ def run(max_hours: float, sha: str, use_drive: bool = True, after: str = '') -> 
             if g is not None:
                 min_gen = g if min_gen is None else max(min_gen, g)
         pack = ka.fetch_store(f'{KIN}/{ka.STORE_SLUG}', min_gen=min_gen)
-        cur = ka.pack_info(pack) if pack else None
-        log('保管場所:', json.dumps(cur, ensure_ascii=False) if cur else '（まだ無い）')
         if not pack:
-            log('🛑 保管場所がありません。最初の学習は Kaggle 側で始めてください')
-            return 1, False
-        # 3) ドライブの途中経過が今の保管場所の続きなら、そこから再開する
-        overlay, room = '', 0.0
+            raise RuntimeError('保管場所がありません（最初の学習は Kaggle 側で始める）')
+        cur = ka.pack_info(pack)
+        log('保管場所:', json.dumps(cur, ensure_ascii=False))
+        # 3) ドライブか、この Colab に残っている途中経過が今の保管場所の続きなら、そこから再開する
+        overlay, best = '', cur['progress']
         if drive_store:
             free = shutil.disk_usage('/content/drive/MyDrive').free
             log(f'ドライブ: {DRIVE_DIR}（空き {free / 1e9:.1f}GB）')
@@ -463,25 +515,28 @@ def run(max_hours: float, sha: str, use_drive: bool = True, after: str = '') -> 
             room = (free + have) / 1e9 - DRIVE_KEEP_GB
             state['two'] = room >= DRIVE_TWO_GB
             if lineage_ok(drive_store, cur):
-                d_gs = ka.progress_all(drive_store).get('state', {}).get('gs', -1)
-                s_gs = cur['progress'].get('state', {}).get('gs', -1)
-                if d_gs > s_gs:
-                    overlay = drive_store
-                    log(f'⏯️ ドライブの途中経過から再開します（global_step {d_gs}。保管場所は {s_gs}）')
+                if ka.ahead(ka.progress_all(drive_store), best):
+                    overlay, best = drive_store, ka.progress_all(drive_store)
             elif os.path.isdir(drive_store):
                 log('ℹ️ ドライブの途中経過は今の保管場所の続きではないので使いません（保管場所から始めます）')
                 empty(drive_store)
             if room < DRIVE_ONE_GB:
                 log(f'⚠️ ドライブの空きが足りないので、途中経過の写しは行いません（要るのは約 {DRIVE_ONE_GB}GB）')
                 drive_store = ''
+        if lineage_ok(LEFT, cur):
+            if ka.ahead(ka.progress_all(LEFT), best):
+                overlay, best = LEFT, ka.progress_all(LEFT)
+        else:
+            shutil.rmtree(LEFT, ignore_errors=True)
         if drive_store:
             os.makedirs(drive_store, exist_ok=True)
-            if not overlay:
+            if overlay != drive_store:
                 json.dump({'gen': cur['gen'], 'progress': cur['progress']}, open(f'{drive_store}/LINEAGE.json', 'w'))
         if overlay:
-            # ドライブの途中経過を「保管場所の塊」として渡す（世代番号は今の保管場所のまま）
+            log(f'⏯️ {"この Colab に残っていた" if overlay == LEFT else "ドライブの"}途中経過から再開します:', json.dumps(best, ensure_ascii=False))
+            # 途中経過を「保管場所の塊」として渡す（世代番号は今の保管場所のまま）
             import tarfile
-            tmp = '/content/overlay'
+            tmp = OVERLAY
             shutil.rmtree(tmp, ignore_errors=True)
             with tarfile.open(pack) as t:
                 t.extractall(tmp, filter='fully_trusted')
@@ -490,7 +545,7 @@ def run(max_hours: float, sha: str, use_drive: bool = True, after: str = '') -> 
                     src = os.path.join(root, f)
                     if f.endswith('.ckpt'):
                         src = newest(src)
-                    if not src or not os.path.getsize(src) or f == 'LINEAGE.json' or f.endswith('.ckpt.b'):
+                    if not src or not os.path.getsize(src) or f == 'LINEAGE.json' or f.endswith(('.ckpt.b', '.tmp', '.part')):
                         continue
                     rel = os.path.relpath(os.path.join(root, f), overlay)
                     os.makedirs(os.path.dirname(os.path.join(tmp, rel)), exist_ok=True)
@@ -500,33 +555,68 @@ def run(max_hours: float, sha: str, use_drive: bool = True, after: str = '') -> 
             with tarfile.open(pack, 'w') as t:
                 t.add(tmp, arcname='.')
             shutil.rmtree(tmp, ignore_errors=True)
-        # 4) 学習データ（Kaggle のデータ準備ノートブックの出力）を Colab のディスクへ
-        data = f'{KIN}/{ka.DATA_SLUG}'
-        if not os.path.exists(f'{data}/prep_report.json'):
-            log('📥 学習データを取り込みます（約 10GB。10〜20 分）')
-            tq = time.time()
-            rcq, out = ka._kaggle('kernels', 'output', f'{user}/{ka.DATA_SLUG}', '-p', data, tries=2)
-            if rcq != 0 or not os.path.exists(f'{data}/prep_report.json'):
-                log('🛑 学習データを取り込めませんでした:', out[-400:])
-                return 1, False
-            log(f'📥 取り込み完了（{time.time() - tq:.0f} 秒）')
-        # Stage 1 が終わっていれば Stage 3 用データ（約 2GB）も取り込む（無ければ Stage 1 の判定までで終わる）
-        rl = f'{KIN}/{ka.RL_SLUG}'
-        s1 = (ka.progress_all(overlay) if overlay else cur['progress']).get('state', {})
-        if not os.path.exists(f'{rl}/rl_report.json'):
-            rcq, out = ka._kaggle('kernels', 'output', f'{user}/{ka.RL_SLUG}', '-p', rl, tries=2)
-            if rcq != 0 or not os.path.exists(f'{rl}/rl_report.json'):
+        # 4) 学習データ（Kaggle のデータ準備ノートブックの出力）を Colab のディスクへ。最後まで届いた印（.complete）が無ければ続きから取る
+        #    （prep_report.json は音声より先に届くので、それだけでは揃ったと言えない）
+        for slug, what, must in ((ka.DATA_SLUG, '学習データ（約 10GB）', 'prep_report.json'), (ka.RL_SLUG, 'Stage 3 用データ（約 2GB）', 'rl_report.json')):
+            d, tq = f'{KIN}/{slug}', time.time()
+            if os.path.exists(f'{d}/.complete'):
+                continue
+            log(f'📥 {what}を取り込みます')
+            rcq, out = ka._kaggle('kernels', 'output', f'{user}/{slug}', '-p', d, tries=2)
+            if rcq == 0 and os.path.exists(f'{d}/{must}'):
+                open(f'{d}/.complete', 'w').close()
+                log(f'📥 取り込み完了（{time.time() - tq:.0f} 秒）')
+            elif slug == ka.DATA_SLUG:
+                raise RuntimeError(f'学習データを取り込めませんでした: {out[-300:]}')
+            else:  # Stage 3 用データが無ければ、Stage 1 の判定までで終わる
                 log('ℹ️ Stage 3 用データは取り込めませんでした（Stage 1 だけ進めます）:', out[-200:])
-                shutil.rmtree(rl, ignore_errors=True)
-        log('Stage 1 の状態:', s1.get('status') or '途中', '/ Stage 3 用データ:', 'あり' if os.path.exists(f'{rl}/rl_report.json') else 'なし')
+                shutil.rmtree(d, ignore_errors=True)
+        log('Stage 1 の状態:', best.get('state', {}).get('status') or '途中', '/ Stage 3 用データ:', 'あり' if os.path.exists(f'{KIN}/{ka.RL_SLUG}/.complete') else 'なし')
+        return cur, ka.pack_info(pack) if overlay else cur
+
+    def save(cur: dict) -> bool:
+        """保管場所へ戻す。戻せたら True。戻してはいけない・戻す物が無いときは False。通信などの失敗は例外（もう一度呼べばやり直す）。"""
+        now_pack = ka.fetch_store(STORE_NOW, min_gen=int(cur['gen']))
+        new = ka.pack_info(now_pack) if now_pack else None
+        if not (new and new['gen'] == int(cur['gen']) + 1 and ka._prog_key(new['progress']) == ka._prog_key(ka.progress_all(store_out))):
+            res = ka.collect(KOUT, STORE_NEW, current_pack=now_pack or '', run_id='colab')
+            if res.get('store_refused'):
+                log('🛑 保管場所は置き換えません:', res['store_refused'], '（途中経過はドライブに残っています）' if drive_store else '')
+                return False
+            if not res.get('store_ready'):
+                log('🛑 保存できる成果がありません（保管場所はそのまま）')
+                return False
+            rcv, out = ka._kaggle('datasets', 'version', '-p', STORE_NEW, '-m', 'asr colab', '-q', '-d', tries=5)
+            if rcv != 0:
+                raise RuntimeError(f'保管場所へ戻せませんでした（途中経過はこの Colab に残っています）: {out[-300:]}')
+            if ka.store_state() != 'ready':
+                log('⚠️ 保管場所の新しい版がまだ処理中です')
+            new = ka.pack_info(f'{STORE_NEW}/asr_store.pack')
+        # （上の if に入らないのは、前の試みで「失敗」と返ってきたのに実は届いていたとき）
+        json.dump({'gen': new['gen']}, open(LAST_PUSH, 'w'))
+        for d in (STORE_NOW, STORE_NEW, LEFT):  # 1 つ 5〜10GB
+            shutil.rmtree(d, ignore_errors=True)
+        os.remove(f'{KOUT}/LINEAGE.json')  # 戻し終わった（次の区切りで「残っていた途中経過」と数えない）
+        if drive_store:  # 次に切れたときの出発点は、いま戻した版
+            json.dump({'gen': new['gen'], 'progress': new['progress']}, open(f'{drive_store}/LINEAGE.json', 'w'))
+        log('✅ 保管場所へ戻しました:', json.dumps(new, ensure_ascii=False), f'/ 経過 {(time.time() - t0) / 3600:.2f} 時間')
+        return True
+
+    def leg(hours: float) -> tuple[int, bool]:
+        """1 区切り: 保管場所を取り込み、学習し、保管場所へ戻す。(終了コード, 続ける意味があるか) を返す。"""
+        state['entry_started'] = False
+        t_leg = time.time()
+        cur, given = again('始める準備', prepare)
+        hours -= (time.time() - t_leg) / 3600
         # 5) Kaggle と同じプログラムを動かす。ドライブに写せないときは短く区切り、そのたびに保管場所へ戻す（切れたときに失う時間を減らす）
         if not drive_store and hours > LEG_H:
             hours = LEG_H
             log(f'ℹ️ ドライブに写せないので、{LEG_H:g} 時間ごとに区切って保管場所へ戻します')
-        ka.gpu_kernel('/content/asr_k', sha, with_store=True, budget_h=hours)
+        ka.gpu_kernel(KERNEL, sha, with_store=True, budget_h=hours, root=ROOT)
+        json.dump({'gen': cur['gen'], 'progress': cur['progress']}, open(f'{KOUT}/LINEAGE.json', 'w'))  # この区切りの出発点（途中で切れたときの確認用）
         state['entry_started'] = True
         with open(LOG, 'ab') as lf:
-            p = subprocess.Popen([sys.executable, '-u', '/content/asr_k/entry.py'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            p = subprocess.Popen([sys.executable, '-u', f'{KERNEL}/entry.py'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             for line in p.stdout:
                 lf.write(line)
                 lf.flush()
@@ -535,62 +625,65 @@ def run(max_hours: float, sha: str, use_drive: bool = True, after: str = '') -> 
                     sys.stdout.write(s)
                     sys.stdout.flush()
             p.wait()
-        log(f'学習プログラム終了 rc={p.returncode}')
+
+        def read(f: str) -> dict:
+            try:
+                return json.load(open(f))
+            except (OSError, ValueError):
+                return {}
+        res, began = read(f'{KOUT}/result.json'), read(f'{store_out}/PREV.json')
+        log(f'学習プログラム終了 rc={p.returncode} 結果={res.get("status") or "途中で止まりました"}', str(res.get('error') or '')[:300])
+        if began.get('gen') != cur['gen'] or ka._prog_key(began.get('progress')) != ka._prog_key(given['progress']):
+            # 塊を開いている途中で止まった（ディスク不足など）。欠けた中身で保管場所を上書きしない
+            log('🛑 学習プログラムが保管場所を読み終える前に止まりました（保管場所はそのまま）')
+            os.remove(f'{KOUT}/LINEAGE.json')
+            return 1, True
         if drive_store:
             mirror_to_drive(store_out, drive_store, seen, state['two'])
-        # 6) 保管場所へ戻す。出発点は「この Colab が始めた時点の保管場所」（ドライブから再開したときも同じ）
-        if os.path.exists(f'{store_out}/STORE_ID'):
-            json.dump({'gen': cur['gen'], 'progress': cur['progress']}, open(f'{store_out}/PREV.json', 'w'))
-            open(f'{store_out}/STORE_GEN', 'w').write(str(int(cur['gen']) + 1))
+        # 6) 保管場所へ戻す。出発点は「この Colab が始めた時点の保管場所」（途中経過から再開したときも同じ）
+        json.dump({'gen': cur['gen'], 'progress': cur['progress']}, open(f'{store_out}/PREV.json', 'w'))
+        open(f'{store_out}/STORE_GEN', 'w').write(str(int(cur['gen']) + 1))
         shutil.copyfile(LOG, f'{KOUT}/colab.log')
-        now_pack = ka.fetch_store('/content/store_now', min_gen=int(cur['gen']))
-        res = ka.collect(KOUT, '/content/store_new', current_pack=now_pack or '', run_id='colab')
-        if res.get('store_refused'):
-            log('🛑 保管場所は置き換えません:', res['store_refused'], '（途中経過はドライブに残っています）')
+        state['moved'] = ka.ahead(ka.progress_all(store_out), given['progress'])
+        if not again('保管場所へ戻すところ', lambda: save(cur)):
             return 1, False
-        if not res.get('store_ready'):
-            log('🛑 保存できる成果がありません（保管場所はそのまま）')
-            return 1, False
-        rcv, out = ka._kaggle('datasets', 'version', '-p', '/content/store_new', '-m', 'asr colab', '-q', '-d', tries=5)
-        if rcv != 0:
-            log('🛑 保管場所へ戻せませんでした（途中経過はドライブに残っています。同じセルをもう一度実行してください）:', out[-300:])
-            return 1, False
-        if ka.store_state() != 'ready':
-            log('⚠️ 保管場所の新しい版がまだ処理中です')
-        new = ka.pack_info('/content/store_new/asr_store.pack')
-        json.dump({'gen': new['gen']}, open(LAST_PUSH, 'w'))
-        for d in ('/content/store_now', '/content/store_new'):  # 1 つ 5〜10GB
-            shutil.rmtree(d, ignore_errors=True)
-        if drive_store:  # 次に切れたときの出発点は、いま戻した版
-            json.dump({'gen': new['gen'], 'progress': new['progress']}, open(f'{drive_store}/LINEAGE.json', 'w'))
-        log('✅ 保管場所へ戻しました:', json.dumps(new, ensure_ascii=False), f'/ 経過 {(time.time() - t0) / 3600:.2f} 時間')
-        try:
-            more = json.load(open(f'{KOUT}/result.json')).get('status') == 'paused'
-        except (OSError, ValueError):
-            more = False
-        return 0, more
+        if not res.get('ok'):
+            log('🛑 学習は途中で止まりました（そこまでの分は保管場所へ戻しました）')
+            return 1, True
+        # 学習が最後まで進んでも、時間が足りず合否判定がまだなら、続きがある
+        return 0, res.get('status') == 'paused' or (res.get('status') == 'trained' and not os.path.exists(f'{store_out}/state/GATED'))
 
-    rc = 1
+    rc, why, fails = 1, '', 0
     try:
         while True:
+            state['moved'] = False
             rc, more = leg(max_hours - (time.time() - t0) / 3600)
             left = max_hours - (time.time() - t0) / 3600
-            if rc != 0 or not more or left < LEG_MIN_H:
+            fails = 0 if rc == 0 or state['moved'] else fails + 1
+            if not more or fails >= 2 or left < LEG_MIN_H:
                 if rc == 0:
                     log('次: ' + ('同じセルをもう一度実行すると続きから進みます' if more else '学習は最後まで進みました'))
                 return rc
+            if rc:  # 学習プログラムが自分で止まった: 少し待って続きから（1 歩も進まずに 2 回続けて止まったら終わる）
+                time.sleep(2 * TICK_S)
             log(f'🔁 続けて次の区切りを始めます（残り {left:.1f} 時間）')
     except KeyboardInterrupt:
-        log('⏹️ 止められました。次回は' + ('ドライブの最後の写し' if drive_store else '保管場所の最後の版') + 'から再開します')
+        rc = 130
+        log('⏹️ 止められました。次回は' + ('ドライブの最後の写し' if drive_store else 'この Colab に残っている途中経過（Colab が消えていれば、保管場所の最後の版）') + 'から再開します')
         if drive_store and state['entry_started']:
             mirror_to_drive(store_out, drive_store, seen, state['two'])
-        return 130
+        return rc
+    except (Exception, SystemExit) as e:
+        rc, why = 1, ' ' + key_lines('🛑 ' + reason(e))[2:200]
+        traceback.print_exc(file=sys.stdout)
+        log('🛑 止まりました:', reason(e))
+        return rc
     finally:
         stop.set()
         if alive_mark().get('runtime') == runtime_id():
             os.remove(ALIVE)
-        write_lock(False, f'end rc={rc}', LOG)
-        write_lock(False, f'end rc={rc}', '', slug=SHARED_SLUG)
+        write_lock(False, f'end rc={rc}{why}', LOG)
+        write_lock(False, f'end rc={rc}{why}', '', slug=SHARED_SLUG)
 
 
 def main():

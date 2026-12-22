@@ -1,0 +1,266 @@
+"""asr/colab_asr.py の run() を、始めから保管場所へ戻す所まで通す（Kaggle・学習プログラム・GPU は偽物）。
+
+12-22 に本物の Colab で、始めて 33 秒で止まり、理由が残らなかった。同じことが起きても、理由が札に残り、直せる失敗ならやり直し、
+進んだ分を失わないことを確かめる。
+"""
+import json
+import os
+import shutil
+import sys
+import tarfile
+import zipfile
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from asr import colab_asr as ca  # noqa: E402
+
+# 偽の学習プログラム。PLAN の先頭の 1 件ぶんだけ動く（学習する層を 12 に増やした後なので、ステップ数は 0 から数え直す）
+ENTRY = r'''
+import json, os, sys, tarfile, zipfile, glob
+ROOT, PLAN = %r, %r
+plan = json.load(open(PLAN)); act = plan.pop(0); json.dump(plan, open(PLAN, 'w'))
+S = f'{ROOT}/working/store'; ST = f'{S}/state'
+os.makedirs(ST, exist_ok=True)
+pack = glob.glob(f'{ROOT}/input/**/asr_store.pack', recursive=True)[0]
+if act == 'partial':
+    with tarfile.open(pack) as t:
+        for m in t:
+            if os.path.basename(m.name) in ('STORE_ID', 'PREV.json'):
+                t.extract(m, S, filter='fully_trusted')
+    print('disk full'); sys.exit(1)
+with tarfile.open(pack) as t:
+    t.extractall(S, filter='fully_trusted')
+assert os.path.exists(f'{ROOT}/input/magi-asr-ne-data/prep_report.json')
+sys.path.insert(0, %r)
+from asr.kaggle_asr import progress_all
+gen = int(open(f'{S}/STORE_GEN').read())
+json.dump({'gen': gen, 'progress': progress_all(S)}, open(f'{S}/PREV.json', 'w'))
+open(f'{S}/STORE_GEN', 'w').write(str(gen + 1))
+if act == 'nothing':
+    json.dump({'ok': False, 'error': 'boom'}, open(f'{ROOT}/working/result.json', 'w')); sys.exit(0)
+st = json.load(open(f'{ST}/train_state.json'))
+st['gs'] = st['gs'] + 100 if st.get('layers_changed') else 100
+st['layers_changed'] = {'from': 6, 'to': 12}
+json.dump(st, open(f'{ST}/train_state.json', 'w'))
+with zipfile.ZipFile(f'{ST}/last.ckpt', 'w') as z:
+    z.writestr('gs', str(st['gs']))
+print('📈 step', st['gs'], flush=True)
+if act == 'kill':
+    os._exit(9)
+if act == 'end':
+    open(f'{ST}/GATED', 'w').write('{}')
+json.dump({'ok': True, 'status': {'pause': 'paused', 'trained': 'trained', 'end': 'evaluated'}[act]}, open(f'{ROOT}/working/result.json', 'w'))
+'''
+
+
+class Kaggle:
+    """偽の Kaggle（データセット 1 つ = フォルダ 1 つ）。fail に入れた操作は、その回数だけ失敗する。"""
+
+    def __init__(self, box):
+        self.box, self.fail, self.calls = box, {}, []
+
+    def __call__(self, *a, **k):
+        name = a[2].split('/')[1] if len(a) > 2 and '/' in a[2] and not a[2].startswith('/') else ''
+        p = a[a.index('-p') + 1] if '-p' in a else ''
+        if a[1] in ('create', 'version'):
+            name = json.load(open(f'{p}/dataset-metadata.json'))['id'].split('/')[1]
+        key = f'{a[1]} {name}'
+        self.calls.append(key)
+        if self.fail.get(key):
+            self.fail[key] -= 1
+            return 1, 'failed for url: https://x.example/a?X-Goog-Signature=abc'
+        if a[:2] == ('kernels', 'status'):
+            return 0, 'complete'
+        if a[:2] == ('kernels', 'output'):
+            os.makedirs(p, exist_ok=True)
+            open(f'{p}/{"rl" if name.endswith("rl") else "prep"}_report.json', 'w').write('{}')
+            return 0, ''
+        if a[1] == 'list':
+            return 0, '\n'.join(f'u/{d},x' for d in os.listdir(self.box))
+        if a[1] == 'status':
+            return 0, 'ready'
+        if a[1] == 'download' and not (self.box / name).exists():
+            return 404, '404 - Not Found'
+        if a[1] == 'download':
+            shutil.copytree(self.box / name, p, dirs_exist_ok=True)
+        else:
+            shutil.rmtree(self.box / name, ignore_errors=True)
+            shutil.copytree(p, self.box / name)
+        return 0, ''
+
+
+@pytest.fixture
+def colab(tmp_path, monkeypatch):
+    c = tmp_path / 'content'; c.mkdir()
+    box = tmp_path / 'kaggle'; box.mkdir()
+    for k, v in dict(ROOT='asr_io', KIN='asr_io/input', KOUT='asr_io/working', LEFT='asr_left', KERNEL='asr_k', OVERLAY='overlay', STORE_NOW='store_now',
+                     STORE_NEW='store_new', LOG='asr_colab.log', LAST_PUSH='last_push.json', ME='me', ALIVE='none/alive.json').items():
+        monkeypatch.setattr(ca, k, str(c / v))
+    monkeypatch.setenv('KAGGLE_USERNAME', 'u')
+    monkeypatch.setattr(ca, 'gpu_name', lambda: 'L4, 22 GB')
+    monkeypatch.setattr(ca.time, 'sleep', lambda s: None)
+    kg = Kaggle(box)
+    monkeypatch.setattr(ca.ka, '_kaggle', kg)
+    plan = c / 'plan.json'
+
+    def gpu_kernel(kdir, sha, with_store, budget_h, root):
+        os.makedirs(kdir, exist_ok=True)
+        open(f'{kdir}/entry.py', 'w').write(ENTRY % (root, str(plan), os.path.dirname(os.path.dirname(os.path.abspath(ca.__file__)))))
+    monkeypatch.setattr(ca.ka, 'gpu_kernel', gpu_kernel)
+    # 今の保管場所: 上 6 層を 22639 ステップ学習した所（世代 7）
+    src = tmp_path / 'src'; (src / 'state').mkdir(parents=True)
+    (src / 'STORE_ID').write_text('magi-asr-store'); (src / 'STORE_GEN').write_text('7')
+    (src / 'PREV.json').write_text('{"gen": 6, "progress": {}}')
+    (src / 'state' / 'DATA_ID').write_text('d')
+    (src / 'state' / 'train_state.json').write_text('{"gs": 22639}')
+    with zipfile.ZipFile(src / 'state' / 'last.ckpt', 'w') as z:
+        z.writestr('gs', '22639')
+    (box / ca.ka.STORE_SLUG).mkdir()
+    ca.ka.write_pack(str(src), str(box / ca.ka.STORE_SLUG / 'asr_store.pack'))
+
+    class C:
+        dir, kaggle = c, kg
+
+        @staticmethod
+        def run(*acts, hours=6.0):
+            plan.write_text(json.dumps(acts))
+            return ca.run(hours, 'abcdef0', use_drive=False)
+
+        @staticmethod
+        def store():
+            info = ca.ka.pack_info(str(box / ca.ka.STORE_SLUG / 'asr_store.pack'))
+            return info['gen'], info['progress']['state']['layers'], info['progress']['state']['gs']
+
+        @staticmethod
+        def left():
+            return json.loads(plan.read_text())
+
+        @staticmethod
+        def lock(slug=ca.LOCK_SLUG):
+            return json.load(open(box / slug / 'lock.json')), (box / ca.LOCK_SLUG / 'colab_log.txt').read_text(encoding='utf-8')
+    return C
+
+
+def test_legs_until_the_end(colab):
+    """区切りごとに保管場所へ戻しながら、判定まで進む。学習だけ終わって判定がまだの区切りの後も続ける。"""
+    assert colab.run('pause', 'trained', 'end') == 0
+    assert colab.store() == (10, 12, 300) and colab.left() == []
+    lock, text = colab.lock()
+    assert lock['held'] is False and lock['note'] == 'end rc=0' and '✅ 保管場所へ戻しました' in text
+    assert colab.lock(ca.SHARED_SLUG)[0]['held'] is False
+
+
+def test_start_fails_once(colab, monkeypatch):
+    """始める準備で 1 回失敗しても、理由を残してやり直し、学習まで進む。"""
+    real, bad = os.makedirs, [1]
+
+    def makedirs(p, *a, **k):
+        if 'magi-asr-store' in str(p) and bad:
+            bad.pop()
+            raise OSError(30, 'Read-only file system', str(p))
+        return real(p, *a, **k)
+    monkeypatch.setattr(ca.os, 'makedirs', makedirs)
+    assert colab.run('end') == 0 and colab.store() == (8, 12, 100)
+    assert 'Read-only file system' in colab.lock()[1]
+
+
+def test_start_keeps_failing(colab):
+    """何度やっても始められないときは、理由を札に残して終わる。期限付きの URL は記録に出さない。保管場所はそのまま。"""
+    colab.kaggle.fail['output magi-asr-ne-data'] = 9
+    assert colab.run('end') == 1 and colab.store() == (7, 0, 22639)
+    lock, text = colab.lock()
+    assert lock['held'] is False and '学習データを取り込めませんでした' in lock['note'] and text.count('始める準備で止まりました') == 3
+    assert colab.lock(ca.SHARED_SLUG)[0]['note'] == lock['note']
+    assert 'Signature' not in text + lock['note']
+
+
+def test_program_dies(colab):
+    """学習プログラムが急に落ちても、そこまでの分を戻して続ける。1 歩も進まずに 2 回続けて止まったら終わる。"""
+    assert colab.run('kill', 'nothing', 'nothing', 'end') == 1
+    assert colab.store()[1:] == (12, 100) and colab.left() == ['end']
+    assert colab.run('kill', 'kill', 'nothing', 'end') == 0
+    assert colab.store()[1:] == (12, 400)
+
+
+def test_half_read_store_is_not_saved(colab):
+    """塊を開いている途中で止まったとき、欠けた中身で保管場所を上書きしない。"""
+    assert colab.run('partial', 'partial') == 1 and colab.store() == (7, 0, 22639)
+    assert colab.run('partial', 'end') == 0 and colab.store() == (8, 12, 100)
+
+
+def test_upload_fails_then_resume(colab):
+    """保管場所へ戻せないまま終わっても、同じ Colab でもう一度始めれば、残っている途中経過から続く（層を増やした直後はステップ数が
+    保管場所より小さいが、先まで進んだものとして扱う）。"""
+    colab.kaggle.fail['version magi-asr-store'] = 3
+    assert colab.run('pause', 'end') == 1
+    assert colab.store() == (7, 0, 22639) and colab.left() == ['end']
+    assert colab.run('nothing', 'end') == 0                    # 続きから始めた回が落ちても、取っておいた分は失わない
+    assert colab.store()[1:] == (12, 200)
+    assert 'この Colab に残っていた途中経過から再開します' in open(ca.LOG, encoding='utf-8').read()
+    assert not os.path.exists(ca.LEFT)
+
+
+def test_upload_reported_as_failed_but_arrived(colab):
+    """「失敗」と返ってきたのに実は届いていたとき、食い違いと数えずに先へ進む。"""
+    real, once = colab.kaggle.__call__, [1]
+
+    def kaggle(*a, **k):
+        r = real(*a, **k)
+        if a[1] == 'version' and '-d' in a and 'store_new' in a[a.index('-p') + 1] and once:
+            once.pop()
+            return 1, 'timeout'
+        return r
+    ca.ka._kaggle = kaggle
+    assert colab.run('pause', 'end') == 0 and colab.store() == (9, 12, 200)
+
+
+def test_no_gpu(colab, monkeypatch):
+    monkeypatch.setattr(ca, 'gpu_name', lambda: '')
+    assert colab.run('end') == 1 and not [c for c in colab.kaggle.calls if c.startswith('version')]
+
+
+def test_ahead():
+    s = lambda gs, layers=0, ck=True: {'state': {'gs': gs, 'layers': layers, 'has_ckpt': ck}}
+    A = ca.ka.ahead
+    assert A(s(5), s(4)) and not A(s(4), s(4)) and not A(s(4), s(5))
+    assert A(s(100, 12), s(22639)) and not A(s(22639), s(100, 12))                 # 層を増やした後は 0 から数え直す
+    assert A(s(100, 12), s(22639, 12, False)) and A(s(100, 24), s(9000, 12))       # 増やした直後（まだ保存が無い）
+    both = dict(s(9000, 12), state_s3a={'gs': 50, 'layers': 0, 'has_ckpt': True})
+    assert A(both, s(9000, 12)) and not A(s(9100, 12), both)                       # ほかの段が戻っているものは使わない
+
+
+def test_program_uses_our_folders(tmp_path, monkeypatch):
+    """Colab に渡す学習プログラムは /kaggle に触らない。Kaggle に渡すものはこれまでどおり。"""
+    from asr import kaggle_asr as ka
+    monkeypatch.setenv('KAGGLE_USERNAME', 'u')
+    ka.gpu_kernel(str(tmp_path / 'c'), 'abc', with_store=True, budget_h=2, root=ca.ROOT)
+    ka.gpu_kernel(str(tmp_path / 'k'), 'abc', with_store=True, budget_h=2)
+    c, k = (open(tmp_path / d / 'entry.py', encoding='utf-8').read() for d in 'ck')
+    assert '/kaggle/' not in c and c.count(ca.ROOT + '/') == k.count('/kaggle/') >= 4
+    assert f"OUT = '{ca.KOUT}'" in c and f"'{ca.KIN}/**/asr_store.pack'" in c
+    compile(c, 'entry.py', 'exec')
+
+
+def test_stop_button_leaves_no_training_behind(tmp_path):
+    """⏹（SIGINT）で止めたとき、別のまとまりで動いている学習の子も終わる。"""
+    import signal
+    import subprocess
+    import time
+    from asr import kaggle_asr as ka
+    child = tmp_path / 'child.py'
+    child.write_text(f'import os, time\nopen({str(tmp_path / "pid")!r}, "w").write(str(os.getpid()))\ntime.sleep(60)\n')
+    src = ka.COMMON.replace('__SHA__', "''").replace('__REPO__', "''").replace('time.sleep(30)', 'time.sleep(0.1)')
+    prog = tmp_path / 'prog.py'
+    prog.write_text(src + f'\nsupervise([sys.executable, {str(child)!r}], wall_ts=time.time() + 60)\n', encoding='utf-8')
+    p = subprocess.Popen([sys.executable, str(prog)], start_new_session=True, stderr=subprocess.DEVNULL)
+    t = time.time()
+    while not (tmp_path / 'pid').exists() or not (tmp_path / 'pid').read_text():
+        assert time.time() - t < 20
+        time.sleep(0.05)
+    pid = int((tmp_path / 'pid').read_text())
+    os.killpg(p.pid, signal.SIGINT)
+    p.wait(timeout=20)
+    time.sleep(0.3)
+    alive = os.path.exists(f'/proc/{pid}') and open(f'/proc/{pid}/stat').read().split(')')[1].split()[0] != 'Z'
+    assert not alive

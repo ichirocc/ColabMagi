@@ -16,10 +16,13 @@ Google Drive も Hugging Face も使わずに、GitHub Actions（＋Kaggle の�
 | 机上検証 | 構文・統計関数・rules の正規表現・同期対象の漏れ・本番保護・Kaggle 受け渡し | Actions「机上検証」（push/PR で自動） |
 | prepare（セル2） | 学習コーパス構築（v2: Val 600・厳格 OPUS） | Actions「データ準備（CPU）」 |
 | train / loop / gate（セル3〜5） | 学習・Smart Loop・GGUF・ゲート（v2: Blind 1,841問 McNemar ＋ FLORES-200 chrF++） | Actions「GPUステージ（Kaggle 無料GPU）」→ Kaggle T4（週約30時間・1回12時間まで）。待ちきれなかったら「Kaggle 結果の回収」 |
+| gate（GPU なし） | 上と同じ判定（同じ問題・採点・合格の条件）を CPU だけで動かす。訳は llama.cpp（圧縮なし f16 ＋ スマホに入れる GGUF）、判定役は同じ Qwen2.5-7B の GGUF。GPU の枠を使わない | `tools/gate_cpu_run.json` を push → Actions「昇格の判定（CPU）」（`tools/gate_cpu.py`。合格なら承認待ちに置くだけ） |
 | 本番反映 | ゲート合格分の personal_lora.gguf を反映 | Actions「本番反映（承認）」 |
 | 手動 | セル1〜5 | `notebooks/reboot_v1_colab.ipynb`（Colab・v1 のまま） |
 | Colab（Kaggle と共存） | 1 セル | `notebooks/magi_colab_run.ipynb` → `runner/colab_run.py`（同じ magi-store・札 `runner/colab_lock.py` で同時実行を防ぐ） |
 | ログのファイル渡し | — | Colab は実行ログの写しを 10 分ごとに非公開データセット `magi-colab-lock` に置く。読む側は `tools/fetch_client.py`（「Kaggle の状態確認」の `fetch_key`。公開鍵で暗号化して受け取り、本文は公開の場所に出ない） |
+| 追加学習の強さの調整 | — | 改善ループの最後に、LoRA の重みを 0.5〜1.0 倍にして開発用の問題（FLORES dev・アプリの会話集の一部・検証用の人訳のうち学習に出てこないもの）で比べ、介護文を落とさずに一般文が戻る強さを焼き込む（`pipeline/lora_strength.py`、rules の `training.lora_strength`） |
+| スマホの形での測定 | — | 4 ビット圧縮・アプリのプロンプトでの点や、強さごとの点を CPU で測る: `tools/phone_gap_run.json` を push（`tools/phone_gap_cpu.py`）。判定役の採点だけなら `tools/judge_run.json`（`tools/judge_cpu.py`） |
 | 強化ラウンドの途中保存 | — | Colab の `cpo` ステージは、CPO の各回・自己蒸留が終わるたびに重みと進み具合を magi-store の `round_ckpt/` に送る（Colab は画面を閉じると 90 分ほどで切れる）。次の実行は続きから始まり、ステージが最後まで終わると消える。別のラウンド・データ・設定の途中保存は指紋が合わず使わない（`_RoundCkpt`・試験 `tests/test_round_resume_flow.py`）。Claude がログから作った強化学習ペアは `distill_cpo_claude.jsonl`（origin で区別・正解側が作った訳のペアは実対訳の 4 倍まで） |
 
 ### Kaggle（T4・1回12時間）での自動運転

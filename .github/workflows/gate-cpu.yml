@@ -1,0 +1,266 @@
+# 昇格の判定を、Colab・Kaggle の GPU を使わずに GitHub の計算機（CPU）だけで動かす（中身は tools/gate_cpu.py の説明を参照）
+# 起動: tools/gate_cpu_run.json を push する
+#   key      = 結果を受け取る側の公開鍵
+#   strength = 数字なら「本番の追加学習 × その強さ」を候補にする。null なら保管場所の候補（adapter_reboot_v2）をそのまま判定する
+#   shards / judge_shards = 訳す・採点する分割数
+#   save     = true なら結果を保管場所に保存する（合格なら承認待ち pending_promotion/ に置く。本番には反映しない）
+# 公開リポジトリなので、問題文と訳は出さない: 受け渡しは秘密の値で暗号化し、判定の途中の表示はファイルに落とす。ログに出すのは集計だけ
+name: 昇格の判定（CPU）
+on:
+  push:
+    branches: ['claude/**']
+    paths: ['tools/gate_cpu_run.json']
+concurrency:
+  group: gate-cpu
+  cancel-in-progress: false
+env:
+  MODEL: pfnet/plamo-3-translate-0.8b
+  MODEL_REV: 81cf269eda669a128657aae7337fe6518eda772a
+  LCP: '0.3.38'
+  JUDGE: https://huggingface.co/Qwen/Qwen2.5-7B-Instruct-GGUF/resolve/bb5d59e06d9551d752d08b292a50eb208b07ab1f/qwen2.5-7b-instruct-q4_k_m
+  KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+  KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+  ENC: openssl enc -aes-256-cbc -pbkdf2 -iter 300000 -pass env:KAGGLE_API_TOKEN
+jobs:
+  prep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      tr: ${{ steps.m.outputs.tr }}
+      jd: ${{ steps.m.outputs.jd }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - id: m
+        run: |
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          r = json.load(open('tools/gate_cpu_run.json'))
+          print('tr=' + json.dumps(list(range(r['shards']))))
+          print('jd=' + json.dumps(list(range(r['judge_shards']))))
+          PY
+      - run: |
+          pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -q -U kaggle six transformers peft sentencepiece safetensors numba sacrebleu gguf
+      - name: 計算エンジン（llama.cpp）を作る
+        run: |
+          mkdir -p /tmp/gc /tmp/sd /tmp/src
+          CMAKE_BUILD_PARALLEL_LEVEL=4 CMAKE_ARGS="-DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON" \
+            pip wheel -q --no-deps "llama-cpp-python==$LCP" -w /tmp/gc/wheel
+          pip download -q --no-deps --no-binary :all: "llama-cpp-python==$LCP" -d /tmp/sd && tar -xzf /tmp/sd/*.tar.gz -C /tmp/src
+          echo "LLAMA=$(echo /tmp/src/*/vendor/llama.cpp)" >> "$GITHUB_ENV"
+      - name: 元のモデルを圧縮なしの GGUF にする
+        run: |
+          mkdir -p /tmp/hf
+          for f in config.json generation_config.json model.safetensors modeling_plamo.py special_tokens_map.json tokenization_plamo.py tokenizer.jsonl tokenizer_config.json chat_template.jinja; do
+            curl -fsSL --retry 5 -o "/tmp/hf/$f" "https://huggingface.co/$MODEL/resolve/$MODEL_REV/$f"; done
+          PYTHONPATH="$LLAMA/gguf-py" python "$LLAMA/convert_hf_to_gguf.py" /tmp/hf --outtype f16 --outfile /tmp/gc/f16.gguf 2>&1 | tail -1
+      - name: 保管場所の中身を取り出し、候補をそろえて、訳す問題を集める
+        run: |
+          python -c "import sys; sys.path.insert(0, 'runner'); import store; store.pull('/tmp/work')"
+          cp pipeline/reboot_v2_rules.json /tmp/work/
+          python tools/gate_cpu.py begin /tmp/work
+          S=$(python -c "import json; print(json.load(open('tools/gate_cpu_run.json')).get('strength') or '')")
+          if [ -n "$S" ]; then python tools/gate_cpu.py make /tmp/work "$S" "$LLAMA" /tmp/hf; fi
+          rm -rf /tmp/work/round_ckpt /tmp/work/resume /tmp/work/logs /tmp/work/adapter_reboot_v2_phase1 /tmp/work/personal_lora_prev_prod_backup_* /tmp/work/pending_promotion
+          mkdir -p /tmp/ask && cp -a /tmp/work /tmp/ask/work
+          python tools/gate_cpu.py ask /tmp/ask/work /tmp/work/asks.jsonl > /tmp/ask.log 2>&1 || { tail -c 600 /tmp/ask.log | grep -aE 'Error|❌' ; exit 1; }
+          tail -1 /tmp/ask.log
+          tar -C /tmp -cz work | $ENC -salt -out /tmp/gc/work.enc
+          ls -la /tmp/gc
+      - uses: actions/cache/save@v4
+        with:
+          path: /tmp/gc
+          key: gate-cpu-${{ github.run_id }}
+  tr:
+    needs: prep
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        i: ${{ fromJSON(needs.prep.outputs.tr) }}
+    name: 訳す ${{ matrix.i }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/cache/restore@v4
+        with:
+          path: /tmp/gc
+          key: gate-cpu-${{ github.run_id }}
+          fail-on-cache-miss: true
+      - env:
+          I: ${{ matrix.i }}
+        run: |
+          set -eo pipefail
+          pip install -q /tmp/gc/wheel/*.whl numpy
+          $ENC -d -in /tmp/gc/work.enc | tar -xz -C /tmp
+          N=$(python -c "import json; print(json.load(open('tools/gate_cpu_run.json'))['shards'])")
+          python tools/gate_cpu.py tr /tmp/work /tmp/work/asks.jsonl /tmp/gc/f16.gguf /tmp/tr.jsonl "$I/$N"
+          $ENC -salt -in /tmp/tr.jsonl -out "/tmp/tr.$I.enc"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gate-tr-${{ matrix.i }}
+          path: /tmp/tr.${{ matrix.i }}.enc
+          retention-days: 3
+  spec:
+    needs: tr
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/cache/restore@v4
+        with:
+          path: /tmp/gc
+          key: gate-cpu-${{ github.run_id }}
+          fail-on-cache-miss: true
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: gate-tr-*
+          path: /tmp/enc
+          merge-multiple: true
+      - name: 判定役に聞く組を書き出す
+        run: |
+          pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -q transformers peft sentencepiece safetensors numba sacrebleu
+          $ENC -d -in /tmp/gc/work.enc | tar -xz -C /tmp
+          for f in /tmp/enc/*.enc; do $ENC -d -in "$f"; done > /tmp/tr.jsonl
+          python tools/gate_cpu.py spec /tmp/work /tmp/spec.json /tmp/tr.jsonl > /tmp/spec.log 2>&1 || { tail -c 600 /tmp/spec.log | grep -aE 'Error|❌' ; exit 1; }
+          tail -1 /tmp/spec.log
+          $ENC -salt -in /tmp/spec.json -out /tmp/spec.enc
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gate-spec
+          path: /tmp/spec.enc
+          retention-days: 3
+  judge:
+    needs: [prep, spec]
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        i: ${{ fromJSON(needs.prep.outputs.jd) }}
+    name: 採点 ${{ matrix.i }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/cache/restore@v4
+        with:
+          path: /tmp/gc
+          key: gate-cpu-${{ github.run_id }}
+          fail-on-cache-miss: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: gate-spec
+          path: /tmp/enc
+      - env:
+          I: ${{ matrix.i }}
+        run: |
+          set -eo pipefail
+          pip install -q /tmp/gc/wheel/*.whl numpy
+          cd /tmp && for n in 1 2; do curl -fsSL --retry 5 -o "judge-0000$n-of-00002.gguf" "$JUDGE-0000$n-of-00002.gguf"; done
+          sha256sum -c - <<'S'
+          dfce12e3862a5283ccfb88221b48480e58745165de856439950d0f22590580db  judge-00001-of-00002.gguf
+          539cf93f78e887edea1c04e2d7d8cdaca9d01dae9c9025bcb8accbe29df3d72a  judge-00002-of-00002.gguf
+          S
+          $ENC -d -in /tmp/enc/spec.enc -out /tmp/spec.json
+          cd "$GITHUB_WORKSPACE"
+          N=$(python -c "import json; print(json.load(open('tools/gate_cpu_run.json'))['judge_shards'])")
+          python tools/gate_cpu.py judge /tmp/spec.json /tmp/judge-00001-of-00002.gguf /tmp/jd.jsonl "$I/$N"
+          $ENC -salt -in /tmp/jd.jsonl -out "/tmp/jd.$I.enc"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gate-jd-${{ matrix.i }}
+          path: /tmp/jd.${{ matrix.i }}.enc
+          retention-days: 3
+  comet:
+    needs: spec
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        i: [0, 1, 2, 3, 4, 5]
+    name: 意味の近さ ${{ matrix.i }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          name: gate-spec
+          path: /tmp/enc
+      - env:
+          I: ${{ matrix.i }}
+        run: |
+          set -eo pipefail
+          pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -q transformers sentencepiece
+          $ENC -d -in /tmp/enc/spec.enc -out /tmp/spec.json
+          python tools/gate_cpu.py comet /tmp/spec.json /tmp/cm.jsonl "$I/6"
+          $ENC -salt -in /tmp/cm.jsonl -out "/tmp/cm.$I.enc"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gate-cm-${{ matrix.i }}
+          path: /tmp/cm.${{ matrix.i }}.enc
+          retention-days: 3
+  final:
+    needs: [judge, comet]
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/cache/restore@v4
+        with:
+          path: /tmp/gc
+          key: gate-cpu-${{ github.run_id }}
+          fail-on-cache-miss: true
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: gate-*
+          path: /tmp/enc
+          merge-multiple: true
+      - name: 判定を最後まで動かす（ログには集計だけを出す）
+        run: |
+          pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -q -U kaggle six transformers peft sentencepiece safetensors numba sacrebleu cryptography
+          $ENC -d -in /tmp/gc/work.enc | tar -xz -C /tmp
+          for f in /tmp/enc/tr.*.enc; do $ENC -d -in "$f"; done > /tmp/tr.jsonl
+          for f in /tmp/enc/jd.*.enc; do $ENC -d -in "$f"; done > /tmp/jd.jsonl
+          for f in /tmp/enc/cm.*.enc; do $ENC -d -in "$f"; done > /tmp/cm.jsonl
+          rm -f /tmp/work/asks.jsonl
+          python tools/gate_cpu.py final /tmp/work /tmp/jd.jsonl /tmp/cm.jsonl /tmp/tr.jsonl > /tmp/gate.log 2>&1 || { tail -c 600 /tmp/gate.log | grep -aE 'Error|❌' ; exit 1; }
+          python tools/gate_cpu.py summary /tmp/work
+      - name: 保管場所に保存（合格なら承認待ちに置く。本番には反映しない）
+        run: python tools/gate_cpu.py save /tmp/work /tmp/gate.log
+      - name: 報告を暗号化して渡す
+        if: always()
+        run: |
+          cd /tmp && tar -czf rep.tgz gate.log $(cd /tmp && ls work/stat_eval_*.json work/stat_eval_*.md 2>/dev/null) && cd "$GITHUB_WORKSPACE"
+          python - <<'PY'
+          import json, sys
+          sys.path.insert(0, 'tools')
+          from drop_decrypt import encrypt
+          from fetch_drop import key_to_pem
+          open('/tmp/gate-report.bin', 'wb').write(encrypt(open('/tmp/rep.tgz', 'rb').read(), key_to_pem(json.load(open('tools/gate_cpu_run.json'))['key'])))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gate-report
+          path: /tmp/gate-report.bin
+          retention-days: 7

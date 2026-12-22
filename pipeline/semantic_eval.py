@@ -258,6 +258,43 @@ class Judge:
         return out
 
 
+def table_key(first: str, prompt: str) -> str:
+    """採点の表の鍵。first = 2 択の 1 つめ（'A' か 'Yes'）。"""
+    import hashlib
+    return hashlib.sha256(f'{first}|{prompt}'.encode('utf-8')).hexdigest()[:32]
+
+
+class TableJudge:
+    """先に分けて採点した表を引く判定役（GPU なしで判定を動かすとき。tools/gate_cpu.py）。表に無い質問があれば KeyError → 未測定になる。"""
+    max_memory = {'cpu': 'table'}
+
+    def __init__(self, path: str):
+        with open(path, encoding='utf-8') as f:
+            self.t = {r['h']: r['p'] for r in map(json.loads, f)}
+
+    def prob_first(self, prompts: list, bs: int = 0) -> list:
+        return [self.t[table_key('A', p)] for p in prompts]
+
+    def prob_yes(self, prompts: list, bs: int = 0) -> list:
+        return [self.t[table_key('Yes', p)] for p in prompts]
+
+
+def comet_key(src: str, mt: str, ref: str) -> str:
+    import hashlib
+    return hashlib.sha256(json.dumps([src, mt, ref], ensure_ascii=False).encode('utf-8')).hexdigest()[:32]
+
+
+class TableComet:
+    """先に分けて計算した COMET の点の表を引く（TableJudge と同じ使い方）。"""
+
+    def __init__(self, path: str):
+        with open(path, encoding='utf-8') as f:
+            self.t = {r['h']: r['s'] for r in map(json.loads, f)}
+
+    def score(self, src: list, mt: list, ref: list, bs: int = 0) -> list:
+        return [self.t[comet_key(*x)] for x in zip(src, mt, ref)]
+
+
 def _score_comet_sets(sc, sets: dict, n_boot: int) -> dict:
     out = {}
     for name, s in (sets or {}).items():
@@ -341,7 +378,8 @@ def run(spec: dict) -> dict:
     # --- COMET ---
     t0 = time.time()
     try:
-        sc = CometScorer(device='cuda:0' if cuda else 'cpu', dtype=torch.float16 if cuda else torch.float32)
+        table = os.environ.get('MAGI_COMET_TABLE')
+        sc = TableComet(table) if table else CometScorer(device='cuda:0' if cuda else 'cpu', dtype=torch.float16 if cuda else torch.float32)
         res['comet'] = _score_comet_sets(sc, spec.get('comet_sets'), n_boot)
         if spec.get('comet_sets_ref'):
             try:
@@ -362,7 +400,8 @@ def run(spec: dict) -> dict:
     try:
         items = spec.get('judge_items') or []
         if items or spec.get('judge_items_ref'):
-            j = Judge(spec.get('judge_model') or JUDGE_MODEL)
+            table = os.environ.get('MAGI_JUDGE_TABLE')
+            j = TableJudge(table) if table else Judge(spec.get('judge_model') or JUDGE_MODEL)
         if items:
             summ, per = _judge_items(j, items, margin)
             res['judge'] = {'model': spec.get('judge_model') or JUDGE_MODEL, **summ,

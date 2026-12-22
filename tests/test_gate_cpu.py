@@ -1,0 +1,130 @@
+"""GPU なしの昇格の判定（tools/gate_cpu.py）を確かめる。"""
+import json
+import os
+import sys
+
+import pytest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path[:0] = [os.path.join(HERE, '..', 'tools'), os.path.join(HERE, '..', 'pipeline')]
+import gate_cpu as C  # noqa: E402
+import semantic_eval as SE  # noqa: E402
+
+
+def _w(p, d):
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, 'w', encoding='utf-8') as f:
+        f.write(d if isinstance(d, str) else json.dumps(d, ensure_ascii=False))
+
+
+def _r(p):
+    with open(p, encoding='utf-8') as f:
+        return f.read()
+
+
+def test_missing_translation_stops_the_gate(tmp_path):
+    p = str(tmp_path / 't.jsonl')
+    C.write_jsonl(p, [{'k': C.ask_key('a', 128, 'x'), 't': '訳'}])
+    look = C._table([p])
+    assert look('a', 128, 'x') == '訳'
+    for args in (('b', 128, 'x'), ('a', 192, 'x'), ('a', 128, 'y')):
+        with pytest.raises(C.Stop):
+            look(*args)
+    assert not issubclass(C.Stop, Exception)  # 判定の中の except Exception に飲み込まれない
+
+
+def test_table_judge_gives_same_verdicts_and_fails_on_missing(tmp_path):
+    items = [{'id': i, 'set': 'blind', 'sl': 'ja', 'tl': 'ne', 'src': f's{i}', 'cand': f'c{i}', 'base': f'b{i}'} for i in range(3)]
+
+    class J:
+        memo = {}
+
+        def prob_first(self, ps, bs=0):
+            for p in ps:
+                self.memo[('A', p)] = 0.9 if 'Translation A (Nepali): c' in p else 0.2
+            return [self.memo[('A', p)] for p in ps]
+    want, _ = SE._judge_items(J(), items, 0.1)
+    p = str(tmp_path / 'j.jsonl')
+    C.write_jsonl(p, [{'h': SE.table_key(w, q), 'p': v} for (w, q), v in J.memo.items()])
+    assert SE._judge_items(SE.TableJudge(p), items, 0.1)[0] == want and want['wins'] == 3
+    with pytest.raises(KeyError):
+        SE.TableJudge(p).prob_first(['ない質問'])
+
+
+def test_clean_caches_drops_cpu_precision_only(tmp_path):
+    _w(str(tmp_path / 'flores_cache.json'), {'a|x|torch.float32': 1, 'a|x|torch.bfloat16': 2})
+    _w(str(tmp_path / 'semantic_cache.json'), {})
+    _w(str(tmp_path / 'gen_cache' / 'k.json'), {})
+    _w(str(tmp_path / 'phase1_cache.json'), {'float32': 1})
+    C.clean_caches(str(tmp_path))
+    assert sorted(os.listdir(tmp_path)) == ['flores_cache.json', 'phase1_cache.json']
+    assert json.loads(_r(tmp_path / 'flores_cache.json')) == {'a|x|torch.bfloat16': 2} and 'float32' in _r(tmp_path / 'phase1_cache.json')
+
+
+@pytest.fixture
+def dirs(tmp_path):
+    work, fresh = str(tmp_path / 'work'), str(tmp_path / 'fresh')
+    for d, c in ((work, '新'), (fresh, '旧')):
+        for a in (C.CAND, C.PROD):
+            _w(f'{d}/{a}/adapter_model.safetensors', '本番' if (a == C.PROD and d == fresh) else c)
+        for f in (C.STAGE_GGUF, C.PROD_GGUF, 'loop_report_reboot_v2.json', 'stat_eval_fresh_x.json'):
+            _w(f'{d}/{f}', c)
+    _w(str(tmp_path / 'gate.log'), 'log')
+    return work, fresh, str(tmp_path / 'gate.log')
+
+
+def _sig(d, a):
+    return _r(f'{d}/{a}/adapter_model.safetensors')
+
+
+def _apply(dirs, promoted, made, start):
+    work, fresh, log = dirs
+    _w(f'{work}/stat_eval_2000_reboot_v2.json', {'promoted': promoted})
+    ok = C.apply_result(work, fresh, log, made, start, _sig)
+    return ok, {k: _r(f'{fresh}/{k}') for k in (f'{C.CAND}/adapter_model.safetensors', f'{C.PROD}/adapter_model.safetensors', C.PROD_GGUF, 'stat_eval_fresh_x.json')}
+
+
+def test_made_candidate_that_fails_leaves_the_store_alone(dirs):
+    ok, f = _apply(dirs, False, True, {C.PROD: '本番', C.CAND: 'どれでも'})
+    assert not ok and list(f.values()) == ['旧', '本番', '旧', '旧'] and len(os.listdir(dirs[1] + '/logs')) == 1
+
+
+def test_passing_candidate_is_copied_for_approval(dirs):
+    ok, f = _apply(dirs, True, True, {C.PROD: '本番', C.CAND: 'どれでも'})
+    assert ok and set(f.values()) == {'新'}  # 本番ファイルは store.push(pending=True) が承認待ちに回す
+
+
+def test_store_candidate_that_fails_saves_reports_only(dirs):
+    ok, f = _apply(dirs, False, False, {C.PROD: '本番', C.CAND: '旧'})
+    assert not ok and list(f.values()) == ['旧', '本番', '旧', '新']
+
+
+def test_result_is_not_saved_when_production_changed_meanwhile(dirs):
+    with pytest.raises(SystemExit):
+        _apply(dirs, True, True, {C.PROD: '前の本番', C.CAND: '旧'})
+
+
+def test_public_summary_has_no_sentences():
+    rep = {'promoted': False, 'promotion_reason': '昇格見送り: x', 'field_regression_48': {'hits': 40, 'n': 48, 'failures': [{'src': '秘密の文', 'pred': '秘密の訳'}]},
+           'semantic': {'judge': {'n': 3, 'wins': 1, 'losses': 1, 'ties': 1, 'p_sign': 1.0}}}
+    s = '\n'.join(C.public_summary(rep))
+    assert '40/48' in s and '秘密' not in s
+
+
+def test_comet_table_matches_direct_scores(tmp_path, monkeypatch):
+    class Fake:
+        def __init__(self, **k):
+            pass
+
+        def score(self, src, mt, ref, bs=0):
+            return [round(len(m) / 10 + len(s) / 100, 5) for s, m, r in zip(src, mt, ref)]
+    monkeypatch.setattr(SE, 'CometScorer', Fake)
+    sets = {'general': {'src': ['あ', 'いい', 'ううう'], 'ref': ['x', 'y', 'z'], 'cand': ['aa', 'b', 'ccc'], 'base': ['a', 'b', 'c'], 'dirs': ['ja->ne'] * 3}}
+    sp = str(tmp_path / 'spec.json')
+    _w(sp, {'comet_sets': sets, 'comet_sets_ref': {'fresh': sets['general']}})
+    parts = [str(tmp_path / f'{i}.jsonl') for i in range(2)]
+    for i, q in enumerate(parts):
+        C.comet([sp, q, f'{i}/2'])
+    t = str(tmp_path / 'all.jsonl')
+    _w(t, ''.join(_r(q) for q in parts))
+    assert SE._score_comet_sets(SE.TableComet(t), sets, 50) == SE._score_comet_sets(Fake(), sets, 50)

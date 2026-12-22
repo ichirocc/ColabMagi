@@ -6467,7 +6467,7 @@ def run_blind_statistical_gate_2000(
             # どちらも「本番より有意に悪い」なら昇格しない。動かなかったときは止めずに「未測定」として記録する。
             semantic_summary = None
             semantic_ok = True
-            if (gate.get('semantic') or {}).get('enabled', True) and has_cuda:
+            if (gate.get('semantic') or {}).get('enabled', True) and (has_cuda or os.environ.get('MAGI_SEMANTIC_CPU') == '1'):
                 try:
                     _sem_fl = None
                     if flores_status == 'ok' and locals().get('_fc') and locals().get('_fb'):

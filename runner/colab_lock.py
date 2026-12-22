@@ -245,8 +245,17 @@ def main() -> int:
     if cmd in ('take', 'drop'):
         # upload_drop 用: 取り込みの間だけ短い札を立てる（Colab の開始はこの札が下りるまで待つ）
         holder = sys.argv[2] if len(sys.argv) > 2 else 'upload'
+        try:
+            cur = read(strict=True)
+        except LockUnreadable:
+            cur = None
         if cmd == 'drop':
-            write(make(holder, 'upload', held=False))
+            if not cur or cur.get('holder') == holder:  # 自分の札だけを下ろす（音声の札を消さない）
+                write(make(holder, 'upload', held=False))
+            return 0
+        if is_held(cur) and is_asr(cur):
+            # 音声の Colab の札が立っている間は、翻訳の Colab は始まらない → 上書きせずにそのまま取り込める
+            print(f"ℹ️ 音声の Colab の札があるので、そのまま取り込みます（{cur.get('holder')}・期限 {cur.get('until_utc')}）")
             return 0
         write(make(holder, 'upload', ttl_s=UPLOAD_TTL_S))
         time.sleep(UPLOAD_SETTLE_S)  # 同じ瞬間に Colab が始まっていないか、少し置いて読み直す

@@ -30,3 +30,31 @@ def test_upload_lock_is_recognised():
     up = dict(L.make('upload-123', 'upload', ttl_s=L.UPLOAD_TTL_S), written=time.time())
     assert L.is_upload(up) and L.is_held(up) and not L.is_asr(up)
     assert not L.is_upload(L.make('colab-1', 'gate')) and not L.is_upload(None)
+
+
+def _cmd(monkeypatch, cur, *argv):
+    """colab_lock.main を偽の札で動かす。戻り値 (終了コード, 書かれた札)。"""
+    wrote, state = [], {'cur': cur}
+
+    def write(lock, log_path=None):
+        wrote.append(lock)
+        state['cur'] = dict(lock, written=time.time())
+        return True
+    monkeypatch.setattr(L, 'read', lambda strict=False: state['cur'])
+    monkeypatch.setattr(L, 'write', write)
+    monkeypatch.setattr(L.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(sys, 'argv', ['colab_lock.py', *argv])
+    return L.main(), wrote
+
+
+def test_take_and_drop_never_overwrite_the_asr_lock(monkeypatch):
+    asr = dict(L.make('asr-colab', 'train'), written=time.time())
+    assert _cmd(monkeypatch, asr, 'take', 'upload-1') == (0, [])   # 音声の札はそのまま。翻訳の Colab は音声の札で止まる
+    assert _cmd(monkeypatch, asr, 'drop', 'upload-1') == (0, [])
+
+
+def test_take_and_drop_when_free(monkeypatch):
+    rc, wrote = _cmd(monkeypatch, None, 'take', 'upload-1')
+    assert rc == 0 and [w['holder'] for w in wrote] == ['upload-1'] and wrote[0]['held']
+    rc, wrote = _cmd(monkeypatch, dict(wrote[0], written=time.time()), 'drop', 'upload-1')
+    assert rc == 0 and len(wrote) == 1 and not wrote[0]['held']

@@ -103,6 +103,16 @@ def regate_token(work: str, rules_path: str) -> str:
         return ''
 
 
+def round_hours(max_hours: float, rules_path: str) -> float:
+    """新しいラウンドを始めてよいのは開始から何時間までか。ノートの MAX_HOURS と、rules の colab.new_round_within_hours（音声の Colab と
+    交代で使うための取り決め）の短いほう。"""
+    try:
+        v = (json.load(open(rules_path, encoding='utf-8')).get('colab') or {}).get('new_round_within_hours')
+    except (OSError, ValueError):
+        v = None
+    return min(max_hours, float(v)) if v else max_hours
+
+
 def mark_regate_done(work: str, tok: str) -> None:
     os.makedirs(os.path.join(work, 'magi_flags'), exist_ok=True)
     json.dump({'token': tok, 'ts': int(time.time())}, open(os.path.join(work, REGATE_DONE), 'w', encoding='utf-8'))
@@ -175,6 +185,8 @@ def main() -> int:
     ap.add_argument('--skip-pip', action='store_true')
     a = ap.parse_args()
     t0 = time.time()
+    rules_path = os.path.join(os.path.dirname(HERE), 'pipeline', 'reboot_v2_rules.json')
+    a.max_hours = round_hours(a.max_hours, rules_path)
     n_gpu = _gpu_count()
     if n_gpu == 0:
         print('❌ GPU がありません。Colab のメニュー「ランタイム → ランタイムのタイプを変更」で GPU（T4 など）を選んでください')
@@ -245,7 +257,7 @@ def main() -> int:
             print(f'⏯️ 前回の続きから再開します: {queue}（{requested} のうち終わった分は保存済み）', flush=True)
         elif requested == ROUND:
             _why = regate_only(work)
-            _tok = '' if _why else regate_token(work, os.path.join(os.path.dirname(HERE), 'pipeline', 'reboot_v2_rules.json'))
+            _tok = '' if _why else regate_token(work, rules_path)
             if _tok:
                 mark_regate_done(work, _tok)
                 requested, queue = 'gate', ['gate']

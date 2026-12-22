@@ -1,6 +1,7 @@
 {
   "version": "reboot_v2_stage1_clean_slate_v3_2_anti_spin",
-  "colab": {"_note": "判定の規則を変えたときだけ値を変える。Colab の次の実行は、候補が同じなら学習をせず判定だけをやり直す（1 回きり）", "regate_token": "20261222-care-ref-guard"},
+  "colab": {"_note": "判定の規則を変えたときだけ値を変える。Colab の次の実行は、候補が同じなら学習をせず判定だけをやり直す（1 回きり）", "regate_token": "20261222-care-ref-guard",
+    "new_round_within_hours": 1.2, "_note_new_round": "音声の Colab と交代で使う取り決め（2026-12-22）: 開始からこの時間を過ぎたら次のラウンドは始めない（A100 なら 2 ラウンドまで・約 1 時間 50 分）"},
   "lora": {
     "r": 32,
     "lora_alpha": 64,

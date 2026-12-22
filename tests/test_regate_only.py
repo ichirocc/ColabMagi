@@ -31,6 +31,14 @@ def test_no_regate_without_files(tmp_path):
     assert colab_run.regate_only(str(tmp_path)) == ''
 
 
+def test_new_rounds_stop_at_the_shorter_limit(tmp_path):
+    p = tmp_path / 'r.json'
+    p.write_text(json.dumps({'colab': {'new_round_within_hours': 1.2}}), encoding='utf-8')
+    assert colab_run.round_hours(8.0, str(p)) == 1.2 and colab_run.round_hours(1.0, str(p)) == 1.0
+    p.write_text('{}', encoding='utf-8')
+    assert colab_run.round_hours(8.0, str(p)) == 8.0 and colab_run.round_hours(8.0, str(tmp_path / 'none')) == 8.0
+
+
 def test_care_ref_guard_modes():
     sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'pipeline'))
     import reboot_v2_pipeline as P

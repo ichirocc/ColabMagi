@@ -4,6 +4,7 @@
 
   訳す:   python tools/phone_gap_cpu.py gen <作業フォルダ> <モデル.gguf> <追加学習.gguf | none> <train | app | app_hist> <出力.jsonl> [flores=300 blind=600 ...] [分割 i/n]
   意味の近さの点を足す: python tools/phone_gap_cpu.py mx <作業フォルダ> <出力.jsonl> <採点モデルの置き場> [gen と同じ問題数]
+  何通りも訳す: gen に n=8 を足すと、1 問につき貪欲 1 つと抽選 8 通りを書き出す（同じ訳は 1 つにまとめる。先頭が貪欲）
   比べる: python tools/phone_gap_cpu.py report <作業フォルダ> 基準=<出力.jsonl> 名前=<出力.jsonl> ...   （同じ名前を何度も書くと分割ぶんを合わせる）
 <追加学習.gguf> は「a.gguf@0.7」で強さ、「a.gguf@0.5+b.gguf@0.5」で 2 つの混ぜ合わせ
 プロンプトの形: train = 学習と判定、app = アプリ（会話の履歴なし）、app_hist = アプリ（前の会話 3 組つき。アプリが履歴を付ける日本語↔ネパール語だけ）
@@ -21,9 +22,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'
 
 DIRS = ['ja->ne', 'ne->ja', 'ja->vi', 'vi->ja']
 SETS = {'flores': 300, 'care_ref': 10 ** 6, 'field_reg': 10 ** 6, 'weak': 10 ** 6, 'glossary': 10 ** 6, 'fresh': 10 ** 6, 'blind': 600,
-        'dev': 0, 'care_new': 0, 'field': 0}  # dev = 判定に入れていない開発用の問題（追加学習の強さ選びと同じもの。lora_strength.dev_items）/ care_new = そのうち新しく書いた介護の文だけ /
-                                              # field = 現場の誤りの型（学習に使わない対。lora_strength.field_held）
+        'dev': 0, 'care_new': 0, 'field': 0, 'draw': 0}  # dev = 判定に入れていない開発用の問題（追加学習の強さ選びと同じもの。lora_strength.dev_items）/ care_new = そのうち新しく書いた介護の文だけ /
+                                              # field = 現場の誤りの型（学習に使わない対。lora_strength.field_held）/ draw = 学習用の文（draw_sources.jsonl。自分の訳を何通りも作って、強化学習の対にする）
 CHRF_SETS = ('flores', 'care_ref', 'fresh', 'dev', 'care_new', 'field')  # 正解訳との近さで測るセット（fresh = アプリの会話集などから抜いた、まっさらな問題）
+DRAW = {'temp': 0.6, 'top_p': 0.95, 'top_k': 64}  # n=8 のときの抽選のしかた（runner/tpu_train.py の RANK と同じ値）
 TAG = '<|plamo:tag|>'
 
 
@@ -63,6 +65,9 @@ def load_items(work: str, sizes: dict) -> list:
     if sizes.get('field'):
         import lora_strength as LS
         add('field', LS.field_held(LS._read([os.path.join(work, 'distill_cpo_claude.jsonl')])))
+    if sizes.get('draw'):
+        with open(os.path.join(work, 'draw_sources.jsonl'), encoding='utf-8') as f:
+            add('draw', [{'sl': r['src_lang'], 'tl': r['tgt_lang'], 'src': r['source'], 'ref': r['target']} for r in map(json.loads, f)])
     if sizes.get('blind'):
         with open(os.path.join(work, 'eval_benchmark_2000.json'), encoding='utf-8') as f:
             rows = json.load(f)['items']
@@ -92,7 +97,7 @@ def history_turns(work: str, items: list, n: int = 3) -> list:
 class Llama:
     """llama.cpp で複数の文をまとめて貪欲に訳す。止める印と 1 行目だけ使う点は判定と同じ。"""
 
-    def __init__(self, model: str, lora: str | None, seqs: int = 8, ctx_per_seq: int = 1024, threads: int | None = None, lora_scale: float = 1.0):
+    def __init__(self, model: str, lora: str | None, seqs: int = 8, ctx_per_seq: int = 1024, threads: int | None = None, lora_scale: float = 1.0, shared: bool = False):
         import llama_cpp as L
         self.L, self.seqs, self.ctx_per_seq = L, seqs, ctx_per_seq
         self._quiet = L.llama_log_callback(lambda level, text, ud: None)
@@ -107,6 +112,7 @@ class Llama:
         cp = L.llama_context_default_params()
         cp.n_seq_max, cp.n_ctx, cp.n_batch, cp.n_ubatch = seqs, seqs * ctx_per_seq, 2048, 512
         cp.n_threads = cp.n_threads_batch = threads or os.cpu_count() or 4
+        cp.kv_unified = shared  # 同じプロンプトから何通りも訳すとき、プロンプトの計算を 1 度で済ませる
         self.ctx = L.llama_init_from_model(self.model, cp)
         assert self.ctx, 'コンテキストを作れません'
         if lora:  # 「a.gguf@0.5+b.gguf@0.5」= 2 つの追加学習を割合で足す（重みの混ぜ合わせと同じ計算になる）
@@ -135,7 +141,20 @@ class Llama:
             out += buf.raw[:max(n, 0)]
         return out.decode('utf-8', 'ignore')
 
-    def translate(self, prompts: list, max_new: list, log=None) -> list:
+    def pick(self, logits, rng) -> int:
+        """次の語。rng が None なら一番確率の高い語、あれば DRAW の温度と top_p で抽選。"""
+        import numpy as np
+        if rng is None:
+            return int(logits.argmax())
+        ix = np.argpartition(logits, -DRAW['top_k'])[-DRAW['top_k']:]
+        ix = ix[np.argsort(-logits[ix])]
+        p = np.exp((logits[ix] - logits[ix[0]]).astype(np.float64) / DRAW['temp'])
+        p /= p.sum()
+        p[np.cumsum(p) - p >= DRAW['top_p']] = 0
+        return int(rng.choice(ix, p=p / p.sum()))
+
+    def translate(self, prompts: list, max_new: list, log=None, draw: int = 0) -> list:
+        """draw = 0 なら 1 問に 1 つの訳。1 以上なら 1 問に [貪欲, 抽選 1, ..., 抽選 draw] の一覧（プロンプトの計算は使い回す）。"""
         import re
         import numpy as np
         L, B = self.L, self.batch
@@ -143,7 +162,8 @@ class Llama:
         L.llama_memory_clear(mem, True)
         toks = [self.tokenize(p) for p in prompts]
         order = sorted(range(len(prompts)), key=lambda i: -len(toks[i]))
-        outs, slots, done, n_gen, t0 = [None] * len(prompts), {}, 0, 0, time.time()
+        outs, slots, done, n_gen, t0 = [[None] * (1 + draw) for _ in prompts], {}, 0, 0, time.time()
+        assert self.seqs > draw, '同時に訳す数が足りません'
 
         def put(tok, pos, sid, want):
             i = B.n_tokens
@@ -154,42 +174,49 @@ class Llama:
 
         free = list(range(self.seqs))
         while order or slots:
-            B.n_tokens, want = 0, {}
+            B.n_tokens, want, new = 0, {}, {}
             for sid, s in slots.items():
                 want[sid] = put(s['last'], s['pos'], sid, True)
                 s['pos'] += 1
-            while free and order and B.n_tokens + len(toks[order[0]]) <= 2048:
-                i, sid = order.pop(0), free.pop()
+            while len(free) > draw and order and B.n_tokens + len(toks[order[0]]) <= 2048:
+                i, sids = order.pop(0), [free.pop() for _ in range(1 + draw)]
                 p = toks[i]
                 for j, t in enumerate(p):
-                    ix = put(t, j, sid, j == len(p) - 1)
-                want[sid] = ix
-                slots[sid] = {'i': i, 'pos': len(p), 'gen': [], 'cap': min(max_new[i], self.ctx_per_seq - len(p) - 1)}
+                    ix = put(t, j, sids[0], j == len(p) - 1)
+                new[sids[0]] = sids[1:]
+                for k, sid in enumerate(sids):
+                    want[sid] = ix
+                    slots[sid] = {'i': i, 'k': k, 'pos': len(p), 'gen': [], 'cap': min(max_new[i], self.ctx_per_seq - len(p) - 1), 'rng': np.random.default_rng([i, k]) if k else None}
             rc = L.llama_decode(self.ctx, B)
             assert rc == 0, f'llama_decode={rc}'
+            for a, more in new.items():
+                for b in more:
+                    L.llama_memory_seq_cp(mem, a, b, -1, -1)
             for sid, ix in want.items():
                 s = slots[sid]
-                t = int(np.ctypeslib.as_array(L.llama_get_logits_ith(self.ctx, ix), shape=(self.n_vocab,)).argmax())
+                t = self.pick(np.ctypeslib.as_array(L.llama_get_logits_ith(self.ctx, ix), shape=(self.n_vocab,)), s['rng'])
                 n_gen += 1
                 if t not in self.stop:
                     s['gen'].append(t)
                     s['last'] = t
                 if t in self.stop or len(s['gen']) >= s['cap']:
-                    outs[s['i']] = re.split(r'<\|plamo:|\n', self.detok(s['gen']).strip())[0].strip()
+                    outs[s['i']][s['k']] = re.split(r'<\|plamo:|\n', self.detok(s['gen']).strip())[0].strip()
                     L.llama_memory_seq_rm(mem, sid, -1, -1)
                     del slots[sid]
                     free.append(sid)
                     done += 1
-                    if log and done % log == 0:
+                    if log and done % (log * (1 + draw)) == 0:
                         dt = time.time() - t0
-                        print(f'  {done}/{len(prompts)} 問 {dt:.0f} 秒 ({n_gen / dt:.0f} トークン/秒)', flush=True)
-        return outs
+                        print(f'  {done // (1 + draw)}/{len(prompts)} 問 {dt:.0f} 秒 ({n_gen / dt:.0f} トークン/秒)', flush=True)
+        return outs if draw else [o[0] for o in outs]
 
 
 def _sizes(args: list) -> tuple:
     """「flores=300 blind=600 0/2」→ (問題数, (何番目, 分割数))"""
     sizes, shard = dict(SETS), (0, 1)
     for a in args:
+        if a.startswith('n='):
+            continue
         if '=' in a:
             k, v = a.split('=')
             assert k in SETS, f'セット名が違います: {k}'
@@ -246,13 +273,14 @@ def gen(argv: list) -> int:
     else:
         turns = history_turns(work, items) if form == 'app_hist' else [()] * len(items)
         prompts = [P._app_prompt(x['sl'], x['tl'], x['in'], x['glossary'], h) for x, h in zip(items, turns)]
-    t0 = time.time()
-    eng = Llama(model, None if lora == 'none' else lora)  # 「ファイル@0.7」= 追加学習を 0.7 倍の強さで効かせる
+    t0, n = time.time(), next((int(a[2:]) for a in argv if a.startswith('n=')), 0)
+    eng = Llama(model, None if lora == 'none' else lora, **({'seqs': 2 * (1 + n), 'ctx_per_seq': 512, 'shared': True} if n else {}))  # 「ファイル@0.7」= 追加学習を 0.7 倍の強さで効かせる
     scale = '+'.join(x.partition('@')[2] or '1' for x in lora.split('+'))
-    preds = eng.translate(prompts, [256 if x['set'] in ('flores', 'care_ref', 'dev', 'care_new', 'field') else 128 for x in items], log=200)
+    preds = eng.translate(prompts, [256 if x['set'] in ('flores', 'care_ref', 'dev', 'care_new', 'field') else 128 for x in items], log=200, draw=n)
     with open(out, 'w', encoding='utf-8') as f:
         for x, p in zip(items, preds):
-            f.write(json.dumps({'id': x['id'], 'pred': p}, ensure_ascii=False) + '\n')
+            for y in dict.fromkeys(p) if n else [p]:
+                f.write(json.dumps({'id': x['id'], 'pred': y}, ensure_ascii=False) + '\n')
     print(f'✅ {len(items)} 問 {time.time() - t0:.0f} 秒 | {os.path.basename(model)} | 追加学習 {"なし" if lora == "none" else "あり（強さ " + scale + "）"} | プロンプト {form}')
     return 0
 

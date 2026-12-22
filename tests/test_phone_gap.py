@@ -100,3 +100,26 @@ def test_field_set_is_held_out_from_later_pairs(tmp_path):
     got = sorted(x['src'][:11] for x in items)
     assert got == ['claude_r4_a'] * 3 + ['claude_r5_b'] and all(x['row']['bad'].startswith('誤') for x in items)  # 型ごとに 3 分の 1（切り上げ）、前からある型と片方だけの行は使わない
     assert len(LS.field_held(rows, per_dir=2)) == 2
+
+
+def test_many_translations_of_training_sentences(tmp_path):
+    """draw = 学習用の文を何通りも訳す。貪欲と抽選の選び方は TPU の学習（RANK）と同じで、文は保管場所から届く。"""
+    import shutil
+    import numpy as np
+    sys.path.insert(0, os.path.join(HERE, '..', 'runner'))
+    import store
+    import tpu_train as T
+    assert (Q.DRAW['temp'], Q.DRAW['top_p']) == (T.RANK['temp'], T.RANK['top_p'])
+    assert store._match('draw_sources.jsonl', store.SIDE_PATTERNS) and store._match('draw_sources.jsonl', store.KEEP_PATTERNS)
+    shutil.copy(os.path.join(HERE, '..', 'pipeline', 'reboot_v2_rules.json'), tmp_path)
+    with open(tmp_path / 'draw_sources.jsonl', 'w', encoding='utf-8') as f:
+        f.writelines(json.dumps({'src_lang': 'ja', 'tgt_lang': 'vi', 'source': f'文{i}', 'target': f'câu {i}', 'domain': 'x'}, ensure_ascii=False) + '\n' for i in range(4))
+    sizes, shard = Q._sizes(['draw=3', 'n=8', '1/2'])
+    assert sizes['draw'] == 3 and shard == (1, 2)
+    items = Q.load_items(str(tmp_path), {**{k: 0 for k in Q.SETS}, 'draw': 3})
+    assert [(x['id'], x['src'], x['row']['ref']) for x in items] == [('draw:0', '文0', 'câu 0'), ('draw:1', '文1', 'câu 1'), ('draw:2', '文2', 'câu 2')]
+    lg = np.full(200, -50.0, dtype=np.float32)
+    lg[[7, 8, 9]] = [2.0, 1.6, -3.0]
+    pick = lambda k: [Q.Llama.pick(None, lg, np.random.default_rng([k, i])) for i in range(200)]
+    assert Q.Llama.pick(None, lg, None) == 7 and pick(1) == pick(1)
+    assert set(pick(1)) == {7, 8} and 0.55 < pick(1).count(7) / 200 < 0.78  # exp(0.4 / 0.6) = 1.95 → 66%。0.02% しかない語は top_p で外れる

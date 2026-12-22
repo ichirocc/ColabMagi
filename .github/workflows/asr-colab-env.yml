@@ -17,8 +17,16 @@ jobs:
   env:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        start: [音声だけ, 翻訳のあとに続けて]
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: claude/project-thread-uqmpqm   # 翻訳の Colab のコード（部品の入れ方と戻し方を同じにする）
+          path: translation
       - name: 空きを作る（イメージは約 20GB、開くとその 2〜3 倍）
         run: |
           df -h / /mnt | cat
@@ -41,4 +49,4 @@ jobs:
       - name: 部品を入れて、学習の始めから保存と再開まで
         run: |
           docker run --rm --shm-size=4g --entrypoint /bin/bash -v "$PWD:/content/asr_code/ColabMagi" -w /content "$IMAGE" -lc \
-            'python3 --version; df -h /content | tail -1; ls -d /usr/local/cuda* 2>/dev/null; cat /etc/os-release | head -2; python3 -u /content/asr_code/ColabMagi/asr/colab_env_check.py'
+            'python3 --version; df -h /content | tail -1; ls -d /usr/local/cuda* 2>/dev/null; cat /etc/os-release | head -2; python3 -u /content/asr_code/ColabMagi/asr/colab_env_check.py ${{ matrix.start != '音声だけ' && '--after /content/asr_code/ColabMagi/translation' || '' }}'

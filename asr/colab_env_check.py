@@ -6,6 +6,7 @@ GPU の無い機械で動かすので、GPU の上の速さや VRAM は分から
   3. TDT の損失（NeMo が numba で GPU 用に翻訳する）を、GPU 用の命令に翻訳できるか
   4. 本物の土台モデルと作り物の小さなデータで、学習・検証・保存・再開ができるか
   5. 同じ機械で 2 回目を始めても動くか（部品はもう入っている）
+--after <翻訳のコード>: 先に翻訳の Colab と同じ部品を入れ、同じやり方で元に戻してから確かめる（翻訳に続けて始めるときの状態）。
 作り物のデータは雑音とネパール語の数の語だけ（録音や利用者のデータは使わない）。
 """
 from __future__ import annotations
@@ -138,9 +139,25 @@ def train(d: str, base: str, steps: int) -> bool:
     return ok
 
 
+TRANSLATION = r'''
+import subprocess, sys
+sys.path.insert(0, sys.argv[1] + "/runner")
+import colab_next, colab_run
+colab_next.save_pip()
+subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "-U", "kaggle", "six", *colab_run.PIP])
+colab_next.undo_pip()
+a, b = colab_next.pip_diff(__import__("json").load(open(colab_next.CONTENT + "/magi_pip_before.json")), colab_next.pip_list())
+print("戻しきれなかった部品:", a, "/ 残った部品:", b)
+'''
+
+
 def main() -> int:
     say('Python', sys.version.split()[0], '/', versions(*NAMES))
     res = {}
+    if '--after' in sys.argv:
+        r = subprocess.run([sys.executable, '-c', TRANSLATION, sys.argv[sys.argv.index('--after') + 1]])
+        res['0 翻訳の部品を入れて戻す'] = r.returncode == 0
+        say('翻訳の部品を入れて、元に戻しました')
     res['1 部品を入れる'] = install()
     # 入れ直した部品は、このプログラムからは見えないことがある → 版は別のプロセスで見る
     subprocess.run([sys.executable, '-c', f'import sys; sys.path.insert(0, {ROOT!r}); from asr import colab_env_check as c; print("入れた後:", c.versions(*c.NAMES))'])

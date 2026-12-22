@@ -187,3 +187,30 @@ def test_speech_alone_ignores_an_old_translation(monkeypatch, capsys):
     monkeypatch.setattr(N, 'run_asr', lambda cfg: print('音声', cfg['branch'], os.environ.get('MAGI_HOLDER')) or 0)
     assert N.main() == 0
     assert '音声 claude/project-thread-eqbu74 None' in capsys.readouterr().out
+
+
+def test_waits_for_the_speech_data_until_the_given_time(monkeypatch, capsys):
+    """音声の「始めてよい」がまだなら、時刻まで最新の設定を見ながら待つ。切られたとき・間に合わないときは始めない。"""
+    clock, seen = [1000.0], []
+
+    def wait(settings, until='1970-01-01T01:00Z'):
+        clock[0], seq = 1000.0, list(settings)
+        cur = [seq.pop(0)]
+        monkeypatch.setattr(N, 'conf', lambda: dict({'wait_until': until, 'branch': 'asr'}, **cur[0]))
+
+        def refresh():
+            seen.append(clock[0])
+            cur[0] = seq.pop(0) if seq else cur[0]
+            return True
+        monkeypatch.setattr(N, 'refresh', refresh)
+        return N.wait_go(sleep=lambda s: clock.__setitem__(0, clock[0] + s), now=lambda: clock[0])
+    on, not_yet, off = dict(enabled=True), dict(enabled=True, go=False), dict(enabled=False, go=False)
+    assert wait([on])['branch'] == 'asr' and not seen                       # go を書かなければ、今までどおりすぐ始める
+    assert wait([not_yet, not_yet, dict(on, go=True)])['go'] is True and seen == [1120.0, 1240.0]
+    assert capsys.readouterr().out.count('準備ができるのを待っています（01:00 UTC まで）') == 1
+    assert wait([not_yet, off]) == {} and wait([off]) == {}
+    assert wait([not_yet]) == {} and 3600 <= clock[0] < 3600 + 120          # 時間切れ
+    assert '間に合わなかった' in capsys.readouterr().out
+    assert wait([dict(not_yet, wait_until=None)]) == {}                     # 時刻が無ければ待たない
+    monkeypatch.setattr(N, 'conf', lambda: off)
+    assert N.after(3, []) == 3

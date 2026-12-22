@@ -5,11 +5,13 @@
 - 音声の中身は音声のノートブック（asr_colab_run.ipynb）と同じ: 音声のブランチを取ってきて asr/colab_asr.py run を動かす。
   PID とログの置き場所も同じ。画面（翻訳のノートブックのセル）にも流し、「⏹ 学習を止める」ボタンは音声にも効く。
   下ろしたばかりの札は古いまま読まれることがあるので、終わった翻訳の札の名前を --after で渡す（音声の担当との取り決め）。
+- 音声の準備がまだのとき（go が false）は、wait_until（UTC）まで 2 分ごとに最新の設定を見て待つ。間に合わなければ、始めずに終わる。
 - 翻訳が失敗で終わっていたら、音声のあとに最新のコードで 1 回だけやり直す（途中保存から続く）。
 - `python runner/colab_next.py` = 音声の学習だけを動かす（tools/colab_remote.json の stages を asr にしたとき。続けるかどうかの設定には関係なく動く）。
 """
 from __future__ import annotations
 
+import calendar
 import json
 import os
 import re
@@ -197,9 +199,29 @@ def run_asr(cfg: dict) -> int:
     return rc
 
 
+def wait_go(poll_s: float = 120, sleep=time.sleep, now=time.time) -> dict:
+    """音声の担当の「始めてよい」（go）を待つ。待っている間に設定が切られたか、時間切れなら {}。"""
+    told = False
+    while True:
+        cfg = conf()
+        if not cfg.get('enabled'):
+            return {}
+        if cfg.get('go', True):
+            return cfg
+        until = cfg.get('wait_until') or '1970-01-01T00:00Z'
+        if now() >= calendar.timegm(time.strptime(until, '%Y-%m-%dT%H:%MZ')):
+            print('⏹️ 音声の学習データの準備が間に合わなかったので、ここで終わります', flush=True)
+            return {}
+        if not told:
+            print(f'⏳ 翻訳は終わりました。音声の学習データの準備ができるのを待っています（{until[11:16]} UTC まで）。画面はこのまま開いておいてください', flush=True)
+            told = True
+        sleep(poll_s)
+        refresh()
+
+
 def after(rc: int, argv: list) -> int:
-    cfg = conf()
-    if not cfg.get('enabled'):
+    cfg = wait_go()
+    if not cfg:
         return rc
     print(f'\n➡️ 翻訳は{"終わりました" if rc == 0 else f"途中で止まりました（終了コード {rc}。音声のあとにやり直します）"}。'
           f'続けて同じ Colab で音声の学習を始めます（最長 {cfg.get("max_hours", 6)} 時間）。画面はこのまま開いておいてください', flush=True)

@@ -1,0 +1,33 @@
+# 日本語の認識モデルがスマホで動くかの見積もり: 使用メモリと時間を、スマホと同じ ARM の CPU で測る。中身は asr/phone_cpu.py。
+# 無料の ARM 機だけを使い、アプリのリポジトリは読むだけ。
+name: スマホで動くかの見積もり（ARM の CPU）
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']
+    paths: ['asr/phone_cpu.py', '.github/workflows/asr-phone-cpu.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/cache/restore@v4
+        with:
+          path: ev
+          key: ja-ev-v1       # asr-ja-compare.yml が作った評価の音声
+          fail-on-cache-miss: true
+      - run: |
+          lscpu | grep -E "Model name|^CPU\(s\)"; grep -m1 -o -w -E "i8mm" /proc/cpuinfo || echo "i8mm なし"
+          pip install -q numpy soundfile scipy onnxruntime onnx kaldi-native-fbank sherpa-onnx &
+          git clone -q --depth 1 https://github.com/ichirocc/MagiTranslator app
+          (cd app/rtranslator-native && cargo build -q --release --example parakeet_bench 2>&1 | grep -E "^error" || true)
+          wait
+          python3 -u -m asr.phone_cpu --ev ev --app app

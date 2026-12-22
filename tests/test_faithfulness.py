@@ -134,11 +134,14 @@ def test_ne_number_words_helper_and_drive_rules():
     assert P._src_word_hit('体温', '今日の体温', False)
     R = json.load(open(os.path.join(os.path.dirname(__file__), '..', 'pipeline', 'reboot_v2_rules.json'), encoding='utf-8'))
     sem = R['semantic_weakness_rules']
-    assert len(sem) == 95 and not any(x.get('check') for x in sem)
+    assert len(sem) == 96 and not any(x.get('check') for x in sem)
     hit = lambda s, g: [x['reason'] for x in sem if P._rule_matches(x, 'ne', 'ja', s, g)]
     assert hit('सेवाग्राहीको उमेर पैंतीस वर्ष पुगेको छ।', '利用者さんの年齢は34歳になりました。')
     assert not hit('मेरो तौल पैंतीस किलो छ।', '私の体重は35キロです。')
     assert hit('मेरो तौल साठी किलो छ।', '私の体重は6キロです。')
+    # ユーザー 2026-12-23 選択: 傷が化膿している文だけは、「膿んで」があれば「傷」の字がなくても正しい
+    assert not hit('औंलाको घाउ पाकेर रातो भएको छ।', '指が膿んで赤くなっています。')
+    assert hit('औंलामा घाउ छ।', '指が膿んでいます。') and hit('औंलाको घाउ पाकेर रातो भएको छ।', '指が化膿して赤くなっています。')
 
 
 def test_cpo_adoption_dev_prohib_num():

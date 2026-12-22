@@ -1,41 +1,6 @@
 {
- "n": 1,
+ "n": 2,
  "run": 51122843057,
- "_note": "try = 試し（保存しない）。正しい訳なのに不正解になった見込みの 2 か所を直すと、合否がどう変わるかを見る。直すかどうかはユーザーが決める",
- "try": {
-  "pipeline.field_regression_accept_add.FR30": [
-   "15時45分"
-  ],
-  "reason:wound_mistranslation": [
-   {
-    "sl": "ne",
-    "tl": "ja",
-    "domain": "t3_symptoms",
-    "reason": "wound_mistranslation",
-    "src_regex": "^(?!.*(?:पाकेर|पिप)).*घाउ",
-    "gen_none": [
-     "傷",
-     "褥瘡",
-     "床ずれ",
-     "潰瘍",
-     "できもの"
-    ]
-   },
-   {
-    "sl": "ne",
-    "tl": "ja",
-    "domain": "t3_symptoms",
-    "reason": "wound_mistranslation",
-    "src_regex": "^(?=.*(?:पाकेर|पिप)).*घाउ",
-    "gen_none": [
-     "傷",
-     "褥瘡",
-     "床ずれ",
-     "潰瘍",
-     "できもの",
-     "膿んで"
-    ]
-   }
-  ]
- }
+ "replace": true,
+ "_note": "ユーザーが 2026-12-23 08:12（日本時間）にカードで選んだ: 点の高い方の候補（苦手な型だけを学ばせたもの）に入れ替える。正解の 2 か所の直しも同じカードで承認。try が無いので、合格なら承認待ちに置く"
 }

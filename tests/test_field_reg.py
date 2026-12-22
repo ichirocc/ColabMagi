@@ -68,3 +68,5 @@ def test_accepted_words_can_be_added_from_rules_for_named_items_only(tmp_path):
     a, b = P._field_reg_rows(str(tmp_path), {'field_regression_accept_add': {'FR38': ['飲ませ']}})
     assert P._score_field_regression_item(a, '朝の薬はもう飲ませました。')[0] and not P._score_field_regression_item(b, '朝の薬はもう飲ませました。')[0]
     assert P._field_reg_rows(str(tmp_path))[0]['must_contain_any'] == ['渡し']
+    with open(os.path.join(os.path.dirname(__file__), '..', 'pipeline', 'reboot_v2_rules.json'), encoding='utf-8') as h:
+        assert json.load(h)['pipeline']['field_regression_accept_add'] == {'FR38': ['飲ませました'], 'FR30': ['15時45分']}  # どちらもユーザーがカードで選んだもの

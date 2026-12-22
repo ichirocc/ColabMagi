@@ -92,6 +92,14 @@ def load():
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
     m = AutoModelForCausalLM.from_pretrained(MODEL, revision=REV, trust_remote_code=True, dtype=torch.bfloat16)
+    # transformers の「kernels」連携は xla を知らず、train()/eval() で ValueError になる（12-20 のお試しはここで止まった）。使わない設定にする
+    for _mod in m.modules():
+        if getattr(_mod, '_use_kernels', False) or hasattr(type(_mod), 'use_kernels'):
+            try:
+                object.__setattr__(_mod, '_use_kernels', False)
+            except Exception:
+                pass
+    R['use_kernels_off'] = True
     m.config.use_cache = False
     R['n_params_m'] = round(sum(p.numel() for p in m.parameters()) / 1e6, 1)
     return tok, m.to(dev), dev

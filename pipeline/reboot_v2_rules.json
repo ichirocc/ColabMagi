@@ -2,8 +2,8 @@
   "version": "reboot_v2_stage1_clean_slate_v3_2_anti_spin",
   "colab": {"_note": "判定の規則を変えたときだけ値を変える。Colab の次の実行は、候補が同じなら学習をせず判定だけをやり直す（1 回きり）", "regate_token": "20261222-care-ref-guard",
     "new_round_within_hours": 1.2, "_note_new_round": "音声の Colab と交代で使う取り決め（2026-12-22）: 開始からこの時間を過ぎたら次のラウンドは始めない（A100 なら 2 ラウンドまで・約 1 時間 50 分）",
-    "then_asr": {"enabled": false, "branch": "claude/project-thread-eqbu74", "max_hours": 6, "retry": true},
-    "_note_then_asr": "【2026-12-23 04:58 から切】音声の元のモデルを変えるかを利用者にたずねている。音声の担当が「この設定で始めてよい」と知らせたら true に戻す。翻訳が終わったら、同じ Colab で音声の学習を続ける（▶ を押すのが 1 回で済む）。翻訳が終わった時点の最新の設定を見る。2026-12-22 22:18 に音声の側（--after・45dd167）の準備ができたので入にした。切りたいときは false"},
+    "then_asr": {"enabled": true, "branch": "claude/project-thread-eqbu74", "max_hours": 6, "retry": true},
+    "_note_then_asr": "【2026-12-23 06:00 から入】音声の担当が「この設定で始めてよい」と知らせた（元のモデルは IndicConformer。利用者がカードで選択）。翻訳が終わったら、同じ Colab で音声の学習を続ける（▶ を押すのが 1 回で済む）。翻訳が終わった時点の最新の設定を見る。学習データの作り直しを待つのは音声の側。切りたいときは false"},
   "lora": {
     "r": 32,
     "lora_alpha": 64,

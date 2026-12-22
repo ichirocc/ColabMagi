@@ -196,3 +196,29 @@ def test_stop_rule_is_patient_at_the_peak():
     assert v([0.100, 0.105, 0.110], 0.2, 0.095) is None and v([0.135, 0.14, 0.15], 0.2, 0.095) == 'DIVERGED'
     assert v([0.095, 0.115, 0.116, 0.114], 0.5, 0.095) == 'DIVERGED'
     assert v([0.095, 0.092, 0.090, 0.089, 0.0885, 0.088, 0.0875, 0.087], 0.9, 0.087) is None
+
+
+def test_mix_weights_and_pick():
+    """学習前と学習後の重みを混ぜる計算と、割合の選び方（探す側の数字だけ。ほかの指標を落とす割合は選ばない）。"""
+    torch = pytest.importorskip('torch')
+    from asr import mix_eval as mx
+    a = {'w': torch.tensor([0.0, 2.0]), 'h': torch.tensor([1.0], dtype=torch.float16), 'n': torch.tensor(3)}
+    b = {'w': torch.tensor([1.0, 0.0]), 'h': torch.tensor([3.0], dtype=torch.float16), 'n': torch.tensor(9)}
+    m = mx.mix(a, b, 0.75)
+    assert m['w'].tolist() == [0.75, 0.5] and m['h'].dtype == torch.float16 and m['h'].item() == 2.5 and m['n'].item() == 9
+    assert all(torch.equal(mx.mix(a, b, 1.0)[k], b[k]) for k in b)
+    with pytest.raises(ValueError):
+        mx.mix(a, {**b, 'x': a['w']}, 0.5)
+
+    def rows(dev, terms=90, short=50, noise=0):
+        out = [{'set': 'eval_explore', 'i': i, 'd': dev + i % 3, 'n': 100, 'wrote': 1, 'exact': 0, 'terms': [0, 0]} for i in range(60)]
+        out += [{'set': 'eval_care2', 'i': i, 'd': 1, 'n': 20, 'wrote': 1, 'exact': 0, 'terms': [int(i < terms), 1]} for i in range(100)]
+        out += [{'set': 'eval_short', 'i': i, 'd': 1, 'n': 5, 'wrote': 1, 'exact': int(i < short), 'terms': [0, 0]} for i in range(100)]
+        for s, k in (('eval_silence', 0), ('eval_noise', noise), ('eval_foreign', 0)):
+            out += [{'set': s, 'i': i, 'd': 0, 'n': 0, 'wrote': int(i < k), 'exact': 0, 'terms': [0, 0]} for i in range(100)]
+        return out
+    one = rows(8)
+    assert mx.table(one)['dev'] == 9 and mx.table(one)['terms'] == 90 and mx.diff(rows(7), one)[0] == -1
+    assert mx.pick({0.5: rows(6), 0.8: rows(7), 1.0: one}) == 0.5
+    assert mx.pick({0.5: rows(6, terms=80), 0.8: rows(7), 1.0: one}) == 0.8   # 用語が 10 点落ちる割合は選ばない
+    assert mx.pick({0.5: rows(6, noise=5), 0.8: rows(8), 1.0: one}) == 1.0    # 環境音に書く / 差が無い → 今のまま

@@ -169,7 +169,7 @@ class _World:
 
     def _ann(self, model, ann_path, ann_cfg, tok_fn, collator, ds_val, eval_fn, out_dir, *a, **kw):
         self.calls.append('annealing')
-        self.seen['annealing'] = {'w': _lora_sum(model)}
+        self.seen['annealing'] = {'w': _lora_sum(model), 'extra': [r['source'] for r in kw.get('extra_rows') or []]}
         if self.cut_at == 'annealing':
             raise _Cut('annealing')
         _bump(model)
@@ -331,3 +331,27 @@ def test_near_same_outputs_separates_rounding_from_breakage():
     assert P._near_same_outputs(a, b)                                     # 語尾が違うだけ = 丸め差
     assert not P._near_same_outputs(a, ['', '。。。。', 'abc', '薬は朝に1錠です。'])  # 文ごと崩れる = 不具合
     assert not P._near_same_outputs(a[:3], b[:3])                         # 3 文以下では判断しない
+
+
+def test_round_after_promotion_starts_from_weakened_production_and_recalls_forgotten_rows(world, tmp_path):
+    """昇格のあとの最初のラウンド: 今の本番を 0.8 倍にした重みから CPO を始め、仕上げに「忘れた文」を渡す。途中で切れても同じ所から。"""
+    torch = pytest.importorskip('torch')
+    from safetensors.torch import load_file, save_file
+    prod = world.store / 'adapter_production_current'
+    shutil.copytree(world.store / 'adapter_reboot_v2', prod)
+    g = torch.Generator().manual_seed(1)
+    sd = {k: torch.randn(v.shape, generator=g) * 0.3 for k, v in load_file(str(prod / 'adapter_model.safetensors')).items()}
+    save_file(sd, str(prod / 'adapter_model.safetensors'), metadata={'format': 'pt'})
+    start = round(float(sum(v.double().sum() * (0.8 if 'lora_B' in k else 1.0) for k, v in sd.items())), 3)
+    rules = json.load(open(world.store / 'reboot_v2_rules.json', encoding='utf-8'))
+    rules['training']['lora_strength']['round_start'] = {'production_sig': P._adapter_sig(str(world.store), 'adapter_production_current'), 'strength': 0.8}
+    rules['training']['phase4_annealing']['recover'] = {'enabled': True, 'max_rows': 3, 'min_gap': -99}
+    json.dump(rules, open(world.store / 'reboot_v2_rules.json', 'w', encoding='utf-8'), ensure_ascii=False)
+    json.dump({'rounds': 7, 'history': [], 'best': {'score': [-1, 0, 0, 0.144], 'round': 1, 'label': 'ラウンド 1'}, 'no_improve': 5, 'last_is_best': False},
+              open(world.store / 'distill_rounds.json', 'w'))
+    assert world.run(cut_at='cpo2') == {'cut': True} and round(world.seen['cpo1']['w'], 3) == start
+    res = world.run(prev_cpo=1)
+    assert res['cpo_adopted'] and res['start_strength'] == 0.8 and res['cpo_round'] == 8 and 'cpo1' not in world.calls
+    assert len(world.seen['annealing']['extra']) == 3 and set(world.seen['annealing']['extra']) <= {s for _, _, s, _ in ROWS[:8]}
+    rd = json.load(open(world.store / 'distill_rounds.json'))
+    assert rd['best']['label'] == '本番' and rd['since'] == 7 and rd['rounds'] == 8

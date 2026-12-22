@@ -5140,8 +5140,29 @@ def run_smart_loop_and_triage(
     if has_cuda:
         torch.cuda.empty_cache()
 
+    # [ColabMagi 2026-12-22] 追加学習を効かせる強さの調整: 学習の採否は介護文の検証損失だけで決めていて、一般文の低下が見えない。
+    # 開発用の問題（学習にも判定にも使わない）で強さごとに訳し、介護文を落とさずに一般文が戻る強さを重みに焼き込んでから判定へ進む
+    strength_info = None
+    if (tr_cfg.get('lora_strength') or {}).get('enabled', False):
+        try:
+            import importlib, sys
+            _here = os.path.dirname(os.path.abspath(__file__))
+            if _here not in sys.path:
+                sys.path.insert(0, _here)
+            model = load_adapter_model(BEST_ADAPTER_DIR, trainable=False)
+            strength_info = importlib.import_module('lora_strength').calibrate(
+                sys.modules[__name__], model, tokenizer, STOP_IDS, BEST_ADAPTER_DIR, work_dir, out_dir, cfg, init_bs=eval_bs)
+            del model
+        except Exception as _lse:  # 強さの調整ができなくても、学習したままの重みで判定へ進む
+            strength_info = {'strength': 1.0, 'status': f'error: {type(_lse).__name__}: {str(_lse)[:200]}'}
+            print(f'⚠️ [強さの調整] 省略します（学習したままの強さで進みます）: {type(_lse).__name__}: {str(_lse)[:200]}')
+        gc.collect()
+        if has_cuda:
+            torch.cuda.empty_cache()
+        _prof.mark('追加学習の強さの調整')
+
     # Only sync back to DriveFS if weights actually improved in Round > 1 (avoids DriveFS lag!)
-    if best_round > 1:
+    if best_round > 1 or (strength_info or {}).get('strength', 1.0) != 1.0:
         if os.path.exists(ADAPTER_DIR):
             shutil.rmtree(ADAPTER_DIR)
         shutil.copytree(BEST_ADAPTER_DIR, ADAPTER_DIR)
@@ -5192,7 +5213,7 @@ def run_smart_loop_and_triage(
     with open(STATE_FILE, 'w', encoding='utf-8') as f:
         json.dump(st_now, f, ensure_ascii=False, indent=2)
     with open(LOOP_REPORT_FILE, 'w', encoding='utf-8') as f:
-        json.dump({'best_round': best_round, 'history': loop_history, 'error_triage': triage}, f, ensure_ascii=False, indent=2)
+        json.dump({'best_round': best_round, 'history': loop_history, 'lora_strength': strength_info, 'error_triage': triage}, f, ensure_ascii=False, indent=2)
 
     eval_file = os.path.join(work_dir, pipe['eval_report_file'])
     with open(eval_file, 'w', encoding='utf-8') as f:

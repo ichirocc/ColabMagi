@@ -8786,6 +8786,17 @@
     },
     "max_seq_len": 384,
     "pre_eval_loss_max": 8.0,
+    "lora_strength": {
+      "_note": "ColabMagi 2026-12-22: 改善ループの最後に、追加学習を効かせる強さ（重みの倍率）を開発用の問題で選び、焼き込んでから判定へ進む。学習したままの本番は一般文が元のモデルより 2.6 点低く、0.7〜0.8 倍で介護文を落とさずにほぼ戻った（GitHub の CPU で測定）。max_drop を超えて下がる強さは選ばず、min_gain に届かなければ 1.0 のまま",
+      "enabled": true,
+      "grid": [1.0, 0.9, 0.8, 0.7, 0.6, 0.5],
+      "general_per_dir": 100,
+      "care_per_dir": 100,
+      "min_per_dir": 15,
+      "weights": {"general": 1.0, "app": 1.0, "care": 1.0},
+      "max_drop": {"app": 0.5, "care": 0.5},
+      "min_gain": 0.2
+    },
     "phase3_cpo": {
       "enabled": true,
       "num_train_epochs": 2,

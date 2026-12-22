@@ -281,10 +281,10 @@ index d77350a..1b6f4dd 100644
      let mut i = 0;
 diff --git a/rtranslator-native/src/sound_repair.rs b/rtranslator-native/src/sound_repair.rs
 new file mode 100644
-index 0000000..02dee1e
+index 0000000..aa45909
 --- /dev/null
 +++ b/rtranslator-native/src/sound_repair.rs
-@@ -0,0 +1,320 @@
+@@ -0,0 +1,323 @@
 +//! Care terms written as another word of the same, or nearly the same, sound (体交 as 太鼓, 整容 as 静養, 誤嚥 as ご縁):
 +//! put right after the decoding. A bonus while decoding cannot do it: the transducer has already chosen the everyday
 +//! word at its first piece, and some terms have a character the model's vocabulary lacks (褥瘡, 誤嚥, 麻痺). A term takes
@@ -294,18 +294,21 @@ index 0000000..02dee1e
 +//!     homophone -5 .. -20, unrelated words below -25);
 +//!  2. the sound: the distance between the term's reading and the nearest reading of the characters written at those
 +//!     frames (readings: data/kanji_yomi.tsv, from KANJIDIC2, CC BY-SA 4.0), per phoneme of the term.
++//!
 +//! difference + the term's allowance - LAMBDA * distance >= THETA; an everyday word of the guard list gives way only
 +//! above STRONG, without the allowance. What follows can tell the two apart (正式します is never said, 清拭します is): the
 +//! cue table lifts the guard and adds CUE. Terms and names already written are never touched.
 +
 +use std::collections::{HashMap, HashSet};
 +
-+pub const THETA: f32 = -12.0;
++pub const THETA: f32 = -14.0;
 +pub const LAMBDA: f32 = 20.0;
-+pub const STRONG: f32 = -4.0;
++pub const STRONG: f32 = -6.0;
 +pub const CUE: f32 = 6.0;
 +/// the farthest sound accepted, per phoneme
 +pub const FAR: f32 = 0.3;
++/// and for a single character (整, 学), mostly a piece of another word
++const ONE: f32 = 0.1;
 +/// frames (80 ms) a character may stand outside the alignment: the transducer writes a piece later than the CTC head
 +const SLACK: usize = 4;
 +
@@ -503,7 +506,7 @@ index 0000000..02dee1e
 +                }
 +                let d = per(rows.iter().map(|r| r.1[term.sound.len()]).fold(f32::MAX, f32::min));
 +                let off = (text[a].1.abs_diff(s) + text[z - 1].1.abs_diff(e)) as f32;
-+                if d <= FAR && top.is_none_or(|t| (d, off) < (t.0, t.1)) { top = Some((d, off, a, z)); }
++                if d <= (if z == a + 1 { ONE } else { FAR }) && top.is_none_or(|t| (d, off) < (t.0, t.1)) { top = Some((d, off, a, z)); }
 +            }
 +        }
 +        top.map(|t| (t.0, t.2, t.3))

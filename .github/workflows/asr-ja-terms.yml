@@ -20,7 +20,7 @@ jobs:
     timeout-minutes: 30
     strategy:
       matrix:
-        text: [sentences, everyday, sentences_b, everyday_b]
+        text: [sentences, everyday, sentences_b, everyday_b, sentences_c, everyday_c]
         k: [0, 1, 2]
     steps:
       - uses: actions/checkout@v4

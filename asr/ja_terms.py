@@ -28,9 +28,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 VOICES = (2, 8, 11, 13, 29, 47, 52, 53)
 VOICES_B = (3, 10, 12, 14, 16, 20, 21, 46, 67)
 PER_SENTENCE = 3
-# 印を付けた言葉がそのまま出たかを数える組。_b は、直し方を決めたあとに確かめるための別の文と声
+# 印を付けた言葉がそのまま出たかを数える組。_b は、直し方を決めたあとに確かめるための別の文と声。_c は、表に足した用語
 SETS = {'sentences': ('静か', '雑音'), 'everyday': ('普通の言葉', '普通の言葉+雑音'),
-        'sentences_b': ('B 静か', 'B 雑音'), 'everyday_b': ('B 普通の言葉', 'B 普通の言葉+雑音')}
+        'sentences_b': ('B 静か', 'B 雑音'), 'everyday_b': ('B 普通の言葉', 'B 普通の言葉+雑音'),
+        'sentences_c': ('C 静か', 'C 雑音'), 'everyday_c': ('C 普通の言葉', 'C 普通の言葉+雑音')}
 MARK = re.compile(r'([\[{])([^|\]}]+)\|([^\]}]+)[\]}]')
 # 実際の人の会話と読み上げ（公開の音声。asr/ja_compare.py が作る）。用語は出てこないので、余計な書き換えを数える
 SPEECH = {'conv': '会話', 'short': '短い返事', 'home0': '会話+雑音', 'read': '読み上げ', 'cafe0': '会話+人の声', 'cafe10': '会話+人の声 10 dB', 'home10': '会話+雑音 10 dB'}
@@ -77,13 +78,13 @@ def voice(out, shard, name, url='http://127.0.0.1:50021'):
 
     i0, n = map(int, shard.split('/'))
     os.makedirs(out, exist_ok=True)
-    voices, kana = VOICES_B if name.endswith('_b') else VOICES, 0
+    voices, step, kana = (VOICES, 3, 0) if name in ('sentences', 'everyday') else (VOICES_B, 4, 0)
     for i, (_, _, raw) in enumerate(sentences(name)):
         for j in range(PER_SENTENCE):
             k = i * PER_SENTENCE + j
             if k % n != i0:
                 continue
-            v = voices[(i + j * 4) % len(voices)] if name.endswith('_b') else voices[(i + j * 3) % len(voices)]
+            v = voices[(i + j * step) % len(voices)]
             # 漢字のまま読ませ、読みが違う用語だけ片仮名にする
             plain = MARK.sub(lambda m: m[2].split('/')[0], raw)
             heard = sound(re.sub(r"[^ァ-ヴー]", '', json.loads(post('audio_query', text=plain, speaker=v))['kana']))

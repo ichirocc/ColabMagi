@@ -3,7 +3,7 @@
 アプリに入れる版は Rust（asr/app_terms/terms.patch の rtranslator-native/src/sound_repair.rs）。これは録音を調べるための、同じ計算の Python 版。
 1. モデルの確率: 用語の書き方を CTC の確率に当てはめ、同じ時間のいちばん確かな書き方との差を出す（0 = モデル自身の書き方）。
 2. 音: その時間に書かれた字の読み（kanji_yomi.tsv）と用語の読みとの、音素の違い（用語の音素 1 つあたり）。
-差 + 用語ごとの上乗せ − LAMBDA × 音の違い が THETA 以上なら直す。sound_guard.txt の普段の言葉は、上乗せなしで STRONG 以上のときだけ直す。
+差 + 用語ごとの上乗せ − LAMBDA × 音の違い が THETA 以上なら直す。sound_guard.txt の普段の言葉は、上乗せなしで STRONG 以上のときだけ直す。1 文字だけの所（「整」「学」）は、音が ONE までのときだけ直す。
 sound_context.tsv は、すぐ後ろに続く言葉で用語のほうだと分かる組（「正式します」とは言わない）。当てはまれば CUE を足し、普段の言葉でも直す。
 """
 from __future__ import annotations
@@ -14,7 +14,7 @@ import os
 import numpy as np
 
 HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'app_terms')
-THETA, LAMBDA, STRONG, CUE, FAR, SLACK = -12.0, 20.0, -4.0, 6.0, 0.3, 4
+THETA, LAMBDA, STRONG, CUE, FAR, ONE, SLACK = -14.0, 20.0, -6.0, 6.0, 0.3, 0.1, 4
 SMALL = 'ゃゅょぁぃぅぇぉャュョァィゥェォー'
 MORA = {'シ': 'Si', 'ジ': 'Ji', 'ヂ': 'Ji', 'チ': 'Ci', 'ツ': 'cu', 'ヅ': 'zu', 'フ': 'fu', 'ヤ': 'ya', 'ユ': 'yu', 'ヨ': 'yo', 'ワ': 'wa', 'ヲ': 'o',
         'ン': 'N', 'ッ': 'Q', 'ー': 'H', 'ヴ': 'bu'}
@@ -168,7 +168,7 @@ class SoundTerms:
                 if hira and other and ''.join(x for x, _ in text[a:z]) not in forms:      # 「が上」「井を」のような、2 つの言葉の切れ端
                     continue
                 key = (round(min(d[-1] for d in state.values()) / len(snd), 5), abs(text[a][1] - s) + abs(text[z - 1][1] - e))
-                if key[0] <= FAR and (top is None or key < top[0]):
+                if key[0] <= (ONE if z == a + 1 else FAR) and (top is None or key < top[0]):
                     top = (key, a, z)
         return top and (top[0][0], top[1], top[2])
 

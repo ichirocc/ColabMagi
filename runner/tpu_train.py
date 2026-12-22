@@ -175,7 +175,7 @@ def clean_rules(cfg: dict) -> dict:
     prep = cfg['data_prep']
     prep['human_general']['enabled'] = True
     prep['opus_filter']['clean_style'] = True
-    prep['opus_sources']['ja_ne'] = [s for s in prep['opus_sources']['ja_ne'] if s['name'].startswith('TED')]
+    prep['opus_sources']['ja-ne'] = [s for s in prep['opus_sources']['ja-ne'] if s['name'].startswith('TED')]
     return cfg
 
 

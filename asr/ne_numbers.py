@@ -1,6 +1,6 @@
 """ネパール語の数詞 -> アラビア数字（評価用の写し）。
 
-正本は MagiTranslator app/src/main/java/nie/translator/rtranslator/jane/NeNumberNormalizer.java（main 6707056, 2026-12-22）。
+正本は MagiTranslator app/src/main/java/nie/translator/rtranslator/jane/NeNumberNormalizer.java（main 74ecab3, 2026-12-23）。
 アプリでは ne->ja 翻訳の入口（forNeJa）で音声認識の結果にもかかるので、ASR 側のアプリには重ねて入れない（二重変換を防ぐ）。
 ここは評価（認識結果と正解の両方をそろえてから比べる）専用。Java の走査をそのまま写している。表や規則を変えたら写し直す
 （tests/test_asr_ne_numbers.py がアプリのテストと同じ例で確かめる）。
@@ -211,6 +211,74 @@ def _unit_or_scale(t):
     return t is not None and (_scale(t) > 0 or any(t.startswith(u) for u in UNITS))
 
 
+HOURS, MEASURES, QUARTER = ('घण्टा', 'घन्टा', 'घंटा'), ('किलो', 'लिटर', 'मिटर', 'ग्राम', 'केजी', 'डिग्री'), Decimal('0.25')
+PRESSURE, POINT = ('रक्तचाप', 'प्रेसर', 'बिपी', 'बीपी'), ('दशमलव', 'पोइन्ट', 'प्वाइन्ट', 'पोइण्ट')
+
+
+def _quarter(n, q, unit):
+    """सवा दुई घण्टा -> 2 घण्टा 15 मिनेट、सवा दुई किलो -> 2.25 किलो、साढे सैंतीस डिग्री -> 37.5 डिग्री（半分は体温だけ）。"""
+    hs = _whole(n)
+    if unit is None or hs is None or len(hs) > 3 or n <= 0 or (q == 2 and not unit.startswith('डिग्री')):
+        return None
+    for h in HOURS:
+        if unit.startswith(h):
+            m = int(hs) * 60 + q * 15
+            return (f'{m // 60} {h} ' if m >= 60 else '') + f'{m % 60} मिनेट' + unit[len(h):]
+    if unit.startswith(MEASURES):
+        return f"{format((n + QUARTER * q).normalize(), 'f')} {unit}"
+    return None
+
+
+def _at(tok, joined, k):
+    """空白だけをはさんで前の語に続く語。無ければ空。"""
+    return tok[k] if 0 < k < len(tok) and joined[k] else ''
+
+
+def _small(tok, joined, k):
+    """語 k から始まる 3 けたまでの整数（एक सय चालीस = 140）と、その最後の語の番号。無ければ (-1, -1)。"""
+    if k >= len(tok) or (k > 0 and not joined[k]):
+        return -1, -1
+    end = [-1]
+    known = _number(tok[k])
+    r = None if known is None and _attached_number(tok[k]) is None else _big(tok, joined, k, None, end)
+    if r is None:
+        if end[0] >= k or known is None:
+            return -1, -1
+        r, end[0] = _whole(known), k
+    return (-1, -1) if r is None or len(r) > 3 else (int(r), end[0])
+
+
+def _phrase(tok, joined, k, pressure):
+    """モデルが読みちがえる数の言い方（語 k から）。(書き直し, 最後の語の番号)、無ければ None。"""
+    n1 = _at(tok, joined, k + 1)
+    if tok[k] == 'आधा' and n1.startswith('लिटर'):
+        return '500 मिलिलिटर' + n1[len('लिटर'):], k + 1
+    a, e = _small(tok, joined, k)
+    if a < 0:
+        return None
+    u, u2 = _at(tok, joined, e + 1), _at(tok, joined, e + 2)
+    if a <= 10 and u.startswith(('तारिख', 'गते')):
+        return str(a), e
+    if a < 10 and u.startswith(('चौथाइ', 'चौथाई', 'तिहाइ', 'तिहाई')):
+        of = 4 if u.startswith('चौ') else 3
+        return None if a >= of else (f'{a}/{of}' + u[len('चौथाइ' if of == 4 else 'तिहाइ'):], e + 1)
+    if u in POINT:  # अठतीस दशमलव दुई -> 38.2
+        f = _number(u2) if u2 else None
+        fs = None if f is None else _whole(f)
+        return None if fs is None or len(fs) > 2 else (f'{a}.{fs}', e + 2)
+    if u == 'बज्न' and 1 <= a <= 24:  # आठ बज्न दस मिनेट बाँकी -> 7:50 बजे
+        m, z = _small(tok, joined, e + 2)
+        if not 1 <= m <= 59 or not _at(tok, joined, z + 1).startswith('मिनेट') or _at(tok, joined, z + 2) != 'बाँकी':
+            return None
+        return f'{12 if a == 1 else a - 1}:{60 - m:02d} बजे', z + 2
+    if pressure and 60 <= a <= 260:  # 血圧の話のとき: एक सय चालीस नब्बे -> 140/90
+        low, z = _small(tok, joined, e + 2 if u in ('बाइ', 'बाई', 'बाय') else e + 1)
+        if low < 30 or low >= a or low > 160 or _unit_or_scale(_at(tok, joined, z + 1)):
+            return None
+        return f'{a}/{low}', z
+    return None
+
+
 def _whole(v):
     s = v.normalize()
     return format(s, 'f') if s == s.to_integral_value() else None
@@ -237,6 +305,8 @@ def _big(tok, joined, at, first, last):
                 attached = _attached_scale(t)
             if last_num:
                 break
+            if k > at and t == 'छ' and not _unit_or_scale(tok[k + 1] if k + 1 < len(tok) and joined[k + 1] else None):
+                break  # सुगर दुई सय छ = 200 です（206 ではない）
             if cur != 0:
                 if not hundred or units or v >= HUNDRED:
                     break
@@ -293,10 +363,26 @@ def _normalize(text):
     tok = [s[a:b] for a, b in spans]
     joined = [False] + [s[spans[k - 1][1]:spans[k][0]].isspace() or spans[k - 1][1] == spans[k][0] for k in range(1, w)]
     repl, run_end, last = [None] * w, [0] * w, [0]
+    pressure = any(t.startswith(PRESSURE) for t in tok)
     k = 0
     while k < w:
         nxt = tok[k + 1] if k + 1 < w and joined[k + 1] else None
+        ph = _phrase(tok, joined, k, pressure)
+        if ph is not None:
+            repl[k], run_end[k] = ph
+            k = ph[1] + 1
+            continue
         q, half = _quarters(tok[k]), _half(tok[k])
+        if nxt is not None and _number(nxt) is None and (q in (1, -1) or tok[k] == 'पौन'):   # 自分の数が無い: सवा घण्टा = 1 と 4 分の 1、पौन किलो = 4 分の 3、सवा सय = 125
+            r = _quarter(Decimal(1), 1 if q == 1 else -1, nxt)
+            last[0] = k + 1
+            if r is None and q == 1 and _scale(nxt) > 0:
+                r = _big(tok, joined, k, Decimal(1) + QUARTER, last)
+            if r is not None:
+                repl[k], run_end[k] = r, last[0]
+                k = last[0]
+            k += 1
+            continue
         if q or half is not None:
             num_at = k + 1 if q else k
             v = (_number(nxt) if nxt is not None else None) if q else half
@@ -316,6 +402,11 @@ def _normalize(text):
                 if r is not None:
                     repl[k], run_end[k] = r, num_at
                 k = num_at + 1
+                continue
+            part = _quarter(v if q else Decimal(int(half)), q or 2, after)   # डेढ = 1 と 4 分の 2
+            if part is not None:
+                repl[k], run_end[k] = part, num_at + 1
+                k = num_at + 2
                 continue
             first = v + Decimal(q) / 4 if q else v
             r = _big(tok, joined, num_at, first, last)

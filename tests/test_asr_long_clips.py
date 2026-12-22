@@ -3,10 +3,10 @@ import json
 import os
 import sys
 
-import numpy as np
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+np = pytest.importorskip('numpy')
 pytest.importorskip('soundfile')
 from asr import long_clips as lc  # noqa: E402
 

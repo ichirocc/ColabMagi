@@ -1,5 +1,6 @@
 # アプリが今使っているネパール語の Whisper（Whisper_ne_v3）を、アプリの実行部のまま、スマホと同じ種類の ARM の CPU で測る。
-# 試験の音声は、音声の学習の採否と同じ FLEURS test 726 本と、無音 400 本。中身は asr/whisper_app.py。文は出さず、数字だけを出す。
+# 試験の音声は、音声の学習の採否と同じ FLEURS test 726 本、無音 400 本と、Stage 3 用データの介護の文・短い言葉・環境音（非公開。Kaggle から
+# 読むだけで、記録にも成果物にも文や音は出さない）。中身は asr/whisper_app.py。数字だけを出す。
 name: 今のアプリの Whisper（ネパール語）を測る（ARM の CPU）
 on:
   push:
@@ -28,20 +29,30 @@ jobs:
         with:
           python-version: '3.11'
       - name: 準備
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
         run: |
-          pip install -q numpy scipy soundfile
+          pip install -q numpy scipy soundfile kaggle six
+          (ls /usr/lib/llvm-*/lib/clang/*/lib/linux/libclang_rt.scudo_standalone-aarch64.so || (sudo apt-get update -q; sudo apt-get install -y -q libclang-rt-18-dev)) > scudo.log 2>&1 &
           git clone -q --depth 1 https://github.com/ichirocc/MagiTranslator app && git -C app log --oneline -1
           cp asr/app_whisper/whisper_ne_clips.rs app/rtranslator-native/examples/
           (cd app/rtranslator-native && cargo build -q --release --example whisper_ne_clips 2>&1 | grep -E "^error" -A9 || true) &
           M=https://github.com/ichirocc/MagiTranslator/releases/download/models-v1
           (curl -sSfL -o w.zip $M/Whisper_ne_v3.zip && unzip -q w.zip -d model; curl -sSfL -o init.onnx $M/Whisper_initializer.onnx
            curl -sSfL -o tokenizer.json https://huggingface.co/openai/whisper-small/resolve/main/tokenizer.json) &
-          python3 -m asr.whisper_app prep --shard ${{ matrix.shard }}/8 --out d &
+          (kaggle kernels output "$KAGGLE_USERNAME/magi-asr-ne-rl" -p rl -q --file-pattern 'manifests/eval_|shards/' > rl.log 2>&1 || tail -c 300 rl.log
+           python3 -m asr.whisper_app prep --shard ${{ matrix.shard }}/8 --out d --rl rl; rm -rf rl) &
           wait
       - name: 動かす
         run: |
           export RTRANSLATOR_THREADS=4
           time python3 -m asr.whisper_app run --data d --bin app/rtranslator-native/target/release/examples/whisper_ne_clips --model model/Whisper_ne --init init.onnx --out d/raw.tsv
+          if [ ${{ matrix.shard }} = 0 ]; then
+            S=$(ls /usr/lib/llvm-*/lib/clang/*/lib/linux/libclang_rt.scudo_standalone-aarch64.so | tail -1)
+            for n in 5 10 29; do echo "$PWD/d/mem_$n.f32" > one.txt; echo "== ${n} 秒の声、Android と同じ種類のメモリ管理（scudo）"
+              LD_PRELOAD=$S app/rtranslator-native/target/release/examples/whisper_ne_clips model/Whisper_ne init.onnx 50313 one.txt one.tsv; done
+          fi
           python3 -m asr.whisper_app score --data d --raw d/raw.tsv --tokenizer tokenizer.json --out s${{ matrix.shard }}.json
       - uses: actions/upload-artifact@v4
         with:

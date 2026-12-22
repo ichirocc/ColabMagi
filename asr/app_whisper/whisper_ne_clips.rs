@@ -20,6 +20,12 @@ fn one(s: &Session, name: &str, t: Tensor) -> Vec<Tensor> {
     s.run(HashMap::from([(name.to_string(), t)])).unwrap()
 }
 
+fn memory(what: &str) {
+    let s = std::fs::read_to_string("/proc/self/status").unwrap();
+    let mb = |k: &str| s.lines().find(|l| l.starts_with(k)).unwrap().split_whitespace().nth(1).unwrap().parse::<u64>().unwrap() / 1000;
+    println!("memory {what}: now {} MB, peak {} MB", mb("VmRSS:"), mb("VmHWM:"));
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let load = |p: String| Session::load(&p).unwrap();
@@ -27,6 +33,7 @@ fn main() {
     let (mel_s, enc_s) = (load(a[2].clone()), load(format!("{}/Whisper_encoder.onnx", a[1])));
     let (init_s, dec) = (load(format!("{}/Whisper_cache_initializer.onnx", a[1])), load(format!("{}/Whisper_decoder.onnx", a[1])));
     println!("load {} ms", t.elapsed().as_millis());
+    memory("loaded");
     let ne: i64 = a[3].parse().unwrap();
     let names = init_s.output_names().to_vec();
     let mut out = std::io::BufWriter::new(std::fs::File::create(&a[5]).unwrap());
@@ -57,4 +64,5 @@ fn main() {
         writeln!(out, "{path}\t{}\t{}\t{}\t{}\t{}\t{}", join(r.tokens.iter().map(|x| x.to_string()).collect()), r.logprob_sum, r.scored, r.no_speech,
             r.hit_max as u8, join(ms.iter().map(|x| x.to_string()).collect())).unwrap();
     }
+    memory("end");
 }

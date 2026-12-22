@@ -1,9 +1,10 @@
 {
- "note": "道具の確認: 7 回目の候補（GPU の判定では見送り・ほぼ互角）を CPU で判定して、GPU の結果と比べる",
+ "note": "8 回目の候補と本番を半分ずつ混ぜたものを判定する（合格なら承認待ちに置く。本番には反映しない）",
  "key": "MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAqbmU6fUzdqeQbRTzPlj3k_MPo68Ur-kzxOwNsB5zdwmzAfvydOmA1kMuIoeouQaYkh4jMRXnclGU-odRyWETMXZmgUHdT4THo7Og4W83oIO6Ptc9AOF9thKrQArXMdSVIiIEV4QqAXHExAHFuCd8rtAqbiYWOMokJWY7xbxg9HJo0z90FtrZER03BLYbFUYeXJd-a8RX74gAliBIQ_STfmPsnyKcrPphtDgwbxqP5f-TidgijVHkZGZigji5DVRLsrvihwaLaUFR47ste-RfIHydaTlCV27q1YzQ4HTlYD-MVXse6ZEvbLXsORhZR7ohMeeiYW1lIjbQBobGJjeuZaBWtCsQYFCgUcFC-0MRxSR-KTAnLhopVajNxsVNUsMR4EHJcF8hNFt5vytlexbd7I9keFAWdc_Pb0_7NKmyzdEW-5jJwuBctKm6KkHwLsGKaJug-1HewjTsl_Z0OgUsoXrSFwSd5US9KGluxyxRl3iOAjoizpqXtFred9gsPkMxAgMBAAE",
- "strength": null,
+ "strength": 1.0,
+ "mix": 0.5,
  "from": "adapter_reboot_v2",
  "shards": 14,
  "judge_shards": 12,
- "save": false
+ "save": true
 }

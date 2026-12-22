@@ -119,7 +119,7 @@ def supervise() -> int:
         plan = read_plan(root)
         todo = [r for r in plan.get('runs', []) if r['id'] not in state['done'] and state['failed'].get(r['id']) != plan.get('n')] if env else []
         if todo:
-            rid = todo[0]['id']
+            rid, began = todo[0]['id'], time.time()
             log(f'===== run {rid} を始めます')
             with open(os.path.join(OUT, f'log_{rid}.txt'), 'a', encoding='utf-8') as lf:
                 p = subprocess.Popen([sys.executable, '-u', os.path.join(root, 'runner', 'tpu_train.py'), 'run', rid], env=env, cwd=root,
@@ -136,6 +136,10 @@ def supervise() -> int:
             if rc == 0:
                 state['done'].append(rid)
                 bundle(state['done'])
+            elif time.time() - began < 1800 and state.setdefault('again', {}).get(rid) != plan.get('n'):
+                state['again'][rid] = plan.get('n')  # 早い失敗は、通信や TPU の後片付けの遅れかもしれないので 1 回だけやり直す
+                log('1 回だけやり直します')
+                time.sleep(0 if fake else 30)
             else:
                 state['failed'][rid] = plan.get('n')
             with open(path, 'w', encoding='utf-8') as f:

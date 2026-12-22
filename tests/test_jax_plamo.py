@@ -6,6 +6,7 @@ import json
 import os
 import random
 import sys
+import time
 
 import pytest
 
@@ -229,7 +230,6 @@ def test_forgotten_rows_alternate_directions():
 def test_waits_for_a_fix_when_the_tpu_is_not_usable(tmp_path, monkeypatch):
     """TPU が見えないときは枠を手放さずに待ち、直したコードが届いたら入れ替えて続ける。届かなければ fix_min で終わる。"""
     import shutil
-    import time
 
     import tpu_boot
     clock = [1000.0]
@@ -268,3 +268,24 @@ def test_waits_for_a_fix_when_the_tpu_is_not_usable(tmp_path, monkeypatch):
     with pytest.raises(Swap):
         T.supervise()
     assert 5000 < clock[0] < 5400
+
+
+def test_a_run_that_fails_early_is_tried_once_more(tmp_path, monkeypatch):
+    root = tmp_path / 'root'
+    for d in ('runner', 'tools'):
+        (root / d).mkdir(parents=True)
+    (root / 'runner/tpu_train.py').write_text(
+        "import os, sys\nn = f'{os.environ[\"TPU_OUT\"]}/n_{sys.argv[2]}'\nk = int(open(n).read()) if os.path.exists(n) else 0\n"
+        "open(n, 'w').write(str(k + 1))\nsys.exit(0 if sys.argv[2] == 'a' and k else 1)\n")
+    (root / 'tools/tpu_train.json').write_text(json.dumps({'n': 3, 'runs': [{'id': 'a'}, {'id': 'b'}]}))
+    monkeypatch.setattr(T, 'ROOT', str(root))
+    monkeypatch.setattr(T, 'OUT', str(tmp_path / 'out'))
+    monkeypatch.setattr(T, 'TMP', str(tmp_path / 'tmp'))
+    monkeypatch.setattr(T, 'bundle', lambda runs: None)
+    monkeypatch.setenv('TPU_OUT', str(tmp_path / 'out'))
+    monkeypatch.setenv('TPU_FAKE', '1')
+    monkeypatch.setenv('TPU_T0', str(time.time()))
+    assert T.supervise() == 0
+    state = json.loads((tmp_path / 'out/state.json').read_text())
+    assert state['done'] == ['a'] and state['failed'] == {'b': 3}                       # a は 2 回目で成功
+    assert [(tmp_path / f'out/n_{r}').read_text() for r in 'ab'] == ['2', '2']            # やり直しは 1 回だけ

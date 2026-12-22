@@ -42,7 +42,7 @@ jobs:
             if [ "$M" = indic ]; then
               (python3 asr/indic.py --out base.nemo && python3 asr/export_onnx.py --base base.nemo --out model --source 'ai4bharat/indicconformer_stt_ne_hybrid_rnnt_large (MIT)') > export.log 2>&1 || { tail -c 3000 export.log; exit 1; }
             else
-              curl -sSL --fail --retry 3 -o base.nemo "$(python3 -c 'from asr import kaggle_asr as k; print(k._base_url())')"
+              python3 asr/kaggle_asr.py base base.nemo
               python3 asr/export_onnx.py --base base.nemo --tok w/tokenizer --ckpt w/best.ckpt --out model > export.log 2>&1 || { tail -c 3000 export.log; exit 1; }
             fi
           fi

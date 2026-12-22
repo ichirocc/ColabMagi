@@ -1,4 +1,4 @@
-# 音声の Colab が、始めから学習の直前まで（保管場所と学習データの取り込み）と、保管場所へ戻す直前まで通るかを確かめる。
+# 音声の Colab が、始めから、保管場所へ戻す直前まで通るかを確かめる（2 つ目の仕事では、学習も CPU で 2 歩ずつ本当に動かす）。
 # Colab と同じ中身のイメージの中で、本物の保管場所と学習データを使う。Kaggle には何も書き込まない（asr/colab_start_check.py の説明）
 name: 音声の Colab が始めから通るか
 on:
@@ -20,7 +20,11 @@ env:
 jobs:
   start:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: ['', '--train']
     steps:
       - uses: actions/checkout@v4
       - name: 空きを作る（イメージは約 20GB、開くとその 2〜3 倍）
@@ -41,4 +45,4 @@ jobs:
           mkdir -p /tmp/ro
           docker run --rm --entrypoint /bin/bash -e KAGGLE_API_TOKEN -e KAGGLE_USERNAME -v /tmp/ro:/kaggle/input:ro \
             -v "$PWD:/content/asr_code/ColabMagi" -w /content "$IMAGE" -lc \
-            'python3 -m pip install -q -U kaggle; kaggle --version; python3 -u /content/asr_code/ColabMagi/asr/colab_start_check.py ${{ github.sha }}'
+            'python3 -m pip install -q -U kaggle; kaggle --version; python3 -u /content/asr_code/ColabMagi/asr/colab_start_check.py ${{ github.sha }} ${{ matrix.mode }}'

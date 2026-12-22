@@ -237,6 +237,19 @@ def mirror_to_drive(store_out: str, drive_store: str, seen: dict) -> int:
 
 # ------------------------------------------------------------------ 実行
 
+def check_recordings() -> None:
+    """ドライブの録音で日本語のモデルの誤りを調べる（asr/ja_rec.py）。CPU だけ・優先度は最低で裏で動き、失敗しても学習には関係しない。"""
+    out, env = f'{DRIVE_DIR}/ja_rec.txt', '/content/ja_rec_env'
+    if not os.path.isdir('/content/drive/MyDrive') or os.path.exists(out):
+        return
+    # 学習の環境（NeMo など）と混ざらないよう、別の置き場に入れる
+    cmd = (f'{sys.executable} -m pip install -q --target {env} faster-whisper onnxruntime sherpa-onnx kaldi-native-fbank soundfile scipy onnx && '
+           f'PYTHONPATH={env}:{os.path.dirname(HERE)} {sys.executable} -m asr.ja_rec --src /content/drive/MyDrive --out {out} --work /content/ja_rec')
+    subprocess.Popen(['nice', '-n', '19', 'bash', '-c', cmd], stdout=open('/content/ja_rec.log', 'wb'), stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                     start_new_session=True, env={**os.environ, 'CUDA_VISIBLE_DEVICES': ''})
+    log('🎧 ドライブの録音で日本語の聞き取りの誤りを調べます（裏で。結果はドライブの MagiASR/ja_rec.txt だけに書きます）')
+
+
 def run(max_hours: float, sha: str, use_drive: bool = True) -> int:
     t0 = time.time()
     user = ka._user()
@@ -283,6 +296,11 @@ def run(max_hours: float, sha: str, use_drive: bool = True) -> int:
     beat.last = time.time()
     th = threading.Thread(target=beat, daemon=True)
     th.start()
+    if use_drive:
+        try:
+            check_recordings()
+        except Exception as e:  # noqa: BLE001
+            log('録音の調べは始められませんでした（学習は続けます）:', repr(e)[:200])
     rc = 1
     try:
         # 2) 保管場所（正本は Kaggle）を取り込む

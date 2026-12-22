@@ -16,17 +16,21 @@ PKG = 'cc.ichiro.colabkeeper'
 HOST = 'http://10.0.2.2:8000'       # エミュレーターから見た、この機械
 JA, ASR = r'読み込み開始 .*magi_colab_run', r'読み込み開始 .*asr_colab_run'
 
-# ---- 試験用のページ: 1 秒ごとに知らせを送る。?bu = 離れる前に問いを出す、?hang = 押すと固まる、?in = 下の端に入力欄 ----
+LOCAL = 'http://localhost:8000'     # 同じもの（adb reverse）。カメラは、安全とみなされる場所のページだけが使える
+
+# ---- 試験用のページ: 1 秒ごとに知らせを送る。?bu = 離れる前に問いを出す、?hang = 押すと固まる、?in = 下の端に入力欄、?cam = 押すとカメラを使う ----
 PAGE = '''<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width"><title>test</title>
 <body style="margin:0;min-height:90vh;font:28px sans-serif;background:#cde"><p id=p>試験用のページ</p><script>
 const id=Math.random().toString(36).slice(2,8), q=new URLSearchParams(location.search); let n=0;
 if(q.has('in')) document.body.insertAdjacentHTML('beforeend','<input style="position:fixed;bottom:0;left:0;width:90%;font-size:28px">');
-const send=k=>fetch('/'+k+'?id='+id+'&v='+document.visibilityState+'&h='+Math.round(visualViewport.height),{cache:'no-store'}).catch(()=>{});
+const send=(k,x='')=>fetch('/'+k+'?id='+id+'&v='+document.visibilityState+'&h='+Math.round(visualViewport.height)+'&x='+encodeURIComponent(x),{cache:'no-store'}).catch(()=>{});
+if(q.has('cam')) document.body.insertAdjacentHTML('beforeend','<video id=v autoplay muted playsinline style="width:70%"></video>');
+const cam=()=>navigator.mediaDevices.getUserMedia({video:true}).then(s=>{v.srcObject=s; v.onplaying=()=>{p.textContent='カメラ '+v.videoWidth+'x'+v.videoHeight; send('cam',s.getVideoTracks()[0].label)}}).catch(e=>{p.textContent=e.name; send('nocam',e.name)});
 send('load'); setInterval(()=>{n++; send('tick')},1000);
-addEventListener('click',()=>{p.textContent='押した'; send('tap'); if(q.has('hang')) setTimeout(()=>{for(;;);},300)});
+addEventListener('click',()=>{p.textContent='押した'; send('tap'); if(q.has('cam')) cam(); if(q.has('hang')) setTimeout(()=>{for(;;);},300)});
 if(q.has('bu')) addEventListener('beforeunload',e=>{e.preventDefault(); e.returnValue='x'});
 </script>'''.encode()
-SEEN = []       # (時刻, 種類, ページの印, 見えているか, 見えている高さ)
+SEEN = []       # (時刻, 種類, ページの印, 見えているか, 見えている高さ, 添え書き)
 
 
 class Page(http.server.BaseHTTPRequestHandler):
@@ -35,7 +39,7 @@ class Page(http.server.BaseHTTPRequestHandler):
         q = dict(urllib.parse.parse_qsl(u.query, keep_blank_values=True))
         kind = u.path.strip('/')
         if kind != 'page':
-            SEEN.append((time.time(), kind, q.get('id'), q.get('v'), int(q.get('h') or 0)))
+            SEEN.append((time.time(), kind, q.get('id'), q.get('v'), int(q.get('h') or 0), q.get('x')))
         body = PAGE if kind == 'page' else b'ok'
         self.send_response(200)
         self.send_header('Content-Type', 'text/html; charset=utf-8')
@@ -217,6 +221,26 @@ def main():
     check('答えるまで窓を作り直さない', yes is not None and not any('読み込み開始' in x or '作り直' in x for x in log()[m:]))
     tap(yes)
     check('「開き直す」で翻訳のページへ移る', wait_log(JA, m, 20))
+
+    # カメラ（Google のログインで、顔を映す本人確認を求められることがある）
+    adb('reverse', 'tcp:8000', 'tcp:8000')
+    t = time.time()
+    launch(LOCAL + '/page?cam=1')
+    wait_seen('tick', t)
+    tap(centre)
+    a = tap(find('While using the app', 20))
+    no = find('許可しない')
+    shot('3-camera-ask')
+    check('カメラの許可を、Android とアプリが順に聞く', a and no is not None and find('localhost がカメラを使おうとしています') is not None)
+    tap(no)
+    got = wait_seen('nocam', t, 10)
+    check('「許可しない」なら、ページはカメラを使えない', got is not None and not seen('cam', t), got and got[5])
+    tap(centre)
+    tap(find('許可'))
+    got = wait_seen('cam', t, 20)
+    time.sleep(2)
+    shot('3-camera-on')
+    check('「許可」なら、前のカメラが映る', got is not None and 'front' in got[5].lower(), got and got[5])
 
     # 4. 固まったページ
     t = time.time()

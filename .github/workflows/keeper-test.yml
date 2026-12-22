@@ -44,7 +44,7 @@ jobs:
         run: |
           mkdir -p "$ANDROID_AVD_HOME"
           echo no | avdmanager create avd -n t -k "$IMAGE" -d pixel_6
-          nohup "$ANDROID_HOME/emulator/emulator" -avd t -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -memory 4096 -cores 4 > /tmp/emulator.log 2>&1 &
+          nohup "$ANDROID_HOME/emulator/emulator" -avd t -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -camera-front emulated -camera-back emulated -memory 4096 -cores 4 > /tmp/emulator.log 2>&1 &
           sleep 5; kill -0 $! || { cat /tmp/emulator.log; exit 1; }
       - name: 開発版を作る
         working-directory: keeper

@@ -1,10 +1,12 @@
 package cc.ichiro.colabkeeper;
 
+import android.Manifest;
 import android.app.ActivityManager;
 import android.app.AlertDialog;
 import android.app.ApplicationExitInfo;
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.Uri;
@@ -30,6 +32,7 @@ import org.mozilla.geckoview.AllowOrDeny;
 import org.mozilla.geckoview.GeckoResult;
 import org.mozilla.geckoview.GeckoRuntime;
 import org.mozilla.geckoview.GeckoSession;
+import org.mozilla.geckoview.GeckoSession.PermissionDelegate;
 import org.mozilla.geckoview.GeckoSession.PermissionDelegate.ContentPermission;
 import org.mozilla.geckoview.GeckoSession.PromptDelegate.PromptResponse;
 import org.mozilla.geckoview.SlowScriptResponse;
@@ -97,6 +100,7 @@ final class Keeper {
     private int recoveries;
     private boolean offline;            // ネットにつながらず読み込めなかった（つながったら、待たずに開き直す）
     private int offlineTries;
+    private final List<PermissionDelegate.Callback> cameraAsks = new ArrayList<>();     // カメラの許可を Android に聞いている間、待たせているページ
 
     private Keeper(Context app) {
         this.app = app;
@@ -343,6 +347,7 @@ final class Keeper {
     private GeckoSession newSession() {
         GeckoSession s = new GeckoSession();
         s.setPromptDelegate(prompts);
+        s.setPermissionDelegate(permissions);
         s.setNavigationDelegate(new GeckoSession.NavigationDelegate() {
             @Override
             public void onCanGoBack(GeckoSession session, boolean can) {
@@ -471,11 +476,11 @@ final class Keeper {
     // ---- ページからの問い（受け取り手が無いと GeckoView は黙って「いいえ」と答える） ----
 
     /** 1 つの問いに 1 度だけ答える。 */
-    private static final class Ask {
-        final GeckoResult<PromptResponse> result = new GeckoResult<>();
+    private static final class Ask<T> {
+        final GeckoResult<T> result = new GeckoResult<>();
         private boolean done;
 
-        void answer(Supplier<PromptResponse> r) {
+        void answer(Supplier<T> r) {
             if (!done) {
                 done = true;
                 result.complete(r.get());
@@ -489,7 +494,7 @@ final class Keeper {
     }
 
     /** 問いを画面に出す。出せないとき・答えずに閉じたときは closed を答えにする。 */
-    private GeckoResult<PromptResponse> show(Ask ask, AlertDialog.Builder b, Supplier<PromptResponse> closed) {
+    private <T> GeckoResult<T> show(Ask<T> ask, AlertDialog.Builder b, Supplier<T> closed) {
         try {
             AlertDialog d = b.create();
             d.setOnDismissListener(x -> {
@@ -513,7 +518,7 @@ final class Keeper {
         public GeckoResult<PromptResponse> onBeforeUnloadPrompt(GeckoSession session, BeforeUnloadPrompt p) {
             // Colab は、保存していない変更があると（セルを実行しただけでも）離れる前に問いを出す。
             // 0.1.0 はこれを受け取らず、GeckoView が黙って「離れない」と答えていた（翻訳・音声・再読込が効かなかった原因）
-            Ask ask = new Ask();
+            Ask<PromptResponse> ask = new Ask<>();
             AlertDialog.Builder b = builder();
             if (b == null) {        // 裏で離れるのは、Colab が自分で読み込み直すときなど。止めると古いページのまま固まる
                 return GeckoResult.fromValue(p.confirm(AllowOrDeny.ALLOW));
@@ -539,13 +544,13 @@ final class Keeper {
         public GeckoResult<PromptResponse> onAlertPrompt(GeckoSession session, AlertPrompt p) {
             AlertDialog.Builder b = builder();
             return b == null ? GeckoResult.fromValue(p.dismiss())
-                    : show(new Ask(), b.setMessage(p.message).setPositiveButton("OK", null), p::dismiss);
+                    : show(new Ask<>(), b.setMessage(p.message).setPositiveButton("OK", null), p::dismiss);
         }
 
         @Override
         public GeckoResult<PromptResponse> onButtonPrompt(GeckoSession session, ButtonPrompt p) {
             AlertDialog.Builder b = builder();
-            Ask ask = new Ask();
+            Ask<PromptResponse> ask = new Ask<>();
             return b == null ? GeckoResult.fromValue(p.dismiss())
                     : show(ask, b.setMessage(p.message)
                     .setPositiveButton("OK", (d, w) -> ask.answer(() -> p.confirm(ButtonPrompt.Type.POSITIVE)))
@@ -558,7 +563,7 @@ final class Keeper {
             if (b == null) {
                 return GeckoResult.fromValue(p.dismiss());
             }
-            Ask ask = new Ask();
+            Ask<PromptResponse> ask = new Ask<>();
             EditText text = new EditText(b.getContext());
             text.setText(p.defaultValue);
             return show(ask, b.setMessage(p.message).setView(text)
@@ -572,7 +577,7 @@ final class Keeper {
             if (b == null) {
                 return GeckoResult.fromValue(p.confirm(AllowOrDeny.DENY));
             }
-            Ask ask = new Ask();
+            Ask<PromptResponse> ask = new Ask<>();
             String host = p.targetUri == null ? null : Uri.parse(p.targetUri).getHost();
             log.add("問い: 別の窓を開きますか " + host);
             return show(ask, b.setMessage("ページが別の窓を開こうとしています。\n" + (host == null ? "" : host))
@@ -590,9 +595,77 @@ final class Keeper {
         }
     };
 
+    // ---- カメラ（Google のログインで、顔を映す本人確認を求められることがある。0.2.0 は受け取り手が無く、黙って断っていた） ----
+
+    private final PermissionDelegate permissions = new PermissionDelegate() {
+        @Override
+        public void onAndroidPermissionsRequest(GeckoSession session, String[] wanted, Callback c) {
+            // カメラだけ。マイクや位置情報はマニフェストに無いので断る
+            if (wanted.length != 1 || !Manifest.permission.CAMERA.equals(wanted[0]) || builder() == null) {
+                c.reject();
+                return;
+            }
+            cameraAsks.add(c);
+            if (cameraAllowed()) {
+                cameraAnswered();
+            } else if (cameraAsks.size() == 1) {
+                front.askCamera();
+            }
+        }
+
+        @Override
+        public void onMediaPermissionRequest(GeckoSession session, String uri, MediaSource[] video, MediaSource[] audio, MediaCallback c) {
+            AlertDialog.Builder b = builder();
+            if (b == null || video == null || video.length == 0 || audio != null) {
+                c.reject();
+                return;
+            }
+            String host = uri == null ? null : Uri.parse(uri).getHost();
+            log.add("問い: カメラを使いますか " + host);
+            Ask<Boolean> ask = new Ask<>();
+            show(ask, b.setMessage((host == null ? "ページ" : host) + " がカメラを使おうとしています。")
+                    .setPositiveButton("許可", (d, w) -> ask.answer(() -> true))
+                    .setNegativeButton("許可しない", null), () -> false).accept(ok -> {
+                log.add("答え: " + (ok ? "許可" : "許可しない"));
+                if (ok) {
+                    c.grant(frontCamera(video), null);
+                } else {
+                    c.reject();
+                }
+            });
+        }
+    };
+
+    private static PermissionDelegate.MediaSource frontCamera(PermissionDelegate.MediaSource[] cameras) {
+        for (PermissionDelegate.MediaSource s : cameras) {
+            if (s.name != null && s.name.toLowerCase(Locale.ROOT).contains("front")) {
+                return s;
+            }
+        }
+        return cameras[0];
+    }
+
+    private boolean cameraAllowed() {
+        return app.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    /** カメラの許可を Android に聞いた答えを、待っているページに返す。 */
+    void cameraAnswered() {
+        boolean ok = cameraAllowed();
+        log.add("カメラの許可: " + (ok ? "あり" : "なし"));
+        for (PermissionDelegate.Callback c : cameraAsks) {
+            if (ok) {
+                c.grant();
+            } else {
+                c.reject();
+            }
+        }
+        cameraAsks.clear();
+    }
+
     /** 選択欄（select）の一覧。 */
     private GeckoResult<PromptResponse> choose(AlertDialog.Builder b, GeckoSession.PromptDelegate.ChoicePrompt p) {
-        Ask ask = new Ask();
+        Ask<PromptResponse> ask = new Ask<>();
         List<GeckoSession.PromptDelegate.ChoicePrompt.Choice> flat = new ArrayList<>();
         List<String> labels = new ArrayList<>();
         flatten(p.choices, "", flat, labels);

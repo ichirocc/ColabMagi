@@ -18,8 +18,8 @@ android {
         applicationId = "cc.ichiro.colabkeeper"
         minSdk = 29
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.2.0"
+        versionCode = 5
+        versionName = "0.2.1"
         ndk { abiFilters += abi }
     }
     buildFeatures { buildConfig = true }

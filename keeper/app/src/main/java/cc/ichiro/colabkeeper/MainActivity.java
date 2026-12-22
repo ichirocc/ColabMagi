@@ -30,6 +30,8 @@ import org.mozilla.geckoview.GeckoView;
 public class MainActivity extends Activity {
     private static final int ON = 0xFF8AB4F8;       // いま開いているページのボタンの色
     private static final int WARN = 0xFFFFB74D;
+    private static final int ASK_NOTIFY = 1;
+    private static final int ASK_CAMERA = 2;
 
     private Keeper keeper;
     private KeepLog log;
@@ -78,7 +80,7 @@ public class MainActivity extends Activity {
         keeper.attach(this);
         openTestPage(getIntent());
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS}, 1);
+            requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS}, ASK_NOTIFY);
         } else {
             askBatteryOnce();
         }
@@ -87,7 +89,15 @@ public class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(code, permissions, results);
-        askBatteryOnce();
+        if (code == ASK_CAMERA) {
+            keeper.cameraAnswered();
+        } else {
+            askBatteryOnce();
+        }
+    }
+
+    void askCamera() {
+        requestPermissions(new String[] {Manifest.permission.CAMERA}, ASK_CAMERA);
     }
 
     private Button button(String label, Runnable r) {

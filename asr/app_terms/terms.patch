@@ -65,18 +65,18 @@ index fabbea9..1b6f4dd 100644
      }
  
 diff --git a/rtranslator-native/src/sound_repair.rs b/rtranslator-native/src/sound_repair.rs
-index 7336f3e..9329f08 100644
+index ac10af6..a3786ce 100644
 --- a/rtranslator-native/src/sound_repair.rs
 +++ b/rtranslator-native/src/sound_repair.rs
 @@ -14,15 +14,15 @@
  
  use std::collections::{HashMap, HashSet};
  
--const THETA: f32 = -14.0;
+-const THETA: f32 = -16.0;
 -const LAMBDA: f32 = 20.0;
 -const STRONG: f32 = -6.0;
 -const CUE: f32 = 6.0;
-+pub const THETA: f32 = -14.0;
++pub const THETA: f32 = -16.0;
 +pub const LAMBDA: f32 = 20.0;
 +pub const STRONG: f32 = -6.0;
 +pub const CUE: f32 = 6.0;
@@ -86,10 +86,10 @@ index 7336f3e..9329f08 100644
  /// the farthest sound accepted, per phoneme
 -const FAR: f32 = 0.3;
 +pub const FAR: f32 = 0.3;
- /// and for a single character (整, 学), mostly a piece of another word
+ /// and for a single character (整) or hiragana alone (がす), mostly a piece of another word
  const ONE: f32 = 0.1;
  /// frames (80 ms) a character may stand outside the alignment: the transducer writes a piece later than the CTC head
-@@ -46,12 +46,12 @@ pub struct Fix {
+@@ -48,12 +48,12 @@ pub struct Fix {
  }
  
  /// a term that could stand for the written characters `from..to`
@@ -108,7 +108,7 @@ index 7336f3e..9329f08 100644
  }
  
  pub struct SoundTerms {
-@@ -60,6 +60,9 @@ pub struct SoundTerms {
+@@ -62,6 +62,9 @@ pub struct SoundTerms {
      guard: HashSet<String>,
      /// (written, term): what stands right after it when the term was said
      cues: HashMap<(String, String), Vec<String>>,
@@ -118,7 +118,7 @@ index 7336f3e..9329f08 100644
  }
  
  /// a character of a piece as it is shown: the word mark is a space
-@@ -143,7 +146,7 @@ fn extend(rows: &Row, readings: &[Vec<u8>], term: &[u8]) -> Row {
+@@ -145,7 +148,7 @@ fn extend(rows: &Row, readings: &[Vec<u8>], term: &[u8]) -> Row {
  
  /// the best alignment of `seq` in the part: (difference from the greedy path, its first frame, its last one). Every
  /// frame's difference is at most 0, so the first piece begins anew at each frame and one pass finds the best
@@ -127,7 +127,7 @@ index 7336f3e..9329f08 100644
      let (blank, ns, longest) = (nv - 1, 2 * seq.len() - 1, 6 * seq.len() + 10);
      let mut dp = vec![(f32::MIN, 0usize); ns];
      let mut top: Option<(f32, usize, usize)> = None;
-@@ -169,7 +172,7 @@ impl SoundTerms {
+@@ -171,7 +174,7 @@ impl SoundTerms {
      pub fn new(terms: &str, guard: &str, cues: &str, vocab: &[String]) -> SoundTerms {
          let lines = |s: &str| -> Vec<String> { s.lines().filter(|l| !l.is_empty() && !l.starts_with('#')).map(String::from).collect() };
          let (ids, longest) = crate::parakeet::pieces(vocab);
@@ -136,7 +136,7 @@ index 7336f3e..9329f08 100644
          for l in lines(include_str!("../data/kanji_yomi.tsv")) {
              let Some((c, r)) = l.split_once('\t') else { continue };
              if let Some(c) = c.chars().next() { out.readings.insert(c, r.split(' ').map(phonemes).collect()); }
-@@ -234,12 +237,12 @@ impl SoundTerms {
+@@ -242,12 +245,12 @@ impl SoundTerms {
      }
  
      /// the written characters with their frames
@@ -151,7 +151,7 @@ index 7336f3e..9329f08 100644
          if nv == 0 || len == 0 || lp.len() < len * nv || text.is_empty() { return vec![]; }
          let plain: String = text.iter().map(|c| c.0).collect();
          let best: Vec<usize> = (0..len).map(|t| { let r = &lp[t * nv..(t + 1) * nv]; (0..nv).fold(0, |b, i| if r[i] > r[b] { i } else { b }) }).collect();
-@@ -254,21 +257,23 @@ impl SoundTerms {
+@@ -262,21 +265,23 @@ impl SoundTerms {
          out
      }
  
@@ -171,7 +171,7 @@ index 7336f3e..9329f08 100644
              let key = (text[c.from..c.to].iter().map(|c| c.0).collect::<String>(), term.word.clone());
              let after: String = text[c.to..].iter().take(8).map(|c| c.0).collect();
              let cued = self.cues.get(&key).is_some_and(|f| f.iter().any(|x| after.starts_with(x.as_str())));
-             let everyday = self.guard.contains(&key.0);
+             let everyday = self.guard.contains(&key.0) || self.fragment(&text, c.from, c.to);
              let total = score + term.allowance + if cued { CUE } else { 0.0 } + if c.distance <= VERY_NEAR && !everyday { SAME } else { 0.0 };
 -            if total < THETA || (score < STRONG && !cued && everyday) { continue; }
 +            if total < self.theta || (score < self.strong && !cued && everyday) { continue; }

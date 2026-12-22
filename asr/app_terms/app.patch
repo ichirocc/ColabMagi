@@ -388,10 +388,10 @@ index d77350a..fabbea9 100644
      let mut i = 0;
 diff --git a/rtranslator-native/src/sound_repair.rs b/rtranslator-native/src/sound_repair.rs
 new file mode 100644
-index 0000000..7336f3e
+index 0000000..ac10af6
 --- /dev/null
 +++ b/rtranslator-native/src/sound_repair.rs
-@@ -0,0 +1,342 @@
+@@ -0,0 +1,352 @@
 +//! Care terms written as another word of the same, or nearly the same, sound (体交 as 太鼓, 整容 as 静養, 誤嚥 as ご縁):
 +//! put right after the decoding. A bonus while decoding cannot do it: the transducer has already chosen the everyday
 +//! word at its first piece, and some terms have a character the model's vocabulary lacks (褥瘡, 誤嚥, 麻痺). A term takes
@@ -402,13 +402,13 @@ index 0000000..7336f3e
 +//!  2. the sound: the distance between the term's reading and the nearest reading of the characters written at those
 +//!     frames (readings: data/kanji_yomi.tsv, from KANJIDIC2, CC BY-SA 4.0), per phoneme of the term.
 +//!
-+//! difference + the term's allowance - LAMBDA * distance >= THETA; an everyday word of the guard list gives way only
-+//! above STRONG, without the allowance, and anything else of the very sound of the term gets SAME. What follows can tell the two apart (正式します is never said, 清拭します is): the
++//! difference + the term's allowance - LAMBDA * distance >= THETA; an everyday word of the guard list, or a piece of one,
++//! gives way only above STRONG, without the allowance, and anything else of the very sound of the term gets SAME. What follows can tell the two apart (正式します is never said, 清拭します is): the
 +//! cue table lifts the guard and adds CUE. Terms and names already written are never touched.
 +
 +use std::collections::{HashMap, HashSet};
 +
-+const THETA: f32 = -14.0;
++const THETA: f32 = -16.0;
 +const LAMBDA: f32 = 20.0;
 +const STRONG: f32 = -6.0;
 +const CUE: f32 = 6.0;
@@ -417,10 +417,12 @@ index 0000000..7336f3e
 +const VERY_NEAR: f32 = 0.08;
 +/// the farthest sound accepted, per phoneme
 +const FAR: f32 = 0.3;
-+/// and for a single character (整, 学), mostly a piece of another word
++/// and for a single character (整) or hiragana alone (がす), mostly a piece of another word
 +const ONE: f32 = 0.1;
 +/// frames (80 ms) a character may stand outside the alignment: the transducer writes a piece later than the CTC head
 +const SLACK: usize = 4;
++/// characters of the longest word of the guard list
++const LONGEST: usize = 6;
 +
 +struct Term {
 +    word: String,
@@ -621,10 +623,16 @@ index 0000000..7336f3e
 +                }
 +                let d = per(rows.iter().map(|r| r.1[term.sound.len()]).fold(f32::MAX, f32::min));
 +                let off = (text[a].1.abs_diff(s) + text[z - 1].1.abs_diff(e)) as f32;
-+                if d <= (if z == a + 1 { ONE } else { FAR }) && top.is_none_or(|t| (d, off) < (t.0, t.1)) { top = Some((d, off, a, z)); }
++                if d <= (if z == a + 1 || !other { ONE } else { FAR }) && top.is_none_or(|t| (d, off) < (t.0, t.1)) { top = Some((d, off, a, z)); }
 +            }
 +        }
 +        top.map(|t| (t.0, t.2, t.3))
++    }
++
++    /// whether a word of the guard list reaches over the beginning or the end of `a..z` (賀状 in 年賀状, 日金 in 五日金曜日)
++    fn fragment(&self, text: &[(char, usize)], a: usize, z: usize) -> bool {
++        [a, z].into_iter().any(|b| ((b + 1).saturating_sub(LONGEST)..b).any(|i| (b + 1..=(i + LONGEST).min(text.len()))
++            .any(|j| self.guard.contains(&text[i..j].iter().map(|c| c.0).collect::<String>()))))
 +    }
 +
 +    /// the written characters with their frames
@@ -660,7 +668,7 @@ index 0000000..7336f3e
 +            let key = (text[c.from..c.to].iter().map(|c| c.0).collect::<String>(), term.word.clone());
 +            let after: String = text[c.to..].iter().take(8).map(|c| c.0).collect();
 +            let cued = self.cues.get(&key).is_some_and(|f| f.iter().any(|x| after.starts_with(x.as_str())));
-+            let everyday = self.guard.contains(&key.0);
++            let everyday = self.guard.contains(&key.0) || self.fragment(&text, c.from, c.to);
 +            let total = score + term.allowance + if cued { CUE } else { 0.0 } + if c.distance <= VERY_NEAR && !everyday { SAME } else { 0.0 };
 +            if total < THETA || (score < STRONG && !cued && everyday) { continue; }
 +            found.push((total, c.term, c.from, c.to, Fix { from: key.0, to: key.1, gap: c.gap, distance: c.distance }));
@@ -729,6 +737,8 @@ index 0000000..7336f3e
 +        let g = SoundTerms::new("体交\tタイコウ\t\t0\n", "太鼓\n", "", &vocab);
 +        assert_eq!(g.repair(&lp, nv, 4, &written, &vocab, std::iter::empty()).0, "太鼓を");
 +        assert_eq!(t.repair(&lp, nv, 4, &written, &vocab, ["太鼓"].into_iter()).0, "太鼓を");
++        // nor is a piece of an everyday word: 鼓を reaches over the end of 太鼓
++        assert_eq!(SoundTerms::new("体交\tタイコウ\t\t0\n", "鼓を\n", "", &vocab).repair(&lp, nv, 4, &written, &vocab, std::iter::empty()).0, "太鼓を");
 +        // what follows lifts the guard
 +        let c = |after: &str| SoundTerms::new("体交\tタイコウ\t\t0\n", "太鼓\n", &format!("太鼓\t体交\t{after}\n"), &vocab).repair(&lp, nv, 4, &written, &vocab, std::iter::empty()).0;
 +        assert_eq!((c("し|を").as_str(), c("し|を叩").as_str()), ("体交を", "太鼓を"));

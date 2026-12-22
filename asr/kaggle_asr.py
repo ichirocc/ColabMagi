@@ -121,6 +121,8 @@ def supervise(cmd, wall_ts, hb='', hb_stale_s=2700, idle_s=3600, env=None):
                 os.killpg(p.pid, signal.SIGKILL)
             break
         rc = p.wait()
+        if rc == -9 and reason == 'ok':
+            print('⚠️ [番犬] 機械に強制終了されました（ふつうは RAM 不足）', flush=True)
     finally:  # 子が残していった孫プロセス（DDP の相手の rank など）も片付ける（GPU メモリを握ったまま次に進まない）。
         try:  # Colab で ⏹ を押したとき（KeyboardInterrupt）も、学習の子を残さない（次の実行と GPU を取り合う）
             os.killpg(p.pid, signal.SIGKILL)

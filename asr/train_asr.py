@@ -182,6 +182,7 @@ def main():
 
     import lightning.pytorch as pl
     from lightning.pytorch.callbacks import Callback
+    from lightning.pytorch.plugins.io import TorchCheckpointIO
     from lightning.pytorch.strategies import DDPStrategy
     from datetime import timedelta
 
@@ -198,7 +199,7 @@ def main():
     lc = os.path.join(a.ckpt_dir, 'last.ckpt')
     st_lc = json.load(open(os.path.join(a.ckpt_dir, 'train_state.json'))).get('layers_changed') if os.path.exists(os.path.join(a.ckpt_dir, 'train_state.json')) else None
     if os.path.exists(lc) and int(os.environ.get('LOCAL_RANK', '0')) == 0:
-        ck_l = torch.load(lc, map_location='cpu', weights_only=False)
+        ck_l = torch.load(lc, map_location='cpu', weights_only=False, mmap=True)  # 使う所だけ読む（全 24 層の保存は約 5GB）
         old_l = ck_l.get('asr_meta', {}).get('train_layers', a.train_layers)
         if int(old_l) != a.train_layers:
             keep = os.path.join(a.ckpt_dir, f'layers{old_l}_last.ckpt')
@@ -230,7 +231,7 @@ def main():
     # 上 12 層だけの追加学習（Stage 3）をすると、下 12 層が保存から抜け、読み直したときに元の日本語モデルの層に戻ってしまうため
     carry: set[str] = set()
     if a.init_from and not os.path.exists(lc):
-        ck_i = torch.load(a.init_from, map_location='cpu', weights_only=False)
+        ck_i = torch.load(a.init_from, map_location='cpu', weights_only=False, mmap=True)
         w_i = am.ckpt_weights(ck_i)
         # 保存に無いエンコーダ層（今回から学習する層）は元のモデルの重みから始める
         am.load_trainable(model, w_i, widened=True)
@@ -252,7 +253,7 @@ def main():
     # 予測ネットワークは引き継ぐ）。物差しが変わるので最良の記録は取り直し、バッチの大きさも TDT 損失で測り直す
     ckpt_m = os.path.join(a.ckpt_dir, 'last.ckpt')
     if os.path.exists(ckpt_m) and int(os.environ.get('LOCAL_RANK', '0')) == 0:
-        ck_m = torch.load(ckpt_m, map_location='cpu', weights_only=False)
+        ck_m = torch.load(ckpt_m, map_location='cpu', weights_only=False, mmap=True)
         if ck_m.get('asr_meta', {}).get('loss') != 'tdt':
             ck_m['state_dict'] = am.migrate_rnnt_rows(ck_m['state_dict'], model.tokenizer.vocab_size,
                                                       int(model.joint.num_extra_outputs))
@@ -397,12 +398,12 @@ def main():
     if os.path.exists(ckpt0) and int(os.environ.get('LOCAL_RANK', '0')) == 0:
         old_spe = st.get('spe')
         if not old_spe:  # 記録が無い保存（12-20 の最初の実行）は GPU 1 枚・その時のバッチ秒数・その時のデータ（声を外す前）
-            ck_meta = torch.load(ckpt0, map_location='cpu', weights_only=False).get('asr_meta', {})
+            ck_meta = torch.load(ckpt0, map_location='cpu', weights_only=False, mmap=True).get('asr_meta', {})
             ent0 = entries if a.rl_data else build_entries(a.data, a.silence_frac, a.tts_frac, a.seed, a.limit or None)[0]
             s0 = am.DurationBatchSampler([e['dur'] for e in ent0], st.get('legacy_batch_sec') or ck_meta.get('batch_sec', batch_sec), seed=a.seed)
             old_spe = max(1, len(s0) // a.accum)
         if old_spe != spe:
-            ck = torch.load(ckpt0, map_location='cpu', weights_only=False)
+            ck = torch.load(ckpt0, map_location='cpu', weights_only=False, mmap=True)
             gs = int(ck.get('global_step', 0))
             g0, p0 = st.get('sched', [0, 0.0])
             p_now = p0 + (gs - g0) / (old_spe * a.epochs)
@@ -414,6 +415,7 @@ def main():
             except (KeyError, TypeError) as e:
                 log('⚠️ 再開位置の換算ができませんでした（epoch の頭からやり直します）:', repr(e))
             torch.save(ck, ckpt0 + '.tmp'); os.replace(ckpt0 + '.tmp', ckpt0)
+            del ck  # 学習のあいだ持ち続けない
             log(f'🔁 1 周のステップ数が {old_spe} → {spe} に変わったので、再開位置と学習率の位置を換算しました'
                 f'（全体の {p_now * 100:.1f}% 地点, global_step {gs}）')
     st['spe'] = spe
@@ -614,6 +616,16 @@ def main():
                     save_state()
                     log(f'⭐ 最良を更新 CER {v * 100:.2f}%')
 
+    class DirectSave(TorchCheckpointIO):
+        """保存を直接ファイルへ書き、読むときも使う所だけ読む。Lightning の標準は、保存の全体（全 24 層で約 5GB）を RAM の上に作るので、
+        RAM が約 13GB の Colab（T4）では保存のたびに落ちるおそれがある。書きかけを読まれない工夫は safe_save がしている。"""
+
+        def save_checkpoint(self, checkpoint, path, storage_options=None):
+            torch.save(checkpoint, path)
+
+        def load_checkpoint(self, path, *args, **kwargs):
+            return torch.load(path, map_location='cpu', weights_only=False, mmap=True)
+
     trainer = pl.Trainer(
         accelerator='gpu' if cuda else 'cpu', devices=world if cuda else 1,
         strategy=DDPStrategy(timeout=timedelta(minutes=15)) if (cuda and world > 1) else 'auto',  # 相手が落ちたら15分で諦める
@@ -622,7 +634,7 @@ def main():
         accumulate_grad_batches=a.accum, gradient_clip_val=1.0,
         val_check_interval=a.val_every * a.accum if a.val_every else 1.0, check_val_every_n_epoch=None if a.val_every else 1,
         num_sanity_val_steps=0, logger=False, enable_checkpointing=False, enable_progress_bar=False,
-        use_distributed_sampler=False, callbacks=[Guard()], log_every_n_steps=50,
+        use_distributed_sampler=False, callbacks=[Guard()], plugins=[DirectSave()], log_every_n_steps=50,
     )
     for mark in ('PAUSED', 'OOM', 'NAN', 'PLATEAU', 'DIVERGED'):
         if os.path.exists(os.path.join(a.ckpt_dir, mark)) and int(os.environ.get('LOCAL_RANK', '0')) == 0:

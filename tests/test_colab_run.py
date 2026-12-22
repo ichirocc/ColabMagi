@@ -39,6 +39,9 @@ json.dump({'gen': gen, 'progress': progress_all(S)}, open(f'{S}/PREV.json', 'w')
 open(f'{S}/STORE_GEN', 'w').write(str(gen + 1))
 if act == 'nothing':
     json.dump({'ok': False, 'error': 'boom'}, open(f'{ROOT}/working/result.json', 'w')); sys.exit(0)
+for m in ('PAUSED', 'DONE'):
+    if os.path.exists(f'{ST}/{m}'):
+        os.remove(f'{ST}/{m}')
 st = json.load(open(f'{ST}/train_state.json'))
 st['gs'] = st['gs'] + 100 if st.get('layers_changed') else 100
 st['layers_changed'] = {'from': 6, 'to': 12}
@@ -48,6 +51,7 @@ with zipfile.ZipFile(f'{ST}/last.ckpt', 'w') as z:
 print('📈 step', st['gs'], flush=True)
 if act == 'kill':
     os._exit(9)
+open(f'{ST}/{"PAUSED" if act == "pause" else "DONE"}', 'w').write(str(st['gs']))
 if act == 'end':
     open(f'{ST}/GATED', 'w').write('{}')
 json.dump({'ok': True, 'status': {'pause': 'paused', 'trained': 'trained', 'end': 'evaluated'}[act]}, open(f'{ROOT}/working/result.json', 'w'))
@@ -112,7 +116,7 @@ def colab(tmp_path, monkeypatch):
     src = tmp_path / 'src'; (src / 'state').mkdir(parents=True)
     (src / 'STORE_ID').write_text('magi-asr-store'); (src / 'STORE_GEN').write_text('7')
     (src / 'PREV.json').write_text('{"gen": 6, "progress": {}}')
-    (src / 'state' / 'DATA_ID').write_text('d')
+    (src / 'state' / 'DATA_ID').write_text('d'); (src / 'state' / 'PAUSED').write_text('22639')
     (src / 'state' / 'train_state.json').write_text('{"gs": 22639}')
     with zipfile.ZipFile(src / 'state' / 'last.ckpt', 'w') as z:
         z.writestr('gs', '22639')
@@ -199,6 +203,16 @@ def test_upload_fails_then_resume(colab):
     assert colab.store()[1:] == (12, 200)
     assert 'この Colab に残っていた途中経過から再開します' in open(ca.LOG, encoding='utf-8').read()
     assert not os.path.exists(ca.LEFT)
+
+
+def test_old_marks_do_not_come_back(colab):
+    """途中経過（印の無い、動いている最中のもの）を今の保管場所に重ねるとき、保管場所に残っている前の区切りの印（PAUSED = 22639）を
+    持ち込まない。持ち込むと、進み具合を古い歩数で数えてしまう。"""
+    colab.kaggle.fail['version magi-asr-store'] = 3
+    assert colab.run('kill', 'end') == 1 and os.path.exists(ca.KOUT + '/store/state/last.ckpt')
+    assert colab.run('nothing', 'nothing') == 1
+    given = ca.ka.pack_info(f'{ca.KIN}/{ca.ka.STORE_SLUG}/asr_store.pack')['progress']['state']
+    assert (given['layers'], given['gs'], given['status']) == (12, 100, '')
 
 
 def test_upload_reported_as_failed_but_arrived(colab):

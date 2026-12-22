@@ -4,7 +4,7 @@ name: Colab と同じ中身で音声の学習が始まるか
 on:
   push:
     branches: ['claude/project-thread-eqbu74']
-    paths: ['asr/colab_env_check.py', '.github/workflows/asr-colab-env.yml']
+    paths: ['asr/colab_env_check.py', 'asr/train_asr.py', '.github/workflows/asr-colab-env.yml']
   workflow_dispatch:
 
 permissions:

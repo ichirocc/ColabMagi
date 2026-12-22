@@ -34,6 +34,9 @@ jobs:
           sudo rm -rf /var/lib/docker /var/lib/containerd &
           wait
           sudo systemctl start containerd docker
+          # GPU の無いこの機械では、本物なら GPU に置くもの（重み・最適化の状態）も RAM に載る。16GB では足りないので、足りない分をディスクに逃がす
+          sudo fallocate -l 24G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
+          free -g
           df -h / | cat
       - name: Colab のイメージを取る
         run: time docker pull -q "$IMAGE"

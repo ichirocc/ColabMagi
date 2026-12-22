@@ -16,6 +16,7 @@ import glob
 import json
 import os
 import re
+import resource
 import shutil
 import sys
 
@@ -42,6 +43,7 @@ PRETEND = r'''
     st = json.load(open(f'{STATE}/train_state.json'))
     st['layers_changed'], st['gs'] = {'from': 6, 'to': 12}, 1
     json.dump(st, open(f'{STATE}/train_state.json', 'w'))
+    os.remove(f'{STATE}/PAUSED')  # 本物の学習も、始めに前の印を消す
     res['status'], res['ok'] = 'paused', True
 '''
 
@@ -102,6 +104,8 @@ def main() -> int:
     print('保管場所へ送るはずだったもの（GB）:', json.dumps(sent, ensure_ascii=False))
     left = [d for d in (ca.STORE_NOW, ca.STORE_NEW, ca.LEFT, ca.OVERLAY) if os.path.exists(d)]
     print(f'片付け残し: {left or "なし"} / ディスクの空き {shutil.disk_usage("/").free / 1e9:.0f}GB / 取り込んだもの {len(glob.glob(ca.KIN + "/**", recursive=True))} 個')
+    ram = os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES')
+    print(f'一番大きいプログラムが使ったメモリ {resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * 1024 / 1e9:.1f}GB / この機械の RAM {ram / 1e9:.1f}GB')
     now = sent[0][1]['progress']['state'] if len(sent) == 1 and sent[0][0] == ca.ka.STORE_SLUG else {}
     good = rc == 0 and not left and (now.get('layers'), now.get('gs')) == ((24, 2) if train else (12, 1))
     if not good:

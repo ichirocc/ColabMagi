@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import os
 import re
@@ -57,6 +58,7 @@ KERNEL, OVERLAY = '/content/asr_k', '/content/overlay'                  # 学習
 STORE_NOW, STORE_NEW = '/content/store_now', '/content/store_new'       # 戻すときの、今の保管場所 / 新しい版
 LOG = '/content/asr_colab.log'
 LEG_H = 2.0          # ドライブに写せないときに、保管場所へ戻す間隔
+MARKS = ('PAUSED', 'DONE', 'OOM', 'NAN', 'PLATEAU', 'DIVERGED')  # 学習側が残す印（再開すると消える）
 LEG_MIN_H = 1.2      # 残りがこれより短ければ、次の区切りは始めない（準備と、最後の判定のための時間が要る）
 T0 = time.time()
 
@@ -385,7 +387,7 @@ def mirror_to_drive(store_out: str, drive_store: str, seen: dict, two: bool = Tr
             behind.add(folder)
             log(f'⚠️ ドライブへ写せませんでした（{rel}）:', repr(e)[:150])
     # 一時停止・完了の印は消えることがある（再開時）→ 消えたものはドライブからも消す
-    for mark in ('PAUSED', 'DONE', 'OOM', 'NAN', 'PLATEAU', 'DIVERGED'):
+    for mark in MARKS:
         d = os.path.join(drive_store, 'state', mark)
         if os.path.exists(d) and not os.path.exists(os.path.join(store_out, 'state', mark)):
             os.remove(d)
@@ -540,6 +542,10 @@ def run(max_hours: float, sha: str, use_drive: bool = True, after: str = '') -> 
             shutil.rmtree(tmp, ignore_errors=True)
             with tarfile.open(pack) as t:
                 t.extractall(tmp, filter='fully_trusted')
+            for old in glob.glob(f'{tmp}/state*/*'):  # 途中経過の側に無い印は、前の区切りの古いもの（残すと、進み具合を古い歩数で数える）
+                now = os.path.join(overlay, os.path.relpath(old, tmp))
+                if os.path.basename(old) in MARKS and not (os.path.exists(now) and os.path.getsize(now)):
+                    os.remove(old)
             for root, _, files in os.walk(overlay):
                 for f in files:
                     src = os.path.join(root, f)

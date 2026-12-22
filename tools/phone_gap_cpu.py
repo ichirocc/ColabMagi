@@ -3,6 +3,7 @@
 スマホの点とは限らない。同じ計算エンジン（llama.cpp）・同じ問題・同じ採点で 2 つの違いを別々に測る。
 
   訳す:   python tools/phone_gap_cpu.py gen <作業フォルダ> <モデル.gguf> <追加学習.gguf | none> <train | app | app_hist> <出力.jsonl> [flores=300 blind=600 ...] [分割 i/n]
+  意味の近さの点を足す: python tools/phone_gap_cpu.py mx <作業フォルダ> <出力.jsonl> <採点モデルの置き場> [gen と同じ問題数]
   比べる: python tools/phone_gap_cpu.py report <作業フォルダ> 基準=<出力.jsonl> 名前=<出力.jsonl> ...   （同じ名前を何度も書くと分割ぶんを合わせる）
 <追加学習.gguf> は「a.gguf@0.7」で強さ、「a.gguf@0.5+b.gguf@0.5」で 2 つの混ぜ合わせ
 プロンプトの形: train = 学習と判定、app = アプリ（会話の履歴なし）、app_hist = アプリ（前の会話 3 組つき。アプリが履歴を付ける日本語↔ネパール語だけ）
@@ -20,8 +21,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'
 
 DIRS = ['ja->ne', 'ne->ja', 'ja->vi', 'vi->ja']
 SETS = {'flores': 300, 'care_ref': 10 ** 6, 'field_reg': 10 ** 6, 'weak': 10 ** 6, 'glossary': 10 ** 6, 'fresh': 10 ** 6, 'blind': 600,
-        'dev': 0, 'care_new': 0}  # dev = 判定に入れていない開発用の問題（追加学習の強さ選びと同じもの。lora_strength.dev_items）/ care_new = そのうち新しく書いた介護の文だけ
-CHRF_SETS = ('flores', 'care_ref', 'fresh', 'dev', 'care_new')  # 正解訳との近さで測るセット（fresh = アプリの会話集などから抜いた、まっさらな問題）
+        'dev': 0, 'care_new': 0, 'field': 0}  # dev = 判定に入れていない開発用の問題（追加学習の強さ選びと同じもの。lora_strength.dev_items）/ care_new = そのうち新しく書いた介護の文だけ /
+                                              # field = 現場の誤りの型（学習に使わない対。lora_strength.field_held）
+CHRF_SETS = ('flores', 'care_ref', 'fresh', 'dev', 'care_new', 'field')  # 正解訳との近さで測るセット（fresh = アプリの会話集などから抜いた、まっさらな問題）
 TAG = '<|plamo:tag|>'
 
 
@@ -58,6 +60,9 @@ def load_items(work: str, sizes: dict) -> list:
             import lora_strength as LS
             rows = LS.dev_items(P, work, work, pipe, {**LS.DEFAULTS, **((cfg.get('training') or {}).get('lora_strength') or {})})
             add(name, [r for r in rows if name == 'dev' or r['set'] == name])
+    if sizes.get('field'):
+        import lora_strength as LS
+        add('field', LS.field_held(LS._read([os.path.join(work, 'distill_cpo_claude.jsonl')])))
     if sizes.get('blind'):
         with open(os.path.join(work, 'eval_benchmark_2000.json'), encoding='utf-8') as f:
             rows = json.load(f)['items']
@@ -181,16 +186,54 @@ class Llama:
         return outs
 
 
-def gen(argv: list) -> int:
-    work, model, lora, form, out = argv[:5]
+def _sizes(args: list) -> tuple:
+    """「flores=300 blind=600 0/2」→ (問題数, (何番目, 分割数))"""
     sizes, shard = dict(SETS), (0, 1)
-    for a in argv[5:]:
+    for a in args:
         if '=' in a:
             k, v = a.split('=')
             assert k in SETS, f'セット名が違います: {k}'
             sizes[k] = int(v)
         else:
             shard = tuple(int(x) for x in a.split('/'))
+    return sizes, shard
+
+
+def mx(argv: list) -> int:
+    """gen の出力に、意味の近さの点（公開の採点モデル MetricX-24。0 = 誤りなし 〜 25）を足す。正解の訳がある問題だけ。"""
+    import subprocess
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'runner'))
+    import jax
+    import jax.numpy as jnp
+    import jax_metricx as X
+    import numpy as np
+    work, path, folder = argv[:3]
+    items = {x['id']: x for x in load_items(work, _sizes(argv[3:])[0]) if x['row'].get('ref')}
+    with open(path, encoding='utf-8') as f:
+        rows = [json.loads(ln) for ln in f]
+
+    def get(url: str, to: str) -> str:
+        if not os.path.isfile(to):
+            subprocess.run(['curl', '-fsSL', '--retry', '5', '--create-dirs', '-o', to, url], check=True)
+        return to
+    weights, spm = X.fetch(folder, get)
+    with open('/proc/cpuinfo') as f:
+        fast = 'amx_bf16' in f.read()
+    t0, tok, ask = time.time(), X.Tokens(spm), [r for r in rows if r['id'] in items]
+    p, f = jax.tree.map(jnp.asarray, X.load(weights, jnp.bfloat16 if fast else jnp.float32)), jax.jit(X.score)
+    for part, ids, n in X.batches([tok(items[r['id']]['src'], r['pred'], items[r['id']]['row']['ref']) for r in ask], 16):
+        s = np.asarray(f(p, ids, n))
+        for j, i in enumerate(part):
+            ask[i]['mx'] = round(float(s[j]), 4)
+    with open(path, 'w', encoding='utf-8') as f:
+        f.writelines(json.dumps(r, ensure_ascii=False) + '\n' for r in rows)
+    print(f'✅ 意味の近さ {len(ask)} 問 {time.time() - t0:.0f} 秒')
+    return 0
+
+
+def gen(argv: list) -> int:
+    work, model, lora, form, out = argv[:5]
+    sizes, shard = _sizes(argv[5:])
     assert form in ('train', 'app', 'app_hist'), 'プロンプトの形は train・app・app_hist'
     import reboot_v2_pipeline as P
     items = load_items(work, sizes)
@@ -206,7 +249,7 @@ def gen(argv: list) -> int:
     t0 = time.time()
     eng = Llama(model, None if lora == 'none' else lora)  # 「ファイル@0.7」= 追加学習を 0.7 倍の強さで効かせる
     scale = '+'.join(x.partition('@')[2] or '1' for x in lora.split('+'))
-    preds = eng.translate(prompts, [256 if x['set'] in ('flores', 'care_ref', 'dev', 'care_new') else 128 for x in items], log=200)
+    preds = eng.translate(prompts, [256 if x['set'] in ('flores', 'care_ref', 'dev', 'care_new', 'field') else 128 for x in items], log=200)
     with open(out, 'w', encoding='utf-8') as f:
         for x, p in zip(items, preds):
             f.write(json.dumps({'id': x['id'], 'pred': p}, ensure_ascii=False) + '\n')
@@ -269,4 +312,4 @@ def report(argv: list) -> int:
 
 
 if __name__ == '__main__':
-    sys.exit({'gen': gen, 'report': report}[sys.argv[1]](sys.argv[2:]))
+    sys.exit({'gen': gen, 'mx': mx, 'report': report}[sys.argv[1]](sys.argv[2:]))

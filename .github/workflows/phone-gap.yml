@@ -1,5 +1,6 @@
 # スマホで動く形（4 ビット圧縮・アプリのプロンプト）と、学習・判定で使う形との差を GitHub の計算機（CPU）で測る。GPU の枠は使わない
 # 起動: tools/phone_gap_run.json を push する（key = 受け取る側の公開鍵、conds = 条件、shards = 分割数、sizes = 問題数）
+#   metricx = true なら、訳に意味の近さの点（MetricX-24）も足す
 #   条件は「モデル-追加学習-プロンプト」: モデル f16（圧縮なし）/ q4km（アプリと同じ）、
 #   追加学習 lora（本番）/ cand（直近のラウンドの候補）/ phase（Phase 1 だけ終えた時点）/ none（なし）/ lora70・cand70（強さ 0.70 倍）/ mix25（候補 25% ＋ 本番 75%）/ try_a1（保管場所の adapter_try_a1.safetensors）、
 #   プロンプト train / app / app_hist
@@ -51,7 +52,7 @@ jobs:
             '*eval_benchmark_glossary_50.jsonl' '*eval_benchmark_fresh_judge.jsonl' '*external_bench_flores200_devtest_4dir.jsonl.gz' \
             '*personal_lora_reboot_v2.gguf' '*external_bench_flores200_dev_4dir.jsonl.gz' '*human_phrases_dev_ja_ne.jsonl' \
             '*build/reboot_v2_val.jsonl' '*build/reboot_v2_phase1_train.jsonl' '*build/reboot_v2_phase2_train.jsonl' \
-            '*adapter_reboot_v2_phase1/adapter_*'
+            '*adapter_reboot_v2_phase1/adapter_*' '*distill_cpo_claude.jsonl'
           tar -xf store.pack -C w --wildcards '*adapter_try_*.safetensors' '*adapter_production_current/adapter_config.json' 2>/dev/null || true
           W=$(dirname "$(find w -name personal_lora.gguf | head -1)")
           cp "$GITHUB_WORKSPACE/pipeline/reboot_v2_rules.json" "$W/"
@@ -123,6 +124,10 @@ jobs:
           ARGS=$(python -c "import json; r = json.load(open('tools/phone_gap_run.json')); print(' '.join(f'{k}={v}' for k, v in r['sizes'].items()), '$I/' + str(r['shards']))")
           grep -m1 'model name' /proc/cpuinfo
           python tools/phone_gap_cpu.py gen /tmp/w "/tmp/pg/$MODEL_FILE.gguf" "$L" "$FORM" "/tmp/out.jsonl" $ARGS
+          if [ "$(python -c "import json; print(int(bool(json.load(open('tools/phone_gap_run.json')).get('metricx'))))")" = 1 ]; then
+            pip install -q torch --index-url https://download.pytorch.org/whl/cpu; pip install -q jax sentencepiece
+            python tools/phone_gap_cpu.py mx /tmp/w /tmp/out.jsonl /tmp/mx $ARGS 2>/tmp/mx.log || { grep -aoE '^[A-Za-z_.]*(Error|Exception)' /tmp/mx.log | tail -n 1; echo '意味の近さの採点はできませんでした（訳だけ渡します）'; }
+          fi
           python - <<'PY'
           import base64, json, os, sys
           sys.path.insert(0, 'tools')

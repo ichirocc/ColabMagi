@@ -86,3 +86,17 @@ def test_fresh_set_uses_only_rows_with_reference(tmp_path):
     runs = {'a': {'fresh:0': 'क'}, 'b': {'fresh:0': 'ख'}}
     out = Q.score(str(tmp_path), items, runs)['fresh']
     assert out['a']['chrf']['all'] == 100.0 and out['b']['diff']['overall']['delta'] < 0
+
+
+def test_field_set_is_held_out_from_later_pairs(tmp_path):
+    import shutil
+    import lora_strength as LS
+    shutil.copy(os.path.join(HERE, '..', 'pipeline', 'reboot_v2_rules.json'), tmp_path)
+    pair = lambda k, i: {'src_lang': 'ne', 'tgt_lang': 'ja', 'source': f'{k}{i}', 'chosen': f'正{i}', 'rejected': f'誤{i}', 'domain': k}
+    rows = [pair('claude_r4_a', i) for i in range(7)] + [pair('claude_r5_b', i) for i in range(3)] + [pair('claude_t1_day', i) for i in range(9)] + [{'domain': 'claude_r4_a', 'source': 'x', 'src_lang': 'ne', 'tgt_lang': 'ja'}]
+    with open(tmp_path / 'distill_cpo_claude.jsonl', 'w', encoding='utf-8') as f:
+        f.writelines(json.dumps(r, ensure_ascii=False) + '\n' for r in rows)
+    items = Q.load_items(str(tmp_path), {**{k: 0 for k in Q.SETS}, 'field': 1000})
+    got = sorted(x['src'][:11] for x in items)
+    assert got == ['claude_r4_a'] * 3 + ['claude_r5_b'] and all(x['row']['bad'].startswith('誤') for x in items)  # 型ごとに 3 分の 1（切り上げ）、前からある型と片方だけの行は使わない
+    assert len(LS.field_held(rows, per_dir=2)) == 2

@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -62,6 +63,23 @@ def dev_items(P, work_dir: str, out_dir: str, pipe: dict, sc: dict) -> list:
     out += [x for g in care.values() if len(g) >= int(sc['min_per_dir']) for x in g]  # 数問しかない方向は点がぶれるので使わない
     new = _read([os.path.join(os.path.dirname(os.path.abspath(__file__)), sc.get('care_new_file') or '-')])
     return out + [{'set': 'care_new', 'sl': d[:2], 'tl': d[-2:], 'src': r[d[:2]], 'ref': r[d[-2:]]} for d in dirs for r in new]
+
+
+LATE = r'claude_r[4-9]_'  # 12-22 に昇格した本番の学習より後に作った対の型
+
+
+def field_held(pairs: list, per_dir: int = 60) -> list:
+    """現場の誤りの型の問題。今の本番が学習に使っていない Claude の対（LATE の型）を、型が偏らないよう方向ごとに取り分け、正しい訳を正解・誤った訳を bad にする。
+    ここに入れた文は強化学習に使わない（本番も新しい候補も、同じように初めて見る文で比べる）。どの型も 3 分の 2 は学習に残す。"""
+    by = {}
+    for r in pairs:
+        if re.match(LATE, r.get('domain') or '') and r.get('chosen') and r.get('rejected'):
+            by.setdefault((r['src_lang'], r['tgt_lang']), {}).setdefault(r['domain'], []).append(r)
+    out = []
+    for _, kinds in sorted(by.items()):
+        qs = [sorted(v, key=lambda r: hashlib.md5(r['source'].encode('utf-8')).hexdigest())[:-(-len(v) // 3)] for _, v in sorted(kinds.items())]
+        out += [q[j] for j in range(max(map(len, qs))) for q in qs if j < len(q)][:per_dir]
+    return [{'set': 'field', 'sl': r['src_lang'], 'tl': r['tgt_lang'], 'src': r['source'], 'ref': r['chosen'], 'bad': r['rejected']} for r in out]
 
 
 def table_row(sacrebleu, items: list, preds: list) -> dict:

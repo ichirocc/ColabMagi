@@ -344,8 +344,16 @@ final class Keeper {
 
     // ---- ページからの知らせ ----
 
+    /** 裏に回っても、ページには「見えている」と伝え続ける窓。GeckoView は、描く場所が消えるたびに「見えていない」を送ろうとする。 */
+    private static final class KeptSession extends GeckoSession {
+        @Override
+        public void setActive(boolean active) {
+            super.setActive(true);
+        }
+    }
+
     private GeckoSession newSession() {
-        GeckoSession s = new GeckoSession();
+        GeckoSession s = new KeptSession();
         s.setPromptDelegate(prompts);
         s.setPermissionDelegate(permissions);
         s.setNavigationDelegate(new GeckoSession.NavigationDelegate() {

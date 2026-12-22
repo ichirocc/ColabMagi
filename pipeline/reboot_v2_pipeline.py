@@ -2728,6 +2728,42 @@ def _build_onpolicy_cpo_pairs(model, tokenizer, rows, cfg: dict, stop_ids, init_
     return out, info
 
 
+def _cpo_unlearned(idx: list, gaps: list, cpo_cfg: dict, seed: int) -> list:
+    """学ばせる対の番号。hard_gap があれば、差（正しい訳 − 誤った訳 の 1 語あたりの対数確率）がそれより小さい = まだ見分けられていない対だけと、
+    忘れないように残りの easy_share の割合。もう見分けられる対まで何周も学ばせると、正しい訳の丸暗記が進んで、ほかの文の訳が悪くなる（2026-12-22 の 8 回目）。"""
+    import random
+    hard = cpo_cfg.get('hard_gap')
+    if hard is None:
+        return list(idx)
+    rng, easy = random.Random(seed + 13), float(cpo_cfg.get('easy_share', 0.0))
+    return [i for i, g in zip(idx, gaps) if (rng.random() < easy) | (g < float(hard))]
+
+
+def _cpo_keep_batches(tokenizer, rows: list, keep_cfg: dict, stop_ids: list, max_seq_len: int, seed: int) -> list:
+    """「訳し方を変えたくない文」の束。[(文の番号の列, プロンプトの長さ), ...] の一覧で、長さの近いものどうし・並びは決まった順。"""
+    import random
+    enc = []
+    for r in _opsd_pick_sources(rows, int(keep_cfg.get('rows', 600)), seed + 17):
+        p = tokenizer(_build_pfml3_prefix(r, drop_glossary=True), add_special_tokens=True).input_ids
+        y = tokenizer(r['target'].strip(), add_special_tokens=False).input_ids + stop_ids
+        if len(p) + len(y) <= min(max_seq_len, int(keep_cfg.get('max_len', 256))):
+            enc.append((p + y, len(p)))
+    enc.sort(key=lambda e: len(e[0]))
+    n = max(1, int(keep_cfg.get('batch', 4)))
+    out = [enc[i:i + n] for i in range(0, len(enc), n)]
+    random.Random(seed + 19).shuffle(out)
+    return out
+
+
+def _cpo_keep_kl(logits, t_idx, t_lp):
+    """KL(学習前の自分 || いま)。上位 k 語と「その他」1 区分で測る。logits: [1, 語, 語彙] / t_idx, t_lp: [語, k]"""
+    import torch
+    s_lp = torch.log_softmax(logits[0].float(), dim=-1).gather(-1, t_idx)
+    p = t_lp.exp()
+    rest_t, rest_s = (1 - p.sum(-1)).clamp_min(1e-6), (1 - s_lp.exp().sum(-1)).clamp_min(1e-6)
+    return ((p * (t_lp - s_lp)).sum(-1) + rest_t * (rest_t.log() - rest_s.log())).mean()
+
+
 def _run_phase3_cpo(
     model,
     tokenizer,
@@ -2745,10 +2781,13 @@ def _run_phase3_cpo(
     prohib_num_eval_items: list = None,
     ckpt=None,
     ckpt_tag: str = '',
+    keep_rows: list = None,
 ):
     """Phase 3: Contrastive Preference Optimization (ALMA-R / CPO, Xu et al. ICML 2024).
     ckpt（_RoundCkpt）を渡すと、学習の最中も一定時間ごとに保存し、次の実行は同じ並び順の続きから学習する。
     参照モデル不要（VRAM増0）・長さ正規化・NLLアンカー付き・VAL損失安全ゲート付き。
+    hard_gap（rules）= まだ見分けられていない対だけを学ばせる（_cpo_unlearned）。
+    keep（rules）と keep_rows = 訳し方を変えたくない文。学習前の自分の確率（上位 top 語）に近いままにする（KL）。対の型だけを直し、ほかの文は動かさないため。
     """
     import copy, gc, math, random, time
     import torch
@@ -2834,12 +2873,10 @@ def _run_phase3_cpo(
 
     device = next(model.parameters()).device
 
-    def _eval_pref_acc(idx=None):
+    def _pair_gaps(idx) -> list:
+        """組ごとの差（正しい訳 − 誤った訳 の 1 語あたりの対数確率）。"""
         model.eval()
-        wins = 0
-        sub = encoded if idx is None else [encoded[i] for i in idx]
-        if not sub:
-            return 0.0
+        sub, out = [encoded[i] for i in idx], []
         with torch.no_grad():
             for i in range(0, len(sub), bs):
                 chunk = sub[i:i + bs]
@@ -2851,8 +2888,14 @@ def _run_phase3_cpo(
                 with torch.amp.autocast('cuda', dtype=torch.bfloat16, enabled=(has_cuda and use_bf16)):
                     c_lp = _cpo_seq_avg_logprob(model, c_ids, c_mask, plens)
                     r_lp = _cpo_seq_avg_logprob(model, r_ids, r_mask, plens)
-                wins += int((c_lp > r_lp).sum().item())
-        return wins / max(1, len(sub))
+                out += [float(x) for x in (c_lp.float() - r_lp.float()).cpu()]
+        return out
+
+    def _acc(gaps) -> float:
+        return sum(g > 0 for g in gaps) / max(1, len(gaps))
+
+    def _eval_pref_acc(idx) -> float:
+        return _acc(_pair_gaps(idx))
 
     # [ColabMagi 2026-12-21] 再開: この回の学習が途中まで進んだ保存があり、ペアの中身も同じなら、その続きから学習する
     import hashlib as _hl_ck
@@ -2870,11 +2913,13 @@ def _run_phase3_cpo(
     pre_pn = None
     if _part:
         pre_acc, h_pre, pre_pn = float(_part['pre_acc']), _part.get('h_pre'), _part.get('pre_pn')
+        learn_idx = [int(i) for i in _part.get('learn') or train_idx]
         backup_sd = {k: v.clone() for k, v in _pre_sd.items()}
-        print(f"⏯️ [Phase3:CPO] 学習の続きから再開: {int(_part['ep']) + 1}/{epochs} 周目の {int(_part['next'])}/{len(train_idx)} 組目から"
+        print(f"⏯️ [Phase3:CPO] 学習の続きから再開: {int(_part['ep']) + 1}/{epochs} 周目の {int(_part['next'])}/{len(learn_idx)} 組目から"
               f"（学習前pref_acc={pre_acc:.1%}）", flush=True)
     else:
-        pre_acc = _eval_pref_acc(train_idx)
+        _gaps = _pair_gaps(train_idx)
+        pre_acc, learn_idx = _acc(_gaps), _cpo_unlearned(train_idx, _gaps, cpo_cfg, seed)
         h_pre = _eval_pref_acc(hold_idx) if hold_idx else None
         # [Drive 12-19 準拠] 学習前に Dev159 の禁止/数字の問題を実際に訳させて誤り数を数える
         if cfg is not None and prohib_num_eval_items:
@@ -2885,12 +2930,41 @@ def _run_phase3_cpo(
         backup_sd = {k: v.detach().cpu().clone() for k, v in get_peft_model_state_dict(model).items()}
         if ckpt is not None:
             ckpt.put_tensors(ckpt.PRE, backup_sd)  # この回の学習前の重み（不採用のとき・再開のときに戻す先）
-    print(f'🎯 [Phase3:CPO] 開始: pairs={len(train_idx)}（忠実性の検証用に {len(hold_idx)} 組を取り置き）, ep={epochs}, lr={lr}, beta={beta}, nll_w={nll_w} | 学習前pref_acc={pre_acc:.1%}'
+    print(f'🎯 [Phase3:CPO] 開始: pairs={len(train_idx)}（うち学ばせる {len(learn_idx)} 組・忠実性の検証用に {len(hold_idx)} 組を取り置き）, ep={epochs}, lr={lr}, beta={beta}, nll_w={nll_w} | 学習前pref_acc={pre_acc:.1%}'
           + (f' | 検証用(禁止・数字) {h_pre:.1%}' if h_pre is not None else ''))
+
+    if not learn_idx and epochs:
+        print('ℹ️ [Phase3:CPO] まだ見分けられていない対がありません → この回は学習しません')
+        return post_p2_loss, pre_acc, False
+
+    # 訳し方を変えたくない文: 学習前の自分の確率（上位 top 語）を先に計算しておく
+    keep_cfg = cpo_cfg.get('keep') or {}
+    keep_w, keep_top = float(keep_cfg.get('weight', 1.0)), int(keep_cfg.get('top', 32))
+    keep = _cpo_keep_batches(tokenizer, keep_rows, keep_cfg, stop_tok_ids, max_seq_len, seed) if (keep_rows and keep_cfg.get('enabled') and keep_w > 0) else []
+
+    def _keep_logits(batch):
+        ids, mask = _collate_side([x for x, _ in batch])
+        with torch.amp.autocast('cuda', dtype=torch.bfloat16, enabled=(has_cuda and use_bf16)):
+            lg = model(input_ids=ids.to(device), attention_mask=mask.to(device)).logits
+        return torch.cat([lg[j, n - 1:len(x) - 1] for j, (x, n) in enumerate(batch)]).unsqueeze(0)  # 訳の位置だけ [1, 語, 語彙]
+
+    keep_ref = []
+    if keep:
+        _now_sd = {k: v.detach().cpu().clone() for k, v in get_peft_model_state_dict(model).items()} if _part else None
+        if _part:
+            set_peft_model_state_dict(model, backup_sd)  # 再開: 手本は「学習前の重み」のもの
+        model.eval()
+        with torch.no_grad():
+            for b in keep:
+                v, ix = torch.log_softmax(_keep_logits(b)[0].float(), dim=-1).topk(min(keep_top, len(tokenizer)), dim=-1)
+                keep_ref.append((ix.cpu(), v.cpu()))
+        if _part:
+            set_peft_model_state_dict(model, _now_sd)
+        print(f'⚓ [Phase3:CPO] 訳し方を変えたくない文 {sum(map(len, keep))} 件（学習前の上位 {keep_top} 語の確率に近いままにする・重み {keep_w}）')
 
     trainable = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable, lr=lr, weight_decay=wd)
-    total_steps = max(1, math.ceil(len(train_idx) * epochs / (bs * grad_accum)))
+    total_steps = max(1, math.ceil(len(learn_idx) * epochs / (bs * grad_accum)))
     warmup_steps = max(1, int(total_steps * warmup_ratio))
 
     def _lr_lambda(step):
@@ -2918,11 +2992,11 @@ def _run_phase3_cpo(
     def _slice(ep_i, next_i, ep_loss_v, ep_n_v):
         if ckpt is not None and ckpt.tick(model, ckpt_tag, {
                 'sig': _enc_sig, 'ep': ep_i, 'next': next_i, 'micro': micro, 'opt_steps': _opt_steps, 'ep_loss': ep_loss_v,
-                'ep_n': ep_n_v, 'pre_acc': pre_acc, 'h_pre': h_pre, 'pre_pn': pre_pn}, optimizer=optimizer):
+                'ep_n': ep_n_v, 'pre_acc': pre_acc, 'h_pre': h_pre, 'pre_pn': pre_pn, 'learn': learn_idx}, optimizer=optimizer):
             model.train()
 
     for ep in range(epochs):
-        order = list(train_idx)
+        order = list(learn_idx)
         rng.shuffle(order)
         ep_loss = 0.0
         ep_n = 0
@@ -2946,6 +3020,9 @@ def _run_phase3_cpo(
                 nll_loss = (-c_lp).mean()
                 loss = (pref_loss + nll_w * nll_loss) / grad_accum
             loss.backward()
+            if keep:  # 別に計算して足す（GPU メモリの山を低くする）
+                _k = micro % len(keep)
+                (keep_w * _cpo_keep_kl(_keep_logits(keep[_k]), keep_ref[_k][0].to(device), keep_ref[_k][1].to(device)) / grad_accum).backward()
             ep_loss += float((pref_loss + nll_w * nll_loss).detach().item()) * len(chunk)
             ep_n += len(chunk)
             micro += 1
@@ -4451,6 +4528,10 @@ def train_reboot_v1(
                                                    float(cpo_cfg.get('max_val_loss_increase', 0.02)),
                                                    float(cpo_cfg.get('more_passes_min_acc_gain', 0.01)))[0]:
                             _cpo_first = _max_cpo_rounds + 1
+                _keep_rows = []
+                if (cpo_cfg.get('keep') or {}).get('enabled') and os.path.isfile(P1_JSONL):  # 訳し方を変えたくない文は、ふだんの学習データから
+                    with open(P1_JSONL, encoding='utf-8') as _f:
+                        _keep_rows = [json.loads(_ln) for _ln in _f if _ln.strip()]
                 for _cpo_rd in (range(_cpo_first, _max_cpo_rounds + 1) if 'cpo' not in _ck_done else ()):
                     _rd_loss, _rd_acc, _rd_adopted = _run_phase3_cpo(
                         model=model,
@@ -4467,6 +4548,7 @@ def train_reboot_v1(
                         prohib_num_eval_items=_pn_eval_items,
                         ckpt=_ck,
                         ckpt_tag=f'cpo{_cpo_rd}',
+                        keep_rows=_keep_rows,
                     )
                     if _max_cpo_rounds > 1:
                         print(f'🔁 [Phase3:CPO {_cpo_rd}/{_max_cpo_rounds} 回目] eval_loss={_rd_loss:.4f}, pref_acc={_rd_acc:.3f}, 採用={_rd_adopted}')

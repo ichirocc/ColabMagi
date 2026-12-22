@@ -61,17 +61,49 @@ CPO_CFG = {'enabled': True, 'num_train_epochs': 2, 'batch_size': 2, 'grad_accum'
            'max_val_loss_increase': 9.0, 'faith_holdout_frac': 0.0}
 
 
-def _cpo(model, tok, ck=None, tag=''):
-    return P._run_phase3_cpo(model=model, tokenizer=tok, cpo_rows=[dict(r) for r in CPO_ROWS], cpo_cfg=CPO_CFG, max_seq_len=96,
+def _cpo(model, tok, ck=None, tag='', **cfg):
+    return P._run_phase3_cpo(model=model, tokenizer=tok, cpo_rows=[dict(r) for r in CPO_ROWS], cpo_cfg={**CPO_CFG, **cfg}, max_seq_len=96,
                              eval_fn=lambda: 0.5, post_p2_loss=0.5, use_bf16=False, has_cuda=False, require_improvement=False,
-                             ckpt=ck, ckpt_tag=tag)
+                             ckpt=ck, ckpt_tag=tag, keep_rows=KEEP_ROWS)
 
 
-@pytest.mark.parametrize('cut_n', [1, 3, 6])
-def test_cpo_cut_mid_training_resumes_to_same_weights(tmp_path, monkeypatch, cut_n):
+KEEP_ROWS = [{'src_lang': a, 'tgt_lang': b, 'source': s + 'x', 'target': t} for a, b, s, t in ROWS]
+KEEP = {'enabled': True, 'rows': 8, 'batch': 2, 'top': 8, 'weight': 1.0}
+
+
+def test_only_pairs_not_yet_told_apart_are_learned():
+    idx, gaps = [3, 5, 8, 9], [0.2, 1.4, -0.5, 1.0]
+    assert P._cpo_unlearned(idx, gaps, {}, 1) == idx                                  # 指定が無ければ全部
+    assert P._cpo_unlearned(idx, gaps, {'hard_gap': 1.0}, 1) == [3, 8]
+    assert P._cpo_unlearned(idx, gaps, {'hard_gap': 1.0, 'easy_share': 1.0}, 1) == idx  # 残りも全部混ぜる
+
+
+def test_keep_kl_is_zero_at_start_and_pulls_back():
+    torch = pytest.importorskip('torch')
+    torch.manual_seed(0)
+    ref = torch.randn(1, 5, 50)
+    v, ix = torch.log_softmax(ref[0], -1).topk(8, -1)
+    assert float(P._cpo_keep_kl(ref, ix, v)) == pytest.approx(0, abs=1e-5)
+    now = (ref + torch.randn_like(ref)).requires_grad_(True)
+    opt, first = torch.optim.Adam([now], lr=0.05), None
+    for _ in range(200):
+        loss = P._cpo_keep_kl(now, ix, v)
+        first = first or float(loss)
+        opt.zero_grad(); loss.backward(); opt.step()
+    assert first > 0.1 and float(loss) < 0.01 * first
+
+
+def test_nothing_to_learn_leaves_weights(tmp_path):
     m, tok = _model(tmp_path)
     w0 = _sd(m)
-    ref = _cpo(m, tok)
+    assert _cpo(m, tok, hard_gap=-99.0)[2] is False and _same(w0, _sd(m))
+
+
+@pytest.mark.parametrize('cut_n,cfg', [(1, {}), (3, {}), (6, {}), (3, {'hard_gap': 0.05, 'easy_share': 0.5, 'keep': KEEP})])
+def test_cpo_cut_mid_training_resumes_to_same_weights(tmp_path, monkeypatch, cut_n, cfg):
+    m, tok = _model(tmp_path)
+    w0 = _sd(m)
+    ref = _cpo(m, tok, **cfg)
     assert ref[2] is True and not _same(w0, _sd(m))          # 採用され、重みが動いた
     w_ref = _sd(m)
 
@@ -81,7 +113,7 @@ def test_cpo_cut_mid_training_resumes_to_same_weights(tmp_path, monkeypatch, cut
     ck = P._RoundCkpt(str(work), 'fp', True)
     monkeypatch.setattr(P, '_MID_SAVE', _cut_after(cut_n, ck.dir, str(keep)))
     with pytest.raises(_Cut):
-        _cpo(m2, tok, ck, 'cpo1')
+        _cpo(m2, tok, ck, 'cpo1', **cfg)
 
     work2 = tmp_path / 'work2'                               # 新しい Colab: 保管場所にあるものだけで再開
     shutil.copytree(keep, work2 / P.ROUND_CKPT_DIR)
@@ -90,7 +122,7 @@ def test_cpo_cut_mid_training_resumes_to_same_weights(tmp_path, monkeypatch, cut
     monkeypatch.setattr(P, '_MID_SAVE', lambda msg: None)
     st = ck3.load(m3)
     assert st['partial']['tag'] == 'cpo1' and (st['partial']['ep'], st['partial']['next']) != (0, 0)
-    out = _cpo(m3, tok, ck3, 'cpo1')
+    out = _cpo(m3, tok, ck3, 'cpo1', **cfg)
     assert out == pytest.approx(ref) and _same(w_ref, _sd(m3))
 
 

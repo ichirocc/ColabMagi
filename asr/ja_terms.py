@@ -1,0 +1,179 @@
+"""アプリの「用語の強調」（介護の用語を聞き取りやすくする加点）の効果を測る。
+
+  python -m asr.ja_terms voice  --out voice --shard 0/3        介護の文（asr/app_terms/sentences.txt）を VOICEVOX で声にする
+  python -m asr.ja_terms list   --ev ev --voice voice --out x --shard 0/4   静か・雑音ありの音声と、普通の会話の音声を並べる
+  python -m asr.ja_terms report --out x                                      用語の正解率と、普通の会話での間違い（x/list.json と x/out.jsonl）
+
+声は VOICEVOX（四国めたん、春日部つむぎ、玄野武宏、青山龍星、No.7、ナースロボ＿タイプＴ、雀松朱司、麒ヶ島宗麟）。測るためだけに使う。
+文字にするのは、アプリの実行部に asr/app_terms/parakeet_terms.rs を足したもの（1 回の計算で設定を何通りも試す）。
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import glob
+import json
+import os
+import random
+import re
+import unicodedata
+import urllib.parse
+import urllib.request
+
+import numpy as np
+
+SR = 16000
+HERE = os.path.dirname(os.path.abspath(__file__))
+VOICES = (2, 8, 11, 13, 29, 47, 52, 53)
+PER_SENTENCE = 3
+MARK = re.compile(r'([\[{])([^|\]}]+)\|([^\]}]+)[\]}]')
+
+
+def sentences():
+    """[(正解の文, [用語の書き方…], 読みに直す部品)]"""
+    out = []
+    for l in open(f'{HERE}/app_terms/sentences.txt', encoding='utf-8'):
+        l = l.strip()
+        if l and l[0] != '#':
+            out.append((MARK.sub(lambda m: m[2].split('/')[0], l), [m[2].split('/') for m in MARK.finditer(l) if m[1] == '['], l))
+    return out
+
+
+def kata(s):
+    return ''.join(chr(ord(c) + 96) if 'ぁ' <= c <= 'ゖ' else c for c in s)
+
+
+ROWS = {'ア': 'アカサタナハマヤラワガザダバパャァ', 'イ': 'イキシチニヒミリギジヂビピィ', 'ウ': 'ウクスツヌフムユルグズヅブプュゥヴ',
+        'エ': 'エケセテネヘメレゲゼデベペェ', 'オ': 'オコソトノホモヨロヲゴゾドボポョォ'}
+VOWEL = {c: v for v, cs in ROWS.items() for c in cs}
+
+
+def sound(s):
+    """長い音の書き方をそろえる（セイシキ = セエシキ = セーシキ）。"""
+    out = ''
+    for c in s:
+        v = VOWEL.get(out[-1]) if out else None
+        if c == 'ー' and v:
+            c = v
+        elif c == 'イ' and v == 'エ':
+            c = 'エ'
+        elif c == 'ウ' and v == 'オ':
+            c = 'オ'
+        out += c
+    return out.replace('ヅ', 'ズ').replace('ヂ', 'ジ')
+
+
+def voice(out, shard, url='http://127.0.0.1:50021'):
+    def post(path, body=None, **q):
+        r = urllib.request.Request(f'{url}/{path}?{urllib.parse.urlencode(q)}', data=json.dumps(body).encode() if body else b'', headers={'Content-Type': 'application/json'})
+        return urllib.request.urlopen(r, timeout=120).read()
+
+    i0, n = map(int, shard.split('/'))
+    os.makedirs(out, exist_ok=True)
+    kana = 0
+    for i, (_, _, raw) in enumerate(sentences()):
+        for j in range(PER_SENTENCE):
+            k = i * PER_SENTENCE + j
+            if k % n != i0:
+                continue
+            v = VOICES[(i + j * 3) % len(VOICES)]
+            # 漢字のまま読ませ、読みが違う用語だけ片仮名にする
+            plain = MARK.sub(lambda m: m[2].split('/')[0], raw)
+            heard = sound(re.sub(r"[^ァ-ヴー]", '', json.loads(post('audio_query', text=plain, speaker=v))['kana']))
+
+            def pick(m):
+                nonlocal kana
+                ok = sound(kata(m[3])) in heard
+                kana += not ok
+                return m[2].split('/')[0] if ok else kata(m[3])
+            q = json.loads(post('audio_query', text=MARK.sub(pick, raw), speaker=v))
+            q.update(outputSamplingRate=SR, outputStereo=False, speedScale=(1.0, 1.15, 1.3)[j])     # 現場の話し方は速め
+            open(f'{out}/{i:03d}_{v}.wav', 'wb').write(post('synthesis', q, speaker=v))
+    print('片仮名で読ませた用語', kana)
+
+
+def listing(ev, vdir, out, shard):
+    import soundfile as sf
+    from asr.ja_compare import fit, load, mix
+    i0, n = map(int, shard.split('/'))
+    os.makedirs(out, exist_ok=True)
+    rng = random.Random(1)
+    noise = [sf.read(p, dtype='float32')[0] for k in ('cafe', 'home') for p in sorted(glob.glob(f'{ev}/wav/noise_{k}_*.wav'))]
+    sents, rows = sentences(), []
+    for p in sorted(glob.glob(f'{vdir}/*.wav')):
+        i = int(os.path.basename(p)[:3])
+        x = sf.read(p, dtype='float32')[0]
+        x = x * (0.05 / np.sqrt(np.mean(x ** 2) + 1e-9))
+        for kind, y in (('静か', x), ('雑音', mix(x, fit(rng.choice(noise), len(x), rng), 5))):
+            rows.append(({'set': kind, 'id': f'{kind}_{os.path.basename(p)[:-4]}', 'ref': sents[i][0], 'terms': sents[i][1]}, y))
+    for kind, name in (('conv', '会話'), ('short', '短い返事'), ('home0', '会話+雑音')):
+        for r in load(ev):
+            if r['set'] == kind:
+                rows.append(({'set': name, 'id': f"{name}_{os.path.basename(r['wav'])[:-4]}", 'ref': r['text'], 'terms': []}, f"{ev}/{r['wav']}"))
+    keep = rows[i0::n]
+    with open(f'{out}/files.tsv', 'w', encoding='utf-8') as f:
+        for r, x in keep:
+            x = sf.read(x, dtype='float32')[0] if isinstance(x, str) else x
+            np.asarray(x, '<f4').tofile(f"{out}/{r['id']}.f32")
+            f.write(f"{r['id']}\t{out}/{r['id']}.f32\n")
+    json.dump([r for r, _ in keep], open(f'{out}/list.json', 'w', encoding='utf-8'), ensure_ascii=False)
+    print(collections.Counter(r['set'] for r, _ in keep))
+
+
+def norm(s):
+    return re.sub(r'[\s\W_]', '', unicodedata.normalize('NFKC', s)).lower()
+
+
+def distance(a, b):
+    d = list(range(len(b) + 1))
+    for i, x in enumerate(a):
+        diag, d[0] = d[0], i + 1
+        for j, y in enumerate(b):
+            diag, d[j + 1] = d[j + 1], min(diag + (x != y), d[j] + 1, d[j + 1] + 1)
+    return d[-1]
+
+
+def report(dirs, fix=None):
+    """設定ごとに、用語の正解率（静か・雑音）と、普通の会話での文字の間違い。fix = 文の一覧を直して返す関数（アプリの後処理）"""
+    ref, hyp = {}, {}
+    for d in dirs:
+        ref.update({r['id']: r for r in json.load(open(f'{d}/list.json', encoding='utf-8'))})
+        hyp.update({r['id']: r['text'] for r in map(json.loads, open(f'{d}/out.jsonl', encoding='utf-8'))})
+    names = list(next(iter(hyp.values())))
+    table = {}
+    for v in names:
+        ids = [i for i in ref if i in hyp]
+        text = [hyp[i][v] for i in ids]
+        text = dict(zip(ids, fix(text) if fix else text))
+        c = collections.Counter()
+        for i in ids:
+            r, h = ref[i], norm(text[i])
+            for forms in r['terms']:
+                c[r['set'], 'n'] += 1
+                c[r['set'], 'hit'] += any(norm(f) in h for f in forms)
+            g = norm(r['ref'])
+            c[r['set'], 'err'] += distance(g, h)
+            c[r['set'], 'len'] += len(g)
+        table[v] = {**{f'{s} 用語': 100 * c[s, 'hit'] / c[s, 'n'] for s in ('静か', '雑音') if c[s, 'n']},
+                    **{f'{s} 文字の誤り': 100 * c[s, 'err'] / c[s, 'len'] for s in ('静か', '雑音', '会話', '短い返事', '会話+雑音') if c[s, 'len']}}
+    return table
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('cmd', choices=['voice', 'list', 'report'])
+    ap.add_argument('--ev')
+    ap.add_argument('--voice')
+    ap.add_argument('--out', required=True)
+    ap.add_argument('--shard', default='0/1')
+    a = ap.parse_args()
+    if a.cmd == 'report':
+        t = report([a.out])
+        for v, r in t.items():
+            print(f'{v:10s}', '  '.join(f'{k} {x:.2f}' for k, x in r.items()))
+    else:
+        voice(a.out, a.shard) if a.cmd == 'voice' else listing(a.ev, a.voice, a.out, a.shard)
+
+
+if __name__ == '__main__':
+    main()

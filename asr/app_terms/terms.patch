@@ -1,0 +1,66 @@
+diff --git a/rtranslator-native/src/parakeet.rs b/rtranslator-native/src/parakeet.rs
+index d77350a..5610cb5 100644
+--- a/rtranslator-native/src/parakeet.rs
++++ b/rtranslator-native/src/parakeet.rs
+@@ -341,7 +341,7 @@ impl Parakeet {
+     /// CTC word spotting (Andrusenko & Laptev, Interspeech 2024): for each name, the frames where the CTC head finds
+     /// it almost as likely as what it heard; what the greedy CTC path wrote there is replaced in the text by the name
+     /// the CTC head's log probabilities [len][V+1], or None without a head
+-    fn ctc_logprobs(&self, enc: &[f32], d: usize, len: usize) -> Option<Vec<f32>> {
++    pub fn ctc_logprobs(&self, enc: &[f32], d: usize, len: usize) -> Option<Vec<f32>> {
+         let (w, bias) = self.ctc.as_ref()?;
+         let nv = bias.len();
+         if len == 0 || w.len() != nv * d { return None; }
+@@ -387,7 +387,10 @@ impl Parakeet {
+         (clean(all), clean(tail))
+     }
+ 
+-    fn spot(&self, lp: &[f32], len: usize, hw: &Hotwords, text: String) -> (String, usize) {
++    fn spot(&self, lp: &[f32], len: usize, hw: &Hotwords, text: String) -> (String, usize) { self.spot_within(lp, len, hw, text, SPOT_GAP) }
++
++    /// spot with another gap (measurement: care terms given as names)
++    pub fn spot_within(&self, lp: &[f32], len: usize, hw: &Hotwords, text: String, within: f32) -> (String, usize) {
+         let Some((_, bias)) = &self.ctc else { return (text, 0) };
+         let nv = bias.len();
+         if len == 0 || lp.len() < len * nv { return (text, 0); }
+@@ -420,7 +423,7 @@ impl Parakeet {
+                 }
+             }
+             let Some((gap, s, e)) = top else { continue };
+-            if gap < SPOT_GAP { continue; }
++            if gap < within { continue; }
+             // what the greedy CTC path wrote over those frames
+             let mut heard = String::new();
+             let mut prev = if s > 0 { best[s - 1] } else { blank };
+@@ -482,6 +485,11 @@ pub struct Hotwords {
+ /// 2 = no boost over a blank leading by more than AB_MARGIN. 0 (the app) = off
+ pub static AB_MODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+ pub const AB_MARGIN: f32 = 2.0;
++/// measurement (ColabMagi asr/app_terms): the bonus of a care term's first piece (0 in the app) and of its later ones,
++/// f32 bits
++pub static TERM_START: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++pub static TERM_CONTINUE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x4020_0000);
++fn bonus(x: &std::sync::atomic::AtomicU32) -> f32 { f32::from_bits(x.load(std::sync::atomic::Ordering::Relaxed)) }
+ pub const START: f32 = 1.0;
+ pub const CONTINUE: f32 = 2.5;
+ pub const MIN_CHARS: usize = 2;
+@@ -524,7 +532,7 @@ impl Hotwords {
+     }
+ 
+     pub fn names(&self) -> usize { self.seqs.len() }
+-    fn active(&self) -> bool { !self.seqs.is_empty() || !self.active.is_empty() }
++    fn active(&self) -> bool { !self.seqs.is_empty() || !self.active.is_empty() || bonus(&TERM_START) > 0.0 }
+     pub fn reset(&mut self) { self.progress.iter_mut().for_each(|p| *p = 0); self.active.clear(); }
+ 
+     fn boost(&self, b: &mut [f32], n_tok: usize) {
+@@ -538,7 +546,9 @@ impl Hotwords {
+             put(s[p], a);
+             if p == 0 && self.alt_first[k] >= 0 { put(self.alt_first[k] as usize, a); }
+         }
+-        for (s, p) in &self.active { put(s[*p], CONTINUE); }
++        let (start, later) = (bonus(&TERM_START), bonus(&TERM_CONTINUE));
++        if start > 0.0 { for &id in self.terms_by_first.keys() { put(id, start); } }
++        for (s, p) in &self.active { put(s[*p], later); }
+         for (id, a) in add { if id < n_tok { b[id] += a; } }
+     }
+ 

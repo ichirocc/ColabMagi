@@ -12,6 +12,11 @@ import sys
 import time
 
 
+# この記録は公開される。tpu_train.py が点だけを書いた行（時刻つき）と、エラーの場所だけを見せる
+SHOW = re.compile(r'\d\d:\d\d:\d\d |TPU_BOOT|TPU の|学習の準備|コードを取れません|Traceback|  File "|[\w.]*(Error|Exception)\b')
+SAFE = re.compile(r'[^\x20-\x7e]+')  # エラーの行は、文が混ざらないよう英数字だけにする
+
+
 def _api():
     from kaggle.api.kaggle_api_extended import KaggleApi
     a = KaggleApi()
@@ -64,7 +69,9 @@ def main(argv: list) -> int:
             t0, limit = time.time(), float(argv[2]) if len(argv) > 2 else 60
             try:
                 for ev in a.kernels_logs_stream(f'{user}/{slug}'):
-                    print((ev.get('data') or '').rstrip('\n'), flush=True)
+                    for ln in (ev.get('data') or '').splitlines():
+                        if SHOW.match(ln):
+                            print(ln[:600] if ln[2:3] == ':' or 'TPU' in ln[:4] else SAFE.sub('?', ln)[:300], flush=True)
                     if time.time() - t0 > limit:
                         break
             except Exception as e:  # noqa: BLE001

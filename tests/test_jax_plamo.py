@@ -1,0 +1,151 @@
+"""TPU 用の学習（runner/jax_plamo.py・runner/tpu_train.py）の確認。小さなモデルで、式と手順だけを見る（JAX が無い環境では飛ばす）。
+
+本物の重みでの照合は 2026-12-22 に手元で実施: 点（logits）の差は最大 6e-5・いちばん確率の高い語は全部一致、貪欲の訳 3 文は llama.cpp と一致、
+本番の LoRA を付けたときの損失は PyTorch 0.410371 に対し 0.410373、LoRA の 128 個の勾配の差は最大 0.01%。"""
+import json
+import os
+import random
+import sys
+
+import pytest
+
+np = pytest.importorskip('numpy')
+jax = pytest.importorskip('jax')
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path[:0] = [os.path.join(ROOT, 'runner'), os.path.join(ROOT, 'pipeline')]
+import jax.numpy as jnp  # noqa: E402
+import jax_plamo as M  # noqa: E402
+import tpu_train as T  # noqa: E402
+
+V = 97
+
+
+@pytest.fixture(autouse=True)
+def tiny():
+    M.configure(layers=8, d=24, heads=2, hd=12, ff=32, vocab=V)  # 8 層目だけ「全体を見る層」
+    yield
+    M.configure()
+
+
+def model(seed=0):
+    r = np.random.default_rng(seed)
+    base = {'embed': r.normal(0, 1, (V, M.D)), 'head': r.normal(0, .3, (V, M.D)), 'norm': r.normal(0, .1, M.D)}
+    base |= {m: r.normal(0, .2, (M.N_LAYERS, b, a)) for m, (_, a, b) in M.MODS.items()}
+    base |= {m: r.normal(0, .1, (M.N_LAYERS, M.HD if m in ('q_norm', 'k_norm') else M.D)) for m in M.NORMS}
+    lora = {m: (a, r.normal(0, .05, b.shape).astype(np.float32)) for m, (a, b) in M.lora_init(1, r=4).items()}
+    return {k: jnp.asarray(v, jnp.float32) for k, v in base.items()}, lora, jnp.asarray(M.rope_tables(64))
+
+
+def sents(n=9, seed=0):
+    r = random.Random(seed)
+    return [([r.randrange(4, V) for _ in range(r.randint(6, 20))], r.randint(2, 4)) for _ in range(n)]
+
+
+def test_pack_keeps_every_target_once():
+    rows = sents(40)
+    bs = M.pack(rows, 48, 3, random.Random(1))
+    assert sum(b['w'].sum() for b in bs) == sum(len(i) - p for i, p in rows)
+    got = sorted(tuple(b['ids'][l][b['seg'][l] == s]) for b in bs for l in range(3) for s in range(1, b['seg'][l].max() + 1))
+    assert got == sorted(tuple(i) for i, _ in rows)
+    assert np.mean([(b['seg'] > 0).mean() for b in bs[:-1]]) > .8
+
+
+def test_packed_loss_equals_one_by_one():
+    base, lora, ropes = model()
+    rows, s = sents(), jnp.float32(2)
+    one = [np.asarray(M.pack_nll(base, lora, s, ropes, b) * b['w']).sum() for r in rows for b in M.pack([r], 32, 1, None)]
+    tot = sum(np.asarray(M.pack_nll(base, lora, s, ropes, b, chunk=16) * b['w']).sum() for b in M.pack(rows, 48, 2, None))
+    assert abs(sum(one) - tot) < 1e-2 * abs(tot) * .01 + 1e-2
+
+
+def test_generate_matches_full_forward():
+    base, lora, ropes = model()
+    s, ps, stop = jnp.float32(2), [i[:n] for (i, _), n in zip(sents(5, 3), (3, 9, 6, 12, 5))], 7
+    ids, n = M.left_pad(ps, 16)
+    out = np.asarray(M.generate(base, lora, s, ropes, ids, n, jnp.array([stop]), 10))
+    for p, o in zip(ps, out):
+        seq = list(p)
+        for t in range(10):
+            b = M.pack([(seq + [0], 1)], 32, 1, None)[0]
+            h = M.hidden(base, lora, s, b['ids'], *M.pack_ctx(b, ropes))
+            nx = int(jnp.argmax(h[0, len(seq) - 1] @ base['head'].T))
+            if nx == stop:
+                assert (o[t:] == -1).all()
+                break
+            assert o[t] == nx
+            seq.append(nx)
+
+
+def test_training_step_learns_and_waits():
+    base, lora, ropes = model()
+    b = M.pack(sents(6), 48, 2, None)[0]
+    f = jax.jit(lambda l: jax.value_and_grad(lambda l: (M.pack_nll(base, l, jnp.float32(2), ropes, b) * b['w']).sum() / b['w'].sum())(l))
+    opt, first = M.adamw_init(lora), None
+    l = lora
+    for _ in range(25):
+        v, g = f(l)
+        first = first or float(v)
+        l, opt, _ = M.adamw(l, g, opt, 3e-3, 1e-2, 0.0, 1.0, on=jnp.float32(1))
+    assert float(f(l)[0]) < first * .9
+    l2, opt2, _ = M.adamw(l, g, opt, 3e-3, 1e-2, 0.0, 1.0, on=jnp.float32(0))  # 束が尽きた条件は動かない
+    assert all(np.array_equal(a, b) for a, b in zip(jax.tree.leaves(l), jax.tree.leaves(l2))) and int(opt2['n']) == int(opt['n'])
+
+
+def test_adamw_one_step_by_hand():
+    l = {'qkv': (np.full((1, 2), 1.0, np.float32), np.full((1, 2), 2.0, np.float32))}
+    g = {'qkv': (np.full((1, 2), .3, np.float32), np.full((1, 2), .4, np.float32))}
+    n, _, gn = M.adamw(l, g, M.adamw_init(l), .1, .2, .5, 1e9, on=jnp.float32(1))
+    assert np.allclose(n['qkv'][0], 1.0 * (1 - .1 * .5) - .1) and np.allclose(n['qkv'][1], 2.0 * (1 - .2 * .5) - .2) and abs(float(gn) - .5 ** .5) < 1e-5
+
+
+def test_lr_schedule():
+    at = lambda s: float(M.lr_at(jnp.int32(s), jnp.int32(100), jnp.float32(10)))
+    assert at(0) == pytest.approx(.1) and at(9) == pytest.approx(1) and at(10) == pytest.approx(1) and at(100) == pytest.approx(.1) and at(55) == pytest.approx(.55)
+
+
+def test_lora_file_roundtrip(tmp_path):
+    lora = M.lora_init(3, r=4)
+    M.lora_save(lora, str(tmp_path), r=4)
+    back = M.lora_load(str(tmp_path / 'adapter_model.safetensors'))
+    assert all(np.array_equal(lora[m][j], back[m][j]) for m in lora for j in (0, 1))
+    assert json.load(open(tmp_path / 'adapter_config.json'))['target_modules'] == ['qkv_proj', 'o_proj', 'gate_up_proj', 'down_proj']
+
+
+def test_average_uses_best_three():
+    snaps = [{'val': [v], 'lora': {'qkv': (np.full((1, 1), x), np.full((1, 1), x))}} for v, x in ((1.0, 1.0), (.5, 2.0), (.5, 4.0), (.5, 6.0))]
+    best, avg, low = T.average(snaps, 0)
+    assert low == .5 and best['qkv'][0] == 2.0 and avg['qkv'][1] == pytest.approx(4.0)
+
+
+def test_example_bank_follows_the_app():
+    pairs = [('車いすを押してもよろしいですか', 'a'), ('車いすを止めてもよろしいですか', 'b'), ('今日は天気がいいですね', 'c')]
+    b = T.Bank(pairs)
+    assert b.best('車いすを押してもよろしいですか。') == [pairs[1]]  # 同じ文は除き、次に似た文
+    assert b.best('全然ちがう長い文をここに置きます') == [] and b.best('短い') == []
+
+
+def test_polite_mark():
+    assert T.polite('お薬を飲んでください。') and T.polite('そうですね。') and not T.polite('彼は行った。') and not T.polite('入浴介助を実施')
+
+
+def test_plan_is_valid():
+    plan = T.read_plan()
+    names = [r['id'] for r in plan.get('runs', [])]
+    assert len(names) == len(set(names))
+    for r in plan.get('runs', []):
+        assert 1 <= len(r['variants']) <= 8 and len({v['name'] for v in r['variants']}) == len(r['variants'])
+        for v in r['variants']:
+            assert set(v) <= set(T.DEFAULT) | {'name'} and T.merged(v)['form'] in ('train', 'app', 'mix')
+            assert all(set(v.get(p) or {}) <= set(T.DEFAULT[p]) for p in ('p1', 'p2'))
+
+
+def test_next_run_builds_on_the_best(tmp_path, monkeypatch):
+    monkeypatch.setattr(T, 'OUT', str(tmp_path))
+    run = {'id': 'b', 'from_best': ['a'], 'variants': [{'name': 'x', 'p1': {'lr': 9}}, {'name': 'y', 'init': '@best', 'p1': None}]}
+    assert T.resolve(run)['variants'][1]['init'] == 'production'  # 前の run が失敗していても動く
+    os.makedirs(tmp_path / 'a')
+    vs = [{'name': 'm', 'form': 'app'}, {'name': 'k', 'general': 'self', 'p1': {'epochs': 3}}]
+    json.dump({'run': {'variants': vs}, 'result': {'p1': {'m': {'score': 9}, 'k': {'score': 0}}, 'p2': {'m': {'score': .1}, 'k': {'score': .4}}}}, open(tmp_path / 'a' / 'result.json', 'w'))
+    r = T.resolve(run)
+    assert r['best'] == ['a', 'k'] and r['variants'][0] == {'name': 'x', 'general': 'self', 'p1': {'epochs': 3, 'lr': 9}}
+    assert r['variants'][1] == {'name': 'y', 'general': 'self', 'init': 'a/k', 'p1': None} and T.merged(r['variants'][1])['p1'] is None

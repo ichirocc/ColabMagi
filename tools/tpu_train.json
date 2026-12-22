@@ -1,4 +1,38 @@
 {
- "ready": false,
- "run": "retrain-clean-1"
+ "ready": true,
+ "n": 1,
+ "idle_min": 40,
+ "note": "runs の説明は runner/tpu_train.py。form: train=判定の書き方 / app=アプリの書き方 / mix=半々。general: 一般文（TED）の訳を human=人の訳 / self=元のモデル自身の訳 / none=使わない / both=両方。ctx=日ネの行に前の会話と似た例文を付ける割合。from_best=前の run でいちばん良かった条件に上書き",
+ "runs": [
+  {"id": "r1", "variants": [
+   {"name": "mix-human"},
+   {"name": "mix-self", "general": "self"},
+   {"name": "mix-none", "general": "none"},
+   {"name": "mix-both", "general": "both"},
+   {"name": "mix-ctx", "ctx": 0.4},
+   {"name": "train-human", "form": "train"},
+   {"name": "app-q4", "form": "app", "base": "q4"},
+   {"name": "prod08", "init": "production", "scale": 0.8, "p1": {"epochs": 1, "lr": 4e-5, "ratio": 2.0, "neft": 0.0}, "p2": {"epochs": 1}}
+  ]},
+  {"id": "r2", "from_best": ["r1"], "variants": [
+   {"name": "seed2", "seed": 2},
+   {"name": "lr-half", "p1": {"lr": 6e-5}},
+   {"name": "lr-more", "p1": {"lr": 2e-4}},
+   {"name": "ep1", "p1": {"epochs": 1}},
+   {"name": "ep3", "p1": {"epochs": 3}},
+   {"name": "no-noise", "p1": {"neft": 0.0, "drop": 0.0}},
+   {"name": "drop10", "p1": {"drop": 0.1}, "p2": {"drop": 0.1}},
+   {"name": "p2-more", "p2": {"lr": 5e-5, "epochs": 3}}
+  ]},
+  {"id": "r3", "from_best": ["r1", "r2"], "variants": [
+   {"name": "p10-lr2", "init": "production", "scale": 1.0, "p1": {"epochs": 1, "lr": 2e-5, "ratio": 2.0, "neft": 0.0}, "p2": {"epochs": 1}},
+   {"name": "p10-lr5", "init": "production", "scale": 1.0, "p1": {"epochs": 1, "lr": 5e-5, "ratio": 2.0, "neft": 0.0}, "p2": {"epochs": 1}},
+   {"name": "p08-lr2", "init": "production", "scale": 0.8, "p1": {"epochs": 1, "lr": 2e-5, "ratio": 2.0, "neft": 0.0}, "p2": {"epochs": 1}},
+   {"name": "p08-lr5", "init": "production", "scale": 0.8, "p1": {"epochs": 1, "lr": 5e-5, "ratio": 2.0, "neft": 0.0}, "p2": {"epochs": 1}},
+   {"name": "p08-lr12", "init": "production", "scale": 0.8, "p1": {"epochs": 1, "lr": 1.2e-4, "ratio": 2.0, "neft": 0.0}, "p2": {"epochs": 1}},
+   {"name": "p06-lr5", "init": "production", "scale": 0.6, "p1": {"epochs": 1, "lr": 5e-5, "ratio": 2.0, "neft": 0.0}, "p2": {"epochs": 1}},
+   {"name": "p08-lr5-ep2", "init": "production", "scale": 0.8, "p1": {"epochs": 2, "lr": 5e-5, "ratio": 2.0, "neft": 0.0}, "p2": {"epochs": 1}},
+   {"name": "p08-p2only", "init": "production", "scale": 0.8, "p1": null, "p2": {"epochs": 2}}
+  ]}
+ ]
 }

@@ -86,7 +86,10 @@ ab = (f1, f1, f1, f, f1, f1, i1, i1, i2, i, i, i, i, i, i1, i)
 gr = (f1, f1, f1, f1, f1, f, f1, f1, f1, i1, i1, i2, i, i, i, i, i, i1, i, f, f)
 need = ("external_stream", "select_device", "as_cuda_array", "is_available")
 assert all(hasattr(cuda, n) for n in need), [n for n in need if not hasattr(cuda, n)]
+import numba.cuda.dispatcher as D, numba.cuda.compiler as C
 for cc, gpu in (((8, 0), "A100"), ((8, 9), "L4"), ((7, 5), "T4")):
+    for m in (D, C):  # GPU の無い機械で翻訳だけを試すため、つながっている GPU の世代を聞かれたらこの値を答える
+        m.get_current_device = lambda: type("Gpu", (), {"compute_capability": cc})()
     for k, sig in ((g.compute_tdt_alphas_kernel, ab), (g.compute_tdt_betas_kernel, ab), (g.compute_tdt_grad_kernel, gr),
                    (d._reduce_rows, (i, i, f1, f1, i)), (d._reduce_minus, (i, i, f1, f1, i))):
         assert len(compile_ptx(k.py_func, sig, cc=cc)[0]) > 5000, k

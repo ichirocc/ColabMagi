@@ -10,6 +10,10 @@ on:
 permissions:
   contents: read
 
+concurrency:   # 直した版を入れたら、前の版の確認は止める
+  group: asr-colab-env
+  cancel-in-progress: true
+
 env:
   IMAGE: us-docker.pkg.dev/colab-images/public/runtime:latest
 

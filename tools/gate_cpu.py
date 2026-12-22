@@ -14,6 +14,7 @@
   tpu   <判定> <top.tar> <run>/<条件>                TPU の学習（runner/tpu_train.py）の結果から、候補の元にする重みを取り出す
   tried <判定> <名前>                               保管場所の adapter_try_<名前>.safetensors（手元で少しだけ学ばせた重み）を候補の元にする
   ask   <判定> <asks.jsonl>                        判定を空回しして、訳す問題を集める
+  reuse <asks.jsonl> <依頼> <前の訳のフォルダ> <出力>     前の判定で訳した分を <出力> に移し、残りだけを <asks.jsonl> に残す（依頼 = tools/gate_cpu_run.json の reuse）
   tr    <判定> <asks.jsonl> <f16.gguf> <出力> i/n     訳す
   spec  <判定> <spec.json> <訳の表...>               判定役に聞く組を書き出す
   judge <spec.json> <Qwen の gguf> <出力> i/n        採点する
@@ -186,15 +187,54 @@ def ask(argv: list) -> int:
     return 0
 
 
+ROLE = {'cand': CAND, 'prod': PROD}
+CHECK_N, CHECK_SAME = 40, 0.9  # 前の訳を使うとき、候補と本番それぞれで訳し直して比べる数と、同じになるべき割合
+
+
+def reuse(argv: list) -> int:
+    """前の判定の訳のうち、同じ重み・同じ問題のものを使い回す。reuse = [{"run": 実行番号, "cand": "cand", "prod": "cand"}, ...]
+    （左 = 今回の役、右 = その判定での役。例: その判定の候補が本番になったのなら "prod": "cand"）。
+    役の書きまちがいに気付けるように、長い問題を少しだけ残して訳し直し、前の訳と比べる（tr が見る）。"""
+    asks, req, folder, out = argv
+    with open(req, encoding='utf-8') as f:
+        plan = json.load(f).get('reuse') or []
+    rows, old = read_jsonl(asks), {}
+    for p in plan:
+        t = {r['k']: r['t'] for r in read_jsonl(os.path.join(folder, f"{int(p['run'])}.jsonl"))}
+        for x in rows:
+            was = next((ROLE[p[r]] for r, a in ROLE.items() if a == x['a'] and r in p), None)
+            if was and (k := ask_key(was, x['n'], x['p'])) in t:
+                old.setdefault(x['k'], t[k])
+    check = []
+    for a in ROLE.values():
+        xs = sorted((x for x in rows if x['a'] == a and x['k'] in old), key=lambda x: (-len(x['p']), x['k']))
+        xs = xs[:max(CHECK_N, len(xs) // 2)]  # 長い文ほど、重みが違えば訳も違う
+        check += [dict(x, old=old[x['k']]) for x in xs[::max(1, len(xs) // CHECK_N)][:CHECK_N]]
+    left = [x for x in rows if x['k'] not in old]
+    write_jsonl(asks, left + check)
+    write_jsonl(out, [{'k': k, 't': t} for k, t in old.items()])
+    print(f'♻️ 前の判定の訳を使う {len(old)} 件 / 訳す {len(left)} 件 ＋ 確かめに訳し直す {len(check)} 件')
+    return 0
+
+
 def tr(argv: list) -> int:
     import phone_gap_cpu as G
     work, asks, model, out, shard = argv
     i, n = (int(x) for x in shard.split('/'))
-    rows, t0, res = read_jsonl(asks)[i::n], time.time(), []
+    rows, t0, res = read_jsonl(asks), time.time(), []
+    rows = [x for x in rows if 'old' not in x][i::n] + [x for x in rows if 'old' in x and i == 0]  # 確かめは 1 か所にまとめる
     for a, g in ((CAND, STAGE_GGUF), (PROD, PROD_GGUF)):
         xs = [x for x in rows if x['a'] == a]
+        if not xs:
+            continue
         eng = G.Llama(model, os.path.join(work, g))
-        res += [{'k': x['k'], 't': t} for x, t in zip(xs, eng.translate([x['p'] for x in xs], [x['n'] for x in xs], log=200))]
+        ts = eng.translate([x['p'] for x in xs], [x['n'] for x in xs], log=200)
+        res += [{'k': x['k'], 't': t} for x, t in zip(xs, ts) if 'old' not in x]
+        same = [t == x['old'] for x, t in zip(xs, ts) if 'old' in x]
+        if same:
+            print(f'🔁 {a}: 訳し直しても前の訳と同じ {sum(same)}/{len(same)}')
+            if sum(same) < CHECK_SAME * len(same):
+                raise SystemExit(f'❌ {a} の前の訳は、いまの重みの訳ではないようです。reuse の実行番号と役を確かめてください')
     write_jsonl(out, res)
     print(f'✅ {len(res)} 件 {time.time() - t0:.0f} 秒')
     return 0
@@ -424,4 +464,4 @@ def summary(argv: list) -> int:
 
 
 if __name__ == '__main__':
-    sys.exit({f.__name__: f for f in (begin, tpu, tried, make, ask, tr, spec, judge, comet, final, save, summary, again)}[sys.argv[1]](sys.argv[2:]))
+    sys.exit({f.__name__: f for f in (begin, tpu, tried, make, ask, reuse, tr, spec, judge, comet, final, save, summary, again)}[sys.argv[1]](sys.argv[2:]))

@@ -5,7 +5,9 @@
 #   from     = 候補の元。adapter_production_current（本番）か adapter_reboot_v2（保管場所の候補）か tpu:<run>/<条件>（TPU の学習の結果。strength は 1 など数字にする）
 #              か try:<名前>（保管場所の adapter_try_<名前>.safetensors = 手元で少しだけ学ばせた重み。strength は 1 など数字にする）
 #   mix      = 0〜1。数字なら「from × その割合 ＋ 本番 × 残り」を候補にする（strength も数字にする。ふつうは 1）。省くか null なら混ぜない
-#   shards / judge_shards = 訳す・採点する分割数
+#   shards / judge_shards / comet_shards = 訳す・採点する・意味の近さを計算する分割数（訳す数が少なければ、訳す分割は自動で減らす）
+#   reuse    = 前の判定の訳を使い回す（tools/gate_cpu.py の reuse）。例: 前の判定の候補が本番になったのなら [{"run": その実行番号, "prod": "cand"}]。
+#              訳の表は 3 日で消えるので、それまで
 #   save     = true なら結果を保管場所に保存する（合格なら承認待ち pending_promotion/ に置く。本番には反映しない）
 # 公開リポジトリなので、問題文と訳は出さない: 受け渡しは秘密の値で暗号化し、判定の途中の表示はファイルに落とす。ログに出すのは集計だけ
 name: 昇格の判定（CPU）
@@ -13,6 +15,9 @@ on:
   push:
     branches: ['claude/**']
     paths: ['tools/gate_cpu_run.json']
+permissions:
+  contents: read
+  actions: read
 concurrency:
   group: gate-cpu
   cancel-in-progress: false
@@ -28,8 +33,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     outputs:
-      tr: ${{ steps.m.outputs.tr }}
+      tr: ${{ steps.n.outputs.tr }}
       jd: ${{ steps.m.outputs.jd }}
+      cm: ${{ steps.m.outputs.cm }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -40,8 +46,8 @@ jobs:
           python - <<'PY' >> "$GITHUB_OUTPUT"
           import json
           r = json.load(open('tools/gate_cpu_run.json'))
-          print('tr=' + json.dumps(list(range(r['shards']))))
           print('jd=' + json.dumps(list(range(r['judge_shards']))))
+          print('cm=' + json.dumps(list(range(r.get('comet_shards') or 6))))
           PY
       - run: |
           pip install -q torch --index-url https://download.pytorch.org/whl/cpu
@@ -60,13 +66,36 @@ jobs:
             curl -fsSL --retry 5 -o "/tmp/hf/$f" "https://huggingface.co/$MODEL/resolve/$MODEL_REV/$f"; done
           PYTHONPATH="$LLAMA/gguf-py" python "$LLAMA/convert_hf_to_gguf.py" /tmp/hf --outtype f16 --outfile /tmp/gc/f16.gguf 2>&1 | tail -1
       - name: 保管場所の中身を取り出し、候補をそろえて、訳す問題を集める
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           bash tools/gate_work.sh
           mkdir -p /tmp/ask && cp -a /tmp/work /tmp/ask/work
           python tools/gate_cpu.py ask /tmp/ask/work /tmp/work/asks.jsonl > /tmp/ask.log 2>&1 || { tail -c 600 /tmp/ask.log | grep -aE 'Error|❌' ; exit 1; }
           tail -1 /tmp/ask.log
+          for r in $(python -c "import json; print(*[int(x['run']) for x in json.load(open('tools/gate_cpu_run.json')).get('reuse') or []])"); do
+            gh run download "$r" -R "$GITHUB_REPOSITORY" -p 'gate-tr-*' -D "/tmp/old/$r"
+            for f in /tmp/old/$r/*/*.enc; do $ENC -d -in "$f"; done > "/tmp/old/$r.jsonl"
+          done
+          if [ -d /tmp/old ]; then
+            python tools/gate_cpu.py reuse /tmp/work/asks.jsonl tools/gate_cpu_run.json /tmp/old /tmp/tr.jsonl
+            $ENC -salt -in /tmp/tr.jsonl -out /tmp/tr.old.enc
+          fi
           tar -C /tmp -cz work | $ENC -salt -out /tmp/gc/work.enc
           ls -la /tmp/gc
+      - id: n
+        run: |
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, math
+          left = sum(1 for _ in open('/tmp/work/asks.jsonl', encoding='utf-8'))
+          print('tr=' + json.dumps(list(range(min(json.load(open('tools/gate_cpu_run.json'))['shards'], max(1, math.ceil(left / 120)))))))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gate-tr-old
+          path: /tmp/tr.old.enc
+          retention-days: 3
+          if-no-files-found: ignore
       - uses: actions/cache/save@v4
         with:
           path: /tmp/gc
@@ -106,11 +135,11 @@ jobs:
           fail-on-cache-miss: true
       - env:
           I: ${{ matrix.i }}
+          N: ${{ strategy.job-total }}
         run: |
           set -eo pipefail
           pip install -q /tmp/gc/wheel/*.whl numpy
           $ENC -d -in /tmp/gc/work.enc | tar -xz -C /tmp
-          N=$(python -c "import json; print(json.load(open('tools/gate_cpu_run.json'))['shards'])")
           python tools/gate_cpu.py tr /tmp/work /tmp/work/asks.jsonl /tmp/gc/f16.gguf /tmp/tr.jsonl "$I/$N"
           $ENC -salt -in /tmp/tr.jsonl -out "/tmp/tr.$I.enc"
       - uses: actions/upload-artifact@v4
@@ -180,12 +209,12 @@ jobs:
           path: /tmp/enc
       - env:
           I: ${{ matrix.i }}
+          N: ${{ strategy.job-total }}
         run: |
           set -eo pipefail
           pip install -q /tmp/gc/wheel/*.whl numpy
           bash tools/get_judge_model.sh /tmp/jm
           $ENC -d -in /tmp/enc/spec.enc -out /tmp/spec.json
-          N=$(python -c "import json; print(json.load(open('tools/gate_cpu_run.json'))['judge_shards'])")
           python tools/gate_cpu.py judge /tmp/spec.json /tmp/jm/judge-00001-of-00002.gguf /tmp/jd.jsonl "$I/$N"
           $ENC -salt -in /tmp/jd.jsonl -out "/tmp/jd.$I.enc"
       - uses: actions/upload-artifact@v4
@@ -194,13 +223,13 @@ jobs:
           path: /tmp/jd.${{ matrix.i }}.enc
           retention-days: 3
   comet:
-    needs: spec
+    needs: [prep, spec]
     runs-on: ubuntu-latest
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        i: [0, 1, 2, 3, 4, 5]
+        i: ${{ fromJSON(needs.prep.outputs.cm) }}
     name: 意味の近さ ${{ matrix.i }}
     steps:
       - uses: actions/checkout@v4
@@ -213,12 +242,13 @@ jobs:
           path: /tmp/enc
       - env:
           I: ${{ matrix.i }}
+          N: ${{ strategy.job-total }}
         run: |
           set -eo pipefail
           pip install -q torch --index-url https://download.pytorch.org/whl/cpu
           pip install -q transformers sentencepiece
           $ENC -d -in /tmp/enc/spec.enc -out /tmp/spec.json
-          python tools/gate_cpu.py comet /tmp/spec.json /tmp/cm.jsonl "$I/6"
+          python tools/gate_cpu.py comet /tmp/spec.json /tmp/cm.jsonl "$I/$N"
           $ENC -salt -in /tmp/cm.jsonl -out "/tmp/cm.$I.enc"
       - uses: actions/upload-artifact@v4
         with:

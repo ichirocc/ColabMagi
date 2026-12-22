@@ -232,3 +232,45 @@ def test_rules_can_be_tried_out_on_a_copy(tmp_path):
     assert 'bash tools/gate_work.sh\n' in wf and "if: steps.c.outputs.cache-hit != 'true'" in wf
     pins = [ln for ln in main.splitlines() if ln.startswith(('  MODEL', '  LCP'))]
     assert len(pins) == 3 and all(p in wf.splitlines() for p in pins)
+
+
+def test_translations_of_an_earlier_gate_are_reused_and_checked(tmp_path, monkeypatch):
+    """前の判定の候補が本番になったら、その訳は今回の本番の訳として使える。役を書きまちがえたら、訳し直しの比べで止まる。"""
+    asks, req, out = (str(tmp_path / n) for n in ('asks.jsonl', 'req.json', 'tr.jsonl'))
+    qs = [f'{"あ" * i}問{i}' for i in range(300)]
+    rows = [{'k': C.ask_key(a, 128, q), 'a': a, 'n': 128, 'p': q} for a in (C.CAND, C.PROD) for q in qs]
+    # 前の判定 7: 候補 = いまの本番（訳は「新」）、本番 = 前の本番（訳は「旧」）。最後の 1 問は、前の判定には無い
+    C.write_jsonl(str(tmp_path / '7.jsonl'), [{'k': C.ask_key(a, 128, q), 't': w + q} for a, w in ((C.CAND, '新'), (C.PROD, '旧')) for q in qs[:-1]])
+    _w(req, {'reuse': [{'run': 7, 'prod': 'cand'}]})
+    C.write_jsonl(asks, rows)
+    C.reuse([asks, req, str(tmp_path), out])
+    left, old = C.read_jsonl(asks), {r['k']: r['t'] for r in C.read_jsonl(out)}
+    assert old == {C.ask_key(C.PROD, 128, q): '新' + q for q in qs[:-1]}
+    todo, check = [x for x in left if 'old' not in x], [x for x in left if 'old' in x]
+    assert [x['k'] for x in todo] == [r['k'] for r in rows if r['a'] == C.CAND or r['p'] == qs[-1]]
+    assert len(check) == C.CHECK_N and all(x['a'] == C.PROD and x['old'] == '新' + x['p'] for x in check) and min(len(x['p']) for x in check) > 150
+
+    import phone_gap_cpu as G
+    word = {C.STAGE_GGUF: '次', C.PROD_GGUF: '新'}
+
+    class Llama:
+        def __init__(self, model, lora):
+            self.w = word[os.path.basename(lora)]
+
+        def translate(self, ps, ns, log=None):
+            return [self.w + p for p in ps]
+    monkeypatch.setattr(G, 'Llama', Llama)
+    parts = [str(tmp_path / f'tr.{i}') for i in range(3)]
+    for i in range(3):
+        C.tr([str(tmp_path), asks, 'm', parts[i], f'{i}/3'])
+    look = C._table(parts + [out])
+    assert all(look(a, 128, q) == w + q for a, w in ((C.CAND, '次'), (C.PROD, '新')) for q in qs)
+    assert sum(len(C.read_jsonl(p)) for p in parts) == len(todo)
+    word[C.PROD_GGUF] = '旧'  # 重みが違うとき
+    C.tr([str(tmp_path), asks, 'm', parts[1], '1/3'])
+    with pytest.raises(SystemExit, match=C.PROD):
+        C.tr([str(tmp_path), asks, 'm', parts[0], '0/3'])
+    # 頼んでいなければ、全部を訳す
+    _w(req, {'reuse': None}), C.write_jsonl(asks, rows)
+    C.reuse([asks, req, str(tmp_path), out])
+    assert C.read_jsonl(asks) == rows and C.read_jsonl(out) == []

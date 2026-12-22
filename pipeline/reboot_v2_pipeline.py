@@ -5333,18 +5333,20 @@ FIELD_REG_FILE = 'eval_benchmark_field_regression.jsonl'
 
 def _field_reg_rows(work_dir: str, pipe: dict | None = None) -> list:
     """[Drive v4 Penta-Gate] 現場回帰ベンチ FieldReg-48（過去 1 週間の現場誤訳）。無ければ空。
-    用語集は {"src","tgt"} の辞書形式なので、プロンプト用に [原文, 訳] の組へそろえる（Drive 版はここで KeyError になり評価が飛ぶ）。"""
+    用語集は {"src","tgt"} の辞書形式なので、プロンプト用に [原文, 訳] の組へそろえる（Drive 版はここで KeyError になり評価が飛ぶ）。
+    正解の言い方の追加はユーザーが決めたものだけを rules の pipeline.field_regression_accept_add = {問題の id: [言い方]} に書く。"""
     import json, os
     p = os.path.join(work_dir, (pipe or {}).get('field_regression_eval_file', FIELD_REG_FILE))
     if not os.path.isfile(p):
         return []
-    out = []
+    out, more = [], (pipe or {}).get('field_regression_accept_add') or {}
     with open(p, encoding='utf-8') as f:
         for ln in f:
             if ln.strip():
                 r = json.loads(ln)
                 r['glossary'] = [[g.get('src', ''), g.get('tgt', '')] if isinstance(g, dict) else list(g) for g in (r.get('glossary') or [])]
                 r.setdefault('direction', f"{r['sl']}->{r['tl']}")
+                r['must_contain_any'] = list(r.get('must_contain_any') or []) + list(more.get(r.get('id')) or [])
                 out.append(r)
     return out
 

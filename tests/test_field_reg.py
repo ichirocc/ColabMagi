@@ -60,3 +60,11 @@ def test_latin_forbidden_terms_match_whole_words_only():
     assert not P._score_field_regression_item(it, 'Tôi gặp cụ.')[0]
     it2 = {'must_contain_any': [], 'must_not_contain': ['không thay đổi'], 'require_digits': []}
     assert not P._score_field_regression_item(it2, 'Tôi không thay đổi.')[0]
+
+
+def test_accepted_words_can_be_added_from_rules_for_named_items_only(tmp_path):
+    rows = [{'id': i, 'sl': 'ne', 'tl': 'ja', 'src': 'x', 'must_contain_any': ['渡し']} for i in ('FR38', 'FR39')]
+    (tmp_path / P.FIELD_REG_FILE).write_text(''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in rows), encoding='utf-8')
+    a, b = P._field_reg_rows(str(tmp_path), {'field_regression_accept_add': {'FR38': ['飲ませ']}})
+    assert P._score_field_regression_item(a, '朝の薬はもう飲ませました。')[0] and not P._score_field_regression_item(b, '朝の薬はもう飲ませました。')[0]
+    assert P._field_reg_rows(str(tmp_path))[0]['must_contain_any'] == ['渡し']

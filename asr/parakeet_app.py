@@ -1,6 +1,8 @@
 """学習したネパール語の Parakeet（スマホ用の int8）を、アプリの実行部のまま、今の Whisper（asr/whisper_app.py）と同じ音で測り、対で比べる。
 
-  python -m asr.parakeet_app fetch --out model                       Kaggle の非公開の保管場所から、採用中のスマホ用のファイルだけを取り出す
+  python -m asr.parakeet_app fetch --out model --work w              Kaggle の非公開の保管場所から、採用中のスマホ用のファイルを model に取り出す。
+         まだ採用したモデルが無ければ、途中のいちばん良い保存とトークナイザを w に置く（asr/export_onnx.py でスマホ用に直す）
+  python -m asr.parakeet_app seal model model.bin ／ open model.bin model   別の機械へ渡すための暗号化と、その逆（鍵は Kaggle の秘密から作る）
   python -m asr.whisper_app prep --shard 0/8 --out d [--rl 場所]      試験の音（Whisper のときと同じもの）
   python -m asr.parakeet_app run --data d --bin 実行ファイル --model model --out d/raw.tsv
   python -m asr.parakeet_app score --data d --raw d/raw.tsv --out s0.json
@@ -16,8 +18,11 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import io
 import json
 import os
+import shutil
 import statistics
 import subprocess
 import sys
@@ -28,25 +33,50 @@ import numpy as np
 from asr import ne_numbers, textnorm, whisper_app
 
 
-def fetch(out: str):
+def fetch(out: str, work: str):
     from asr import kaggle_asr as ka
-    pack = ka.fetch_store('store')
-    os.makedirs(out, exist_ok=True)
-    meta = {}
+    pack, meta = ka.fetch_store('store'), {}
+    for d in (out, work + '/tokenizer'):
+        os.makedirs(d, exist_ok=True)
     with tarfile.open(pack) as t:
         for m in t:
             p = os.path.normpath(m.name).split('/')
-            if m.isfile() and p[:2] == ['adopted', 'Parakeet_ne'] and len(p) == 3:
-                with open(os.path.join(out, p[2]), 'wb') as f:
-                    f.write(t.extractfile(m).read())
-            elif p == ['adopted', 'eval.json']:
-                meta = json.load(t.extractfile(m))
+            to = (f'{out}/{p[2]}' if p[:2] == ['adopted', 'Parakeet_ne'] and len(p) == 3 else f'{work}/best.ckpt' if p == ['state', 'best.ckpt']
+                  else f'{work}/tokenizer/{p[1]}' if p[0] == 'tokenizer' and len(p) == 2 else '')
+            if m.isfile() and to:
+                with open(to, 'wb') as f:
+                    shutil.copyfileobj(t.extractfile(m), f, 1 << 24)
+            elif p in (['state', 'train_state.json'], ['adopted', 'eval.json']):
+                meta[p[1]] = json.load(t.extractfile(m))
     os.remove(pack)
-    got = {f: os.path.getsize(os.path.join(out, f)) for f in sorted(os.listdir(out))}
-    print('スマホ用のファイル', got)
-    print('学習側の判定のときの数字', {k: {a: b for a, b in v.items() if isinstance(b, (int, float))} for k, v in meta.items() if k.startswith('eval_') and isinstance(v, dict)})
-    if 'encoder.int8.onnx' not in got:
-        raise SystemExit('採用中のスマホ用のファイルが、保管場所にありません')
+    st = meta.get('train_state.json', {})
+    print('学習の記録:', {k: st.get(k) for k in ('gs', 'train_layers', 'best_val', 'best_step')})
+    for k, v in meta.get('eval.json', {}).items():
+        if k.startswith('eval_') and isinstance(v, dict):
+            print('学習側の判定のときの数字', k, {a: b for a, b in v.items() if isinstance(b, (int, float))})
+    print('採用中のモデルを使います' if os.path.exists(out + '/encoder.int8.onnx') else 'まだ採用したモデルが無いので、途中のいちばん良い保存を使います')
+
+
+def _key() -> bytes:
+    """この実行の中だけで使う鍵。Kaggle の秘密（公開の記録には出ない）と実行の番号から作る。"""
+    return hashlib.scrypt(os.environ['KAGGLE_API_TOKEN'].encode(), salt=('parakeet_app ' + os.environ['GITHUB_RUN_ID']).encode(), n=2 ** 14, r=8, p=1, dklen=32)
+
+
+def seal(src: str, dst: str):
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode='w') as t:
+        t.add(src, arcname='.', filter=lambda m: None if '_fp32' in m.name else m)
+    nonce = os.urandom(12)
+    with open(dst, 'wb') as f:
+        f.write(nonce + AESGCM(_key()).encrypt(nonce, buf.getvalue(), None))
+
+
+def unseal(src: str, dst: str):
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    b = open(src, 'rb').read()
+    with tarfile.open(fileobj=io.BytesIO(AESGCM(_key()).decrypt(b[:12], b[12:], None))) as t:
+        t.extractall(dst, filter='data')
 
 
 def score(data: str, raw: str, out: str):
@@ -104,7 +134,9 @@ def compare(new: list[dict], old: list[dict]) -> bool:
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest='cmd', required=True)
-    p = sub.add_parser('fetch'); p.add_argument('--out', required=True)
+    p = sub.add_parser('fetch'); p.add_argument('--out', required=True); p.add_argument('--work', required=True)
+    for x in ('seal', 'open'):
+        p = sub.add_parser(x); p.add_argument('src'); p.add_argument('dst')
     p = sub.add_parser('run')
     for x in ('--data', '--bin', '--model', '--out'):
         p.add_argument(x, required=True)
@@ -114,7 +146,9 @@ def main():
     p = sub.add_parser('report'); p.add_argument('files', nargs='+'); p.add_argument('--whisper', required=True); p.add_argument('--out', required=True)
     a = ap.parse_args()
     if a.cmd == 'fetch':
-        fetch(a.out)
+        fetch(a.out, a.work)
+    elif a.cmd in ('seal', 'open'):
+        (seal if a.cmd == 'seal' else unseal)(a.src, a.dst)
     elif a.cmd == 'run':
         sys.exit(subprocess.run([a.bin, a.model, a.data + '/list.txt', a.out]).returncode)
     elif a.cmd == 'score':

@@ -13,7 +13,6 @@ concurrency:
   cancel-in-progress: false
 env:
   LCP: '0.3.38'
-  JUDGE: https://huggingface.co/Qwen/Qwen2.5-7B-Instruct-GGUF/resolve/bb5d59e06d9551d752d08b292a50eb208b07ab1f/qwen2.5-7b-instruct-q4_k_m
 jobs:
   prep:
     runs-on: ubuntu-latest
@@ -85,6 +84,10 @@ jobs:
           path: /tmp/jg
           key: judge-cpu-${{ github.run_id }}
           fail-on-cache-miss: true
+      - uses: actions/cache/restore@v4
+        with:
+          path: /tmp/jm
+          key: judge-qwen25-7b-q4km-bb5d59e
       - name: 採点する（文は表示しない）
         env:
           KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
@@ -92,15 +95,10 @@ jobs:
         run: |
           set -eo pipefail
           pip install -q /tmp/jg/wheel/*.whl numpy cryptography
-          cd /tmp && for n in 1 2; do curl -fsSL --retry 5 -o "judge-0000$n-of-00002.gguf" "$JUDGE-0000$n-of-00002.gguf"; done
-          sha256sum -c - <<'S'
-          dfce12e3862a5283ccfb88221b48480e58745165de856439950d0f22590580db  judge-00001-of-00002.gguf
-          539cf93f78e887edea1c04e2d7d8cdaca9d01dae9c9025bcb8accbe29df3d72a  judge-00002-of-00002.gguf
-          S
+          bash tools/get_judge_model.sh /tmp/jm
           openssl enc -d -aes-256-cbc -pbkdf2 -iter 300000 -pass env:KAGGLE_API_TOKEN -in /tmp/jg/pairs.enc -out /tmp/pairs.jsonl
-          cd "$GITHUB_WORKSPACE"
           N=$(python -c "import json; print(json.load(open('tools/judge_run.json'))['shards'])")
-          python tools/judge_cpu.py gen /tmp/pairs.jsonl /tmp/judge-00001-of-00002.gguf /tmp/out.jsonl "$I/$N"
+          python tools/judge_cpu.py gen /tmp/pairs.jsonl /tmp/jm/judge-00001-of-00002.gguf /tmp/out.jsonl "$I/$N"
       - name: 結果を暗号化（時間切れでも、できた分を残す）
         if: always()
         env:

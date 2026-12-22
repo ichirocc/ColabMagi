@@ -18,8 +18,9 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'pipeline'))
 
 DIRS = ['ja->ne', 'ne->ja', 'ja->vi', 'vi->ja']
-SETS = {'flores': 300, 'care_ref': 10 ** 6, 'field_reg': 10 ** 6, 'weak': 10 ** 6, 'glossary': 10 ** 6, 'fresh': 10 ** 6, 'blind': 600}
-CHRF_SETS = ('flores', 'care_ref', 'fresh')  # 正解訳との近さで測るセット（fresh = アプリの会話集などから抜いた、まっさらな問題）
+SETS = {'flores': 300, 'care_ref': 10 ** 6, 'field_reg': 10 ** 6, 'weak': 10 ** 6, 'glossary': 10 ** 6, 'fresh': 10 ** 6, 'blind': 600,
+        'dev': 0}  # dev = 判定に入れていない開発用の問題（追加学習の強さ選びと同じもの。lora_strength.dev_items）
+CHRF_SETS = ('flores', 'care_ref', 'fresh', 'dev')  # 正解訳との近さで測るセット（fresh = アプリの会話集などから抜いた、まっさらな問題）
 TAG = '<|plamo:tag|>'
 
 
@@ -51,6 +52,9 @@ def load_items(work: str, sizes: dict) -> list:
         add('glossary', P._glossary50_rows(work, pipe))
     if sizes.get('fresh'):
         add('fresh', [r for r in P._fresh_judge_rows(work) if r.get('ref')])
+    if sizes.get('dev'):
+        import lora_strength as LS
+        add('dev', LS.dev_items(P, work, work, pipe, {**LS.DEFAULTS, **((cfg.get('training') or {}).get('lora_strength') or {})}))
     if sizes.get('blind'):
         with open(os.path.join(work, 'eval_benchmark_2000.json'), encoding='utf-8') as f:
             rows = json.load(f)['items']
@@ -197,7 +201,7 @@ def gen(argv: list) -> int:
     t0 = time.time()
     lora, _, scale = lora.partition('@')  # 「ファイル@0.7」= 追加学習を 0.7 倍の強さで効かせる
     eng = Llama(model, None if lora == 'none' else lora, lora_scale=float(scale or 1.0))
-    preds = eng.translate(prompts, [256 if x['set'] in ('flores', 'care_ref') else 128 for x in items], log=200)
+    preds = eng.translate(prompts, [256 if x['set'] in ('flores', 'care_ref', 'dev') else 128 for x in items], log=200)
     with open(out, 'w', encoding='utf-8') as f:
         for x, p in zip(items, preds):
             f.write(json.dumps({'id': x['id'], 'pred': p}, ensure_ascii=False) + '\n')

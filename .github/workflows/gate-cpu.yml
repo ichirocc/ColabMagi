@@ -17,7 +17,6 @@ env:
   MODEL: pfnet/plamo-3-translate-0.8b
   MODEL_REV: 81cf269eda669a128657aae7337fe6518eda772a
   LCP: '0.3.38'
-  JUDGE: https://huggingface.co/Qwen/Qwen2.5-7B-Instruct-GGUF/resolve/bb5d59e06d9551d752d08b292a50eb208b07ab1f/qwen2.5-7b-instruct-q4_k_m
   KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
   KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
   ENC: openssl enc -aes-256-cbc -pbkdf2 -iter 300000 -pass env:KAGGLE_API_TOKEN
@@ -74,6 +73,20 @@ jobs:
         with:
           path: /tmp/gc
           key: gate-cpu-${{ github.run_id }}
+      - id: jm
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/jm
+          key: judge-qwen25-7b-q4km-bb5d59e
+          lookup-only: true
+      - name: 判定役のモデルを 1 回だけ取る（分けて採点する計算機が使い回す）
+        if: steps.jm.outputs.cache-hit != 'true'
+        run: bash tools/get_judge_model.sh /tmp/jm
+      - if: steps.jm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/jm
+          key: judge-qwen25-7b-q4km-bb5d59e
   tr:
     needs: prep
     runs-on: ubuntu-latest
@@ -159,6 +172,10 @@ jobs:
           path: /tmp/gc
           key: gate-cpu-${{ github.run_id }}
           fail-on-cache-miss: true
+      - uses: actions/cache/restore@v4
+        with:
+          path: /tmp/jm
+          key: judge-qwen25-7b-q4km-bb5d59e
       - uses: actions/download-artifact@v4
         with:
           name: gate-spec
@@ -168,15 +185,10 @@ jobs:
         run: |
           set -eo pipefail
           pip install -q /tmp/gc/wheel/*.whl numpy
-          cd /tmp && for n in 1 2; do curl -fsSL --retry 5 -o "judge-0000$n-of-00002.gguf" "$JUDGE-0000$n-of-00002.gguf"; done
-          sha256sum -c - <<'S'
-          dfce12e3862a5283ccfb88221b48480e58745165de856439950d0f22590580db  judge-00001-of-00002.gguf
-          539cf93f78e887edea1c04e2d7d8cdaca9d01dae9c9025bcb8accbe29df3d72a  judge-00002-of-00002.gguf
-          S
+          bash tools/get_judge_model.sh /tmp/jm
           $ENC -d -in /tmp/enc/spec.enc -out /tmp/spec.json
-          cd "$GITHUB_WORKSPACE"
           N=$(python -c "import json; print(json.load(open('tools/gate_cpu_run.json'))['judge_shards'])")
-          python tools/gate_cpu.py judge /tmp/spec.json /tmp/judge-00001-of-00002.gguf /tmp/jd.jsonl "$I/$N"
+          python tools/gate_cpu.py judge /tmp/spec.json /tmp/jm/judge-00001-of-00002.gguf /tmp/jd.jsonl "$I/$N"
           $ENC -salt -in /tmp/jd.jsonl -out "/tmp/jd.$I.enc"
       - uses: actions/upload-artifact@v4
         with:

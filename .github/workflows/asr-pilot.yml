@@ -1,0 +1,54 @@
+# 仕上げの段 3a の小さな試し学習を、無料の CPU の機械で、学習率 3 通りで同時にする（asr/pilot_cpu.py の説明）。
+# データは Kaggle の非公開の出力から読むだけ。記録に出すのは数字だけ（文は出さない）。モデルは残さない。
+# 起動: asr/PILOT を書き換えて push（仕上げの学習用データ magi-asr-ne-rl ができてから）
+name: 音声の小さな試し学習（CPU）
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']
+    paths: ['asr/PILOT', '.github/workflows/asr-pilot.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: asr-pilot
+  cancel-in-progress: true
+
+jobs:
+  pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        rate: ['5e-5 2e-4', '1e-4 5e-4', '2e-4 1e-3']   # エンコーダ 出力側。1 つ目 = 予定の値、3 つ目 = 公開の例（1e-4 と 1e-3）より強め
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: 場所と部品
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL
+          sudo swapoff -a; sudo rm -f /mnt/swapfile /swapfile; sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
+          pip install -q kaggle six --extra-index-url https://download.pytorch.org/whl/cpu torch==2.9.1+cpu torchaudio==2.9.1+cpu "nemo_toolkit[asr]==3.0.0" soundfile scipy
+          nproc; lscpu | grep 'Model name'; free -g; df -h / | cat
+      - name: データを取る
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+        run: |
+          python3 asr/kaggle_asr.py fetch-output magi-asr-ne-data /tmp/in/data prep_report.json
+          python3 asr/kaggle_asr.py fetch-output magi-asr-ne-rl /tmp/in/rl rl_report.json
+          python3 asr/kaggle_asr.py fetch-output magi-asr-ne-extra /tmp/in/extra extra_report.json
+          du -sh /tmp/in/*; df -h / | cat
+          python3 -c "import json; c = json.load(open('/tmp/in/rl/rl_report.json')); print(c['finished'], c['counts'])"
+      - name: 試し学習
+        env:
+          ASR_BASE: indic
+          ASR_LABEL_FIX: /tmp/label_fix.json
+        run: |
+          python3 asr/label_fix.py --out /tmp/label_fix.json | tail -3 | cut -c1-200   # 保存済みの正解の直し表（本番の学習と同じ）
+          set -- ${{ matrix.rate }}
+          python3 -u asr/pilot_cpu.py --lr-enc $1 --lr-head $2 --data /tmp/in/data --rl /tmp/in/rl --extra /tmp/in/extra

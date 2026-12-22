@@ -86,7 +86,8 @@ def build_entries_rl(data: str, rl_data: str, seed: int, replay_frac: float = 0.
     short = [e for e in real if e.get('src') != 'fleurs_train']
     if not pos:
         raise SystemExit(f'Stage 3 のデータがありません: {rl_data}/manifests/rl_pos.jsonl')
-    if limit:
+    if limit and limit < len(pos):  # 試し用: 自然な声の文も同じ割合で減らす（混ざり方を変えない）
+        natural = [natural[i] for i in rng.permutation(len(natural))[:len(natural) * limit // len(pos)]]
         pos = [pos[i] for i in rng.permutation(len(pos))[:limit]]
     rest = max(1e-6, 1 - replay_frac - neg_frac - silence_frac)
     total = len(pos) / rest

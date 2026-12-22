@@ -107,6 +107,7 @@ def colab(tmp_path, monkeypatch):
     monkeypatch.setattr(ca.time, 'sleep', lambda s: None)
     kg = Kaggle(box)
     monkeypatch.setattr(ca.ka, '_kaggle', kg)
+    monkeypatch.setattr(ca.ka, 'older_output', lambda slug, dst, must: False)
     plan = c / 'plan.json'
 
     def gpu_kernel(kdir, sha, with_store, budget_h, root):
@@ -273,6 +274,17 @@ def test_records_wait_for_the_adopted_model(tmp_path, monkeypatch):
         z.writestr('x', '1')
     ca.mirror_to_drive(str(src), str(dst), {})
     assert (dst / 'state_s3a' / 'GATED').exists() and (dst / 'adopted' / 'model.ckpt').exists()
+
+
+def test_data_from_an_older_version(colab, monkeypatch):
+    """データの作り直しが失敗・途中でも、揃っている前の版で始められる。"""
+    def older(slug, dst, must):
+        os.makedirs(dst, exist_ok=True)
+        open(f'{dst}/{must}', 'w').write('{}')
+        return True
+    monkeypatch.setattr(ca.ka, 'older_output', older)
+    colab.kaggle.fail['output magi-asr-ne-data'] = 9
+    assert colab.run('end') == 0 and '取り込めませんでした' not in colab.lock()[1]
 
 
 def test_missing_store_is_not_replaced(colab):

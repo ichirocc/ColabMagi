@@ -423,7 +423,7 @@ def run(max_hours: float, sha: str, use_drive: bool = True, after: str = '') -> 
     global AFTER
     AFTER = after
     t0 = time.time()
-    user = ka._user()
+    ka._user()  # Kaggle の設定が無ければ、ここで止まる
     gpu = gpu_name()
     log(f'▶️ 音声の学習 {sha[:7]} / GPU: {gpu or "なし"} / ディスクの空き {shutil.disk_usage("/").free / 1e9:.0f}GB')
     if not gpu:
@@ -594,14 +594,14 @@ def run(max_hours: float, sha: str, use_drive: bool = True, after: str = '') -> 
             if os.path.exists(f'{d}/.complete'):
                 continue
             log(f'📥 {what}を取り込みます')
-            rcq, out = ka._kaggle('kernels', 'output', f'{user}/{slug}', '-p', d, tries=2)
-            if rcq == 0 and os.path.exists(f'{d}/{must}'):
+            why = ka.fetch_output(slug, d, must)
+            if not why:
                 open(f'{d}/.complete', 'w').close()
                 log(f'📥 取り込み完了（{time.time() - tq:.0f} 秒）')
             elif slug == ka.DATA_SLUG or (ka.NATIVE and slug == ka.RL_SLUG):  # もとからネパール語のモデルは、Stage 3 から始める
-                raise RuntimeError(f'{what}を取り込めませんでした: {out[-300:]}')
+                raise RuntimeError(f'{what}を取り込めませんでした: {why}')
             else:  # Stage 3 用データが無ければ Stage 1 の判定までで終わり、切り分けたデータが無ければ今までのデータだけで学ぶ
-                log(f'ℹ️ {what}は取り込めませんでした（無しで進めます）:', out[-200:])
+                log(f'ℹ️ {what}は取り込めませんでした（無しで進めます）:', why[-200:])
                 shutil.rmtree(d, ignore_errors=True)
         log('Stage 1 の状態:', best.get('state', {}).get('status') or '途中', '/ Stage 3 用データ:', 'あり' if os.path.exists(f'{KIN}/{ka.RL_SLUG}/.complete') else 'なし')
         return cur, ka.pack_info(pack) if overlay else cur

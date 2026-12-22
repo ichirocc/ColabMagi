@@ -4,7 +4,7 @@
   python asr/colab_start_check.py <コードの版>           取り込みと、戻す塊を作る所まで（学習は 1 歩進んだことにする。約 10 分）
   python asr/colab_start_check.py <コードの版> --train   学習も本当に動かす（CPU で 2 歩ずつ。上 6 層の続き → 12 層 → 全 24 層）
 環境変数 ASR_BASE=indic を付けると、元モデルを IndicConformer に替えたときの道を通す（保管場所が無い所から → 学習前のモデルを測る →
-全 17 層 → 仕上げの学習 2 段と合否判定 → スマホ用の書き出し）。
+仕上げの学習 2 段（全 17 層）と、それぞれの合否判定 → スマホ用の書き出し）。
 
   ・Colab と同じ中身のイメージの中で、/kaggle/input を読むだけのマウントにして動かす（本物の Colab がそうなっているという推定）。
   ・colab_asr.run() と kaggle_asr.GPU_ENTRY をそのまま使う。偽物に替えるのは、札の読み書き、保管場所への書き込み（中身だけ見て送らない）、
@@ -115,9 +115,10 @@ def main() -> int:
     print(f'片付け残し: {left or "なし"} / ディスクの空き {shutil.disk_usage("/").free / 1e9:.0f}GB / 取り込んだもの {len(glob.glob(ca.KIN + "/**", recursive=True))} 個')
     ram = os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES')
     print(f'一番大きいプログラムが使ったメモリ {resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * 1024 / 1e9:.1f}GB / この機械の RAM {ram / 1e9:.1f}GB')
-    now = sent[0][1]['progress']['state'] if len(sent) == 1 and sent[0][0] == ca.ka.STORE_SLUG else {}
-    want = (12, 1) if not train else (0, 2) if ca.ka.NATIVE else (24, 2)  # 全部の層から始めるときは、層を増やす区切りが無い（0）
-    good = rc == 0 and not left and (now.get('layers'), now.get('gs')) == want
+    prog = sent[0][1]['progress'] if len(sent) == 1 and sent[0][0] == ca.ka.STORE_SLUG else {}
+    # どの段が（学習する層を増やした回, 歩数）どこまで進んでいるはずか。もとからネパール語のモデルは、仕上げの段だけを学ぶ
+    want = {'state': (12, 1)} if not train else {'state_s3a': (0, 2), 'state_s3b': (0, 2)} if ca.ka.NATIVE else {'state': (24, 2)}
+    good = rc == 0 and not left and all((prog.get(s, {}).get('layers'), prog.get(s, {}).get('gs')) == w for s, w in want.items())
     if not good:
         print('--- 終わりの 80 行 ---\n' + clean('\n'.join(ln[:300] for ln in open(whole, encoding='utf-8').read().split('\n')[-80:])))
     print('✅ 始めから戻す直前まで通りました' if good else '❌ 通りませんでした')

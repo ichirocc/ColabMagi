@@ -872,6 +872,41 @@ def _kaggle(*args: str, tries: int = 3, timeout: float | None = None) -> tuple[i
     return 1, out
 
 
+OLDER = r'''
+import shutil, sys, kagglehub
+nb, dst, must = sys.argv[1:]
+for v in range(40, 0, -1):
+    try:
+        kagglehub.notebook_output_download(f'{nb}/versions/{v}', path=must)
+    except Exception:
+        continue
+    shutil.rmtree(dst, ignore_errors=True)
+    kagglehub.notebook_output_download(f'{nb}/versions/{v}', output_dir=dst)
+    print(f'前の版（{v}）を使います')
+    break
+else:
+    sys.exit('揃っている版がありません')
+'''
+
+
+def older_output(slug: str, dst: str, must: str) -> bool:
+    """ノートブックの出力のうち、must が揃っているいちばん新しい版を dst へ取り込む。"""
+    subprocess.call([sys.executable, '-m', 'pip', 'install', '-q', '-U', 'kagglehub'])
+    r = subprocess.run([sys.executable, '-c', OLDER, f'{_user()}/{slug}', dst, must], capture_output=True, text=True)
+    print(f'ℹ️ {slug}: いちばん新しい版は揃っていません →', (r.stdout + r.stderr).strip().split('\n')[-1][:200], flush=True)
+    return r.returncode == 0
+
+
+def fetch_output(slug: str, dst: str, must: str) -> str:
+    """ノートブックの出力を dst へ取り込む。must = 最後に書かれる報告（これがあれば揃っている）。いちばん新しい版が、作り直しの途中か失敗で
+    揃っていなければ、揃っている前の版を取る（12-23: データの作り直しが失敗し、使えていたデータまで取れなくなった）。
+    戻り値: '' = 取れた / 取れなかった理由"""
+    rc, out = _kaggle('kernels', 'output', f'{_user()}/{slug}', '-p', dst, tries=2)
+    if (rc == 0 and os.path.exists(f'{dst}/{must}')) or older_output(slug, dst, must):
+        return ''
+    return out[-300:] if rc else '出力が揃っていない'
+
+
 def store_state(wait_s: int = 900) -> str:
     """保管場所 magi-asr-store の状態: 'ready'（使える）/ 'none'（まだ無い）/ 'unknown'（確かめられない）。
     新しい版を作った直後は処理中なので、使えるようになるまで待つ。
@@ -1205,6 +1240,9 @@ def main():
     sub.add_parser('store-state')
     a11 = sub.add_parser('base', help='asr/BASE で選んだ元モデルを取ってくる'); a11.add_argument('out')
     a7 = sub.add_parser('fetch-store'); a7.add_argument('dst')
+    a12 = sub.add_parser('fetch-output', help='ノートブックの出力を取り込む（fetch_output の説明）')
+    for k in ('slug', 'dst', 'must'):
+        a12.add_argument(k)
     a8 = sub.add_parser('bundle'); a8.add_argument('dst')
     for k in ('gpu-out', 'cpu-out', 'data-out', 'store-pack', 'rl-out'):
         a8.add_argument('--' + k, default='')
@@ -1229,6 +1267,8 @@ def main():
         fetch_base(a.out)
     elif a.cmd == 'fetch-store':
         print(fetch_store(a.dst))
+    elif a.cmd == 'fetch-output':
+        sys.exit(fetch_output(a.slug, a.dst, a.must) or 0)
     elif a.cmd == 'bundle':
         for n in bundle(a.dst, a.gpu_out, a.cpu_out, a.data_out, a.store_pack, a.rl_out):
             print(' ', n, os.path.getsize(os.path.join(a.dst, n)))

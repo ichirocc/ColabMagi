@@ -1,0 +1,84 @@
+"""仕上げの段 3a（全 17 層）の小さな試し学習を、無料の CPU の機械でする。GPU を使う前に、どれだけ伸びるか・壊れないかを数字で見る。
+
+  ASR_BASE=indic python asr/pilot_cpu.py --lr-enc 5e-5 --lr-head 2e-4 --data D --rl R --extra E
+
+本番と同じプログラム（train_asr.py / eval_asr.py）、同じ混ぜ方で、量だけを 1 割ほどに減らす（--limit = 介護の文の件数）。学習率は、この短い学習の中で
+上がって下がりきる。学習前と学習後を、同じ音で測って比べる。出すのは数字だけ（文は出さない）。モデルは残さない。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+from asr import kaggle_asr as ka  # noqa: E402
+
+SETS = 'eval_confirm,eval_silence,eval_care2,eval_short,eval_foreign,eval_noise'
+
+
+def rate(row: dict, key: str) -> float | None:
+    """探索側と確認側を合わせた割合（件数で重み付け）。"""
+    sides = [(b.get(key), b.get('term_n') if key == 'term_recall' else b['n']) for b in (row.get('by_side') or {}).values()]
+    sides = [(v, n) for v, n in sides if v is not None and n]
+    return sum(v * n for v, n in sides) / sum(n for _, n in sides) if sides else row.get(key)
+
+
+def table(a: dict, b: dict) -> list[str]:
+    out = []
+    for name, key, what in (('eval_confirm', 'cer_app', '自然な声の文（FLEURS test）の文字の誤り'), ('eval_care2', 'cer', '介護の文の文字の誤り'),
+                            ('eval_care2', 'term_recall', '介護の言葉が正しい割合'), ('eval_short', 'exact', '短い言葉が完全に正しい割合'),
+                            ('eval_silence', 'hallucination_rate', '無音に書いた割合'), ('eval_noise', 'hallucination_rate', '本物の雑音に書いた割合'),
+                            ('eval_foreign', 'hallucination_rate', '日本語の声に書いた割合')):
+        x, y = rate(a.get(name) or {}, key), rate(b.get(name) or {}, key)
+        if x is not None and y is not None:
+            out.append(f'RESULT {what}: {x * 100:.1f}% → {y * 100:.1f}%（{b[name]["n"]} 本）')
+    return out
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--lr-enc', required=True)
+    ap.add_argument('--lr-head', required=True)
+    ap.add_argument('--data', required=True)
+    ap.add_argument('--rl', required=True)
+    ap.add_argument('--extra', default='')
+    ap.add_argument('--work', default='/tmp/pilot')
+    ap.add_argument('--limit', default='2800', help='介護の文の件数（全体で 24,581 件。ほかも同じ割合で減る）')
+    ap.add_argument('--eval-limit', default='240')
+    ap.add_argument('--batch-sec', default='48', help='CPU の RAM 16GB に入る大きさ')
+    ap.add_argument('--more', default='', help='train_asr.py に足す設定（試し用）')
+    a = ap.parse_args()
+    os.makedirs(a.work, exist_ok=True)
+    base, start, t0 = f'{a.work}/base.nemo', f'{a.work}/start.ckpt', time.time()
+    ka.fetch_base(base)
+
+    def run(prog: str, *args: str) -> None:
+        with open(f'{a.work}/log.txt', 'ab') as f:
+            rc = subprocess.call([sys.executable, '-u', f'{HERE}/{prog}', '--data', a.data, '--base', base, *args], stdout=f, stderr=subprocess.STDOUT)
+        if rc:
+            print(re.sub('[\u0900-\u097f]+', '…', open(f'{a.work}/log.txt', encoding='utf-8', errors='replace').read()[-3000:]))
+            raise SystemExit(f'{prog} が失敗しました rc={rc}')
+        print(f'[{(time.time() - t0) / 60:.0f} 分] {prog} 終わり', flush=True)
+    measure = ('--rl-data', a.rl, '--sets', SETS, '--limit', a.eval_limit)
+    run('eval_asr.py', '--model', 'base:', '--save', start, '--out', f'{a.work}/before.json', *measure)
+    s3a = dict(ka.S3_ARGS)['s3a']
+    args = ka.with_args(s3a, {'--lr-enc': a.lr_enc, '--lr-head': a.lr_head, '--epochs': '1', '--batch-sec': a.batch_sec, '--limit': a.limit,
+                              '--val-every': '300', '--val-limit': '120', '--save-every': '100000', '--workers': '1'})
+    run('train_asr.py', '--ckpt-dir', f'{a.work}/ck', '--rl-data', a.rl, '--extra-data', a.extra, '--init-from', start, *args, *a.more.split())
+    lines = open(f'{a.work}/log.txt', encoding='utf-8', errors='replace').read().split('\n')
+    print('\n'.join(x[:200] for x in lines if any(k in x for k in ('🔎', '📈', '学習データ:', '🛑', '✅'))))
+    run('eval_asr.py', '--model', f'nemo:{a.work}/ck/best.ckpt', '--out', f'{a.work}/after.json', '--prev', f'{a.work}/before.json', *measure)
+    x, y = (json.load(open(f'{a.work}/{n}.json')) for n in ('before', 'after'))
+    print(f'RESULT 学習率 {a.lr_enc} / {a.lr_head}')
+    print('\n'.join(table(x, y)))
+    print('RESULT 判定:', json.dumps(y.get('decision'), ensure_ascii=False))
+
+
+if __name__ == '__main__':
+    main()

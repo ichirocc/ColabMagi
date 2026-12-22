@@ -173,7 +173,7 @@ def test_start_fails_once(colab, monkeypatch):
 
 def test_start_keeps_failing(colab):
     """何度やっても始められないときは、理由を札に残して終わる。期限付きの URL は記録に出さない。保管場所はそのまま。"""
-    colab.kaggle.fail['output magi-asr-ne-data'] = 9
+    colab.kaggle.fail['output magi-asr-ne-data'] = 99
     assert colab.run('end') == 1 and colab.store() == (7, 0, 22639)
     lock, text = colab.lock()
     assert lock['held'] is False and '学習データ（約 10GB）を取り込めませんでした' in lock['note'] and text.count('始める準備で止まりました') == 3
@@ -283,7 +283,7 @@ def test_data_from_an_older_version(colab, monkeypatch):
         open(f'{dst}/{must}', 'w').write('{}')
         return True
     monkeypatch.setattr(ca.ka, 'older_output', older)
-    colab.kaggle.fail['output magi-asr-ne-data'] = 9
+    colab.kaggle.fail['output magi-asr-ne-data'] = 99
     assert colab.run('end') == 0 and '取り込めませんでした' not in colab.lock()[1]
 
 
@@ -318,7 +318,7 @@ def test_half_fetched_older_version_is_not_enough(colab, monkeypatch):
         open(f'{dst}/{must}', 'w').write('{}')
         return True
     monkeypatch.setattr(ca.ka, 'older_output', older)
-    colab.kaggle.fail['output magi-asr-ne-data'] = 9
+    colab.kaggle.fail['output magi-asr-ne-data'] = 99
     assert colab.run('end') == 0 and tries.count('magi-asr-ne-data') == 2
     assert colab.lock()[1].count('始める準備で止まりました') == 1
 

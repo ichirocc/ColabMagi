@@ -100,3 +100,23 @@ def test_unreadable_shared_lock_is_left_alone(tmp_path, monkeypatch):
     monkeypatch.setattr(ca, 'ME', str(tmp_path / 'me')); monkeypatch.setattr(ca, 'LOG', str(tmp_path / 'log'))
     monkeypatch.setenv('KAGGLE_USERNAME', 'u')
     assert ca.write_lock(True, 'start', '', slug=ca.SHARED_SLUG) is False and calls == ['list', 'download']
+
+
+def test_every_file_is_fetched_once(tmp_path, monkeypatch):
+    """分けて同時に取っても、どのファイルも、ちょうど 1 回ずつ取る。"""
+    import re
+    names = [f'shards/audio_{i:03d}.bin' for i in range(11)] + ['manifests/train_real.jsonl', 'prep_report.json', 'result.json', 'x_01.txt', 'log', 'old.bin']
+    for n in names:
+        assert sum(bool(re.search(p, n)) for p in ka.SPLIT) == 1, n
+    asked = []
+
+    def kaggle(*a, **k):
+        asked.append(a[-1])
+        open(tmp_path / 'd' / 'prep_report.json', 'w').write('{}')
+        return 0, ''
+    monkeypatch.setattr(ka, '_kaggle', kaggle)
+    monkeypatch.setattr(ka, 'older_output', lambda *a: False)
+    monkeypatch.setenv('KAGGLE_USERNAME', 'u')
+    assert ka.fetch_output('nb', str(tmp_path / 'd'), 'prep_report.json') == '' and sorted(asked) == sorted(ka.SPLIT)
+    monkeypatch.setattr(ka, '_kaggle', lambda *a, **k: (1, 'boom') if a[-1] == ka.SPLIT[2] else (0, ''))
+    assert ka.fetch_output('nb', str(tmp_path / 'd'), 'prep_report.json') == 'boom'

@@ -927,14 +927,25 @@ def older_output(slug: str, dst: str, must: str) -> bool:
     return r.returncode == 0
 
 
-def fetch_output(slug: str, dst: str, must: str) -> str:
+# 1 本ずつ取ると、Colab では学習データ 10GB に 22 分かかった（12-23。その間 GPU が遊ぶ）→ 分けて同時に取る。音声の塊は audio_000.bin のように番号が付いている
+SPLIT = (r'[01]\.bin$', r'[23]\.bin$', r'[45]\.bin$', r'[67]\.bin$', r'[89]\.bin$', r'^(?!.*\d\.bin$)')
+
+
+def fetch_output(slug: str, dst: str, must: str, split: bool = True) -> str:
     """ノートブックの出力を dst へ取り込む。must = 最後に書かれる報告（これがあれば揃っている）。いちばん新しい版が、作り直しの途中か失敗で
     揃っていなければ、揃っている前の版を取る（12-23: データの作り直しが失敗し、使えていたデータまで取れなくなった）。
+    split=False: 分けずに取る（Actions の機械は 1 本でも速い。何台も同時に動くので、Kaggle への問い合わせを増やさない）。
     戻り値: '' = 取れた / 取れなかった理由"""
-    rc, out = _kaggle('kernels', 'output', f'{_user()}/{slug}', '-p', dst, tries=2)
-    if (rc == 0 and os.path.exists(f'{dst}/{must}')) or older_output(slug, dst, must):
+    from concurrent.futures import ThreadPoolExecutor
+    for d in ('shards', 'manifests'):  # 同時に作ろうとすると kaggle コマンドが失敗することがある
+        os.makedirs(f'{dst}/{d}', exist_ok=True)
+    with ThreadPoolExecutor(len(SPLIT)) as ex:
+        got = list(ex.map(lambda p: _kaggle('kernels', 'output', f'{_user()}/{slug}', '-p', dst, '--page-size', '200', '--file-pattern', p, tries=2),
+                          SPLIT if split else ('.',)))
+    bad = [out for rc, out in got if rc]
+    if (not bad and os.path.exists(f'{dst}/{must}')) or older_output(slug, dst, must):
         return ''
-    return out[-300:] if rc else '出力が揃っていない'
+    return bad[0][-300:] if bad else '出力が揃っていない'
 
 
 def store_state(wait_s: int = 900) -> str:
@@ -1298,7 +1309,7 @@ def main():
     elif a.cmd == 'fetch-store':
         print(fetch_store(a.dst))
     elif a.cmd == 'fetch-output':
-        sys.exit(fetch_output(a.slug, a.dst, a.must) or 0)
+        sys.exit(fetch_output(a.slug, a.dst, a.must, split=False) or 0)
     elif a.cmd == 'bundle':
         for n in bundle(a.dst, a.gpu_out, a.cpu_out, a.data_out, a.store_pack, a.rl_out):
             print(' ', n, os.path.getsize(os.path.join(a.dst, n)))

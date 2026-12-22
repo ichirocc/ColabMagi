@@ -1,7 +1,7 @@
 """アプリが今使っているネパール語の Whisper（Whisper_ne_v3）を、アプリの実行部のまま、学習の採否と同じ試験の音声で測る。
 
   python -m asr.whisper_app prep --shard 0/8 --out d          FLEURS test（採否の CER と同じ 726 本）と無音 400 本の、自分の分を作る
-         --rl 場所  Stage 3 用データ（magi-asr-ne-rl の出力。非公開）があれば、介護の文・短い言葉・本物の環境音の試験も足す
+         --rl 場所  Stage 3 用データ（magi-asr-ne-rl の出力。非公開）があれば、介護の文・短い言葉・本物の環境音・日本語の声の試験も足す
   python -m asr.whisper_app run  --data d --bin 実行ファイル --model Whisper_ne --init Whisper_initializer.onnx --out d/raw.tsv
   python -m asr.whisper_app score --data d --raw d/raw.tsv --out s0.json    文に戻し、アプリの決まり（無音・壊れた字・長すぎ）を当てて数える
   python -m asr.whisper_app report s*.json --out whisper_ne_app.json        まとめ

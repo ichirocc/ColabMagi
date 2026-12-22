@@ -1,0 +1,36 @@
+# 12 秒を超えて使っていなかった FLEURS の録音（自然な声 6.6 時間）を、間で切り分けて学習に足せる形にする（Kaggle の CPU。GPU 枠は使わない）。
+# 学習側（Colab・Kaggle）は、この出力ができていれば取り込み、無ければ無しで進む。記録に出すのは本数と時間だけ。
+# 起動: asr/EXTRA に日時を書いて push、または workflow_dispatch
+name: 長い録音を切り分けて学習に足す（Kaggle CPU）
+on:
+  push:
+    paths: ['asr/EXTRA']
+  workflow_dispatch:
+concurrency: magi-asr-extra
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+      KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install -q -U kaggle six
+      - name: 起動して、終わるのを待つ
+        run: |
+          K="$KAGGLE_USERNAME/magi-asr-ne-extra"
+          python asr/kaggle_asr.py extra-kernel /tmp/k --sha "$GITHUB_SHA"
+          kaggle kernels push -p /tmp/k
+          for i in $(seq 1 110); do
+            sleep 120
+            S=$(kaggle kernels status "$K" 2>&1 || true); echo "$(date -u +%H:%M) $S"
+            if echo "$S" | grep -qiE 'complete|error|cancel'; then break; fi
+          done
+      - name: できたもの
+        run: |
+          kaggle kernels output "$KAGGLE_USERNAME/magi-asr-ne-extra" -p /tmp/x -o --file-pattern '(result\.json|extra_report\.json)$' > /dev/null
+          cat /tmp/x/result.json | tee -a "$GITHUB_STEP_SUMMARY"
+          python -c "import json; raise SystemExit(0 if json.load(open('/tmp/x/result.json')).get('ok') else 1)"

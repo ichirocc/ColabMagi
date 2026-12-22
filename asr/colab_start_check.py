@@ -26,7 +26,8 @@ from asr import colab_asr as ca  # noqa: E402
 # 学習データが欠けていないか: 目録が指す場所が、音声の塊の中に全部あるか
 WHOLE = r'''
     n, short = 0, 0
-    for root in {data, *[os.path.dirname(os.path.dirname(p)) for p in glob.glob('__KIN__/**/manifests/rl_pos.jsonl', recursive=True)]}:
+    for root in {data, *[os.path.dirname(os.path.dirname(p)) for x in ('rl_pos', 'train_extra')
+                         for p in glob.glob(f'__KIN__/**/manifests/{x}.jsonl', recursive=True)]}:
         size = {os.path.basename(p): os.path.getsize(p) for p in glob.glob(f'{root}/shards/*')}
         for mf in sorted(glob.glob(f'{root}/manifests/*.jsonl')):
             for line in open(mf, encoding='utf-8'):

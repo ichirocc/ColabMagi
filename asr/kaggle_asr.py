@@ -54,6 +54,7 @@ DATA_SLUG = 'magi-asr-ne-data'
 GPU_SLUG = 'magi-asr-ne-gpu'
 CPU_SLUG = 'magi-asr-ne-cpu'  # 誤りの書き出し（CPU。GPU 枠を使わない）
 RL_SLUG = 'magi-asr-ne-rl'    # Stage 3（仕上げ・強化学習）用のデータ作り（CPU）。データ準備（magi-asr-ne-data）とは別の出力
+EXTRA_SLUG = 'magi-asr-ne-extra'  # 12 秒を超えて使っていなかった録音を切り分けた学習データ（CPU。long_clips.py）
 STORE_SLUG = 'magi-asr-store'
 TRANSLATION_STORE = 'magi-store'  # 読み取り専用（介護文のネパール語側を TTS 原稿にする）
 INDIC_NE = 'https://huggingface.co/OpenVoiceOS-Model-Exports/ai4bharat-indicconformer-ne-onnx/resolve/main'
@@ -369,6 +370,13 @@ try:
         return t
 
     targs_s1 = list(__TRAIN_ARGS__)
+    ex = [os.path.dirname(os.path.dirname(p)) for p in glob.glob('/kaggle/input/**/manifests/train_extra.jsonl', recursive=True)]
+    extra = []  # 12 秒を超えて使っていなかった録音を切り分けたもの（magi-asr-ne-extra）。無ければ無しで進む
+    if ex:
+        if os.stat(ex[0]).st_dev != os.stat('/tmp').st_dev:
+            ex[0] = shutil.copytree(ex[0], '/tmp/asr_extra', dirs_exist_ok=True)
+        extra = ['--extra-data', ex[0]]
+        targs_s1 += extra
     if os.path.exists(f'{STATE}/LAYERS'):
         targs_s1 = layer_args(targs_s1, int(open(f'{STATE}/LAYERS').read().strip()))
     status = train_loop(STATE, targs_s1, deadline)
@@ -406,7 +414,7 @@ try:
             rl = '/tmp/asr_rl'
         PHASES = (('s3a', ['--epochs', '2', '--lr-head', '1e-4', '--lr-enc', '1e-5', '--warmup', '200']),
                   ('s3b', ['--epochs', '1', '--lr-head', '5e-5', '--lr-enc', '5e-6', '--warmup', '100', '--grpo']))
-        for name, extra in PHASES:
+        for name, more in PHASES:
             S3 = f'{STORE_OUT}/state_{name}'
             os.makedirs(S3, exist_ok=True)
             old3 = open(f'{S3}/DATA_ID').read().strip() if os.path.exists(f'{S3}/DATA_ID') else ''
@@ -421,7 +429,7 @@ try:
                 break
             dl3 = T_START + (BUDGET_H - 0.75) * 3600  # 判定（2 モデル × 評価セット全部）に約 45 分残す
             targs = ['--train-layers', '12', '--vram-frac', '0.80', '--val-every', '400', '--save-every', '200', '--workers', '-1',
-                     '--rl-data', rl, '--init-from', f'{ADOPTED}/model.ckpt'] + extra
+                     '--rl-data', rl, '--init-from', f'{ADOPTED}/model.ckpt'] + extra + more
             st3 = train_loop(S3, targs, dl3)
             print(f'Stage 3 {name}: 学習 {st3}', flush=True)
             res['stage3'][name] = st3
@@ -627,6 +635,30 @@ finally:
 sys.exit(0)
 '''
 
+EXTRA_ENTRY = COMMON + r'''
+try:
+    os.makedirs(W, exist_ok=True)
+    clone()
+    sh([sys.executable, '-m', 'pip', 'install', '-q', 'soundfile', 'scipy', 'onnx-asr', 'onnxruntime'])
+    d = '/tmp/indic_ne'
+    os.makedirs(d, exist_ok=True)
+    for f in ('config.json', 'vocab.txt', 'model.int8.onnx'):
+        sh(['curl', '-sSL', '--fail', '-o', f'{d}/{f}', f'__INDIC__/{f}'])
+    rc, why = supervise([sys.executable, '-u', f'{W}/code/asr/long_clips.py', '--out', OUT, '--model', d], wall_ts=T_START + 6 * 3600)
+    if rc != 0:
+        raise RuntimeError(f'切り分けが失敗 rc={rc} {why}')
+    res['extra'] = json.load(open(f'{OUT}/extra_report.json'))
+    res['ok'] = True
+except BaseException as e:
+    print('❌', repr(e), flush=True)
+    res['error'] = repr(e)[:500]
+finally:
+    res['elapsed_h'] = round((time.time() - T_START) / 3600, 2)
+    json.dump(res, open(f'{OUT}/result.json', 'w'), ensure_ascii=False)
+    print('RESULT', json.dumps(res, ensure_ascii=False)[:3000], flush=True)
+sys.exit(0)
+'''
+
 NEMO_VERSION = '3.0.0'
 # 学習の元にする日本語 Parakeet（どちらも CC BY 4.0, 公開・ログイン不要）。版を固定。asr/BASE の 1 語で選ぶ
 BASES = {
@@ -653,7 +685,9 @@ BASE_URL = BASES['nvidia']  # 互換（手元試験用）
 TRAIN_ARGS = ['--epochs', '5', '--train-layers', '12', '--lr-head', '3e-4', '--lr-enc', '3e-5', '--vram-frac', '0.80',
               '--silence-frac', '0.10', '--tts-frac', '0.20', '--val-every', '600', '--save-every', '300', '--workers', '-1',
               # 合成の声 google-x_low は息を伴う音と鼻母音が出ない（12-21 の机上検証で判明）→ 学習から外す
-              '--drop-voice', 'google-x_low']
+              '--drop-voice', 'google-x_low',
+              # 自然な声の文（FLEURS）は、切り分けた分を足しても 11 時間。短い読み上げ 151 時間に埋もれないよう、1 周に 3 回聞かせる
+              '--fleurs-rep', '3']
 
 
 def _user() -> str:
@@ -707,7 +741,18 @@ def rl_kernel(kdir: str, sha: str, rl_args: list[str] | None = None):
     })
 
 
-def gpu_kernel(kdir: str, sha: str, with_store: bool, budget_h: float = 10.8, with_rl: bool = False, root: str = '/kaggle'):
+def extra_kernel(kdir: str, sha: str):
+    """長い録音の切り分け（CPU）。公開の音声だけを使い、ほかの出力や保管場所には触れない。"""
+    u = _user()
+    _write(kdir, EXTRA_ENTRY.replace('__SHA__', repr(sha)).replace('__REPO__', repr(REPO_URL)).replace('__INDIC__', INDIC_NE), {
+        'id': f'{u}/{EXTRA_SLUG}', 'title': EXTRA_SLUG, 'code_file': 'entry.py', 'language': 'python',
+        'kernel_type': 'script', 'is_private': True, 'enable_gpu': False, 'enable_internet': True,
+        'dataset_sources': [], 'competition_sources': [], 'kernel_sources': [], 'model_sources': [],
+    })
+
+
+def gpu_kernel(kdir: str, sha: str, with_store: bool, budget_h: float = 10.8, with_rl: bool = False, root: str = '/kaggle',
+               with_extra: bool = False):
     """root: 入力（input/）と出力（working/）の置き場。Kaggle では /kaggle。Colab では自分専用のフォルダ（colab_asr.ROOT）。"""
     u = _user()
     code = (GPU_ENTRY.replace('__SHA__', repr(sha)).replace('__REPO__', repr(REPO_URL))
@@ -721,8 +766,9 @@ def gpu_kernel(kdir: str, sha: str, with_store: bool, budget_h: float = 10.8, wi
         'kernel_type': 'script', 'is_private': True, 'enable_gpu': True, 'enable_internet': True,
         'machine_shape': 'NvidiaTeslaT4',
         'dataset_sources': [f'{u}/{STORE_SLUG}'] if with_store else [], 'competition_sources': [],
-        # Stage 3 用データ（magi-asr-ne-rl の出力）は、できていれば添付する（無ければ Stage 1 だけ進む）
-        'kernel_sources': [f'{u}/{DATA_SLUG}'] + ([f'{u}/{RL_SLUG}'] if with_rl else []), 'model_sources': [],
+        # Stage 3 用データ（magi-asr-ne-rl の出力）と、切り分けた録音（magi-asr-ne-extra）は、できていれば添付する（無ければ無しで進む）
+        'kernel_sources': [f'{u}/{DATA_SLUG}'] + [f'{u}/{x}' for x, on in ((RL_SLUG, with_rl), (EXTRA_SLUG, with_extra)) if on],
+        'model_sources': [],
     })
 
 
@@ -1068,6 +1114,8 @@ def main():
     a2 = sub.add_parser('gpu-kernel'); a2.add_argument('dir'); a2.add_argument('--sha', required=True)
     a2.add_argument('--with-store', action='store_true'); a2.add_argument('--budget-h', type=float, default=10.8)
     a2.add_argument('--with-rl', action='store_true')
+    a2.add_argument('--with-extra', action='store_true')
+    a10 = sub.add_parser('extra-kernel'); a10.add_argument('dir'); a10.add_argument('--sha', required=True)
     a3 = sub.add_parser('collect'); a3.add_argument('outdir'); a3.add_argument('store_dir')
     a3.add_argument('--current', default=None, help='今の保管場所の塊（無ければ空文字）。指定すると巻き戻りを検査する')
     a3.add_argument('--run-id', default='')
@@ -1111,7 +1159,9 @@ def main():
             with open(gh, 'a') as f:
                 f.write(f'next={"train" if ok else ""}\n')
     elif a.cmd == 'gpu-kernel':
-        gpu_kernel(a.dir, a.sha, a.with_store, a.budget_h, a.with_rl)
+        gpu_kernel(a.dir, a.sha, a.with_store, a.budget_h, a.with_rl, with_extra=a.with_extra)
+    elif a.cmd == 'extra-kernel':
+        extra_kernel(a.dir, a.sha)
     else:
         res = collect(a.outdir, a.store_dir, a.current, a.run_id, free=True)
         print(json.dumps(res, ensure_ascii=False, indent=1))

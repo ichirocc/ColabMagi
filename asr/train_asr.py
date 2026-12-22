@@ -34,9 +34,22 @@ def log(*a):
     print(time.strftime('%H:%M:%S'), *a, flush=True)
 
 
-def build_entries(data: str, silence_frac: float, tts_frac: float, seed: int, limit: int | None,
-                  drop_voices: set | None = None):
+def real_entries(data: str, extra: str = '', fleurs_rep: int = 1) -> list[dict]:
+    """人の声の学習データ。
+    extra: long_clips.py の出力（12 秒を超えて使っていなかった FLEURS の録音を、間で切り分けたもの）。無ければ空。
+    fleurs_rep: FLEURS（自然な声の文）を 1 周に何回聞かせるか。短い読み上げ（OpenSLR54）151 時間に埋もれないように増やす
+    （同じ録音でも、話速・残響・雑音・音量は毎回変わる）。"""
     real = am.read_manifest(f'{data}/manifests/train_real.jsonl')
+    if extra:
+        size = {f: os.path.getsize(f'{extra}/shards/{f}') for f in os.listdir(f'{extra}/shards')}
+        more = am.read_manifest(f'{extra}/manifests/train_extra.jsonl', root=f'{extra}/shards')
+        real += [e for e in more if e['off'] + e['len'] <= size.get(e['shard'], 0)]  # 届いていない音は使わない（学習を止めない）
+    return real + [e for e in real if e.get('src') == 'fleurs_train'] * (fleurs_rep - 1)
+
+
+def build_entries(data: str, silence_frac: float, tts_frac: float, seed: int, limit: int | None,
+                  drop_voices: set | None = None, extra: str = '', fleurs_rep: int = 1):
+    real = real_entries(data, extra, fleurs_rep)
     tts = am.read_manifest(f'{data}/manifests/train_tts.jsonl')
     n_tts0 = len(tts)
     if drop_voices:  # 発音が欠ける合成の声を外す（google-x_low は息を伴う音と鼻母音が出ない → 音と文字の対応を崩す）
@@ -52,11 +65,12 @@ def build_entries(data: str, silence_frac: float, tts_frac: float, seed: int, li
     n_sil = int((len(real) + len(tts)) * silence_frac / max(1e-6, 1 - silence_frac))
     sil = [{'silence': int(s), 'dur': float(d), 'text': '', 'src': 'silence'}
            for s, d in zip(rng.integers(0, 2**31 - 1, n_sil), rng.uniform(0.6, 8.0, n_sil))]
-    return real + tts + sil, {'real': len(real), 'tts': len(tts), 'silence': n_sil, 'tts_dropped_voice': n_tts0 - len(tts) if drop_voices else 0}
+    return real + tts + sil, {'real': len(real), 'fleurs': sum(e.get('src') == 'fleurs_train' for e in real), 'tts': len(tts),
+                              'silence': n_sil, 'tts_dropped_voice': n_tts0 - len(tts) if drop_voices else 0}
 
 
 def build_entries_rl(data: str, rl_data: str, seed: int, replay_frac: float = 0.5, neg_frac: float = 0.15,
-                     silence_frac: float = 0.05, limit: int | None = None):
+                     silence_frac: float = 0.05, limit: int | None = None, extra: str = ''):
     """Stage 3（仕上げ）の混ぜ方。新しい文（rl_pos: 介護の文と用語の合成音声）だけで学習すると、実音声の精度が落ちる
     （分野への寄りすぎ）。そこで Stage 1 の実音声を replay_frac ぶん混ぜ続ける（合成は実音声の 1 倍以下 ＝ 上限 4 倍の内側）。
       rl_pos  全部
@@ -67,7 +81,7 @@ def build_entries_rl(data: str, rl_data: str, seed: int, replay_frac: float = 0.
     root = f'{rl_data}/shards'
     pos = am.read_manifest(f'{rl_data}/manifests/rl_pos.jsonl', root=root)
     neg = am.read_manifest(f'{rl_data}/manifests/rl_neg.jsonl', root=root)
-    real = am.read_manifest(f'{data}/manifests/train_real.jsonl')
+    real = real_entries(data, extra)
     if not pos:
         raise SystemExit(f'Stage 3 のデータがありません: {rl_data}/manifests/rl_pos.jsonl')
     if limit:
@@ -164,6 +178,8 @@ def main():
     ap.add_argument('--silence-frac', type=float, default=0.10)
     ap.add_argument('--tts-frac', type=float, default=0.20)
     ap.add_argument('--drop-voice', default='', help='学習から外す合成の声（カンマ区切り。例 google-x_low）')
+    ap.add_argument('--extra-data', default='', help='long_clips.py の出力（長い録音を切り分けた学習データ）。無ければ空')
+    ap.add_argument('--fleurs-rep', type=int, default=1, help='FLEURS（自然な声の文）を 1 周に何回聞かせるか')
     ap.add_argument('--rl-data', default='', help='Stage 3: rl_data.py の出力。指定すると混ぜ方が Stage 3 用になる')
     ap.add_argument('--rl-replay-frac', type=float, default=0.5, help='Stage 3: 実音声（Stage 1 のデータ）を混ぜ続ける割合')
     ap.add_argument('--rl-neg-frac', type=float, default=0.15, help='Stage 3: 何も書かないのが正しい音の割合')
@@ -314,10 +330,10 @@ def main():
     log(f'バッチ: 1 枚あたり最大 {batch_sec:.0f} 秒ぶんの音声 × GPU {a.devices} 枚 × 累積 {a.accum}')
 
     if a.rl_data:
-        entries, mix = build_entries_rl(a.data, a.rl_data, a.seed, a.rl_replay_frac, a.rl_neg_frac, limit=a.limit or None)
+        entries, mix = build_entries_rl(a.data, a.rl_data, a.seed, a.rl_replay_frac, a.rl_neg_frac, limit=a.limit or None, extra=a.extra_data)
     else:
         entries, mix = build_entries(a.data, a.silence_frac, a.tts_frac, a.seed, a.limit or None,
-                                     drop_voices=set(a.drop_voice.split(',')) - {''})
+                                     drop_voices=set(a.drop_voice.split(',')) - {''}, extra=a.extra_data, fleurs_rep=a.fleurs_rep)
     log('学習データ:', mix, f'合計 {sum(e["dur"] for e in entries) / 3600:.1f} 時間')
     val = am.read_manifest(f'{a.data}/manifests/eval_explore.jsonl')
     if a.val_limit:

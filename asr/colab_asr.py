@@ -563,7 +563,8 @@ def run(max_hours: float, sha: str, use_drive: bool = True, after: str = '') -> 
             shutil.rmtree(tmp, ignore_errors=True)
         # 4) 学習データ（Kaggle のデータ準備ノートブックの出力）を Colab のディスクへ。最後まで届いた印（.complete）が無ければ続きから取る
         #    （prep_report.json は音声より先に届くので、それだけでは揃ったと言えない）
-        for slug, what, must in ((ka.DATA_SLUG, '学習データ（約 10GB）', 'prep_report.json'), (ka.RL_SLUG, 'Stage 3 用データ（約 2GB）', 'rl_report.json')):
+        for slug, what, must in ((ka.DATA_SLUG, '学習データ（約 10GB）', 'prep_report.json'), (ka.RL_SLUG, 'Stage 3 用データ（約 2GB）', 'rl_report.json'),
+                                 (ka.EXTRA_SLUG, '長い録音を切り分けたデータ（約 0.5GB）', 'extra_report.json')):
             d, tq = f'{KIN}/{slug}', time.time()
             if os.path.exists(f'{d}/.complete'):
                 continue
@@ -574,8 +575,8 @@ def run(max_hours: float, sha: str, use_drive: bool = True, after: str = '') -> 
                 log(f'📥 取り込み完了（{time.time() - tq:.0f} 秒）')
             elif slug == ka.DATA_SLUG:
                 raise RuntimeError(f'学習データを取り込めませんでした: {out[-300:]}')
-            else:  # Stage 3 用データが無ければ、Stage 1 の判定までで終わる
-                log('ℹ️ Stage 3 用データは取り込めませんでした（Stage 1 だけ進めます）:', out[-200:])
+            else:  # Stage 3 用データが無ければ Stage 1 の判定までで終わり、切り分けたデータが無ければ今までのデータだけで学ぶ
+                log(f'ℹ️ {what}は取り込めませんでした（無しで進めます）:', out[-200:])
                 shutil.rmtree(d, ignore_errors=True)
         log('Stage 1 の状態:', best.get('state', {}).get('status') or '途中', '/ Stage 3 用データ:', 'あり' if os.path.exists(f'{KIN}/{ka.RL_SLUG}/.complete') else 'なし')
         return cur, ka.pack_info(pack) if overlay else cur

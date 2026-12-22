@@ -106,6 +106,8 @@ jobs:
             echo "予約 ${G}h → ノートブックの持ち時間 ${B}h" | tee -a "$GITHUB_STEP_SUMMARY"
             # Stage 3 用データ（CPU ノートブック magi-asr-ne-rl の出力）ができていれば添付する
             WR=""; if kaggle kernels status "$KAGGLE_USERNAME/magi-asr-ne-rl" 2>&1 | grep -qi complete; then WR="--with-rl"; fi
+            # 12 秒を超えて使っていなかった録音を切り分けた学習データ（magi-asr-ne-extra の出力）も同じ
+            if kaggle kernels status "$KAGGLE_USERNAME/magi-asr-ne-extra" 2>&1 | grep -qi complete; then WR="$WR --with-extra"; fi
             python asr/kaggle_asr.py gpu-kernel /tmp/k --sha "${{ github.sha }}" $WS $WR --budget-h "$B"
           fi
           kaggle kernels push -p /tmp/k

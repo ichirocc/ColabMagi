@@ -65,7 +65,7 @@ def edit(src: str) -> str:
     swap('layers < 24 and best > 0.20', 'layers < 24')
     swap("'--out', cand_eval, '--prev', prev_eval]", "'--out', cand_eval, '--prev', prev_eval, '--limit', '48']")
     swap("'--prev-out', prev3]", "'--prev-out', prev3, '--limit', '48']")
-    swap("f'{ADOPTED}/model.ckpt'] + extra\n", f"f'{{ADOPTED}}/model.ckpt'] + extra + {SHORT3!r}\n")
+    swap("f'{ADOPTED}/model.ckpt'] + extra + more\n", f"f'{{ADOPTED}}/model.ckpt'] + extra + more + {SHORT3!r}\n")
     i = src.rindex('sys.exit(0)')
     return src[:i] + "shutil.rmtree(f'{OUT}/store', ignore_errors=True)\n" + src[i:]
 

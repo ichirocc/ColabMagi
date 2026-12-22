@@ -1,0 +1,261 @@
+From e3f21c62cebba8aa01b6431b035ed241cb9f974b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 09:56:51 +0000
+Subject: [PATCH 2/4] onnx: the packed copies of a model's weights go with the
+ model
+
+qgemm_neon kept the packed copy of every int8 weight in a static map, by the address of its source bytes, and nothing
+ever removed one. Recognizer releases Parakeet after 10 minutes without use and loads it again: each time about 600 MB
+stayed for good, and a weight loaded at a freed address was computed with the old weight's packed copy. Measured on
+arm64 with scudo (Android's kind of allocator): Parakeet loaded 8 times in one process, 40 clips of clear speech each
+time; loads 5, 7 and 8 wrote nothing at all for any clip. A copy is now kept for constant weights only and goes when
+their owner (Session, whisper_native::Lin) does.
+
+The new tests are arm64 only: one more line in the qemu step of release-build.yml runs them.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01RWR1fsRXEzEM3KutrkroTV
+---
+ .github/workflows/release-build.yml       |  1 +
+ rtranslator-native/src/onnx/mod.rs        |  9 ++--
+ rtranslator-native/src/onnx/model.rs      |  7 +++
+ rtranslator-native/src/onnx/qgemm_neon.rs | 37 +++++++++++---
+ rtranslator-native/src/onnx/quant.rs      | 62 ++++++++++++++++++++++-
+ rtranslator-native/src/whisper_native.rs  |  5 +-
+ 6 files changed, 108 insertions(+), 13 deletions(-)
+
+diff --git a/.github/workflows/release-build.yml b/.github/workflows/release-build.yml
+index 1c93528..d9c0c7d 100644
+--- a/.github/workflows/release-build.yml
++++ b/.github/workflows/release-build.yml
+@@ -306,6 +306,7 @@ jobs:
+           cargo test --release --lib --target aarch64-unknown-linux-gnu gelu
+           cargo test --release --lib --target aarch64-unknown-linux-gnu mmla_matches_sdot   # magi.190: PLaMo Q4_K with i8mm
+           cargo test --release --lib --target aarch64-unknown-linux-gnu conv_pointwise   # magi.242: Parakeet's 1x1 ConvInteger on NEON
++          cargo test --release --lib --target aarch64-unknown-linux-gnu packed_weights   # weights held in the packed form, packed copies gone with their model
+ 
+       - name: Restore release keystore from secrets (optional)
+         shell: bash
+diff --git a/rtranslator-native/src/onnx/mod.rs b/rtranslator-native/src/onnx/mod.rs
+index b4046ec..5016256 100644
+--- a/rtranslator-native/src/onnx/mod.rs
++++ b/rtranslator-native/src/onnx/mod.rs
+@@ -20,6 +20,8 @@ use std::collections::HashMap;
+ use tensor::Tensor;
+ 
+ pub struct Session {
++    /// The packed copies of the model's weights live as long as the session (first field: dropped before `model`).
++    _weights: quant::Weights,
+     pub model: Model,
+     /// The model file's name (for the per-run timing log).
+     pub name: String,
+@@ -32,7 +34,7 @@ pub struct Session {
+ 
+ impl Session {
+     pub fn new(model: Model, name: String) -> Session {
+-        Session { model, name, ext: std::sync::OnceLock::new(), dead: std::sync::OnceLock::new() }
++        Session { _weights: quant::Weights::new(model.graph.tensors()), model, name, ext: std::sync::OnceLock::new(), dead: std::sync::OnceLock::new() }
+     }
+ 
+     pub fn load(path: &str) -> Result<Session, String> {
+@@ -57,8 +59,9 @@ impl Session {
+             fuse::extended(&mut model.graph);
+         }
+         fold_reshapes_into_matmul(&mut model.graph);
+-        prepack(&model.graph);
+-        Ok(Session::new(model, file_name(path)))
++        let s = Session::new(model, file_name(path));
++        prepack(&s.model.graph);
++        Ok(s)
+     }
+ 
+     pub fn input_names(&self) -> &[String] {
+diff --git a/rtranslator-native/src/onnx/model.rs b/rtranslator-native/src/onnx/model.rs
+index 9ef89e5..2755235 100644
+--- a/rtranslator-native/src/onnx/model.rs
++++ b/rtranslator-native/src/onnx/model.rs
+@@ -72,6 +72,13 @@ pub struct Graph {
+ }
+ 
+ impl Graph {
++    /// Every initializer, those of the branches (If) too.
++    pub fn tensors(&self) -> Vec<&Tensor> {
++        let mut v: Vec<&Tensor> = self.initializers.values().collect();
++        for a in self.nodes.iter().flat_map(|n| n.attrs.values()) { if let Attr::Graph(g) = a { v.extend(g.tensors()); } }
++        v
++    }
++
+     /// Every name the graph reads: the inputs of its nodes and its outputs.
+     pub fn reads(&self) -> Vec<&str> {
+         self.nodes.iter().flat_map(|n| n.reads()).chain(self.outputs.iter().map(|x| x.as_str())).collect()
+diff --git a/rtranslator-native/src/onnx/qgemm_neon.rs b/rtranslator-native/src/onnx/qgemm_neon.rs
+index 5600d89..7e244a2 100644
+--- a/rtranslator-native/src/onnx/qgemm_neon.rs
++++ b/rtranslator-native/src/onnx/qgemm_neon.rs
+@@ -8,8 +8,8 @@
+ #![cfg(target_arch = "aarch64")]
+ 
+ use std::arch::aarch64::*;
+-use std::collections::HashMap;
+-use std::sync::{Arc, Mutex, OnceLock};
++use std::collections::{BTreeMap, HashMap};
++use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+ 
+ pub fn available() -> bool {
+     static A: OnceLock<bool> = OnceLock::new();
+@@ -30,16 +30,37 @@ fn pack(b: &[i8], k: usize, n: usize) -> PackedB {
+     PackedB { n, k, kp, data, colsum }
+ }
+ 
+-/// Packed weights, cached by the address and size of the source bytes (initializers live as long as their
+-/// session; a dynamic B is packed per call by passing cache = false).
++/// The packed copies, by the address of their source bytes, k and n; and the constant weights (address, length) they
++/// may be kept for: see `keep`.
++#[derive(Default)]
++struct Store { packed: HashMap<(usize, usize, usize), Arc<PackedB>>, consts: BTreeMap<usize, usize> }
++
++fn store() -> MutexGuard<'static, Store> {
++    static S: OnceLock<Mutex<Store>> = OnceLock::new();
++    S.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner())
++}
++
++/// The bytes at `ranges` (address, length) are constant weights: `packed` keeps their packed copies until `forget`.
++pub fn keep(ranges: &[(usize, usize)]) { store().consts.extend(ranges.iter().copied()); }
++
++/// The weights at `ranges` are about to be freed: their packed copies go too. A copy that stayed behind was memory
++/// lost for good (a model released and loaded again: 600 MB a time for Parakeet), and the next model's weight at the
++/// same address would have been computed with it.
++pub fn forget(ranges: &[(usize, usize)]) {
++    let mut s = store();
++    for (a, _) in ranges { s.consts.remove(a); }
++    s.packed.retain(|k, _| !ranges.iter().any(|&(a, len)| (a..a + len).contains(&k.0)));
++}
++
++/// Packed weights, cached by the address and size of the source bytes when these are constant weights (`keep`); any
++/// other B is packed per call, as with cache = false.
+ pub fn packed(src_addr: usize, b: impl FnOnce() -> Vec<i8>, k: usize, n: usize, cache: bool) -> Arc<PackedB> {
+-    static C: OnceLock<Mutex<HashMap<(usize, usize, usize), Arc<PackedB>>>> = OnceLock::new();
+     if !cache { return Arc::new(pack(&b(), k, n)); }
+     let key = (src_addr, k, n);
+-    let c = C.get_or_init(|| Mutex::new(HashMap::new()));
+-    if let Some(p) = c.lock().unwrap_or_else(|e| e.into_inner()).get(&key) { return p.clone(); }
++    if let Some(p) = store().packed.get(&key) { return p.clone(); }
+     let p = Arc::new(pack(&b(), k, n));
+-    c.lock().unwrap_or_else(|e| e.into_inner()).insert(key, p.clone());
++    let mut s = store();
++    if s.consts.range(..=src_addr).next_back().is_some_and(|(&a, &len)| src_addr < a + len) { s.packed.insert(key, p.clone()); }
+     p
+ }
+ 
+diff --git a/rtranslator-native/src/onnx/quant.rs b/rtranslator-native/src/onnx/quant.rs
+index bd6da5d..04885c8 100644
+--- a/rtranslator-native/src/onnx/quant.rs
++++ b/rtranslator-native/src/onnx/quant.rs
+@@ -281,8 +281,31 @@ fn opt_ints(t: Option<&Tensor>) -> Result<Vec<i32>, String> {
+     t.map(ints).unwrap_or(Ok(vec![0]))
+ }
+ 
++/// Constant weights whose packed copies (arm64: qgemm_neon) are kept while this lives. The owner of the weights holds
++/// it and drops it before them.
++pub struct Weights(#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))] Vec<(usize, usize)>);
++
++impl Weights {
++    pub fn new<'a>(ts: impl IntoIterator<Item = &'a Tensor>) -> Weights {
++        let w = Weights(ts.into_iter().filter_map(|t| match &t.data {
++            Data::U8(v) => Some((v.as_ptr() as usize, v.len())),
++            Data::I8(v) => Some((v.as_ptr() as usize, v.len())),
++            _ => None,
++        }).collect());
++        #[cfg(target_arch = "aarch64")]
++        super::qgemm_neon::keep(&w.0);
++        w
++    }
++}
++
++#[cfg(target_arch = "aarch64")]
++impl Drop for Weights {
++    fn drop(&mut self) { super::qgemm_neon::forget(&self.0); }
++}
++
+ /// Packs a constant B of DynamicQuantizeMatMul / MatMulIntegerToFloat at load (the same cache entry qgemm
+-/// looks up), so the first inference does not pay for it: about 2/3 of a cold decoder step on arm64.
++/// looks up; B belongs to a `Weights`), so the first inference does not pay for it: about 2/3 of a cold decoder step
++/// on arm64.
+ pub fn prepack(b: &Tensor) {
+     #[cfg(target_arch = "aarch64")]
+     {
+@@ -1320,3 +1343,40 @@ mod depthwise_tests {
+         }
+     }
+ }
++
++#[cfg(all(test, target_arch = "aarch64"))]
++mod packed_weights_tests {
++    use super::super::model::Node;
++    use super::super::tensor::{Data, Tensor};
++    use std::collections::HashMap;
++
++    const K: usize = 37;
++    const N: usize = 21;
++
++    fn product(b: &Tensor) -> Tensor {
++        let node = Node { name: String::new(), op_type: "DynamicQuantizeMatMul".into(), domain: "com.microsoft".into(), inputs: vec![], outputs: vec![], attrs: HashMap::new(), const_inputs: vec![] };
++        let a = Tensor::f32(vec![9, K], (0..9 * K).map(|i| ((i * 131) % 97) as f32 * 0.03 - 1.1).collect());
++        let zp = Tensor { shape: vec![], data: Data::I8(vec![-3]) };
++        super::dynamic_quantize_matmul(&node, &[Some(&a), Some(b), Some(&Tensor::f32(vec![], vec![0.5])), Some(&zp), None], 0).unwrap().remove(0)
++    }
++
++    fn weight() -> Tensor {
++        Tensor { shape: vec![K, N], data: Data::I8((0..K * N).map(|i| (((i * 7919) % 255) as i32 - 127) as i8).collect()) }
++    }
++
++    /// kept while their owner lives; after it (and without one) other bytes at the same address are not taken for them
++    #[test]
++    fn packed_weights_go_with_their_owner() {
++        let mut b = weight();
++        let turn = |b: &mut Tensor| if let Data::I8(v) = &mut b.data { v.iter_mut().for_each(|x| *x = -*x) };
++        let want = product(&b);
++        let owner = super::Weights::new([&b]);
++        super::prepack(&b);
++        assert_eq!(product(&b), want);
++        drop(owner);
++        turn(&mut b);
++        assert_ne!(product(&b), want);
++        turn(&mut b);
++        assert_eq!(product(&b), want);
++    }
++}
+diff --git a/rtranslator-native/src/whisper_native.rs b/rtranslator-native/src/whisper_native.rs
+index c9408ed..2083e8a 100644
+--- a/rtranslator-native/src/whisper_native.rs
++++ b/rtranslator-native/src/whisper_native.rs
+@@ -10,6 +10,7 @@
+ //! base export (the fine-tuned Nepali one names its nodes differently and stays on the interpreter).
+ 
+ use crate::onnx::model::{Attr, Node};
++use crate::onnx::quant::Weights;
+ use crate::onnx::tensor::{Data, Tensor};
+ use crate::onnx::Session;
+ use std::collections::HashMap;
+@@ -33,6 +34,7 @@ pub fn profile_take() -> [f64; 8] { std::mem::replace(&mut *PROFILE.lock().unwra
+ 
+ /// An int8 projection [k, n] as DynamicQuantizeMatMul computes it (A quantized by row when `per_row`).
+ struct Lin {
++    _packed: Weights,   // first: dropped before `w`
+     w: Tensor,
+     scale: Tensor,
+     zp: Tensor,
+@@ -49,8 +51,9 @@ impl Lin {
+         // first run: these are new tensors (q|k|v joined, copies), not the initializers packed when the model was
+         // loaded. Device log magi.53: the first recognition's encoder 938 ms (then 735), first decoder step 272 ms
+         // (then 15). The buffer does not move with the Tensor, so qgemm finds this cache entry by its address.
++        let packed = Weights::new([&w]);
+         crate::onnx::quant::prepack(&w);
+-        Lin { w, scale, zp, node }
++        Lin { _packed: packed, w, scale, zp, node }
+     }
+     fn n(&self) -> usize { *self.w.shape.last().unwrap() }
+     /// x [rows, k] -> [rows, n]
+-- 
+2.43.0
+

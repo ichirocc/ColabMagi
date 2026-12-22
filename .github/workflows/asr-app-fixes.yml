@@ -1,0 +1,59 @@
+# アプリに渡す音声の直し（asr/app_patches/for_app の 4 つ）を一緒に当てて、試験と組み立てが通るかを確かめる。アプリのリポジトリは読むだけ。
+name: アプリに渡す直しを一緒に当てて確かめる
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']
+    paths: ['asr/app_patches/for_app/*.patch', '.github/workflows/asr-app-fixes.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BASE: main   # いちばん新しい版に当たるかも一緒に見る
+
+jobs:
+  rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [ubuntu-24.04-arm, ubuntu-24.04]   # スマホと同じ種類の CPU と、ふつうの CPU
+    runs-on: ${{ matrix.machine }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: 当てて試験する
+        run: |
+          git clone -q --filter=blob:none --no-checkout https://github.com/ichirocc/MagiTranslator app && cd app
+          git sparse-checkout set --no-cone '/*' '!/models/personal/' && git checkout -q $BASE && git log --oneline -1 | cut -c1-60
+          git -c user.name=t -c user.email=t@t am -q ../asr/app_patches/for_app/000*.patch
+          cd rtranslator-native && cargo test --release --features jni 2>&1 | grep -E "^test result|FAILED|panicked|^error" -A3; test ${PIPESTATUS[0]} = 0
+        shell: bash
+        env:
+          CARGO_PROFILE_RELEASE_LTO: 'false'
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+
+  java:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
+      - name: 当てて、設定の試験と画面側の組み立て
+        run: |
+          (yes | sdkmanager --licenses > /dev/null; sdkmanager "platforms;android-36" "build-tools;36.0.0" > /dev/null) &
+          git clone -q --filter=blob:none --no-checkout https://github.com/ichirocc/MagiTranslator app && cd app
+          git sparse-checkout set --no-cone '/*' '!/models/personal/' && git checkout -q $BASE
+          git -c user.name=t -c user.email=t@t am -q ../asr/app_patches/for_app/000*.patch
+          for t in FlagDefaultsTest SettingsScreensTest; do
+            mkdir -p t/$t && javac -encoding UTF-8 -d t/$t app/src/test/java/nie/translator/rtranslator/settings/$t.java && java -cp t/$t nie.translator.rtranslator.settings.$t | tail -1
+          done
+          wait
+          chmod +x gradlew && ./gradlew -q :app:compileReleaseJavaWithJavac -x cargoBuildRust 2>&1 | grep -vE "^(Note|warning)" | tail -40; test ${PIPESTATUS[0]} = 0 && ls app/build/intermediates/javac/release/*/classes/nie/translator/rtranslator/voice_translation/neural_networks/voice/ParakeetJa.class
+        shell: bash

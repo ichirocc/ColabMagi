@@ -126,6 +126,15 @@ def launch(url=None):
     sh('am start -n %s/.MainActivity%s' % (PKG, " --es url '%s'" % url if url else ''))
 
 
+def page(query, base=HOST):
+    """試験用のページを開いて待つ。(開く前の時刻, 読み込みの知らせ)。前の試験用ページの知らせと取り違えないよう、読み込みの知らせで見る。"""
+    t = time.time()
+    launch(base + '/page?' + query)
+    got = wait_seen('load', t)
+    time.sleep(1)
+    return t, got
+
+
 def pids():
     """{処理の名前: 番号}。"""
     got = {}
@@ -197,10 +206,7 @@ def main():
     wait_log('読み込み完了', m, 120)
 
     # 3. 離れる前の問い（Colab は、保存していない変更があると出す。0.1.0 で押しても反応しなかった原因）
-    t = time.time()
-    launch(HOST + '/page?bu=1')
-    wait_seen('tick', t)
-    time.sleep(1)
+    t, _ = page('bu=1')
     centre = tuple(map(int, re.findall(r'(\d+)x(\d+)', sh('wm size'))[-1]))
     centre = (centre[0] // 2, centre[1] // 2)
     tap(centre)         # 一度も触っていないページは、問いを出せない決まり
@@ -224,9 +230,7 @@ def main():
 
     # カメラ（Google のログインで、顔を映す本人確認を求められることがある）
     adb('reverse', 'tcp:8000', 'tcp:8000')
-    t = time.time()
-    launch(LOCAL + '/page?cam=1')
-    wait_seen('tick', t)
+    t, _ = page('cam=1', LOCAL)
     tap(centre)
     a = tap(find('While using the app', 20))
     no = find('許可しない')
@@ -243,9 +247,7 @@ def main():
     check('「許可」なら、前のカメラが映る', got is not None and 'front' in got[5].lower(), got and got[5])
 
     # 4. 固まったページ
-    t = time.time()
-    launch(HOST + '/page?hang=1')
-    wait_seen('tick', t)
+    t, _ = page('hang=1')
     tap(centre)
     wait_seen('tap', t)
     time.sleep(3)
@@ -266,9 +268,7 @@ def main():
     shot('5-after-crash')
 
     # 6. 画面の作り直し（文字の大きさを変えたとき）でも、ページはそのまま
-    t = time.time()
-    launch(HOST + '/page')
-    first = wait_seen('tick', t)
+    t, first = page('')
     sh('settings put system font_scale 1.15')
     time.sleep(6)
     t = time.time()
@@ -304,9 +304,8 @@ def main():
 
     # 文字を入れるとき（Google へのログインなど）、キーボードの分だけページが縮む
     sh('settings put secure show_ime_with_hard_keyboard 1')
-    t = time.time()
-    launch(HOST + '/page?in=1')
-    tall = (wait_seen('tick', t) or (0,) * 5)[4]
+    page('in=1')
+    tall = (wait_seen('tick', time.time()) or (0,) * 5)[4]
     size = tuple(map(int, re.findall(r'(\d+)x(\d+)', sh('wm size'))[-1]))
     y = size[1] - 63 - 60       # 下の端（操作の帯の上）の入力欄
     tap((size[0] // 3, y))

@@ -218,11 +218,16 @@ def hidden(base, lora, scale, ids, cs, mask, key=None, p=0.0, noise=None, remat=
     return _rms(h, base['norm'], 1.0)
 
 
+def logits(base, h):
+    """語ごとの点。重みが 16 ビットでも、足し算の結果は 32 ビットで持つ（16 ビットのままだと点の刻みが 0.1 ほどになり、近い語どうしの順番が変わる）。"""
+    return jnp.matmul(h, base['head'].T, preferred_element_type=jnp.float32)
+
+
 def token_nll(base, h, targets, chunk: int = 0):
     """各位置の次の語の負の対数確率 [B, T]。語彙が大きいので、必要なら区切って計算する。"""
     def f(args):
         x, t = args
-        lg = (x @ base['head'].T).astype(jnp.float32)
+        lg = logits(base, x)
         return jax.nn.logsumexp(lg, -1) - jnp.take_along_axis(lg, t[..., None], -1)[..., 0]
     if not chunk:
         return f((h, targets))
@@ -381,7 +386,7 @@ def generate(base, lora, scale, ropes, ids, n, stops, max_new: int, key=None, te
             h, kv2 = _block(h, wl, ab, scale, cs[full], mask, None, 0.0, (k, v), at)
             return h, kv2
         h, kv = jax.lax.scan(body, h, (w, lora, jnp.asarray(FULL), kv[0], kv[1]))
-        return (_rms(h[:, -1], base['norm'], 1.0) @ base['head'].T).astype(jnp.float32), kv
+        return logits(base, _rms(h[:, -1], base['norm'], 1.0)), kv
 
     def choose(lg, t):
         if key is None or temp <= 0:

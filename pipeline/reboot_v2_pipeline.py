@@ -4844,7 +4844,7 @@ def run_smart_loop_and_triage(
                 if not l.strip():
                     continue
                 r = json.loads(l)
-                if _is_safe_patch_row(r):
+                if _is_safe_patch_row(r) and _trusted_target(r):  # 復習に字幕の切れ端やウェブの粗い訳を混ぜない
                     cached_base_by_dir[(r['src_lang'], r['tgt_lang'])].append(r)
 
         rng = random.Random(int(loop_cfg['patch_seed_base']) + r_idx)

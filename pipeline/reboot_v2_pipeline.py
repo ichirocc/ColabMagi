@@ -3064,11 +3064,23 @@ def leak_keys_for_annealing(work_dir: str, pipe: dict) -> set:
     return keys
 
 
+def _polite_ja(t: str) -> bool:
+    """日本語の訳がていねいな文か（です・ます・ください など）。"""
+    return bool(re.search(r'(です|ます|ません|ました|でした|ください|下さい|でしょう|ましょう|ございます|いただけ|くださ|ますか|ですか|ですね|ますね|ですよ|ますよ|ませ)[。！？!?」』）)\s]*$', t.strip())
+                or re.search(r'(です|ます|ません|ました|でした|ください|下さい)[。、かねよが]', t))
+
+
+def _casual_ja(t: str) -> bool:
+    """日本語の訳がくだけた話し方か（「〜だよ」「〜してね」「〜する？」など。体言止めや語だけの訳は含めない）。"""
+    return not _polite_ja(t) and bool(re.search(r'(よ|ね|な|さ|ぞ|ぜ|わ|の|もん|じゃん|かい|だ|い|う|く|す|つ|ぬ|む|る|ぐ|ぶ|た|て|で|け|ろ|れ|え|お|かも|から|けど|し|ん|ちゃ|っと)[。！？!?…〜~」\s]*$', t))
+
+
 def _annealing_extra_rows(work_dir: str, ann_cfg: dict, leak_keys: set | None = None) -> list:
     """仕上げ（Phase 4）に混ぜる追加の人訳（英語を軸に突き合わせた公開の人訳: ALT・SMOL）。
     rules の phase4_annealing.extra_files = [{"file": 名前, "max_rows": 数}]。ファイルは使う順に並べてあるので、
     評価と一致する行を除いたうえで先頭から max_rows 行だけ取る。ファイルが無ければその分は入れない（学習は止めない）。
     "rotate": true のファイルは、強化ラウンドの番号ごとに続きの所を使う（大きいファイルを何回かに分けて一巡させる。同じ回の再開では同じ行）。
+    "polite_ja": true のファイルは、日本語への訳がくだけた話し方の行を入れない（会話集の約 2 割。入れると介護の文の訳まで「〜だよ」に寄る。2026-12-22 の 8 回目）。
     行には origin（出どころ）を残す。悪化したら extra_files を空にすれば、この分だけ外してやり直せる。"""
     import json, os, unicodedata
     def _n(t):
@@ -3083,7 +3095,7 @@ def _annealing_extra_rows(work_dir: str, ann_cfg: dict, leak_keys: set | None = 
             print(f'⚠️ [Phase4:Annealing] 追加の人訳 {fn} が見つかりません（この分は入りません）', flush=True)
             continue
         rotate = bool(spec.get('rotate'))
-        rows, skip = [], 0
+        rows, skip, casual = [], 0, 0
         with open(path, encoding='utf-8') as f:
             for ln in f:
                 if len(rows) >= cap and not rotate:
@@ -3097,6 +3109,9 @@ def _annealing_extra_rows(work_dir: str, ann_cfg: dict, leak_keys: set | None = 
                                   or (r['tgt_lang'], r['src_lang'], _n(r['target'])) in leak_keys):
                     skip += 1
                     continue
+                if spec.get('polite_ja') and r['tgt_lang'] == 'ja' and _casual_ja(r['target']):
+                    casual += 1
+                    continue
                 rows.append({'src_lang': r['src_lang'], 'tgt_lang': r['tgt_lang'], 'source': r['source'], 'target': r['target']})
         start = 0
         if rotate and len(rows) > cap:
@@ -3104,7 +3119,7 @@ def _annealing_extra_rows(work_dir: str, ann_cfg: dict, leak_keys: set | None = 
             rows = (rows[start:] + rows[:start])[:cap]
         out.extend(rows)
         print(f'🌐 [Phase4:Annealing] 追加の人訳 {fn}: {len(rows)} 行' + (f'（{start + 1} 行目から）' if rotate else '')
-              + f'（除外: ベンチと一致 {skip}）', flush=True)
+              + f'（除外: ベンチと一致 {skip}' + (f'・くだけた訳 {casual}' if casual else '') + '）', flush=True)
     return out
 
 

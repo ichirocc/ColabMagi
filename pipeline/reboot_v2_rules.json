@@ -8891,7 +8891,7 @@
       "extra_files": [
         {"file": "pivot_human_alt_ja_vi.jsonl", "max_rows": 275},
         {"file": "pivot_human_smol_ja_ne.jsonl", "max_rows": 275},
-        {"file": "human_phrases_app_ja_ne.jsonl", "max_rows": 1200, "rotate": true}
+        {"file": "human_phrases_app_ja_ne.jsonl", "max_rows": 1200, "rotate": true, "polite_ja": true}
       ],
       "recover": {"enabled": true, "max_rows": 1500, "min_gap": 0.05},
       "_comment_recover": "強化ラウンドの仕上げに足す「忘れた文」。介護の学習データのうち、CPO のあとの重みでの損失が本番より min_gap（1 語あたり）以上大きい行を、差の大きい順に max_rows まで",

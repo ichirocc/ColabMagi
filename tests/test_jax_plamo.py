@@ -139,8 +139,18 @@ def test_example_bank_follows_the_app():
     assert b.best('全然ちがう長い文をここに置きます') == [] and b.best('短い') == []
 
 
-def test_polite_mark():
-    assert T.polite('お薬を飲んでください。') and T.polite('そうですね。') and not T.polite('彼は行った。') and not T.polite('入浴介助を実施')
+def test_casual_japanese_is_shown_only_without_the_polite_mark(monkeypatch):
+    """くだけた日本語の訳は、判定の形では見せない（mix はアプリの形に回し、train だけの条件では外す）。一般文と、ていねいな訳はそのまま。"""
+    import reboot_v2_pipeline as P
+    row = lambda s, t, d='care', b='ja': {'src_lang': 'ne', 'tgt_lang': b, 'source': s, 'target': t, 'domain': d}
+    rows = [row('a', '準備しておこうね。'), row('b', '準備しておきましょう。'), row('c', '彼は行った。', 'opus_ted'), row('d', 'だよ', b='ne')]
+    enc = T.Encoder(P, None, [])
+    monkeypatch.setattr(T.Encoder, 'row', lambda self, r, f, parity, turns=(): (r['source'], f))
+    for ep in range(2):
+        got = dict(enc.epoch(rows, 'mix', 0, ep, 0.0, 1))
+        assert got['a'] == 'app' and set(got) == set('abcd')
+        assert dict(enc.epoch(rows, 'train', 0, ep, 0.0, 1)) == {k: 'train' for k in 'bcd'}
+        assert dict(enc.epoch(rows, 'app', 0, ep, 0.0, 1)) == {k: 'app' for k in 'abcd'}
 
 
 def test_plan_is_valid():

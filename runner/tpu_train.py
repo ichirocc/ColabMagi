@@ -264,12 +264,6 @@ def is_general(r: dict) -> bool:
     return str(r.get('domain') or '').startswith('opus')
 
 
-def polite(t: str) -> bool:
-    """訳がていねいな文か（アプリは日本語への訳に必ず form=polite を付けるので、ていねいでない訳にはその印を付けずに見せる）。"""
-    return bool(re.search(r'(です|ます|ません|ました|でした|ください|下さい|でしょう|ましょう|ございます|いただけ|くださ|ますか|ですか|ですね|ますね|ですよ|ますよ|ませ)[。！？!?」』）)\s]*$', t.strip())
-                or re.search(r'(です|ます|ません|ました|でした|ください|下さい)[。、かねよが]', t))
-
-
 class Encoder:
     """学習の行 → (語の番号, プロンプトの長さ)。形は train（判定の形）・app（アプリの形）。同じ文字列は 1 度だけ変換する。"""
 
@@ -291,7 +285,7 @@ class Encoder:
     def prefix(self, r: dict, form: str, drop: bool, turns=()) -> str:
         self.P._PROMPT['form'] = form
         p = self.P._build_pfml3_prefix({**r, 'history': list(turns)}, drop_glossary=drop)
-        if form == 'app' and r['tgt_lang'] == 'ja' and not polite(r['target']):
+        if form == 'app' and r['tgt_lang'] == 'ja' and not self.P._polite_ja(r['target']):  # アプリは日本語への訳に必ずこの印を付けるので、ていねいでない訳には付けない
             p = p.replace('<|plamo:key|>form<|plamo:val|>polite<|plamo:msg|>', '<|plamo:msg|>')
         return p
 
@@ -306,12 +300,17 @@ class Encoder:
         return None  # 長すぎる行は途中で切らずに外す
 
     def epoch(self, rows: list, form: str, parity: int, ep: int, ctx: float, seed: int) -> list:
-        """1 周ぶん。mix は行ごとに 2 つの形を半々にし、次の周で入れ替える。ctx = 日ネの行のうち、前の会話や似た例文を付ける割合（アプリの形だけ）。"""
+        """1 周ぶん。mix は行ごとに 2 つの形を半々にし、次の周で入れ替える。ctx = 日ネの行のうち、前の会話や似た例文を付ける割合（アプリの形だけ）。
+        くだけた日本語の訳（介護・会話の行）は、ていねいの印が無いと分かるアプリの形だけで見せる（判定の形に混ぜると、介護の訳まで「〜だよ」に寄る）。"""
         rng, out = random.Random(seed * 1000 + ep), []
         for r in rows:
             f = form
             if form == 'mix':
                 f = 'app' if (int(hashlib.md5(('f' + r['source']).encode('utf-8')).hexdigest()[:8], 16) + ep) % 2 else 'train'
+            if f == 'train' and r['tgt_lang'] == 'ja' and not is_general(r) and self.P._casual_ja(r['target']):
+                if form == 'train':
+                    continue
+                f = 'app'
             turns = ()
             if ctx and f == 'app' and 'vi' not in (r['src_lang'], r['tgt_lang']) and rng.random() < ctx:
                 turns = self.context(r, rng)

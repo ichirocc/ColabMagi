@@ -134,6 +134,27 @@ def test_care_ref_anchor_is_separate_per_prompt_form(tmp_path, monkeypatch):
     assert store._match('care_ref_anchor_app.json', store.SIDE_PATTERNS)
 
 
+def test_casual_japanese_targets_stay_out_of_the_finishing_step(tmp_path):
+    """会話集のくだけた訳は仕上げに入れない（入れると介護の文の訳まで「〜だよ」に寄る）。体言止めと、日本語が原文の行は残す。"""
+    import json
+    import importlib
+    pl = importlib.import_module('pipeline.reboot_v2_pipeline')
+    for t in ('お薬を飲んでください。', 'そうですね。', '痛みはありますか？', 'お連れします', 'いいですよ！'):
+        assert pl._polite_ja(t) and not pl._casual_ja(t), t
+    for t in ('準備しておこうね。', '持ってきてくれる予定だよ。', 'お願いできる？', '手洗いをしてね', '彼は行った。', '片手で作業できないよ。'):
+        assert pl._casual_ja(t) and not pl._polite_ja(t), t
+    for t in ('入浴介助を実施', 'はい、左側。', '次の休みの予定？'):
+        assert not pl._casual_ja(t) and not pl._polite_ja(t), t
+    rows = [('ne', 'ja', 'a', '見せて。'), ('ne', 'ja', 'b', '見せてください。'), ('ja', 'ne', '見せて。', 'c'), ('ne', 'ja', 'd', '右側')]
+    with open(tmp_path / 'human_phrases_x.jsonl', 'w', encoding='utf-8') as f:
+        f.writelines(json.dumps(dict(zip(('src_lang', 'tgt_lang', 'source', 'target'), r)), ensure_ascii=False) + '\n' for r in rows)
+    spec = {'file': 'human_phrases_x.jsonl', 'max_rows': 9}
+    assert [r['source'] for r in pl._annealing_extra_rows(str(tmp_path), {'extra_files': [{**spec, 'polite_ja': True}]})] == ['b', '見せて。', 'd']
+    assert len(pl._annealing_extra_rows(str(tmp_path), {'extra_files': [spec]})) == 4
+    cfg = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'pipeline', 'reboot_v2_rules.json'), encoding='utf-8'))
+    assert {f['file']: bool(f.get('polite_ja')) for f in cfg['training']['phase4_annealing']['extra_files']}['human_phrases_app_ja_ne.jsonl']
+
+
 def test_annealing_extra_rows_take_first_rows_and_skip_eval(tmp_path):
     import json
     import importlib

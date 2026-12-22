@@ -41,6 +41,25 @@ def test_pip_is_put_back_to_the_state_before_the_run(tmp_path, monkeypatch):
     assert cmds == [['uninstall', '-y', 'gguf'], ['install', '-q', '--no-deps', 'transformers==4.50']]
 
 
+def test_one_part_that_cannot_be_fetched_does_not_block_the_others(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(N, 'CONTENT', str(tmp_path))
+    now = {'numpy': '2.0', 'torch': '2.9.0+cu126', 'peft': '0.17'}
+    monkeypatch.setattr(N, 'pip_list', lambda: dict(now))
+    N.save_pip()
+    now.update(numpy='2.4', torch='2.10', peft='0.19')
+
+    def pip(cmd, **k):   # torch の +cu126 の版は、部品の置き場（PyPI）には無い
+        bad = any('+cu126' in x for x in cmd)
+        if not bad:
+            now.update(x.split('==') for x in cmd if '==' in x)
+        return subprocess.CompletedProcess(cmd, int(bad), '', '')
+    monkeypatch.setattr(N.subprocess, 'run', pip)
+    N.undo_pip()
+    assert now == {'numpy': '2.0', 'torch': '2.10', 'peft': '0.17'}
+    out = capsys.readouterr().out
+    assert 'torch==2.9.0+cu126' in out and '違いは 1 件' in out
+
+
 def test_hand_over_only_when_it_is_switched_on(monkeypatch):
     went, cfg = [], {'enabled': False}
     monkeypatch.setattr(N, 'swap', lambda argv: went.append(argv))

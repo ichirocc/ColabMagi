@@ -65,11 +65,17 @@ def undo_pip() -> None:
     if len(back) > 60:   # 一覧が取れていないときなど。大量の入れ直しはしない
         print(f'ℹ️ 部品は戻さずに進みます（違いが {len(back)} 件）', flush=True)
         return
-    for cmd in ([['uninstall', '-y', *gone]] if gone else []) + ([['install', '-q', '--no-deps', *back]] if back else []):
-        r = subprocess.run([sys.executable, '-m', 'pip', *cmd], capture_output=True, text=True)
-        if r.returncode:
-            print(f'⚠️ 部品を元に戻せませんでした（続けます）: {r.stderr.strip()[-200:]}', flush=True)
-    print(f'🧹 部品を始める前の版に戻しました（入れ直し {len(back)}・削除 {len(gone)}）', flush=True)
+
+    def pip(*a) -> bool:
+        return subprocess.run([sys.executable, '-m', 'pip', *a], capture_output=True, text=True).returncode == 0
+    if gone:
+        pip('uninstall', '-y', *gone)
+    put = ['install', '-q', '--no-deps']
+    if back and not pip(*put, *back):   # 1 つでも手に入らない版（Colab 独自のもの）があると、まとめては入らない → 1 つずつ
+        back = [x for x in back if not pip(*put, x)]
+        if back:
+            print(f'ℹ️ 元の版に戻せなかった部品（そのまま続けます）: {" ".join(back)}', flush=True)
+    print(f'🧹 部品を始める前の版に戻しました（違いは {len(pip_diff(before, pip_list())[0])} 件）', flush=True)
 
 
 def refresh() -> bool:

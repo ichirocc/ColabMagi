@@ -84,43 +84,22 @@ def fix_tdt_loss(model) -> bool:
       学習: 出力 1030 個のうち最後（1029 番）を blank とする RNNT。1024〜1028 番は使わない
       推論: 1024 番が blank、1025〜1029 番が「何フレーム進むか」の TDT
     と食い違い、TDT 側の文字起こしが崩れる（12-20 の Stage 1 は CTC 側 CER 31% に対し TDT 側 62%、無音の幻覚 100%）。
-    ここで設定どおりの TDT 損失に作り直す。作り直したら True。"""
+    ここで設定どおりの TDT 損失に作り直す。作り直したら True。
+    式は NeMo のものと同じで、計算は asr/tdt_loss.py（PyTorch だけ。GPU でも CPU でも動く）。NeMo の GPU 用は numba に頼っていて、
+    Colab の版の部品では動かない（12-23 に確認）。"""
     from nemo.collections.asr.losses.rnnt import RNNTLoss
-    loss_name, loss_kwargs = model.extract_rnnt_loss_cfg(model.cfg.get('loss', None))
+    from asr.tdt_loss import TDTLossTorch
+    loss_name, kw = model.extract_rnnt_loss_cfg(model.cfg.get('loss', None))
     extra = int(getattr(model.joint, 'num_extra_outputs', 0) or 0)
     if loss_name != 'tdt' or not extra:
         return False
-    n = model.joint.num_classes_with_blank - 1 - extra
-    if not torch.cuda.is_available():
-        # NeMo の TDT 損失（numba）は GPU 専用。CPU の机上検証では同じ式の PyTorch 版（遅い）を使う
-        loss_name = 'tdt_pytorch'
-        loss_kwargs = {'durations': list(loss_kwargs['durations']), 'sigma': float(loss_kwargs.get('sigma', 0.0))}
-    model.loss = RNNTLoss(num_classes=n, loss_name=loss_name, loss_kwargs=loss_kwargs)
-    # 正解が全部空のバッチ（無音だけ）は正解の表の幅が 0 になる。GPU の TDT の計算は行ごとに labels[u] を読むので、
-    # 幅 0 の表だと範囲外を読む（CUDA の不正アクセスで落ちるおそれ。NaN 対策では拾えない）→ 幅 1 にしてから渡す
-    inner0 = model.loss._loss
-    fwd0 = inner0.forward
-
-    def forward_pad(acts, labels, act_lens, label_lens):
-        if labels.shape[1] == 0:
-            labels = labels.new_zeros((labels.shape[0], 1))
-        return fwd0(acts=acts, labels=labels, act_lens=act_lens, label_lens=label_lens)
-    inner0.forward = forward_pad
-    if loss_name == 'tdt_pytorch':  # PyTorch 版は中で .cuda() を直書きしている → CPU ではその場に置いたままにする
-        inner = model.loss._loss
-        fwd = inner.forward
-
-        def forward_cpu(*a, **k):
-            orig = torch.Tensor.cuda
-            torch.Tensor.cuda = lambda self, *_, **__: self
-            try:
-                return fwd(*a, **k)
-            finally:
-                torch.Tensor.cuda = orig
-        inner.forward = forward_cpu
+    assert not float(kw.get('fastemit_lambda') or 0) and float(kw.get('clamp', -1)) <= 0, f'未対応の設定: {dict(kw)}'
+    n, durs, sigma = model.joint.num_classes_with_blank - 1 - extra, list(kw['durations']), float(kw.get('sigma', 0.0))
+    model.loss = RNNTLoss(num_classes=n, loss_name='tdt_pytorch', loss_kwargs={'durations': durs, 'sigma': sigma})
+    model.loss._loss = TDTLossTorch(n, durs, sigma, float(kw.get('omega', 0.0)))
     if model.joint.fuse_loss_wer:
         model.joint.set_loss(model.loss)
-    assert type(model.loss._loss).__name__.startswith('TDT') and model.loss._loss.blank == n, 'TDT 損失になっていません'
+    assert len(durs) == extra and type(model.loss._loss) is TDTLossTorch, 'TDT 損失になっていません'
     return True
 
 

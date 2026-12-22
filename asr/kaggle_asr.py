@@ -296,6 +296,9 @@ try:
         for attempt in range(4):
             if os.path.exists(f'{sdir}/DONE'):
                 status = 'trained'; break
+            for m in ('PAUSED', 'OOM', 'NAN', 'PLATEAU', 'DIVERGED'):  # 前の回の印。残すと、学習が始まる前に落ちたのに「保存して止めた」と数える
+                if os.path.exists(f'{sdir}/{m}'):
+                    os.remove(f'{sdir}/{m}')
             cmd = [sys.executable, '-u', f'{W}/code/asr/train_asr.py', '--data', data, '--base', base, '--ckpt-dir', sdir,
                    '--deadline', str(dl), '--devices', str(dv['n']), '--heartbeat', hb] + targs
             rc, why = supervise(cmd, wall_ts=dl + 0.25 * 3600, hb=hb, env=env)

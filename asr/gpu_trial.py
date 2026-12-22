@@ -1,4 +1,4 @@
-"""本物の GPU（Kaggle の T4）で、音声の学習を始めから判定まで短く通す（約 30 分。GPU 枠は台帳で予約する）。
+"""本物の GPU（Kaggle の T4）で、音声の学習を始めから判定まで短く通す（30 分以内。GPU 枠は台帳で予約する）。
 
   python asr/gpu_trial.py kernel DIR --sha SHA   Kaggle に送るノートブックを作る
   python asr/gpu_trial.py show OUT               終わった記録の要点と合否を出す（文は出さない。通らなければ終了コード 1）
@@ -22,10 +22,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from asr import colab_asr as ca, kaggle_asr as ka  # noqa: E402
 
 SLUG = 'magi-asr-ne-trial'
-LIMIT_S = 33 * 60  # これを過ぎたら自分で終わる（予約 0.6 時間）
+LIMIT_S = 27 * 60  # これを過ぎたら自分で終わる（予約 0.5 時間）
 COLAB_TORCH = ['torch==2.14.1+cu130', 'torchaudio==2.11.0+cu130', 'torchvision==0.29.1+cu130']
-SHORT = ['--max-steps', '40', '--val-every', '20', '--val-limit', '48', '--save-every', '20']
-SHORT3 = ['--max-steps', '16', '--val-every', '8', '--val-limit', '24', '--save-every', '8']
+SHORT = ['--max-steps', '16', '--val-every', '8', '--val-limit', '24', '--save-every', '8']
+SHORT3 = ['--max-steps', '8', '--val-every', '4', '--val-limit', '24', '--save-every', '4']
 
 HEAD = f'''
 import threading

@@ -32,7 +32,7 @@ jobs:
         run: |
           K="$KAGGLE_USERNAME/magi-asr-ne-trial"
           if kaggle kernels status "$KAGGLE_USERNAME/magi-asr-ne-gpu" 2>&1 | tee /dev/stderr | grep -qiE 'running|queued'; then echo "🛑 本物の学習が動いているので、試しません"; exit 1; fi
-          python runner/gpu_ledger.py reserve --owner asr --hours 0.6 --run "$GITHUB_RUN_ID" --kernel "$K"
+          python runner/gpu_ledger.py reserve --owner asr --hours 0.5 --run "$GITHUB_RUN_ID" --kernel "$K"
           python asr/gpu_trial.py kernel /tmp/k --sha "$GITHUB_SHA"
           kaggle kernels push -p /tmp/k || { python runner/gpu_ledger.py release --owner asr --run "$GITHUB_RUN_ID" --used 0; exit 1; }
           sleep 20; kaggle kernels status "$K"

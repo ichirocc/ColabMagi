@@ -12,18 +12,22 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from asr import kaggle_asr as ka  # noqa: E402
 
 
-def make(tmp_path, runs, left_h=5.0, targs=None):
-    """runs: 学習 1 回ごとに (書く印の一覧, best_val, rc)。戻り値: (状態, 使われた引数の一覧, 保存場所)"""
+def make(tmp_path, runs, left_h=5.0, targs=None, before=()):
+    """runs: 学習 1 回ごとに (書く印の一覧, best_val, rc)。印が None = 始まる前に落ちた。戻り値: (状態, 使われた引数の一覧, 保存場所)"""
     src = ka.GPU_ENTRY
     a = src.index('    def train_loop(sdir, targs, dl):')
     b = src.index('    targs_s1 = list(__TRAIN_ARGS__)')
     state = tmp_path / 'state'
     state.mkdir()
+    for m in before:
+        (state / m).write_text('1')
     calls = []
 
     def supervise(cmd, wall_ts, hb=None, env=None):
         marks, best, rc = runs[len(calls)]
         calls.append(cmd)
+        if marks is None:  # 学習が始まる前に落ちた（印にも保存にも触れない）
+            return rc, 'ok'
         for m in ('PAUSED', 'PLATEAU', 'DIVERGED', 'OOM', 'NAN'):  # 本物の学習は始めに印を消す
             p = state / m
             if p.exists():
@@ -78,3 +82,10 @@ def test_stage3_is_not_switched(tmp_path):
     (tmp_path / 'x').mkdir()
     st, calls, d = make(tmp_path / 'x', [(['DONE'], 0.24, 0)], targs=['--epochs', '2', '--train-layers', '24'])
     assert st == 'trained' and len(calls) == 1
+
+
+def test_old_pause_mark_does_not_hide_a_crash(tmp_path):
+    # 保管場所から来た「保存して止めた」の印が残っていると、学習が 1 歩も進まずに落ちても「一時停止」と数え、
+    # Colab では 2 時間ごとの区切りを何度も空回りさせる（12-23 の GPU の試しで見つけた）
+    st, calls, d = make(tmp_path, [(None, None, 1), (None, None, 1)], before=('PAUSED',))
+    assert st == 'failed' and len(calls) == 2 and not (d / 'PAUSED').exists()

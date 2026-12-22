@@ -1,10 +1,10 @@
 # Google が配っている Colab の公開イメージ（Colab の機械と同じ中身）の中で、音声の学習の部品が入って動き出すかを確かめる。
-# GPU は無いので、確かめるのは部品の組み合わせ・GPU 用の翻訳・学習の始めから保存と再開まで（asr/colab_env_check.py の説明）。
+# GPU は無いので、確かめるのは部品の組み合わせ・損失の計算・学習の始めから保存と再開まで（asr/colab_env_check.py の説明）。
 name: Colab と同じ中身で音声の学習が始まるか
 on:
   push:
     branches: ['claude/project-thread-eqbu74']
-    paths: ['asr/colab_env_check.py', 'asr/train_asr.py', '.github/workflows/asr-colab-env.yml']
+    paths: ['asr/colab_env_check.py', 'asr/train_asr.py', 'asr/tdt_loss.py', '.github/workflows/asr-colab-env.yml']
   workflow_dispatch:
 
 permissions:

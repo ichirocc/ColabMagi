@@ -27,11 +27,13 @@ SR = 16000
 HERE = os.path.dirname(os.path.abspath(__file__))
 VOICES = (2, 8, 11, 13, 29, 47, 52, 53)
 VOICES_B = (3, 10, 12, 14, 16, 20, 21, 46, 67)
+VOICES_D = (9, 23, 27, 43, 51, 54, 55, 58, 61, 68, 69, 74)
 PER_SENTENCE = 3
-# 印を付けた言葉がそのまま出たかを数える組。_b は、直し方を決めたあとに確かめるための別の文と声。_c は、表に足した用語
+# 印を付けた言葉がそのまま出たかを数える組。_b は、直し方を決めたあとに確かめるための別の文と声。_c は、表に足した用語。_d は、全部を決めたあとに 1 回だけ測る文と声
 SETS = {'sentences': ('静か', '雑音'), 'everyday': ('普通の言葉', '普通の言葉+雑音'),
         'sentences_b': ('B 静か', 'B 雑音'), 'everyday_b': ('B 普通の言葉', 'B 普通の言葉+雑音'),
-        'sentences_c': ('C 静か', 'C 雑音'), 'everyday_c': ('C 普通の言葉', 'C 普通の言葉+雑音')}
+        'sentences_c': ('C 静か', 'C 雑音'), 'everyday_c': ('C 普通の言葉', 'C 普通の言葉+雑音'),
+        'sentences_d': ('D 静か', 'D 雑音'), 'everyday_d': ('D 普通の言葉', 'D 普通の言葉+雑音')}
 MARK = re.compile(r'([\[{])([^|\]}]+)\|([^\]}]+)[\]}]')
 # 実際の人の会話と読み上げ（公開の音声。asr/ja_compare.py が作る）。用語は出てこないので、余計な書き換えを数える
 SPEECH = {'conv': '会話', 'short': '短い返事', 'home0': '会話+雑音', 'read': '読み上げ', 'cafe0': '会話+人の声', 'cafe10': '会話+人の声 10 dB', 'home10': '会話+雑音 10 dB'}
@@ -78,7 +80,8 @@ def voice(out, shard, name, url='http://127.0.0.1:50021'):
 
     i0, n = map(int, shard.split('/'))
     os.makedirs(out, exist_ok=True)
-    voices, step, kana = (VOICES, 3, 0) if name in ('sentences', 'everyday') else (VOICES_B, 4, 0)
+    voices, step = (VOICES, 3) if name in ('sentences', 'everyday') else (VOICES_D, 5) if name.endswith('_d') else (VOICES_B, 4)
+    kana = 0
     for i, (_, _, raw) in enumerate(sentences(name)):
         for j in range(PER_SENTENCE):
             k = i * PER_SENTENCE + j

@@ -2,8 +2,9 @@
 //! `parakeet_terms <model dir> <terms file,...> <names file> <variants> <list file> <sound terms> <guard> <cues>`: the list has `id<TAB>16 kHz mono
 //! f32 file` lines; a variant is `name:terms file number:start:later:ab:gap` (bonus of a term's first piece and of its
 //! later pieces, AB_MODE, CTC spotting of the terms within this gap, 0 = none, threshold of the repair by sound, 0 = none),
-//! or `none` for no words at all. One JSON object per line. The repair reads `<terms>`, `<guard>` and `<cues>` given last.
-use rtranslator_native::parakeet::{Hotwords, Parakeet, AB_MODE, TERM_CONTINUE, TERM_START};
+//! or `none` for no words at all, or `ship` for the app's own call (transcribe, with its boost, the names and the repair
+//! by sound). One JSON object per line. The repair reads `<terms>`, `<guard>` and `<cues>` given last.
+use rtranslator_native::parakeet::{Hotwords, Parakeet, AB_MODE, CONTINUE, TERM_CONTINUE, TERM_START};
 use rtranslator_native::sound_repair::SoundTerms;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Instant;
@@ -20,6 +21,7 @@ fn main() {
     let name_hw = Hotwords::new(&names, &[], &p.vocab);
     let read = |i: usize| a.get(i).map_or(String::new(), |f| std::fs::read_to_string(f).unwrap());
     let mut sound = SoundTerms::new(&read(6), &read(7), &read(8), &p.vocab);
+    *p.sound.write().unwrap() = Some(std::sync::Arc::new(SoundTerms::new(&read(6), &read(7), &read(8), &p.vocab)));
     for l in lines(&a[5]) {
         let (id, f) = l.split_once('\t').unwrap();
         let mut pcm: Vec<f32> = std::fs::read(f).unwrap().chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
@@ -34,7 +36,13 @@ fn main() {
             let w: Vec<&str> = v.split(':').collect();
             let n = |i: usize| w.get(i).map_or(0.0f32, |x| x.parse().unwrap());
             let t = Instant::now();
-            let text = if w.len() == 1 { p.decode(&enc, d, len, None).unwrap().0 } else {
+            let text = if w[0] == "ship" {
+                AB_MODE.store(0, Relaxed);
+                (TERM_START.store(0, Relaxed), TERM_CONTINUE.store(CONTINUE.to_bits(), Relaxed));
+                let o = p.transcribe(&pcm, Some(&mut Hotwords::new(&names, &terms[0], &p.vocab))).unwrap();
+                fixes.push(format!("{}:[{}]", quoted(w[0]), o.fixes.iter().map(|f| quoted(&format!("{}>{}>{:.1}>{:.2}", f.from, f.to, f.gap, f.distance))).collect::<Vec<_>>().join(",")));
+                o.text
+            } else if w.len() == 1 { p.decode(&enc, d, len, None).unwrap().0 } else {
                 TERM_START.store(n(2).to_bits(), Relaxed);
                 TERM_CONTINUE.store(n(3).to_bits(), Relaxed);
                 AB_MODE.store(n(4) as u32, Relaxed);
@@ -50,7 +58,7 @@ fn main() {
                 }
                 p.spot_within(&lp, len, &name_hw, text, rtranslator_native::parakeet::SPOT_GAP).0
             };
-            dec_ms = dec_ms.max(t.elapsed().as_millis());
+            if w[0] != "ship" { dec_ms = dec_ms.max(t.elapsed().as_millis()); }
             let t = Instant::now();
             let text = if n(5) < 0.0 { p.spot_within(&lp, len, &as_names[n(1) as usize], text, n(5)).0 } else { text };
             spot_ms = spot_ms.max(t.elapsed().as_millis());

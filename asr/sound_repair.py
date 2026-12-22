@@ -4,6 +4,7 @@
 1. モデルの確率: 用語の書き方を CTC の確率に当てはめ、同じ時間のいちばん確かな書き方との差を出す（0 = モデル自身の書き方）。
 2. 音: その時間に書かれた字の読み（kanji_yomi.tsv）と用語の読みとの、音素の違い（用語の音素 1 つあたり）。
 差 + 用語ごとの上乗せ − LAMBDA × 音の違い が THETA 以上なら直す。sound_guard.txt の普段の言葉は、上乗せなしで STRONG 以上のときだけ直す。1 文字だけの所（「整」「学」）は、音が ONE までのときだけ直す。
+普段の言葉でないもの（「調布材」）が、用語とほぼ同じ音（VERY_NEAR まで）なら SAME を足す。
 sound_context.tsv は、すぐ後ろに続く言葉で用語のほうだと分かる組（「正式します」とは言わない）。当てはまれば CUE を足し、普段の言葉でも直す。
 """
 from __future__ import annotations
@@ -15,6 +16,7 @@ import numpy as np
 
 HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'app_terms')
 THETA, LAMBDA, STRONG, CUE, FAR, ONE, SLACK = -14.0, 20.0, -6.0, 6.0, 0.3, 0.1, 4
+SAME, VERY_NEAR = 3.0, 0.08
 SMALL = 'ゃゅょぁぃぅぇぉャュョァィゥェォー'
 MORA = {'シ': 'Si', 'ジ': 'Ji', 'ヂ': 'Ji', 'チ': 'Ci', 'ツ': 'cu', 'ヅ': 'zu', 'フ': 'fu', 'ヤ': 'ya', 'ユ': 'yu', 'ヨ': 'yo', 'ワ': 'wa', 'ヲ': 'o',
         'ン': 'N', 'ッ': 'Q', 'ー': 'H', 'ヴ': 'bu'}
@@ -98,7 +100,7 @@ class SoundTerms:
             snd = joined(phonemes(kana))
             if len(snd) >= 4 and seqs:
                 self.forms += [(len(self.terms), q) for _, q in seqs]
-                self.terms.append((word, snd, len(kana), float(allow or 0), {s for s, _ in seqs}))
+                self.terms.append((word, snd, len(kana), float(allow or 0), tuple(s for s, _ in seqs)))
         self.n = np.array([2 * len(q) - 1 for _, q in self.forms])
         self.tok = np.full((len(self.forms), self.n.max()), len(vocab))        # 偶数番目 = 字、奇数番目 = 字の間の空き
         self.jump = np.zeros_like(self.tok, bool)                               # 空きを飛ばして次の字へ進めるか（同じ字が続くときは進めない）
@@ -132,6 +134,14 @@ class SoundTerms:
         """s〜e に書かれた字のうち、用語に音がいちばん近い並び（音の違い、始まり、終わり）。"""
         word, snd, kana, _, forms = term
         at = lambda i: s - SLACK <= text[i][1] <= e + SLACK
+        plain = ''.join(c for c, _ in text)
+        for f in forms:                         # 書き方のどれかが、そのまま書かれている
+            f = f.replace('▁', ' ')
+            a = plain.find(f)
+            while a >= 0:
+                if at(a) and at(a + len(f) - 1):
+                    return 0.0, a, a + len(f)
+                a = plain.find(f, a + 1)
         top = None
         for a in range(len(text)):
             if not at(a) or text[a][0] in SMALL:
@@ -181,15 +191,16 @@ class SoundTerms:
         found = []
         for (k, _), gap, s, e in zip(self.forms, *self.align(lp)):
             term = self.terms[k]
-            if gap + term[3] + CUE < theta or term[0] in plain:
+            if gap + term[3] + CUE + SAME < theta or term[0] in plain:
                 continue
             near = self.nearest(text, term, s, e)
             if near:
                 d, a, z = near
                 score = gap - LAMBDA * d
                 cued = plain[z:].startswith(self.cues.get((plain[a:z], term[0]), ('\0',)))
-                total = score + term[3] + CUE * cued
-                if total >= theta and (score >= STRONG or cued or plain[a:z] not in self.guard):
+                everyday = plain[a:z] in self.guard
+                total = score + term[3] + CUE * cued + SAME * (d <= VERY_NEAR and not everyday)
+                if total >= theta and (score >= STRONG or cued or not everyday):
                     found.append((total, k, a, z, (plain[a:z], term[0], float(gap), d)))
         kept = []
         for w in [*keep, *(t[0] for t in self.terms)]:

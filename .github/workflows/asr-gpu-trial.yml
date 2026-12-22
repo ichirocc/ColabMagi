@@ -1,5 +1,5 @@
 # 音声の学習を、本物の GPU（Kaggle の T4）で始めから判定まで短く通す（asr/gpu_trial.py の説明）。保管場所には何も書き戻さない。
-# GPU 枠は共有台帳で予約し、足りなければ動かさない。起動: asr/GPU_TRIAL を書き換えて push
+# GPU 枠は共有台帳で予約し、足りなければ動かさない。起動: asr/GPU_TRIAL を書き換えて push（先頭が read なら、前の回の記録を読むだけ）
 name: 音声の学習を本物の GPU で短く試す
 on:
   push:
@@ -26,8 +26,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: pip install -q -U kaggle six
+      - run: pip install -q -U kaggle six && echo "READ=$(grep -c '^read' asr/GPU_TRIAL)" >> "$GITHUB_ENV"
       - name: 枠を予約して動かす
+        if: env.READ == '0'
         run: |
           K="$KAGGLE_USERNAME/magi-asr-ne-trial"
           if kaggle kernels status "$KAGGLE_USERNAME/magi-asr-ne-gpu" 2>&1 | tee /dev/stderr | grep -qiE 'running|queued'; then echo "🛑 本物の学習が動いているので、試しません"; exit 1; fi
@@ -36,6 +37,7 @@ jobs:
           kaggle kernels push -p /tmp/k || { python runner/gpu_ledger.py release --owner asr --run "$GITHUB_RUN_ID" --used 0; exit 1; }
           sleep 20; kaggle kernels status "$K"
       - name: 終わるのを待つ
+        if: env.READ == '0'
         run: |
           for i in $(seq 100); do
             S=$(kaggle kernels status "$KAGGLE_USERNAME/magi-asr-ne-trial" 2>&1 || true)
@@ -48,5 +50,5 @@ jobs:
         run: |
           mkdir -p out && kaggle kernels output "$KAGGLE_USERNAME/magi-asr-ne-trial" -p out -o -q --file-pattern '(\.log|result\.json)$' > /dev/null 2>&1 || true
           U=$(python -c "import json;print(round(json.load(open('out/result.json'))['elapsed_h'] + 0.05, 2))" 2>/dev/null || true)
-          python runner/gpu_ledger.py release --owner asr --run "$GITHUB_RUN_ID" ${U:+--used $U}
+          if [ "$READ" = 0 ]; then python runner/gpu_ledger.py release --owner asr --run "$GITHUB_RUN_ID" ${U:+--used $U}; fi
           python asr/gpu_trial.py show out

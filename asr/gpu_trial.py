@@ -83,6 +83,9 @@ def kernel(kdir: str, sha: str):
 def show(out: str) -> int:
     text = ka.kernel_log_text(sorted(glob.glob(f'{out}/*.log'))[0])
     print('\n'.join(ln for ln in ca.key_lines(text, 400).split('\n') if not re.search('[\u0900-\u097f]', ln)))
+    for t in dict.fromkeys(re.findall(r'Traceback \(most recent call last\):\n.*?\n(?=\S)[^\n]*', text, re.S)):  # 落ちた場所（同じものは 1 回だけ）
+        print('---\n' + t[-3500:])
+    print('\n'.join(ln[:300] for ln in text.split('\n') if re.search(r'ERROR: pip|Driver Version|^nvidia-|^numba|^cuda-', ln)))
     last = [ln for ln in text.split('\n') if ln.startswith('RESULT ')]
     res = json.loads(last[-1][7:]) if last else {}
     done = {'GPU で損失と最適化が動く': '✅ GPU の試運転' in text, '12 層に増やす': '🔧 学習する層を 6 -> 12' in text,

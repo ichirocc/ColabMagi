@@ -12,7 +12,7 @@ permissions:
 
 env:
   BASE: 97616013f3e2b391e0c0ceb94612f0e1a1a561b8   # magi.427
-  SETS: 普通の言葉,普通の言葉+雑音      # 測る組。空なら全部（介護の文・会話は 51037690296 で測った）
+  SETS: B 静か,B 雑音,B 普通の言葉,B 普通の言葉+雑音      # 測る組。空なら全部
 
 jobs:
   voice:
@@ -20,7 +20,7 @@ jobs:
     timeout-minutes: 30
     strategy:
       matrix:
-        text: [sentences, everyday]
+        text: [sentences_b, everyday_b]      # 51037690296・51041709795 は sentences・everyday
         k: [0, 1, 2]
     steps:
       - uses: actions/checkout@v4
@@ -83,8 +83,7 @@ jobs:
       - name: 文字にする
         run: |
           M=$(dirname "$(find model -name config.json | head -1)")
-          V=none,app:0:0:2.5:0,later4:0:0:4:0,s0.5:0:0.5:2.5:0,s1:0:1:2.5:0,s2:0:2:2.5:0,cap1:0:1:2.5:3,spot3:0:0:2.5:0:-3,spot5:0:0:2.5:0:-5,spot8:0:0:2.5:0:-8
-          V=$V,+app:1:0:2.5:0,+later4:1:0:4:0,+s1:1:1:2.5:0,+s2:1:2:2.5:0,+spot3:1:0:2.5:0:-3,+spot5:1:0:2.5:0:-5,+spot8:1:0:2.5:0:-8
+          V=none,app:0:0:2.5:0,spot5:0:0:2.5:0:-5,+app:1:0:2.5:0,+spot5:1:0:2.5:0:-5
           RTRANSLATOR_THREADS=4 app/rtranslator-native/target/release/examples/parakeet_terms $M x/terms.txt,x/both.txt x/names.txt $V x/files.tsv > x/out.jsonl
           wc -l < x/out.jsonl
           python3 -m asr.ja_terms report --out x

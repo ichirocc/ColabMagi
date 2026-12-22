@@ -4,7 +4,8 @@
   python -m asr.ja_terms list   --ev ev --voice voice --out x --shard 0/4   静か・雑音ありの音声と、普通の会話の音声を並べる（--sets 普通の言葉,… = その組だけ）
   python -m asr.ja_terms report --out x                                      用語の正解率と、普通の会話での間違い（x/list.json と x/out.jsonl）
 
-声は VOICEVOX（四国めたん、春日部つむぎ、玄野武宏、青山龍星、No.7、ナースロボ＿タイプＴ、雀松朱司、麒ヶ島宗麟）。測るためだけに使う。
+声は VOICEVOX（四国めたん、春日部つむぎ、玄野武宏、青山龍星、No.7、ナースロボ＿タイプＴ、雀松朱司、麒ヶ島宗麟。_b の文は、
+ずんだもん、雨晴はう、白上虎太郎、冥鳴ひまり、九州そら、もち子さん、剣崎雌雄、小夜/SAYO、栗田まろん）。測るためだけに使う。
 文字にするのは、アプリの実行部に asr/app_terms/parakeet_terms.rs を足したもの（1 回の計算で設定を何通りも試す）。
 """
 from __future__ import annotations
@@ -25,8 +26,11 @@ import numpy as np
 SR = 16000
 HERE = os.path.dirname(os.path.abspath(__file__))
 VOICES = (2, 8, 11, 13, 29, 47, 52, 53)
+VOICES_B = (3, 10, 12, 14, 16, 20, 21, 46, 67)
 PER_SENTENCE = 3
-SETS = {'sentences': ('静か', '雑音'), 'everyday': ('普通の言葉', '普通の言葉+雑音')}      # 印を付けた言葉がそのまま出たかを数える組
+# 印を付けた言葉がそのまま出たかを数える組。_b は、直し方を決めたあとに確かめるための別の文と声
+SETS = {'sentences': ('静か', '雑音'), 'everyday': ('普通の言葉', '普通の言葉+雑音'),
+        'sentences_b': ('B 静か', 'B 雑音'), 'everyday_b': ('B 普通の言葉', 'B 普通の言葉+雑音')}
 MARK = re.compile(r'([\[{])([^|\]}]+)\|([^\]}]+)[\]}]')
 
 
@@ -71,13 +75,13 @@ def voice(out, shard, name, url='http://127.0.0.1:50021'):
 
     i0, n = map(int, shard.split('/'))
     os.makedirs(out, exist_ok=True)
-    kana = 0
+    voices, kana = VOICES_B if name.endswith('_b') else VOICES, 0
     for i, (_, _, raw) in enumerate(sentences(name)):
         for j in range(PER_SENTENCE):
             k = i * PER_SENTENCE + j
             if k % n != i0:
                 continue
-            v = VOICES[(i + j * 3) % len(VOICES)]
+            v = voices[(i + j * 4) % len(voices)] if name.endswith('_b') else voices[(i + j * 3) % len(voices)]
             # 漢字のまま読ませ、読みが違う用語だけ片仮名にする
             plain = MARK.sub(lambda m: m[2].split('/')[0], raw)
             heard = sound(re.sub(r"[^ァ-ヴー]", '', json.loads(post('audio_query', text=plain, speaker=v))['kana']))

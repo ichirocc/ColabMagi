@@ -47,6 +47,7 @@ jobs:
             fi
           fi
           ls -l model; python3 -m asr.parakeet_app seal model model.bin
+          python3 -m asr.parakeet_app zip model Parakeet_ne_v1.zip   # アプリに書く SHA-256 と大きさを知るため（ファイルはどこにも出さない）
       - uses: actions/upload-artifact@v4
         with:
           name: sealed

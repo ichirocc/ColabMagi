@@ -32,6 +32,9 @@ import numpy as np
 
 from asr import ne_numbers, textnorm, whisper_app
 
+APP_FILES = ['encoder.int8.onnx', 'decoder.int8.onnx', 'joint.int8.onnx', 'vocab.txt', 'mel_fb.bin', 'window.bin',
+             'config.json', 'ctc_w.bin', 'ctc_b.bin']  # export_onnx.py と同じ（あちらは torch を読むので、ここに写す）
+
 
 def fetch(out: str, work: str):
     from asr import kaggle_asr as ka
@@ -77,6 +80,23 @@ def unseal(src: str, dst: str):
     b = open(src, 'rb').read()
     with tarfile.open(fileobj=io.BytesIO(AESGCM(_key()).decrypt(b[:12], b[12:], None))) as t:
         t.extractall(dst, filter='data')
+
+
+def pack(model: str, dst: str):
+    """アプリが取りに行く 1 つの zip にまとめる。時刻を入れず圧縮もしないので、中身が同じなら、いつ作っても同じ SHA-256 になる
+    （アプリには先に SHA-256 を書いておき、あとで公開するファイルと合うかを確かめられる）。"""
+    import zipfile
+    files = {f: os.path.join(model, f) for f in APP_FILES}
+    files['LICENSE.txt'] = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'app_parakeet', 'LICENSE.txt')
+    with zipfile.ZipFile(dst, 'w', zipfile.ZIP_STORED) as z:
+        for f, src in files.items():
+            i = zipfile.ZipInfo('Parakeet_ne/' + f, (1980, 1, 1, 0, 0, 0))
+            i.create_system, i.external_attr = 3, 0o644 << 16
+            i.file_size = os.path.getsize(src)
+            with open(src, 'rb') as r, z.open(i, 'w') as w:
+                shutil.copyfileobj(r, w, 1 << 24)
+    with open(dst, 'rb') as f:
+        print(os.path.basename(dst), 'SHA-256', hashlib.file_digest(f, 'sha256').hexdigest(), os.path.getsize(dst), 'バイト')
 
 
 def score(data: str, raw: str, out: str, ctc: bool = False):
@@ -156,6 +176,7 @@ def main():
     p = sub.add_parser('fetch'); p.add_argument('--out', required=True); p.add_argument('--work', required=True)
     for x in ('seal', 'open'):
         p = sub.add_parser(x); p.add_argument('src'); p.add_argument('dst')
+    p = sub.add_parser('zip'); p.add_argument('model'); p.add_argument('dst')
     p = sub.add_parser('run')
     for x in ('--data', '--bin', '--model', '--out'):
         p.add_argument(x, required=True)
@@ -169,6 +190,8 @@ def main():
         fetch(a.out, a.work)
     elif a.cmd in ('seal', 'open'):
         (seal if a.cmd == 'seal' else unseal)(a.src, a.dst)
+    elif a.cmd == 'zip':
+        pack(a.model, a.dst)
     elif a.cmd == 'run':
         sys.exit(subprocess.run([a.bin, a.model, a.data + '/list.txt', a.out]).returncode)
     elif a.cmd == 'score':

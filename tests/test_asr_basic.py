@@ -370,3 +370,26 @@ def test_unknown_chars():
         def ids_to_tokens(self, ids):
             return [['<unk>', '▁क', 'ो', 'भ'][i] for i in ids]
     assert am.unknown_chars(Tok(), 'को भ') == set() and am.unknown_chars(Tok(), 'को covid भ') == set('covid')
+
+
+def test_app_zip(tmp_path, capsys):
+    """アプリ用の zip は、中身が同じなら、ファイルの時刻が違っても同じ SHA-256。要らないファイルは入れない。"""
+    import re
+    import zipfile
+    from asr import parakeet_app as pa
+    src = open(os.path.join(os.path.dirname(pa.__file__), 'export_onnx.py'), encoding='utf-8').read()
+    assert eval(re.search(r'^APP_FILES = (\[.*?\])', src, re.S | re.M).group(1)) == pa.APP_FILES
+    for k, t in (('a', 1), ('b', 1_700_000_000)):
+        d = tmp_path / k
+        d.mkdir()
+        for i, f in enumerate(pa.APP_FILES + ['export_report.json']):
+            (d / f).write_bytes(bytes([i]) * (1000 + i))
+            os.utime(d / f, (t, t))
+        pa.pack(str(d), str(tmp_path / f'{k}.zip'))
+    assert (tmp_path / 'a.zip').read_bytes() == (tmp_path / 'b.zip').read_bytes()
+    with zipfile.ZipFile(tmp_path / 'a.zip') as z:
+        assert z.testzip() is None
+        assert z.namelist() == ['Parakeet_ne/' + f for f in pa.APP_FILES + ['LICENSE.txt']]
+        assert b'MIT License' in z.read('Parakeet_ne/LICENSE.txt')
+        assert z.read('Parakeet_ne/joint.int8.onnx') == bytes([2]) * 1002
+    assert 'SHA-256' in capsys.readouterr().out

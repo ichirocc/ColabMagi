@@ -436,6 +436,8 @@ def main():
                 f'（全体の {p_now * 100:.1f}% 地点, global_step {gs}）')
     st['spe'] = spe
     save_state()
+    if a.val_every and not a.max_steps:  # 大きい GPU ほど 1 周の歩数が少ない（A100 で約 700）。どの GPU でも 1 周に 3 回は測る
+        a.val_every = min(a.val_every, max(100, spe // 3))
 
     model.configure_optimizers = configure_optimizers
     if a.grpo:

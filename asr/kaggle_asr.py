@@ -361,8 +361,11 @@ try:
             t[t.index('--train-layers') + 1] = str(n)
         else:
             t += ['--train-layers', str(n)]
-        if n >= 24:  # 全層: 下の層ほど学習率を小さく、立ち上がりをゆっくり（崩れ対策）
-            for k, v in (('--llrd', '0.9'), ('--warmup', '1000')):
+        if n >= 24:
+            # 全層が本番。同じ型（FastConformer 0.6B・24 層）の公開の結果に合わせる: NVIDIA が 134 時間の声（アラビア語の方言）で学び直した
+            # ときは、全 24 層がいちばん良く、上 6〜8 層だけは劣った（2026-12）。知らない言語へ 100 時間から移した研究は、全層を学習率 1e-4 から
+            # 下げていく形（arXiv 2606.24169）。崩れ対策: 下の層ほど学習率を小さく（最下層 1.5e-5）、立ち上がりをゆっくり
+            for k, v in (('--epochs', '6'), ('--lr-enc', '1e-4'), ('--llrd', '0.9'), ('--warmup', '1000')):
                 if k in t:
                     t[t.index(k) + 1] = v
                 else:
@@ -682,7 +685,9 @@ def base_name() -> str:
 
 BASE_URL = BASES['nvidia']  # 互換（手元試験用）
 # Stage 1 の学習設定（仕様書 §2 の表どおり。VRAM はユーザー選択で T4 の約15GBまで＝測定で自動決定）
-TRAIN_ARGS = ['--epochs', '5', '--train-layers', '12', '--lr-head', '3e-4', '--lr-enc', '3e-5', '--vram-frac', '0.80',
+# 上 12 層は 1 周だけ（全 24 層へ進む前の足ならし）。12-20〜22 の上 6 層の学習は、始めの半周で頭打ちになり、その後の 4 周では検証が
+# 下がらなかった。学習データと同じ種類の声（OpenSLR54 の別の話者）でも 23% 誤る ＝ 周を重ねるより、学ぶ層を増やすほうが効く
+TRAIN_ARGS = ['--epochs', '1', '--train-layers', '12', '--lr-head', '3e-4', '--lr-enc', '3e-5', '--vram-frac', '0.80',
               '--silence-frac', '0.10', '--tts-frac', '0.20', '--val-every', '600', '--save-every', '300', '--workers', '-1',
               # 合成の声 google-x_low は息を伴う音と鼻母音が出ない（12-21 の机上検証で判明）→ 学習から外す
               '--drop-voice', 'google-x_low',

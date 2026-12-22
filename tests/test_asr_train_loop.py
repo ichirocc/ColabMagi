@@ -54,7 +54,9 @@ def test_switch_to_24_when_line_not_reached(tmp_path, mark):
     st, calls, d = make(tmp_path, [(['DONE'] + ([mark] if mark != 'DONE' else []), 0.24, 0), (['DONE'], 0.21, 0)])
     assert st == 'trained' and [layers_of(c) for c in calls] == ['12', '24']
     assert (d / 'LAYERS').read_text() == '24' and (d / 'DONE').read_text() == 'finished'
-    assert calls[1][calls[1].index('--llrd') + 1] == '0.9' and calls[1][calls[1].index('--warmup') + 1] == '1000'
+    now = {k: calls[1][calls[1].index(k) + 1] for k in ('--epochs', '--lr-enc', '--llrd', '--warmup')}
+    assert now == {'--epochs': '6', '--lr-enc': '1e-4', '--llrd': '0.9', '--warmup': '1000'}
+    assert all(calls[1].count(k) == 1 for k in now)
 
 
 def test_no_switch_below_line(tmp_path):

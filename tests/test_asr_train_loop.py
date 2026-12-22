@@ -3,6 +3,7 @@
 import glob
 import json
 import os
+import pathlib
 import shutil
 import sys
 import tarfile
@@ -15,15 +16,18 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from asr import kaggle_asr as ka, stop_rule  # noqa: E402
 
 
-def make(tmp_path, runs, left_h=5.0, targs=None, before=(), native=False):
-    """runs: 学習 1 回ごとに (書く印の一覧, best_val, rc)。印が None = 始まる前に落ちた。戻り値: (状態, 使われた引数の一覧, 保存場所)"""
+def make(tmp_path, runs, left_h=5.0, targs=None, before=(), native=False, stage='state'):
+    """runs: 学習 1 回ごとに (書く印の一覧, best_val, rc)。印が None = 始まる前に落ちた。stage = 学習する段のフォルダ。
+    戻り値: (状態, 使われた引数の一覧, その段の保存場所)"""
     src = ka.GPU_ENTRY
     a = src.index('    def train_loop(sdir, targs, dl):')
     b = src.index('    targs_s1 = list(__TRAIN_ARGS__)')
     state = tmp_path / 'state'
     state.mkdir()
+    here = tmp_path / stage
+    here.mkdir(exist_ok=True)
     for m in before:
-        (state / m).write_text('1')
+        (here / m).write_text('1')
     calls = []
 
     def supervise(cmd, wall_ts, hb=None, env=None):
@@ -32,28 +36,29 @@ def make(tmp_path, runs, left_h=5.0, targs=None, before=(), native=False):
                 open(cmd[cmd.index(k) + 1], 'w').write('x')
             return 0, 'ok'
         marks, best, rc = runs[len(calls)]
-        calls.append(cmd)
+        calls.append(list(cmd))
+        d = pathlib.Path(cmd[cmd.index('--ckpt-dir') + 1])
         if marks is None:  # 学習が始まる前に落ちた（印にも保存にも触れない）
             return rc, 'ok'
         for m in ('PAUSED', 'PLATEAU', 'DIVERGED', 'OOM', 'NAN'):  # 本物の学習は始めに印を消す
-            p = state / m
+            p = d / m
             if p.exists():
                 p.unlink()
         for m in marks:
-            (state / m).write_text('1')
-        (state / 'train_state.json').write_text(json.dumps({'best_val': best, 'batch_sec': 240}))
+            (d / m).write_text('1')
+        (d / 'train_state.json').write_text(json.dumps({'best_val': best, 'batch_sec': 240}))
         return rc, 'ok'
 
     g = {'os': os, 'sys': sys, 'glob': glob, 'json': json, 'time': time, 'supervise': supervise, 'STATE': str(state), 'W': '/w', 'data': '/d',
          'base': '/b', 'hb': '/tmp/hb', 'env': {}, 'dv': {'n': 1}, 'fl': {}, 'flags': str(state / 'FLAGS.json'), 'with_args': ka.with_args,
-         'NATIVE': native, 'FULL': 17 if native else 24, 'FULL_ARGS': ka.FULL_ARGS, 'CALM_LR': ka.CALM_LR, 'deadline': 0}
+         'NATIVE': native, 'FULL': 17 if native else 24, 'FULL_ARGS': ka.FULL_ARGS, 'deadline': 0}
     if native:
         g.update(ADOPTED=str(tmp_path / 'adopted'), data=str(tmp_path / 'data'), shutil=shutil)
         (tmp_path / 'adopted').mkdir()
         (tmp_path / 'data' / 'tokenizer').mkdir(parents=True)
     exec(textwrap.dedent(src[a:b]), g)
-    t = targs or ['--epochs', '5', '--train-layers', '12', '--warmup', '500']
-    return g['train_loop'](str(state), t, time.time() + left_h * 3600), calls, state
+    t = list(targs or ['--epochs', '5', '--train-layers', '12', '--warmup', '500'])
+    return g['train_loop'](str(here), g['calmer'](t, str(here)), time.time() + left_h * 3600), calls, here
 
 
 def layers_of(cmd):
@@ -115,21 +120,29 @@ FULL = ['--epochs', '6', '--train-layers', '24', '--lr-enc', '1e-4', '--llrd', '
 def test_collapse_with_all_layers_is_retried_once_and_gently(tmp_path):
     # 全 24 層で崩れたら、最良の重みから学習率を小さくして 1 回だけやり直す。もう一度崩れたら最良で判定へ
     st, calls, d = make(tmp_path, [(['DONE', 'DIVERGED'], 0.18, 0), (['DONE', 'DIVERGED'], 0.17, 0)], targs=FULL, before=('best.ckpt', 'last.ckpt', 'layers12_last.ckpt'))
-    assert st == 'trained' and [lr_of(c) for c in calls] == ['1e-4', '3e-5']
+    assert st == 'trained' and [float(lr_of(c)) for c in calls] == [1e-4, 3e-5]
     assert (d / 'CALM').exists() and (d / 'best.ckpt').exists() and (d / 'DONE').read_text() == 'diverged'
     assert not (d / 'last.ckpt').exists() and not (d / 'layers12_last.ckpt').exists()  # 次の学習は best.ckpt から始まる
 
 
-def test_nepali_base_starts_with_all_layers(tmp_path):
-    # もとからネパール語のモデル: 学習の前に、元のモデルを「今の採用モデル」として測る。始めから全部の層なので、層を増やす切り替えはしない
-    t = ['--epochs', '4', '--train-layers', '17', '--lr-enc', '5e-5']
-    st, calls, d = make(tmp_path, [(['DONE'], 0.24, 0)], targs=t, native=True)
-    assert st == 'trained' and len(calls) == 1 and not (d / 'LAYERS').exists()
+def test_nepali_base_starts_at_the_finishing_stage(tmp_path):
+    # もとからネパール語のモデル: 学習の前に、元のモデルを「今の採用モデル」として測る。土台の学習は飛ばす（1 回も動かさない）
+    st, calls, d = make(tmp_path, [], native=True)
+    assert st == 'trained' and not calls and (d / 'GATED').exists()
     assert (tmp_path / 'adopted' / 'model.ckpt').exists() and (tmp_path / 'adopted' / 'eval.json').exists()
-    # 学習前より良い重みが 1 つもできないうちに崩れても（best.ckpt が無い）、学習率を下げて 1 回だけやり直す
-    (tmp_path / 'b').mkdir()
-    st, calls, d = make(tmp_path / 'b', [(['DONE', 'DIVERGED'], 0.09, 0), (['DONE'], 0.08, 0)], targs=t, native=True, before=('last.ckpt',))
-    assert st == 'trained' and lr_of(calls[1]) == ka.CALM_LR and (d / 'CALM').exists()
+    p = ka.progress_all(str(tmp_path))['state']
+    assert p['status'] == 'done' and p['has_ckpt']
+
+
+def test_nepali_base_collapse_in_the_finishing_stage(tmp_path):
+    # 仕上げの段で崩れたら、採用モデルの重みから学習率を小さくして 1 回だけやり直す。次の実行で続きから始めるときも、小さいまま
+    t = ['--train-layers', '17', '--epochs', '4', '--lr-enc', '5e-5']
+    st, calls, d = make(tmp_path, [(['DONE', 'DIVERGED'], 0.09, 0), (['PAUSED'], 0.08, 0)], targs=t, native=True, before=('last.ckpt',), stage='state_s3a')
+    assert st == 'paused' and [float(lr_of(c)) for c in calls] == [5e-5, 1.5e-5]
+    assert (d / 'CALM').exists() and not (d / 'last.ckpt').exists() and ka.progress_all(str(tmp_path))['state_s3a']['layers'] == 0
+    shutil.rmtree(tmp_path / 'state'); shutil.rmtree(tmp_path / 'adopted'); shutil.rmtree(tmp_path / 'data')
+    st, calls, d = make(tmp_path, [(['DONE', 'DIVERGED'], 0.08, 0)], targs=t, native=True, stage='state_s3a')
+    assert st == 'trained' and [float(lr_of(c)) for c in calls] == [1.5e-5]
 
 
 def test_with_args():

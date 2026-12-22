@@ -152,8 +152,8 @@ def run(data: str, recog, limit: int = 0, sets: list[str] | None = None, detail:
         ents = am.read_manifest(f'{data}/manifests/{name}.jsonl') if data else []
         if not ents and rl_data:
             ents = am.read_manifest(f'{rl_data}/manifests/{name}.jsonl', root=f'{rl_data}/shards')
-        if limit:
-            ents = ents[:limit]
+        if limit:  # 目録は種類ごとに並んでいる → 全体から等間隔に取る
+            ents = ents[::max(1, len(ents) // limit)][:limit]
         if not ents:
             continue
         ds = am.ShardAudio(ents, f'{data}/shards', None, train=False)

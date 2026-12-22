@@ -70,18 +70,20 @@ def build_entries(data: str, silence_frac: float, tts_frac: float, seed: int, li
 
 
 def build_entries_rl(data: str, rl_data: str, seed: int, replay_frac: float = 0.5, neg_frac: float = 0.15,
-                     silence_frac: float = 0.05, limit: int | None = None, extra: str = ''):
+                     silence_frac: float = 0.05, limit: int | None = None, extra: str = '', fleurs_rep: int = 1):
     """Stage 3（仕上げ）の混ぜ方。新しい文（rl_pos: 介護の文と用語の合成音声）だけで学習すると、実音声の精度が落ちる
     （分野への寄りすぎ）。そこで Stage 1 の実音声を replay_frac ぶん混ぜ続ける（合成は実音声の 1 倍以下 ＝ 上限 4 倍の内側）。
       rl_pos  全部
       rl_neg  「何も書かないのが正しい」音（日本語・雑音）。全体の neg_frac まで
-      real    Stage 1 の実音声から無作為に（全体の replay_frac）
+      real    Stage 1 の実音声（全体の replay_frac）。自然な声の文（FLEURS）は全部を fleurs_rep 回、残りの枠を短い読み上げから無作為に
       silence その場で作る環境音（全体の silence_frac）"""
     rng = np.random.default_rng(seed)
     root = f'{rl_data}/shards'
     pos = am.read_manifest(f'{rl_data}/manifests/rl_pos.jsonl', root=root)
     neg = am.read_manifest(f'{rl_data}/manifests/rl_neg.jsonl', root=root)
     real = real_entries(data, extra)
+    natural = [e for e in real if e.get('src') == 'fleurs_train'] * fleurs_rep
+    short = [e for e in real if e.get('src') != 'fleurs_train']
     if not pos:
         raise SystemExit(f'Stage 3 のデータがありません: {rl_data}/manifests/rl_pos.jsonl')
     if limit:
@@ -91,11 +93,11 @@ def build_entries_rl(data: str, rl_data: str, seed: int, replay_frac: float = 0.
     n_neg, n_real, n_sil = int(total * neg_frac), int(total * replay_frac), int(total * silence_frac)
     if len(neg) > n_neg:
         neg = [neg[i] for i in rng.permutation(len(neg))[:n_neg]]
-    if len(real) > n_real:
-        real = [real[i] for i in rng.permutation(len(real))[:n_real]]
+    natural = [natural[i] for i in rng.permutation(len(natural))[:n_real]]
+    real = natural + [short[i] for i in rng.permutation(len(short))[:n_real - len(natural)]]
     sil = [{'silence': int(s), 'dur': float(d), 'text': '', 'src': 'silence'}
            for s, d in zip(rng.integers(0, 2**31 - 1, n_sil), rng.uniform(0.6, 8.0, n_sil))]
-    return pos + neg + real + sil, {'rl_pos': len(pos), 'rl_neg': len(neg), 'real_replay': len(real), 'silence': n_sil}
+    return pos + neg + real + sil, {'rl_pos': len(pos), 'rl_neg': len(neg), 'real_replay': len(real), 'fleurs': len(natural), 'silence': n_sil}
 
 
 def probe_batch_sec(model, enc_top, head, tok_vocab: int, candidates, vram_frac: float, reserve: int = 0) -> float:
@@ -181,6 +183,7 @@ def main():
     ap.add_argument('--ema-every', type=int, default=10, help='平均を進める間隔（更新の回数）')
     ap.add_argument('--accum', type=int, default=1)
     ap.add_argument('--batch-sec', type=float, default=0, help='0 なら VRAM を測って決める')
+    ap.add_argument('--max-batch-sec', type=float, default=0, help='測って決めるときの上限（大きすぎると、1 周の更新の回数が減って学びが浅くなる）。0 = なし')
     ap.add_argument('--vram-frac', type=float, default=0.80, help='測定ピークの上限（実学習は音声長のばらつきで少し増える）')
     ap.add_argument('--devices', type=int, default=1)
     ap.add_argument('--silence-frac', type=float, default=0.10)
@@ -317,7 +320,8 @@ def main():
             # 約 9.5GiB ＝ 1 秒あたり約 0.04GiB。明らかに入らない大きさから試して OOM を踏む回数を減らす
             # （損失の計算中の OOM は、まれに CUDA ごと落ちて捕まえられないことがある）
             tot_gib = torch.cuda.get_device_properties(0).total_memory / 2**30
-            cands = [c for c in [1920, 1440, 1200, 960, 720, 600, 480, 360, 240, 180, 120, 60] if c <= tot_gib * a.vram_frac / 0.035]
+            cands = [c for c in [1920, 1440, 1200, 960, 720, 600, 480, 360, 240, 180, 120, 60]
+                     if c <= min(tot_gib * a.vram_frac / 0.035, a.max_batch_sec or 1e9)]
             batch_sec = probe_batch_sec(model, enc_top, head, model.tokenizer.vocab_size,
                                         cands or [60], a.vram_frac, reserve=ema_bytes if ema_gpu else 0)
             model.cpu()
@@ -342,7 +346,8 @@ def main():
     log(f'バッチ: 1 枚あたり最大 {batch_sec:.0f} 秒ぶんの音声 × GPU {a.devices} 枚 × 累積 {a.accum}')
 
     if a.rl_data:
-        entries, mix = build_entries_rl(a.data, a.rl_data, a.seed, a.rl_replay_frac, a.rl_neg_frac, limit=a.limit or None, extra=a.extra_data)
+        entries, mix = build_entries_rl(a.data, a.rl_data, a.seed, a.rl_replay_frac, a.rl_neg_frac, limit=a.limit or None,
+                                        extra=a.extra_data, fleurs_rep=a.fleurs_rep)
     else:
         entries, mix = build_entries(a.data, a.silence_frac, a.tts_frac, a.seed, a.limit or None,
                                      drop_voices=set(a.drop_voice.split(',')) - {''}, extra=a.extra_data, fleurs_rep=a.fleurs_rep)
@@ -617,10 +622,9 @@ def main():
             if v is None:
                 return
             v = float(trainer.strategy.broadcast(float(v), src=0))  # 最良かどうかを全 rank で同じに判断する
-            if trainer.state.fn != 'fit':  # 学習前の実力。これより良くなった重みだけを「最良」にする
+            if trainer.state.fn != 'fit':  # 学習前の実力（崩れたかどうかの物差し。採用するかは、最後の合否判定が決める）
                 log(f'🔎 学習前: 探索セット（FLEURS dev）CER {v * 100:.2f}%')
-                self.best = st['best_val'] = v
-                st['best_step'], st['metric'] = 0, METRIC
+                st['start_val'] = v
                 save_state()
                 return
             log(f'🔎 探索セット（FLEURS dev）CER {v * 100:.2f}%  step {trainer.global_step}')
@@ -632,25 +636,30 @@ def main():
             hist.append(round(v, 5))
             save_state()  # 書くのは rank 0 だけ
             g0_, p0_ = st.get('sched', [0, 0.0])
-            why = stop_rule.verdict(hist, min(1.0, p0_ + (trainer.global_step - g0_) / max(1, total_steps())), self.best)
+            ref = min((x for x in (self.best, st.get('start_val')) if x is not None), default=None)
+            why = stop_rule.verdict(hist, min(1.0, p0_ + (trainer.global_step - g0_) / max(1, total_steps())), ref)
+            if why == 'PLATEAU' and a.rl_data:  # 仕上げの段は短く、この検証に出ない所（介護の言葉など）も学んでいる → 最後まで
+                why = None
             if why:
                 log({'DIVERGED': '🛑 検証の誤り率が 3 回続けて、最良より大きく悪い → 止めます',
                      'PLATEAU': '⏹️ 頭打ち: 直近 6 回の検証で 0.3 ポイント以上の改善なし'}[why] + f'（この区切りの最良 {min(hist) * 100:.2f}%）')
                 if trainer.is_global_zero:
                     open(os.path.join(a.ckpt_dir, why), 'w').write(f'{a.train_layers} {v}')
                 trainer.should_stop = True
-            if self.best is None or v < self.best:
-                self.best = v
+            # 仕上げの段は、介護の言葉や「書かない」音も学ぶ。この検証（自然な声の文だけ）で差が誤差の内なら、長く学んだ重みを取る
+            if self.best is None or v < self.best * (1.02 if a.rl_data else 1):
+                near = self.best is not None and v >= self.best
+                self.best = self.best if near else v
                 if ema is not None:
                     ema.swap()  # 測ったのは平均した重み → 最良もそれを保存する
                 saved = safe_save(trainer, 'best.ckpt')
                 if ema is not None:
                     ema.swap()
                 if saved and trainer.is_global_zero:
-                    st['best_val'], st['best_step'] = v, trainer.global_step
+                    st['best_val'], st['best_step'] = self.best, trainer.global_step
                     st['metric'] = METRIC
                     save_state()
-                    log(f'⭐ 最良を更新 CER {v * 100:.2f}%')
+                    log(f'⭐ 最良を更新 CER {v * 100:.2f}%' + ('（差は誤差の内なので、長く学んだほうに入れ替え）' if near else ''))
 
     class DirectSave(TorchCheckpointIO):
         """保存を直接ファイルへ書き、読むときも使う所だけ読む。Lightning の標準は、保存の全体（全 24 層で約 5GB）を RAM の上に作るので、
@@ -688,7 +697,7 @@ def main():
 
     model.train()  # 凍結した層は評価の形に（apply_freeze）。Lightning は始めに呼ばないので、続きからの学習では凍結した層の統計が動いていた
     try:
-        if am.native(model) and not a.init_from and not os.path.exists(ckpt) and st.get('best_val') is None:
+        if am.native(model) and not os.path.exists(ckpt) and st.get('start_val') is None:
             trainer.validate(model, datamodule=dm, verbose=False)
             model.train()
         trainer.fit(model, datamodule=dm, ckpt_path=ckpt if os.path.exists(ckpt) else None)

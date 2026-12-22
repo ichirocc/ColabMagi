@@ -52,6 +52,31 @@ def test_terms_v2_and_repair():
     assert 'चाक' in rw['terms'] and 'सफा' not in rw['terms']
 
 
+def test_finishing_mix_keeps_natural_speech(tmp_path):
+    """仕上げの段の混ぜ方: 自然な声の文（FLEURS）は全部を決めた回数だけ、残りの枠を短い読み上げから。"""
+    import collections
+    import json
+    import pytest
+    for x in ('numpy', 'soundfile', 'torch', 'scipy'):
+        pytest.importorskip(x)
+    from asr import train_asr as ta
+
+    def put(root, name, rows):
+        (tmp_path / root / 'manifests').mkdir(parents=True, exist_ok=True)
+        (tmp_path / root / 'shards').mkdir(exist_ok=True)
+        (tmp_path / root / 'manifests' / name).write_text('\n'.join(json.dumps(
+            {'shard': 's', 'off': 0, 'len': 1, 'dur': 2.0, 'text': f'{src} {i}', 'src': src}) for src, n in rows for i in range(n)))
+    put('base', 'train_real.jsonl', [('openslr54', 900), ('fleurs_train', 20)])
+    put('rl', 'rl_pos.jsonl', [('care', 120)])
+    put('rl', 'rl_neg.jsonl', [('ja', 500)])
+    got, mix = ta.build_entries_rl(str(tmp_path / 'base'), str(tmp_path / 'rl'), 1, fleurs_rep=3)
+    n = collections.Counter(e['src'] for e in got)
+    assert n == {'care': 120, 'ja': 60, 'fleurs_train': 60, 'openslr54': 140, 'silence': 20} and mix['fleurs'] == 60  # 全体 400 の 半分 = 実音声
+    assert set(collections.Counter(e['text'] for e in got if e['src'] == 'fleurs_train').values()) == {3}
+    got, _ = ta.build_entries_rl(str(tmp_path / 'base'), str(tmp_path / 'rl'), 1, fleurs_rep=3, limit=6)  # 試し用に絞ったとき
+    assert sum(e['src'] in ('fleurs_train', 'openslr54') for e in got) == 10
+
+
 def test_grpo_reward():
     import pytest
     torch = pytest.importorskip('torch')

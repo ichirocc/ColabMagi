@@ -311,10 +311,16 @@ def empty(folder: str) -> None:
                 log(f'⚠️ ドライブの古い途中経過を片付けられません（{f}）:', repr(e)[:150])
 
 
+def has_work(store: str) -> bool:
+    """どれかの段（state = 土台 / state_s3a・state_s3b = 仕上げ）に、続きから使える重みか、済んだ仕上げの段があるか。"""
+    return any(newest(os.path.join(d, 'last.ckpt')) for d in glob.glob(os.path.join(store, 'state*'))) or bool(
+        glob.glob(os.path.join(store, 'state_s3*', 'GATED')))
+
+
 def lineage_ok(drive_store: str, cur: dict | None) -> bool:
     """ドライブの途中経過が「今の保管場所の続き」か（LINEAGE.json = その途中経過が出発点にした保管場所の世代と進み具合）。"""
     p = os.path.join(drive_store, 'LINEAGE.json')
-    if not os.path.exists(p) or not newest(os.path.join(drive_store, 'state', 'last.ckpt')):
+    if not os.path.exists(p) or not has_work(drive_store):
         return False
     try:
         lin = json.load(open(p))
@@ -352,11 +358,12 @@ def mirror_to_drive(store_out: str, drive_store: str, seen: dict, two: bool = Tr
                 continue
             names.append(os.path.relpath(os.path.join(root, f), store_out))
     # 小さいファイル（進み具合の記録）を後に写す: 記録が指す重みは必ず先に写し終わっている。重みを写せなかったフォルダの記録は写さない
+    # （採用モデルを写せなかったときは、どの記録も写さない。「この段は済んだ」だけが残ると、その段の成果が消える）
     behind = set()
     for rel in sorted(names, key=lambda r: (not r.endswith('.ckpt'), r)):
         src, dst = os.path.join(store_out, rel), os.path.join(drive_store, rel)
         folder = os.path.dirname(rel)
-        if folder in behind and not rel.endswith('.ckpt'):
+        if (folder in behind or 'adopted' in behind) and not rel.endswith('.ckpt'):
             continue
         try:
             sig = (os.path.getsize(src), int(os.path.getmtime(src)))
@@ -484,8 +491,9 @@ def run(max_hours: float, sha: str, use_drive: bool = True, after: str = '') -> 
             log('録音の調べは始められませんでした（学習は続けます）:', repr(e)[:200])
 
     def fetch(dst: str, min_gen: int | None) -> str:
-        """今の保管場所の塊。無ければ ''（もとからネパール語のモデルの、最初の 1 回だけ。無いことは、自分のデータセットの一覧で確かめる）。"""
-        if ka.NATIVE and not lock_exists(ka.STORE_SLUG):
+        """今の保管場所の塊。無ければ ''（もとからネパール語のモデルの、最初の 1 回だけ。無いことは、自分のデータセットの一覧で確かめる。
+        作った直後は一覧に出てこないことがあるので、自分が戻した世代が分かっているとき（min_gen ≧ 1）は、一覧を見ずに取りに行く）。"""
+        if ka.NATIVE and not min_gen and not lock_exists(ka.STORE_SLUG):
             return ''
         return ka.fetch_store(dst, min_gen=min_gen)
 
@@ -493,7 +501,7 @@ def run(max_hours: float, sha: str, use_drive: bool = True, after: str = '') -> 
         """保管場所と学習データを取り込む。(今の保管場所の様子, 学習プログラムに渡す塊の様子) を返す。失敗しても、もう一度呼べば続きから進む。"""
         nonlocal drive_store
         # 前の回が保管場所へ戻せないまま終わっていたら、その途中経過を取っておく（下で、今の保管場所の続きかを確かめてから使う）
-        if os.path.exists(f'{KOUT}/LINEAGE.json') and newest(f'{store_out}/state/last.ckpt'):
+        if os.path.exists(f'{KOUT}/LINEAGE.json') and has_work(store_out):
             shutil.rmtree(LEFT, ignore_errors=True)
             shutil.move(store_out, LEFT)
             shutil.copyfile(f'{KOUT}/LINEAGE.json', f'{LEFT}/LINEAGE.json')
@@ -590,8 +598,8 @@ def run(max_hours: float, sha: str, use_drive: bool = True, after: str = '') -> 
             if rcq == 0 and os.path.exists(f'{d}/{must}'):
                 open(f'{d}/.complete', 'w').close()
                 log(f'📥 取り込み完了（{time.time() - tq:.0f} 秒）')
-            elif slug == ka.DATA_SLUG:
-                raise RuntimeError(f'学習データを取り込めませんでした: {out[-300:]}')
+            elif slug == ka.DATA_SLUG or (ka.NATIVE and slug == ka.RL_SLUG):  # もとからネパール語のモデルは、Stage 3 から始める
+                raise RuntimeError(f'{what}を取り込めませんでした: {out[-300:]}')
             else:  # Stage 3 用データが無ければ Stage 1 の判定までで終わり、切り分けたデータが無ければ今までのデータだけで学ぶ
                 log(f'ℹ️ {what}は取り込めませんでした（無しで進めます）:', out[-200:])
                 shutil.rmtree(d, ignore_errors=True)

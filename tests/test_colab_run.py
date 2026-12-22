@@ -175,7 +175,7 @@ def test_start_keeps_failing(colab):
     colab.kaggle.fail['output magi-asr-ne-data'] = 9
     assert colab.run('end') == 1 and colab.store() == (7, 0, 22639)
     lock, text = colab.lock()
-    assert lock['held'] is False and '学習データを取り込めませんでした' in lock['note'] and text.count('始める準備で止まりました') == 3
+    assert lock['held'] is False and '学習データ（約 10GB）を取り込めませんでした' in lock['note'] and text.count('始める準備で止まりました') == 3
     assert colab.lock(ca.SHARED_SLUG)[0]['note'] == lock['note']
     assert 'Signature' not in text + lock['note']
 
@@ -235,9 +235,44 @@ def test_nepali_base_makes_its_own_store(colab, monkeypatch):
     monkeypatch.setattr(ca.ka, 'NATIVE', True)
     shutil.rmtree(colab.kaggle.box / ca.ka.STORE_SLUG)
     colab.kaggle.fail['create ' + ca.ka.STORE_SLUG] = 1  # 送るのに 1 回失敗しても、やり直す
+    real = ca.lock_exists
+    monkeypatch.setattr(ca, 'lock_exists', lambda slug=ca.LOCK_SLUG: slug != ca.ka.STORE_SLUG and real(slug))  # 作ったばかりで、一覧にはまだ出てこない
     assert colab.run('pause', 'end') == 0 and colab.store() == (2, 12, 200)
     assert [c for c in colab.kaggle.calls if c.split()[0] in ('create', 'version') and c.endswith(ca.ka.STORE_SLUG)] == [
         'create ' + ca.ka.STORE_SLUG, 'create ' + ca.ka.STORE_SLUG, 'version ' + ca.ka.STORE_SLUG]
+
+
+def test_finishing_stage_counts_as_work(tmp_path):
+    """もとからネパール語のモデルは仕上げの段から始まる: 土台の段（state）に続きの重みが無くても、ドライブの途中経過を捨てない。"""
+    d = tmp_path / 'drive'
+    (d / 'state').mkdir(parents=True); (d / 'state_s3a').mkdir()
+    (d / 'state' / 'GATED').write_text('{}'); (d / 'state' / 'DONE').write_text('skipped')
+    (d / 'state_s3a' / 'train_state.json').write_text('{"gs": 400}')
+    cur = {'gen': 1, 'progress': {'state': {'gs': -1, 'layers': 0, 'status': 'done', 'data_id': '', 'has_ckpt': True}}}
+    (d / 'LINEAGE.json').write_text(json.dumps(cur))
+    assert not ca.lineage_ok(str(d), cur)  # 重みがまだ写っていない
+    with zipfile.ZipFile(d / 'state_s3a' / 'last.ckpt', 'w') as z:
+        z.writestr('gs', '400')
+    assert ca.lineage_ok(str(d), cur) and ca.ka.ahead(ca.ka.progress_all(str(d)), cur['progress'])
+    os.remove(d / 'state_s3a' / 'last.ckpt')  # 判定が済むと、その段の重みは消える（採用ぶんは adopted/ にある）
+    (d / 'state_s3a' / 'GATED').write_text('{}')
+    assert ca.lineage_ok(str(d), cur) and ca.ka.ahead(ca.ka.progress_all(str(d)), cur['progress'])
+
+
+def test_records_wait_for_the_adopted_model(tmp_path, monkeypatch):
+    """採用モデルをドライブへ写せなかったら、「この段は済んだ」の記録も写さない（記録だけ残ると、その段の成果が消える）。"""
+    src, dst = tmp_path / 'store', tmp_path / 'drive'
+    for x in ('adopted', 'state_s3a'):
+        (src / x).mkdir(parents=True)
+    dst.mkdir()
+    (src / 'adopted' / 'model.ckpt').write_bytes(b'broken')  # 書きかけ（末尾の目次が無い）
+    (src / 'state_s3a' / 'GATED').write_text('{}')
+    ca.mirror_to_drive(str(src), str(dst), {})
+    assert not (dst / 'state_s3a' / 'GATED').exists()
+    with zipfile.ZipFile(src / 'adopted' / 'model.ckpt', 'w') as z:
+        z.writestr('x', '1')
+    ca.mirror_to_drive(str(src), str(dst), {})
+    assert (dst / 'state_s3a' / 'GATED').exists() and (dst / 'adopted' / 'model.ckpt').exists()
 
 
 def test_missing_store_is_not_replaced(colab):

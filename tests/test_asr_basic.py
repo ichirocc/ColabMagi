@@ -360,6 +360,8 @@ def test_second_run_on_same_machine(tmp_path):
 
 def test_unknown_chars():
     """IndicConformer の語彙には英字が無い。英字のある文は学習から外す（asr/train_asr.py）"""
+    for x in ('numpy', 'soundfile', 'torch', 'scipy'):
+        pytest.importorskip(x)
     from asr import asr_model as am
 
     class Tok:

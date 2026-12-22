@@ -77,7 +77,8 @@ def base_name() -> str:
 
 
 # もとからネパール語のモデルは、進め方が違う:
-#   ・始めから全部の層を、小さめの学習率で学ぶ（日本語のモデルは、上の 12 層で足ならしをしてから全部の層へ）
+#   ・短い読み上げ（OpenSLR54、151 時間）が中心の土台の学習（Stage 1）は飛ばす。もう覚えているため（学習に使っていない話者の声でも、
+#     文字の誤りは 2.29%。FLEURS は 7.7%）。仕上げの段（Stage 3）から始め、全部の層を学ぶ
 #   ・学習前のモデルを「今の採用モデル」として測っておく。学習した結果は、それに勝ったときだけ入れ替える
 #   ・保管場所を分ける（日本語のモデルから学んだ途中の学習は、そのまま残る。戻すときは asr/BASE を書き換えるだけ）
 NATIVE = base_name() == 'indic'
@@ -226,7 +227,7 @@ GPU_ENTRY = COMMON + r'''
 BUDGET_H = __BUDGET_H__
 EXPECT_STORE = __EXPECT_STORE__     # True: 保管場所に前回の続きがあるはず（無ければ最初からやり直さずに止める）
 NATIVE = __NATIVE__                 # 元モデルが、もとからネパール語のモデルか（進め方の違いは kaggle_asr.py の NATIVE の説明）
-FULL, FULL_ARGS, CALM_LR = __FULL__  # 全部の層の数 / 全部の層を学ぶ段の設定 / 崩れてやり直すときの学習率
+FULL, FULL_ARGS, S3_ARGS = __FULL__  # 全部の層の数 / 全部の層を学ぶ段の設定 / 仕上げの 2 つの段の設定
 STORE_OUT = f'{OUT}/store'          # → Actions が magi-asr-store の新バージョンにする
 STATE = f'{STORE_OUT}/state'        # 再開用（last.ckpt / best.ckpt / train_state.json）
 ADOPTED = f'{STORE_OUT}/adopted'    # 採用モデル（学習済み部分＋評価結果）
@@ -254,6 +255,8 @@ try:
     data = [os.path.dirname(os.path.dirname(p)) for p in glob.glob('/kaggle/input/**/manifests/train_real.jsonl', recursive=True)]
     assert data, 'データ準備の出力（magi-asr-ne-data）が添付されていません'
     data = data[0]
+    rl = [os.path.dirname(os.path.dirname(p)) for p in glob.glob('/kaggle/input/**/manifests/rl_pos.jsonl', recursive=True)]
+    assert rl or not NATIVE, '仕上げの学習用データ（magi-asr-ne-rl）が添付されていません（もとからネパール語のモデルは、これで学ぶ）'
     # 音声（shards/）は添付データセット（ネットワーク越しのマウント）から、ノートブックのローカルディスクへ展開して読む（§2 ローカルドライブ展開）
     need = sum(os.path.getsize(p) for p in glob.glob(f'{data}/**', recursive=True) if os.path.isfile(p))
     free = shutil.disk_usage('/tmp').free
@@ -375,11 +378,12 @@ try:
                 for f in (pl_f, dv_f, done_f):
                     if os.path.exists(f):
                         os.remove(f)
-                if (how == 'diverged' and layers >= FULL and sdir == STATE and (NATIVE or os.path.exists(f'{STATE}/best.ckpt'))
-                        and not os.path.exists(f'{STATE}/CALM')):
-                    calm_down()
-                    targs[:] = layer_args(targs, FULL)
-                    print(f'🔁 全 {FULL} 層の学習が崩れたので、最良（CER {best * 100:.1f}%）の重みから、学習率を約 3 分の 1 にして 1 回だけやり直します', flush=True)
+                if (how == 'diverged' and layers >= FULL and (sdir != STATE or os.path.exists(f'{STATE}/best.ckpt'))
+                        and not os.path.exists(f'{sdir}/CALM')):
+                    calm_down(sdir)
+                    targs[:] = calmer(targs, sdir)
+                    print(f'🔁 全 {FULL} 層の学習が崩れたので、{"最良（CER %.1f%%）" % (best * 100) if sdir == STATE else "採用中のモデル"}の重みから、'
+                          '学習率を約 3 分の 1 にして 1 回だけやり直します', flush=True)
                     if time.time() < dl - 1800:
                         fails = 0
                         continue
@@ -424,22 +428,23 @@ try:
                 break  # 2 回続けて原因不明の失敗 → 止める（ログを見て直す）
         return status
 
-    def calm_down():
-        """崩れた続き（last.ckpt）とこの区切りの記録を捨てる。次の学習は best.ckpt の重みから始まる（train_asr.py）。1 回だけの印を残す"""
-        open(f'{STATE}/CALM', 'w').write('1')
-        st = {k: v for k, v in json.load(open(f'{STATE}/train_state.json')).items() if k not in ('phase_vals', 'sched')}
-        json.dump({**st, 'layers_changed': {'from': FULL, 'to': FULL, 'calm': 1}}, open(f'{STATE}/train_state.json', 'w'))
-        for p in glob.glob(f'{STATE}/layers*_last.ckpt') + [f'{STATE}/last.ckpt']:
+    def calm_down(sdir):
+        """崩れた続き（last.ckpt）とこの区切りの記録を捨てる。次の学習は、土台の段では best.ckpt、仕上げの段では採用モデルの重みから
+        始まる（train_asr.py）。1 回だけの印を残す"""
+        open(f'{sdir}/CALM', 'w').write('1')
+        st = {k: v for k, v in json.load(open(f'{sdir}/train_state.json')).items() if k not in ('phase_vals', 'sched')}
+        json.dump({**st, 'layers_changed': {'from': FULL, 'to': FULL, 'calm': 1}}, open(f'{sdir}/train_state.json', 'w'))
+        for p in glob.glob(f'{sdir}/layers*_last.ckpt') + [f'{sdir}/last.ckpt']:
             if os.path.exists(p):
                 os.remove(p)
 
+    def calmer(targs, sdir):  # 一度崩れた段は、エンコーダの学習率を 3 割に
+        if not os.path.exists(f'{sdir}/CALM'):
+            return targs
+        return with_args(targs, {'--lr-enc': f"{float(targs[targs.index('--lr-enc') + 1]) * 0.3:g}"})
+
     def layer_args(targs, n):
-        more = {'--train-layers': str(n)}
-        if n >= FULL:
-            more.update(FULL_ARGS)
-            if os.path.exists(f'{STATE}/CALM'):  # 一度崩れたら小さくする
-                more['--lr-enc'] = CALM_LR
-        return with_args(targs, more)
+        return calmer(with_args(targs, {'--train-layers': str(n), **(FULL_ARGS if n >= FULL else {})}), STATE)
 
     if NATIVE and not os.path.exists(f'{ADOPTED}/model.ckpt'):
         print('📏 学習前のモデルを測って、「今の採用モデル」にします（学習した結果は、これに勝ったときだけ入れ替える）', flush=True)
@@ -448,6 +453,9 @@ try:
         if rc != 0:
             raise RuntimeError(f'学習前のモデルを測れませんでした rc={rc} {why}')
         shutil.copytree(f'{data}/tokenizer', f'{ADOPTED}/tokenizer', dirs_exist_ok=True)
+    if NATIVE and not os.path.exists(f'{STATE}/GATED'):  # 土台の学習は飛ばす（理由は kaggle_asr.py の NATIVE の説明）
+        for f, x in (('DONE', 'skipped'), ('GATED', json.dumps({'adopt': False, 'reason': '土台の学習は飛ばす'}, ensure_ascii=False))):
+            open(f'{STATE}/{f}', 'w').write(x)
 
     targs_s1 = list(__TRAIN_ARGS__)
     ex = [os.path.dirname(os.path.dirname(p)) for p in glob.glob('/kaggle/input/**/manifests/train_extra.jsonl', recursive=True)]
@@ -461,10 +469,6 @@ try:
         targs_s1 = layer_args(targs_s1, int(open(f'{STATE}/LAYERS').read().strip()))
     status = train_loop(STATE, targs_s1, deadline)
     res['train_status'] = status
-    if NATIVE and status == 'trained' and not os.path.exists(f'{STATE}/best.ckpt') and not os.path.exists(f'{STATE}/GATED'):
-        print('↩️ 学習前のモデルより良い重みはできませんでした（学習前のモデルのまま、仕上げの段へ）', flush=True)
-        open(f'{STATE}/GATED', 'w').write(json.dumps({'adopt': False, 'reason': '学習前のモデルより良くならなかった'}, ensure_ascii=False))
-        status = 'evaluated'
     if (status == 'trained' and os.path.exists(f'{STATE}/best.ckpt') and not os.path.exists(f'{STATE}/GATED')
             and time.time() < T_START + (BUDGET_H - 0.3) * 3600):
         prev_eval = f'{ADOPTED}/eval.json'
@@ -488,7 +492,6 @@ try:
     # ---- Stage 3（仕上げ）: 3a = 新しい介護の文と「何も書かない」音での追加学習 → 3b = 報酬つきの学習（§4.3）。
     # それぞれ別の保存場所（state_s3a / state_s3b）で、Stage 1 の採用モデルから出発し、合否判定（悪化なら自動で元のまま）を通す。
     # 判定では、前の採用モデルも新しい評価セット（介護文・短い語・日本語・雑音）で測り直して比べる
-    rl = [os.path.dirname(os.path.dirname(p)) for p in glob.glob('/kaggle/input/**/manifests/rl_pos.jsonl', recursive=True)]
     res['stage3'] = {}
     if rl and os.path.exists(f'{ADOPTED}/model.ckpt') and os.path.exists(f'{STATE}/DONE'):
         rl = rl[0]
@@ -496,14 +499,12 @@ try:
         if shutil.disk_usage('/tmp').free > 12e9:
             shutil.copytree(rl, '/tmp/asr_rl', dirs_exist_ok=True)
             rl = '/tmp/asr_rl'
-        PHASES = (('s3a', ['--epochs', '2', '--lr-head', '1e-4', '--lr-enc', '1e-5', '--warmup', '200']),
-                  ('s3b', ['--epochs', '1', '--lr-head', '5e-5', '--lr-enc', '5e-6', '--warmup', '100', '--grpo']))
         # Kaggle の保存場所は 20GB まで。判定が済んだ学習の続き（全 24 層で約 3.6GB）を残したままだと、仕上げの段の保存が入らない
         old_last = f'{STATE}/last.ckpt'
         if os.path.exists(f'{STATE}/GATED') and os.path.exists(old_last) and shutil.disk_usage(STORE_OUT).free < 14e9:
             os.remove(old_last)
             print('🧹 ディスクが狭いので、判定が済んだ学習の続きの保存を消しました（最良の重みは残す）', flush=True)
-        for name, more in PHASES:
+        for name, more in S3_ARGS:
             S3 = f'{STORE_OUT}/state_{name}'
             os.makedirs(S3, exist_ok=True)
             old3 = open(f'{S3}/DATA_ID').read().strip() if os.path.exists(f'{S3}/DATA_ID') else ''
@@ -517,9 +518,9 @@ try:
                 res['stage3'][name] = 'no_time'; status = 'paused'
                 break
             dl3 = T_START + (BUDGET_H - 0.75) * 3600  # 判定（2 モデル × 評価セット全部）に約 45 分残す
-            targs = ['--train-layers', '12', '--vram-frac', '0.80', '--val-every', '400', '--save-every', '200', '--workers', '-1',
+            targs = ['--vram-frac', '0.80', '--val-every', '400', '--save-every', '200', '--workers', '-1',
                      '--rl-data', rl, '--init-from', f'{ADOPTED}/model.ckpt'] + extra + more
-            st3 = train_loop(S3, targs, dl3)
+            st3 = train_loop(S3, calmer(targs, S3), dl3)
             print(f'Stage 3 {name}: 学習 {st3}', flush=True)
             res['stage3'][name] = st3
             if st3 != 'trained':
@@ -760,12 +761,16 @@ TRAIN_ARGS = ['--epochs', '1', '--train-layers', '12', '--lr-head', '3e-4', '--l
 # 全部の層を学ぶ段の設定。同じ型（FastConformer 0.6B・24 層）の公開の結果に合わせる: NVIDIA が 134 時間の声（アラビア語の方言）で
 # 学び直したときは、全 24 層がいちばん良く、上 6〜8 層だけは劣った（2026-12）。知らない言語へ 100 時間から移した研究は、全層を学習率 1e-4 から
 # 下げていく形（arXiv 2606.24169）。崩れ対策: 下の層ほど学習率を小さく（最下層 1.5e-5）、立ち上がりをゆっくり
-FULL_ARGS, CALM_LR = {'--epochs': '6', '--lr-enc': '1e-4', '--llrd': '0.9', '--warmup': '1000'}, '3e-5'
+FULL_ARGS = {'--epochs': '6', '--lr-enc': '1e-4', '--llrd': '0.9', '--warmup': '1000'}
+# 仕上げの段（Stage 3）の設定: 3a = 介護の文・短い言葉・「何も書かない」音、3b = 報酬つき
+S3_ARGS = (('s3a', ['--train-layers', '12', '--epochs', '2', '--lr-head', '1e-4', '--lr-enc', '1e-5', '--warmup', '200']),
+           ('s3b', ['--train-layers', '12', '--epochs', '1', '--lr-head', '5e-5', '--lr-enc', '5e-6', '--warmup', '100', '--grpo']))
 if NATIVE:
-    # もうネパール語を話すモデル（FLEURS で文字の誤り 1 割弱）なので、動かしすぎない: 学習率は半分、周も少なく。
-    # 参考: AI Lab Nepal が同じモデルを 153 時間・6 周で学び直した設定は、エンコーダ 1e-4・出力側 1e-3
-    FULL_ARGS, CALM_LR = {'--epochs': '4', '--lr-enc': '5e-5', '--lr-head': '2e-4', '--llrd': '0.9', '--warmup': '1000'}, '1.5e-5'
-    TRAIN_ARGS = with_args(TRAIN_ARGS, {'--train-layers': str(FULL_LAYERS), **FULL_ARGS})
+    # 3a が学習の本体になる。もうネパール語を話すモデルなので、動かしすぎない: 学習率は、AI Lab Nepal が同じモデルを 153 時間・6 周で
+    # 学び直した設定（エンコーダ 1e-4・出力側 1e-3）の半分以下。自然な声の文（FLEURS）は 1 周に 3 回聞かせる
+    S3_ARGS = (('s3a', ['--train-layers', '17', '--epochs', '4', '--lr-head', '2e-4', '--lr-enc', '5e-5', '--llrd', '0.9', '--warmup', '500',
+                        '--fleurs-rep', '3', '--max-batch-sec', '480']),
+               ('s3b', ['--train-layers', '17', '--epochs', '1', '--lr-head', '5e-5', '--lr-enc', '5e-6', '--warmup', '100', '--grpo']))
 
 
 def _user() -> str:
@@ -836,7 +841,7 @@ def gpu_kernel(kdir: str, sha: str, with_store: bool, budget_h: float = 10.8, wi
     code = (GPU_ENTRY.replace('__SHA__', repr(sha)).replace('__REPO__', repr(REPO_URL))
             .replace('__BUDGET_H__', repr(float(budget_h))).replace('__NEMO__', NEMO_VERSION)
             .replace('__EXPECT_STORE__', repr(bool(with_store)))
-            .replace('__BASE_NAME__', repr(base_name())).replace('__NATIVE__', repr(NATIVE)).replace('__FULL__', repr((FULL_LAYERS, FULL_ARGS, CALM_LR)))
+            .replace('__BASE_NAME__', repr(base_name())).replace('__NATIVE__', repr(NATIVE)).replace('__FULL__', repr((FULL_LAYERS, FULL_ARGS, S3_ARGS)))
             .replace('__BASE_SOURCE__', repr(BASE_SOURCES[base_name()])).replace('__TRAIN_ARGS__', repr(TRAIN_ARGS))
             .replace('/kaggle/', f'{root}/'))
     _write(kdir, code, {

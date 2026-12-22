@@ -138,8 +138,8 @@ def data(d: str) -> None:
                     n += 1
 
 
-def train(d: str, base: str, steps: int) -> bool:
-    ck = f'{WORK}/ck'
+def train(d: str, base: str, steps: int, name: str = 'ck') -> bool:
+    ck = f'{WORK}/{name}'
     if os.path.exists(f'{ck}/DONE'):  # 1 回目は歩数の上限まで進んで終わっている → 続きから
         os.remove(f'{ck}/DONE')
     cmd = [sys.executable, '-u', f'{ROOT}/asr/train_asr.py', '--data', d, '--base', base, '--ckpt-dir', ck, '--train-layers', '2', '--batch-sec', '24',
@@ -194,7 +194,8 @@ def main() -> int:
     r = subprocess.run([sys.executable, '-c', GPU_CHECK], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     print('\n'.join(r.stdout.splitlines()[-6:]), flush=True)
     res['6 入れ直した後の損失の翻訳'] = 'RESULT bnb OK' in r.stdout and r.stdout.count('RESULT nvvm OK') == 3
-    res['6 入れ直した後の学習'] = res['6 入れ直し'] and train(d, base, 7)
+    # 新しい置き場で始める（作り物のデータでは検証の誤りがすぐ悪化し、続きから進めると「悪化したら止める」見張りが先に止める）
+    res['6 入れ直した後の学習'] = res['6 入れ直し'] and train(d, base, 2, 'ck2')
     print()
     for k, v in res.items():
         print('RESULT', 'OK' if v else 'NG', k, flush=True)

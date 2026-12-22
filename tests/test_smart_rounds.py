@@ -119,6 +119,13 @@ def test_round_after_promotion_starts_from_the_new_production(tmp_path):
     (tmp_path / 'adapter_reboot_v2' / 'adapter_model.safetensors').write_text('R8')
     R._track_best(str(tmp_path), rd, [-1, 0, 3, 0.5])
     assert not R._sync_best_with_production(str(tmp_path), rd, P) and w('adapter_reboot_v2_best') == 'R8' and rd['last_is_best']
+    # 回数の上限は本番が新しくなってから数える。最良を更新してあと 1 条件だけなら、新しい CPO が少なくても続ける
+    cfg = {'distill': {'rounds': {'enabled': True, 'max_rounds': 3, 'min_new_cpo': 30, 'max_no_improve': 2}}}
+    mine = {'self_cpo_added': 0}
+    assert rd['since'] == 7 and R._want_next_round(cfg, {**rd, 'rounds': 8}, mine, False)
+    assert not R._want_next_round(cfg, {**rd, 'rounds': 10}, mine, False)
+    assert not R._want_next_round(cfg, {**rd, 'rounds': 8, 'last_is_best': False}, mine, False)
+    assert not R._want_next_round(cfg, {**rd, 'rounds': 8, 'best': {**rd['best'], 'score': [-2, 0, 3, 0.5]}}, mine, False)
 
 
 def test_first_round_after_full_training_keeps_the_trained_candidate_as_best(tmp_path):

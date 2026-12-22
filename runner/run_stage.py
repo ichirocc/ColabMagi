@@ -388,7 +388,8 @@ def _sync_best_with_production(work_dir: str, rd: dict, P) -> bool:
     shutil.rmtree(dst, ignore_errors=True)
     shutil.copytree(os.path.join(work_dir, prod), dst)
     # 本番どうしを比べたときの判定の良さ = 「昇格の決め手なし」の 1 件だけで、差はすべて 0
-    rd.update(best={'score': [-1, 0, 0, 0.0], 'round': int(rd.get('rounds', 0)), 'label': PROD_LABEL}, no_improve=0, last_is_best=False)
+    n = int(rd.get('rounds', 0))
+    rd.update(best={'score': [-1, 0, 0, 0.0], 'round': n, 'label': PROD_LABEL}, no_improve=0, last_is_best=False, since=n)
     print('🏛️ [強化ラウンド] 本番が新しくなっているので、ここからは今の本番を出発点にします')
     return True
 
@@ -424,12 +425,13 @@ def _restore_best_if_worse(work_dir: str, rd: dict) -> None:
 
 def _want_next_round(cfg: dict, rd: dict, mine: dict, promoted: bool, plan: dict = None) -> bool:
     """gate→採取のあと、次の強化ラウンド（cpo→loop→gate）を自動で始めるか。
-    ゲート合格（承認待ち）なら止める / 上限回数に達したら止める / 2 回続けて良くならなければ止める /
-    判定の落ち方から重点（錨・分野）が立てば続ける / それも無く自己蒸留の新しい CPO が少なければ止める"""
+    ゲート合格（承認待ち）なら止める / 上限回数（本番が新しくなってからの回数）に達したら止める / 2 回続けて良くならなければ止める /
+    最良を更新して、あと 1 条件だけ足りないなら続ける / 判定の落ち方から重点（錨・分野）が立てば続ける /
+    それも無く自己蒸留の新しい CPO が少なければ止める"""
     rc = ((cfg.get('distill') or {}).get('rounds') or {})
     if not rc.get('enabled', False) or promoted:
         return False
-    if int(rd.get('rounds', 0)) >= int(rc.get('max_rounds', 3)):
+    if int(rd.get('rounds', 0)) - int(rd.get('since', 0)) >= int(rc.get('max_rounds', 3)):
         print(f"ℹ️ [強化ラウンド] 上限 {rc.get('max_rounds', 3)} 回に達したので止めます（最良は {rd.get('best', {}).get('label')}）")
         return False
     if int(rd.get('no_improve', 0)) >= int(rc.get('max_no_improve', 2)):
@@ -438,6 +440,10 @@ def _want_next_round(cfg: dict, rd: dict, mine: dict, promoted: bool, plan: dict
     if rd.get('collapse'):
         print(f"🛑 [強化ラウンド] 崩壊の兆候があるので止めます: {rd['collapse']}（最良は {rd.get('best', {}).get('label')}）")
         return False
+    best = rd.get('best') or {}
+    if rd.get('last_is_best') and (best.get('score') or [0])[0] == -1:
+        print(f"🔁 [強化ラウンド] あと 1 条件で合格なので、この候補（{best.get('label')}）から次のラウンドへ")
+        return True
     if plan and (plan.get('anchor_dirs') or plan.get('focus_domains')):
         print(f"🔁 [強化ラウンド] 判定の落ち方から重点を立てたので次のラウンドへ: {' / '.join(plan.get('reasons') or [])}")
         return True

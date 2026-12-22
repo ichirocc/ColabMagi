@@ -124,8 +124,15 @@ def probe_batch_sec(model, enc_top, head, tok_vocab: int, candidates, vram_frac:
     return float(candidates[-1])
 
 
-def make_optimizer(enc_top, head, lr_enc, lr_head, wd=1e-3):
-    groups = [{'params': head, 'lr': lr_head, 'name': 'head'}, {'params': enc_top, 'lr': lr_enc, 'name': 'enc_top'}]
+def make_optimizer(enc_top, head, lr_enc, lr_head, wd=1e-3, enc_layers=None, llrd: float = 1.0, keep_top: int = 6):
+    """llrd < 1（全層を学ぶとき）: 上から keep_top 層は lr_enc のまま、それより下は 1 層ごとに llrd 倍ずつ小さくする
+    （下の層ほど元の日本語モデルで学んだ音の特徴を壊しにくい。層ごとの学習率の減衰）。enc_layers は上の層から順のパラメータ一覧。"""
+    groups = [{'params': head, 'lr': lr_head, 'name': 'head'}]
+    if enc_layers and llrd < 1.0:
+        for d, ps in enumerate(enc_layers):
+            groups.append({'params': ps, 'lr': lr_enc * llrd ** max(0, d - keep_top + 1), 'name': f'enc_{d}'})
+    else:
+        groups.append({'params': enc_top, 'lr': lr_enc, 'name': 'enc_top'})
     if torch.cuda.is_available():
         try:
             import bitsandbytes as bnb
@@ -146,6 +153,7 @@ def main():
     ap.add_argument('--lr-head', type=float, default=3e-4)
     ap.add_argument('--lr-enc', type=float, default=3e-5)
     ap.add_argument('--warmup', type=int, default=500)
+    ap.add_argument('--llrd', type=float, default=1.0, help='層ごとの学習率の減衰（全層を学ぶとき 0.9 など。1 = しない）')
     ap.add_argument('--accum', type=int, default=1)
     ap.add_argument('--batch-sec', type=float, default=0, help='0 なら VRAM を測って決める')
     ap.add_argument('--vram-frac', type=float, default=0.80, help='測定ピークの上限（実学習は音声長のばらつきで少し増える）')
@@ -208,6 +216,10 @@ def main():
         am.load_trainable(model, ck_i.get('state_dict', ck_i), widened=bool(st_lc))
         log(f'出発点: {a.init_from}（global_step {ck_i.get("global_step", "?")}）')
         del ck_i
+    L = model.encoder.layers  # 上の層から順に、学習する層のパラメータ（層ごとの学習率の減衰用）
+    enc_layers = [list(L[i].parameters()) for i in range(len(L) - 1, len(L) - 1 - a.train_layers, -1)]
+    if a.llrd < 1.0:
+        log(f'層ごとの学習率: 上 6 層 {a.lr_enc:g} → 最下層 {a.lr_enc * a.llrd ** max(0, a.train_layers - 6):.2g}（{a.llrd} 倍ずつ）')
     n_train = sum(p.numel() for p in enc_top + head)
     log(f'学習するパラメータ {n_train / 1e6:.1f}M / 全体 {sum(p.numel() for p in model.parameters()) / 1e6:.1f}M'
         f'（エンコーダ上位 {a.train_layers} 層＋decoder＋joint＋ctc）')
@@ -334,7 +346,7 @@ def main():
         return a.max_steps or steps_per_epoch * a.epochs
 
     def configure_optimizers():
-        opt = make_optimizer(enc_top, head, a.lr_enc, a.lr_head)
+        opt = make_optimizer(enc_top, head, a.lr_enc, a.lr_head, enc_layers=enc_layers, llrd=a.llrd)
         T = total_steps()
         W = min(a.warmup, max(1, T // 10))
 

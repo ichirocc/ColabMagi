@@ -1,2 +1,2 @@
 # 1 行目に「すること チェックポイント 追加引数…」。書き換えて push すると asr-mine.yml が動く（CPU。GPU 枠は使わない）
-mine last
+mine last --model hf-whisper:devrahulbanjara/whisper-small-nepali --train-sample 0 --tts-sample 0

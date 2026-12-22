@@ -42,8 +42,14 @@ DEFAULT = {'init': 'new', 'scale': 1.0, 'form': 'mix', 'general': 'human', 'ctx'
            'p2': {'epochs': 2, 'lr': 2e-5, 'ratio': 2.0, 'warm': 0.1, 'wd': 0.03, 'drop': 0.05, 'neft': 0.0, 'clip': 0.5},
            'cpo': None, 'ann': None}
 # 強化学習（正しい訳と誤った訳の対）と仕上げ。どちらもパイプラインの Phase 3・4 と同じ値。条件に "cpo": {} のように書くと使う
-OPTIONAL = {'cpo': {'passes': 2, 'epochs': 2, 'lr': 6e-6, 'ratio': 1.0, 'warm': 0.1, 'wd': 0.01, 'drop': 0.05, 'neft': 0.0, 'clip': 1.0, 'beta': 1.5, 'nll': 1.0},
+# usual = パイプラインと同じ対（候補集・合成・いまの誤訳）を使う。rank = 自分の訳を並べて作る対も使う（RANK の値を上書きする辞書。None なら使わない）
+OPTIONAL = {'cpo': {'passes': 2, 'epochs': 2, 'lr': 6e-6, 'ratio': 1.0, 'warm': 0.1, 'wd': 0.01, 'drop': 0.05, 'neft': 0.0, 'clip': 1.0, 'beta': 1.5, 'nll': 1.0,
+                    'usual': True, 'rank': None},
             'ann': {'epochs': 1, 'lr': 1.5e-5, 'ratio': 1.0, 'warm': 0.1, 'wd': 0.02, 'drop': 0.05, 'neft': 0.0, 'clip': 0.5, 'forgot': 1500}}
+# 自分の訳を並べて作る対: 方向ごとに src 文を、1 文 n 通りずつ抽選で訳し、人の訳に近いものを正・遠いものを誤にする。by = 近さの測り方（both / chrf / mx）。
+# 誤が「いまの訳」の対はすべて使い（合わせて most 組まで）、「遠い訳」の対はその far 倍まで足す。val_up = 検証損失の悪化の上限（limits を見よ）。
+# temp: いまの本番で試すと（学習用の介護 48 文）、いまの訳より良い訳が見つかる文は 0.6 で 38%、1.0 で 23%（1.0 は崩れた訳が増える）
+RANK = {'src': 3000, 'n': 8, 'temp': 0.6, 'top_p': 0.95, 'seed': 1, 'by': 'both', 'gap': 0.1, 'far': 1.0, 'most': 8000, 'val_up': 0.06}
 PHASES = ('p1', 'p2', 'cpo', 'ann')
 PAIRS = 16  # CPO の 1 歩で見る組の数（GPU の実効バッチと同じ）
 LATE = r'claude_r[4-9]_'  # 今の本番（12-22 の昇格）の学習より後に作った対の型
@@ -105,7 +111,7 @@ def supervise() -> int:
     os.makedirs(OUT, exist_ok=True)
     os.makedirs(TMP, exist_ok=True)
     if not fake:
-        for pkg in ('transformers==5.27.1', 'gguf', 'sacrebleu', 'sentencepiece', 'safetensors', 'numba'):  # 1 つが失敗しても、ほかは入れる
+        for pkg in ('transformers==5.27.1', 'gguf', 'sacrebleu', 'sentencepiece', 'safetensors', 'numba', 'torch'):  # 1 つが失敗しても、ほかは入れる。torch は重みのファイルを読むだけ（入っていれば何もしない）
             pip(pkg)
     env = {**os.environ, 'JAX_PLATFORMS': 'cpu'} if fake else tpu_env()
     if env is None:
@@ -477,8 +483,9 @@ class Chips:
                 out[d][b['rows']] = -o[i][d][:len(b['rows'])]
         return out
 
-    def translate(self, base, lora, scale, prompts: list, stops: list, max_new: int = 256, bs: int = 64) -> list:
-        """prompts[台] = 語の番号の列のリスト。戻り値[台] = 訳の語の番号のリスト（貪欲）。長さの近いものどうしでまとめる。"""
+    def translate(self, base, lora, scale, prompts: list, stops: list, max_new: int = 256, bs: int = 64, draw: tuple | None = None) -> list:
+        """prompts[台] = 語の番号の列のリスト。戻り値[台] = 訳の語の番号のリスト。長さの近いものどうしでまとめる。
+        draw = (温度, top_p, 種) なら、確率に従って抽選で訳す（同じ文でも行ごとに違う訳になる）。None なら貪欲。"""
         import numpy as np
         jnp, M = self.jnp, self.M
         order = [sorted(range(len(p)), key=lambda i: len(p[i])) for p in prompts]
@@ -495,8 +502,11 @@ class Chips:
             P_ = fit()
             k += bs
             x = [M.left_pad([prompts[d][i] for i in part[d]] + [[int(st[0])]] * (bs - len(part[d])), P_) for d in range(self.n)]
-            fn = self.each(f'gen{P_}_{max_new}_{bs}', lambda base, lora, scale, ropes, ids, n: M.generate(base, lora, scale, ropes, ids, n, jnp.asarray(st), max_new))
-            jobs.append((part, fn(base, lora, scale, self.ropes, self.put([a for a, _ in x]), self.put([b for _, b in x]))))
+            temp, top_p, seed = draw or (0.0, 1.0, 0)
+            fn = self.each(f'gen{P_}_{max_new}_{bs}_{temp}_{top_p}', lambda base, lora, scale, ropes, ids, n, r: M.generate(
+                base, lora, scale, ropes, ids, n, jnp.asarray(st), max_new, self.jax.random.key(r, impl='rbg') if draw else None, temp, top_p))
+            rs = self.put([np.uint32(seed * 1000003 + k * self.n + d) for d in range(self.n)])
+            jobs.append((part, fn(base, lora, scale, self.ropes, self.put([a for a, _ in x]), self.put([b for _, b in x]), rs)))
             if len(jobs) > 2:  # 先の束を待たせすぎない
                 self._take(jobs.pop(0), out)
         for j in jobs:
@@ -557,6 +567,8 @@ def resolve(run: dict) -> dict:
         rid, best = t[0][1:] if t else (None, {})
         best = {k: x for k, x in best.items() if k != 'mix'}
         x = {**best, **v, **{p: ({**(best.get(p) or {}), **v[p]} if v.get(p) is not None else None) for p in PHASES if p in v}}
+        if (v.get('cpo') or {}).get('rank') is not None:
+            x['cpo']['rank'] = {**((best.get('cpo') or {}).get('rank') or {}), **v['cpo']['rank']}
         if x.get('init') == '@best':
             x.update(init=f"{rid}/{best['name']}" if rid else 'adapter_production_current', scale=v.get('scale', 1.0))
         out.append(x)
@@ -655,15 +667,34 @@ class Session:
             log(f'採点 {tag} {form}/{bname} {time.time() - t:.0f} 秒')
         with open(os.path.join(self.dir, f'preds_{tag}.json'), 'w', encoding='utf-8') as f:
             json.dump(preds, f, ensure_ascii=False)
+        self.meaning(res, preds)
         return res
 
+    def meaning(self, res: dict, preds: dict) -> None:
+        """意味の近さ（採点モデル。0 = 誤りなし 〜 25）を、セットごとに方向の平均で足す。動かなければ、文字の近さだけで続ける。"""
+        try:
+            keys = list(dict.fromkeys((i, y) for r in preds.values() for pr in r.values() for i, y in enumerate(pr)))
+            got = dict(zip(keys, self.judge([(self.dev[i]['src'], y, self.dev[i]['ref']) for i, y in keys])))
+        except Exception as e:  # noqa: BLE001
+            return log(f'⚠️ 意味の近さは測れませんでした: {type(e).__name__}: {str(e)[:200]}')
+        for n, r in preds.items():
+            for form, pr in r.items():
+                by = {}
+                for i, (x, y) in enumerate(zip(self.dev, pr)):
+                    by.setdefault(x['set'], {}).setdefault((x['sl'], x['tl']), []).append(got[(i, y)])
+                res[n][form]['mx'] = {s: round(sum(sum(v) / len(v) for v in ds.values()) / len(ds), 4) for s, ds in by.items()}
+
     def show(self, res: dict, ref: dict) -> dict:
-        """本番（ref）との差を 1 行ずつ。総合 = 4 つのセットの重みつき平均（WEIGHT）を、2 つの見方で平均したもの。型 = 現場の誤りの型の問題のうち、誤った訳より正しい訳に近い数。"""
-        out = {}
+        """本番（ref）との差を 1 行ずつ。総合 = 文字の近さと意味の近さの平均。どちらも 4 つのセットの重みつき平均（WEIGHT）を 2 つの見方で平均したもので、
+        意味の近さは採点モデルの 1 点を 10 点とみる（良い方向をプラスにする）。型 = 現場の誤りの型の問題のうち、誤った訳より正しい訳に近い数。"""
+        out, whole = {}, lambda d: sum(sum(WEIGHT[s] * x for s, x in v.items()) / sum(WEIGHT[s] for s in v) for v in d.values()) / len(d)
         for n, r in res.items():
             d = {f: {s: round(r[f]['mean'][s] - ref[f]['mean'][s], 2) for s in r[f]['mean']} for f in r}
-            out[n] = {'diff': d, 'score': round(sum(sum(WEIGHT[s] * x for s, x in v.items()) / sum(WEIGHT[s] for s in v) for v in d.values()) / len(d), 3), 'fatal': {f: r[f]['fatal'] for f in r}}
-            log(f"  {n:22} 総合 {out[n]['score']:+.2f} | " + ' | '.join(f'{f} ' + ' '.join(f'{s} {x:+.2f}' for s, x in v.items()) + f" 致命 {r[f]['fatal']} 型 {r[f]['right']}" for f, v in d.items()))
+            m = {f: {s: round(10 * (ref[f]['mx'][s] - x), 2) for s, x in r[f]['mx'].items()} for f in r if 'mx' in r[f] and 'mx' in ref[f]}
+            a, b = whole(d), whole(m) if len(m) == len(d) else None
+            out[n] = {'diff': d, 'mx': m, 'score': round(a if b is None else (a + b) / 2, 3), 'chrf': round(a, 3), 'fatal': {f: r[f]['fatal'] for f in r}}
+            log(f"  {n:22} 総合 {out[n]['score']:+.2f}（文字 {a:+.2f} 意味 {'なし' if b is None else f'{b:+.2f}'}）| " + ' | '.join(
+                f'{f} ' + ' '.join(f'{s} {x:+.2f}' + (f'/{m[f][s]:+.2f}' if f in m else '') for s, x in v.items()) + f" 致命 {r[f]['fatal']} 型 {r[f]['right']}" for f, v in d.items()))
         return out
 
     # ---- 学習
@@ -777,15 +808,74 @@ class Session:
         return [o if v[ph] else l for o, v, l in zip(out, self.pad, loras)]
 
     # ---- 強化学習（Phase 3 CPO）
-    def translate_all(self, lora: dict, texts: list) -> list:
-        """1 つの重みで、たくさんの文を 8 台で手分けして訳す。長すぎる入力は空の訳。"""
+    def translate_all(self, lora: dict, texts: list, draw: tuple | None = None) -> list:
+        """1 つの重みで、たくさんの文を 8 台で手分けして訳す（draw は Chips.translate と同じ）。長すぎる入力は空の訳。"""
         c, ids = self.c, [self.enc.ids(p, True) for p in texts]
         ok = [i for i, x in enumerate(ids) if len(x) <= BUCKETS[-1]]
         out = [''] * len(ids)
-        gen = c.translate(self.base['bf16'], c.put([lora] * c.n), self.twos(), [[ids[i] for i in ok[d::c.n]] for d in range(c.n)], self.stops, self.max_new)
+        gen = c.translate(self.base['bf16'], c.put([lora] * c.n), self.twos(), [[ids[i] for i in ok[d::c.n]] for d in range(c.n)], self.stops, self.max_new, draw=draw)
         for d in range(c.n):
             for i, g in zip(ok[d::c.n], gen[d]):
                 out[i] = text_of(self.tok, g)
+        return out
+
+    def draw_sources(self, per_dir: int, seed: int) -> list:
+        """自分の訳を並べるための学習用の文。方向ごとに per_dir 文: 人の一般文 5 割・介護と会話 3 割 5 分・TED 1 割 5 分（足りなければほかで埋める）。"""
+        by = {}
+        for r in self.rows['big'] + self.rows['p2']:
+            if 12 <= len(r['source']) <= 200 and len(r['target']) >= 6:
+                k = 'human' if str(r.get('domain') or '').startswith('human') else 'ted' if is_general(r) else 'care'
+                by.setdefault((r['src_lang'], r['tgt_lang']), {}).setdefault(k, {})[norm(r['source'])] = r
+        out = []
+        for _, kinds in sorted(by.items()):
+            qs = {k: sorted(v.values(), key=lambda r: hashlib.md5((f'rank{seed}' + r['source']).encode('utf-8')).hexdigest()) for k, v in kinds.items()}
+            got = [r for k, w in (('human', 0.5), ('care', 0.35), ('ted', 0.15)) for r in qs.get(k, [])[:int(per_dir * w)]]
+            rest = [r for k, w in (('human', 0.5), ('care', 0.35), ('ted', 0.15)) for r in qs.get(k, [])[int(per_dir * w):]]
+            out += got + rest[:per_dir - len(got)]
+        return out
+
+    def judge(self, trios: list) -> list:
+        """(原文, 訳, 人の訳) の組に採点モデル（jax_metricx.py）で点をつける（0 = 誤りなし 〜 25）。重みは使うときだけ TPU に置く。"""
+        import jax_metricx as X
+        c, np, t = self.c, self.np, time.time()
+        if not hasattr(self, 'mxw'):  # 重みはパソコン側のメモリに置いておき、使うときだけ TPU に写す
+            pt, spm = X.fetch(os.path.join(TMP, 'metricx'), download)
+            self.mxw = X.load(pt), X.Tokens(spm)
+        (w, tok), out, by = self.mxw, [0.0] * len(trios), {}
+        for b in X.batches([tok(*x) for x in trios]):
+            by.setdefault(b[1].shape, []).append(b)
+        p = c.put([w] * c.n)
+        for bs in by.values():
+            for k in range(0, len(bs), c.n):
+                part = bs[k:k + c.n]
+                full = part + [part[0]] * (c.n - len(part))
+                s = np.asarray(c.each('metricx', X.score)(p, c.put([b[1] for b in full]), c.put([b[2] for b in full])))
+                for d, (ix, _, _) in enumerate(part):
+                    for j, i in enumerate(ix):
+                        out[i] = float(s[d][j])
+        log(f'[rank] 採点モデルで {len(trios)} 訳 {time.time() - t:.0f} 秒')
+        return out
+
+    def drawn(self, lora: dict, form: str, how: dict) -> list:
+        """学習用の文を、いまの重みに訳させる（貪欲 1 つ ＋ 抽選 n 通り）。戻り値 = [(行, [(訳, chrF++, 採点モデルの点, 決まりに反するか), ...]), ...]。先頭が貪欲。"""
+        P, t = self.P, time.time()
+        rows = self.draw_sources(int(how['src']), int(how['seed']))
+        f = lambda r: form if form != 'mix' else ('app', 'train')[int(hashlib.md5(r['source'].encode('utf-8')).hexdigest()[:8], 16) % 2]
+        ps = [self.enc.prefix(r, f(r), True) for r in rows]
+        n = int(how['n'])
+        ys = [self.translate_all(lora, ps)]
+        many = self.translate_all(lora, ps * n, (float(how['temp']), float(how['top_p']), int(how['seed'])))
+        ys += [many[k * len(ps):(k + 1) * len(ps)] for k in range(n)]
+        sb, inv = P._import_sacrebleu(), self.cfg.get('audit_inversion_rules', [])
+        uniq = [(i, y) for i in range(len(rows)) for y in dict.fromkeys(z[i] for z in ys) if y]
+        log(f'[rank] {len(rows)} 文 × {n} 通り → 違う訳 {len(uniq)} | {time.time() - t:.0f} 秒')
+        mx = self.judge([(rows[i]['source'], y, rows[i]['target']) for i, y in uniq])
+        out = [(r, []) for r in rows]
+        for (i, y), m in zip(uniq, mx):
+            r = rows[i]
+            bad = not self.run.get('rank_any') and bool(P._has_repetition_loop(y) or P._messy_target(r['tgt_lang'], y) or P._faithfulness_issue(
+                r['src_lang'], r['tgt_lang'], r['source'], y, inv))  # rank_any = 手元の試験で、小さなモデルのでたらめな訳からも対を作る
+            out[i][1].append((y, sb.sentence_chrf(y, [r['target']], word_order=2).score, m, bad))
         return out
 
     def pairs(self, lora: dict, form: str) -> list:
@@ -821,6 +911,18 @@ class Session:
         log(f"[cpo] 対の用意: 候補集 {pool} 誤訳へ差し替え {op['replaced']}/{op['total']} | 積み上げ {n} → {len(rows)} 組 | {time.time() - t:.0f} 秒")
         return rows
 
+    def ranked(self, drawn: list, how: dict) -> list:
+        """自分の訳どうしの対（自己蒸留の強化学習）: 人の訳にいちばん近い訳を正、いま出している訳（貪欲。それが良ければ、いちばん遠い訳）を誤にする。"""
+        kinds = {'いまの訳': [], '遠い訳': []}
+        for r, hy in drawn:
+            p = best_pair(hy, how['by'], float(how['gap']))
+            if p:
+                kinds[p[2]].append((-p[3], len(kinds[p[2]]), {'src_lang': r['src_lang'], 'tgt_lang': r['tgt_lang'], 'source': r['source'], 'chosen': p[0], 'rejected': p[1], 'domain': 'rank_self'}))
+        now, far = (sorted(kinds[k]) for k in ('いまの訳', '遠い訳'))  # 差の大きい順
+        rows = [x[2] for x in (now + far[:int(len(now) * float(how['far']))])[:int(how['most'])]]
+        log(f"[rank] 対 {len(rows)} 組（いまの訳が誤 {len(now)}・遠い訳が誤 {len(far)} から）方向 {dict(collections.Counter(r['src_lang'] + '>' + r['tgt_lang'] for r in rows))}")
+        return rows
+
     def pair_batches(self, rows: list, form: str, ep: int, seed: int | None) -> list:
         enc = []
         for r in rows:
@@ -835,13 +937,20 @@ class Session:
         """passes 回まで、1 回ごとに採否を決めながら進める（採否の決まりはパイプラインと同じ。落ちたらその回の前の重みに戻して終わる）。"""
         P, c, cc, made = self.P, self.c, self.cfg['training']['phase3_cpo'], {}
         rows = []
+
+        def once(k, make):  # 同じ重みから作るものは、条件の間で使い回す
+            if k not in made:
+                made[k] = make()
+            return made[k]
         for v, l in zip(self.pad, loras):
-            if not v['cpo']:
-                rows.append([])
-                continue
-            k = (hashlib.sha1(b''.join(x.tobytes() for ab in l.values() for x in ab)).hexdigest(), v['form'] == 'train')
-            made[k] = made[k] if k in made else self.pairs(l, v['form'])
-            rows.append(made[k])
+            h, rs = v['cpo'], []
+            if h:
+                me = hashlib.sha1(b''.join(x.tobytes() for ab in l.values() for x in ab)).hexdigest()
+                rs = once((me, v['form'] == 'train'), lambda: self.pairs(l, v['form'])) if h['usual'] else []
+                if h['rank'] is not None:
+                    how = {**RANK, **h['rank'], **({'src': self.run['rank_src']} if self.run.get('rank_src') else {}), **({'gap': -1} if self.run.get('rank_any') else {})}
+                    rs = rs + self.ranked(once((me, v['form'], *(how[k] for k in ('src', 'n', 'temp', 'top_p', 'seed'))), lambda: self.drawn(l, v['form'], how)), how)
+            rows.append(rs[::max(1, len(rs) // self.run['pairs_max'])] if self.run.get('pairs_max') else rs)  # 手元の試験では対を減らす
         seed = int(cc['seed'])
         hold = []
         for rs in rows:  # 禁止・数字の対の 2 割は学習に使わず、採否の確認に回す
@@ -854,7 +963,7 @@ class Session:
         tb = [self.pair_batches(r, v['form'], 0, None) for r, v in zip(train, self.pad)]
         hb = [self.pair_batches(r, v['form'], 0, None) for r, v in zip(held, self.pad)]
         measure = lambda ls: (c.pref(base, ls, two, tb), c.pref(base, ls, two, hb), c.val(base, ls, two, vals))
-        alive, now = [bool(v['cpo']) for v in self.pad], measure(c.put(loras))
+        alive, now = [bool(v['cpo'] and t) for v, t in zip(self.pad, train)], measure(c.put(loras))  # 対が 1 つも作れなかった条件は、そのまま返す
         start = now[2]
         for k in range(max(v['cpo']['passes'] for v in self.pad if v['cpo'])):
             alive = [a and k < v['cpo']['passes'] for a, v in zip(alive, self.pad)]
@@ -865,7 +974,7 @@ class Session:
             got, new = measure(new), self.on_host(new)
             for d in range(c.n):
                 if alive[d]:
-                    ok, why = P._cpo_adoption(now[0][d], got[0][d], now[1][d], got[1][d], start[d] if k == 0 else now[2][d], got[2][d], float(cc['max_val_loss_increase']), float(cc['min_pref_acc']),
+                    ok, why = P._cpo_adoption(now[0][d], got[0][d], now[1][d], got[1][d], start[d] if k == 0 else now[2][d], got[2][d], *limits(self.pad[d]['cpo'], cc),
                                               n_holdout=len(held[d]) or None, holdout_tol_pairs=int(cc.get('holdout_drop_tolerance_pairs', 1)))
                     alive[d] = ok
                     if ok:
@@ -883,6 +992,8 @@ class Session:
         leak = P.leak_keys_for_annealing(WORK, self.pipe)
         fresh = lambda r: (r['src_lang'], r['tgt_lang'], norm(r['source'])) not in leak and (r['tgt_lang'], r['src_lang'], norm(r['target'])) not in leak
         core = [r for r in read_jsonl(os.path.join(WORK, self.pipe['annealing_file'])) if r.get('source') and r.get('target') and fresh(r)] + P._annealing_extra_rows(WORK, ac, leak)
+        if self.run.get('pairs_max'):  # 手元の試験では行を減らす
+            core = core[::max(1, len(core) // self.run['pairs_max'])]
         base, vals, two = self.bases(), self.vals(), self.twos()
         cur = c.put(loras)
         care = [r for r in {(r['src_lang'], r['tgt_lang'], norm(r['source'])): r for r in self.rows['p2'] if not is_general(r) and fresh(r)}.values() if self.enc.row(r, 'train', None)
@@ -955,6 +1066,30 @@ class Session:
         if v is not self.pad[-1] or len(self.vs) == self.c.n:
             log(f"[mix] {v['name']}: 残った割合 {kept:.4f}")
         return l
+
+
+def best_pair(hyps: list, by: str, gap: float) -> tuple | None:
+    """hyps = [(訳, chrF++, 採点モデルの点, 決まりに反するか), ...]（先頭が貪欲）→ (正, 誤, 誤の種類, 差) か None。
+    近さ = chrF++ を 100 点 → 1、採点モデルを 0 〜 25 点 → 1 〜 0 とみたものの平均。正は決まりに反しない訳だけ。"""
+    if len(hyps) < 2:
+        return None
+    near = {'both': lambda h: h[1] / 100 - h[2] / 10, 'chrf': lambda h: h[1] / 100, 'mx': lambda h: -h[2] / 10}[by]
+    ok = [h for h in hyps if not h[3]]
+    if not ok:
+        return None
+    top, low, now = max(ok, key=near), min(hyps, key=near), hyps[0]
+    for h, kind in ((now, 'いまの訳'), (low, '遠い訳')):
+        if near(top) - near(h) >= gap:
+            return top[0], h[0], kind, near(top) - near(h)
+    return None
+
+
+def limits(h: dict, cc: dict) -> tuple:
+    """強化学習の採否の決まりのうち (検証損失の悪化の上限, 対の正解率の下限)。自分の訳を並べた対は「いまの訳」が誤なので、正解率は低くて当たり前で、
+    人の訳での損失も上がりやすい → 下限は置かず、上限もゆるめる（訳の良し悪しは、すぐあとの採点で見る）。"""
+    if h['rank'] is not None:
+        return float({**RANK, **h['rank']}['val_up']), 0.0
+    return float(cc['max_val_loss_increase']), float(cc['min_pref_acc'])
 
 
 def norm(t: str) -> str:

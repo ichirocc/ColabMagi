@@ -29,4 +29,4 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install -q pytest numpy "jax==0.11.0" sacrebleu
-      - run: pytest -q tests/test_jax_plamo.py
+      - run: pytest -q tests/test_jax_plamo.py tests/test_jax_metricx.py

@@ -77,6 +77,20 @@ def test_generate_matches_full_forward():
             seq.append(nx)
 
 
+def test_drawing_follows_the_probabilities():
+    base, lora, ropes = model()
+    s, ids = jnp.float32(2), np.tile(np.arange(4, 14, dtype=np.int32), (4000, 1))
+    n = np.full(4000, 10, np.int32)
+    got = np.asarray(M.generate(base, lora, s, ropes, ids, n, jnp.asarray([2]), 1, jax.random.key(7, impl='rbg'), 1.0, 1.0))[:, 0]
+    b = M.pack([(list(range(4, 14)) + [5], 10)], 16, 1, None)[0]
+    pr = np.array([float(np.exp(-np.asarray(M.pack_nll(base, lora, s, ropes, {**b, 'tgt': np.where(b['w'] > 0, t, b['tgt'])}) * b['w']).sum())) for t in range(8)])
+    pr[2] = 0  # 止める印は出力に残らない
+    assert np.abs(np.array([(got == t).mean() for t in range(8)]) - pr)[[0, 1, 3, 4, 5, 6, 7]].max() < .02
+    assert len(set(got.tolist())) > 5
+    top = np.asarray(M.generate(base, lora, s, ropes, ids[:64], n[:64], jnp.asarray([2]), 1, jax.random.key(7, impl='rbg'), 1.0, 1e-9))[:, 0]
+    assert len(set(top.tolist())) == 1  # top_p が 0 に近ければ、いちばん確率の高い語だけ
+
+
 def test_training_step_learns_and_waits():
     base, lora, ropes = model()
     b = M.pack(sents(6), 48, 2, None)[0]
@@ -143,6 +157,7 @@ def test_plan_is_valid():
             m = T.merged(v)
             assert set(v) <= set(T.DEFAULT) | {'name', 'from'} and m['form'] in ('train', 'app', 'mix') and m['general'] in ('human', 'self', 'none', 'both', 'more', 'pure')
             assert all(set(v.get(p) or {}) <= set(T.DEFAULT[p] or T.OPTIONAL[p]) for p in T.PHASES)
+            assert set((v.get('cpo') or {}).get('rank') or {}) <= set(T.RANK)
 
 
 def test_next_run_builds_on_the_best(tmp_path, monkeypatch):
@@ -155,6 +170,16 @@ def test_next_run_builds_on_the_best(tmp_path, monkeypatch):
     r = T.resolve(run)
     assert r['best'] == ['a', 'k'] and r['variants'][0] == {'name': 'x', 'general': 'self', 'p1': {'epochs': 3, 'lr': 9}}
     assert r['variants'][1] == {'name': 'y', 'general': 'self', 'init': 'a/k', 'scale': 1.0, 'p1': None} and T.merged(r['variants'][1])['p1'] is None
+
+
+def test_ranking_settings_are_carried_to_the_next_run(tmp_path, monkeypatch):
+    monkeypatch.setattr(T, 'OUT', str(tmp_path))
+    os.makedirs(tmp_path / 'a')
+    vs = [{'name': 'm', 'cpo': {'lr': 1, 'rank': {'by': 'mx', 'seed': 1}}}]
+    json.dump({'run': {'variants': vs}, 'result': {'cpo': {'m': {'score': 9}}}}, open(tmp_path / 'a' / 'result.json', 'w'))
+    r = T.resolve({'id': 'b', 'from_best': ['a'], 'variants': [{'name': 'x', 'init': '@best', 'cpo': {'lr': 2, 'rank': {'seed': 2}}}, {'name': 'y', 'cpo': {'rank': None}}]})
+    assert r['variants'][0]['cpo'] == {'lr': 2, 'rank': {'by': 'mx', 'seed': 2}} and r['variants'][1]['cpo'] == {'lr': 1, 'rank': None}
+    assert T.merged(r['variants'][1])['cpo']['usual'] is True
 
 
 def test_one_run_can_grow_two_starting_points(tmp_path, monkeypatch):
@@ -289,3 +314,35 @@ def test_a_run_that_fails_early_is_tried_once_more(tmp_path, monkeypatch):
     state = json.loads((tmp_path / 'out/state.json').read_text())
     assert state['done'] == ['a'] and state['failed'] == {'b': 3}                       # a は 2 回目で成功
     assert [(tmp_path / f'out/n_{r}').read_text() for r in 'ab'] == ['2', '2']            # やり直しは 1 回だけ
+
+
+def test_choice_looks_at_both_letters_and_meaning():
+    s = T.Session.__new__(T.Session)
+    row = lambda c, m: {f: {'mean': {'general': c, 'care': c}, 'mx': {'general': m, 'care': m}, 'fatal': 0, 'right': 0} for f in ('train', 'app')}
+    ref = row(50.0, 3.0)
+    out = s.show({'a': row(51.0, 3.0), 'b': row(50.0, 2.8)}, ref)
+    assert out['a']['score'] == 0.5 and out['b']['score'] == 1.0 and out['b']['chrf'] == 0
+    for r in ref.values():
+        r.pop('mx')
+    assert s.show({'b': row(51.0, 9.0)}, ref)['b']['score'] == 1.0   # 物差しに無ければ、文字の近さだけで比べる
+
+
+def test_pairs_with_a_mistake_of_today_come_first():
+    s = T.Session.__new__(T.Session)
+    row = lambda k: {'src_lang': 'ne', 'tgt_lang': 'ja', 'source': k}
+    good, ok, poor = ('良', 80.0, 1.0, False), ('並', 60.0, 1.0, False), ('遠', 10.0, 9.0, False)
+    drawn = [(row('a'), [good, poor]), (row('b'), [ok, good, poor]), (row('c'), [good, ok]), (row('d'), [good, ('近', 79.0, 1.0, False)]), (row('e'), [('反', 95.0, 0.0, True)])]
+    how = {**T.RANK, 'gap': 0.1}
+    got = [(r['source'], r['chosen'], r['rejected']) for r in s.ranked(drawn, how)]
+    assert got == [('b', '良', '並'), ('a', '良', '遠')]   # いまの訳の誤りが先。遠い訳は同じ数まで、差の大きいものから
+    assert len(s.ranked(drawn, {**how, 'far': 2})) == 3 and len(s.ranked(drawn, {**how, 'most': 1})) == 1
+
+
+def test_ranked_pairs_are_not_refused_for_being_hard():
+    import reboot_v2_pipeline as P
+    cc = {'max_val_loss_increase': 0.02, 'min_pref_acc': 0.7}
+    ask = lambda v, *a: P._cpo_adoption(*a, *T.limits(T.merged({'cpo': v})['cpo'], cc))[0]
+    hard = (0.45, 0.60, None, None, 0.70, 0.73)   # 学習前 45% → 60%、検証損失 +0.03
+    assert not ask({}, *hard) and ask({'rank': {}}, *hard)
+    assert not ask({'rank': {}}, 0.45, 0.60, None, None, 0.70, 0.80) and not ask({'rank': {}}, 0.60, 0.45, None, None, 0.70, 0.73)
+    assert not ask({'rank': {}}, 0.45, 0.60, 0.9, 0.8, 0.70, 0.71)   # 禁止・数字が下がったら、これまでどおり採らない

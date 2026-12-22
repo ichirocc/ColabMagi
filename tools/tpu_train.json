@@ -1,9 +1,9 @@
 {
  "ready": true,
- "n": 3,
+ "n": 4,
  "idle_min": 40,
  "fix_min": 180,
- "note": "runs の説明は runner/tpu_train.py。form: train=判定の書き方 / app=アプリの書き方 / mix=半々。general: 一般文（TED）の訳を human=人の訳 / self=元のモデル自身の訳 / none=使わない / both=両方 / more=人の訳をほぼ全部足す / pure=more から TED を外す。ctx=日ネの行に前の会話と似た例文を付ける割合。from_best=前の run でいちばん良かった条件に上書き（条件ごとに from で選ぶ run を変えられる）。cpo=強化学習（正しい訳と誤った訳の対）、ann=仕上げ（人手の実対訳と忘れた文）。mixes=上位（a・b・c…）と本番（p）の重みを割合で足す",
+ "note": "runs の説明は runner/tpu_train.py。form: train=判定の書き方 / app=アプリの書き方 / mix=半々。general: 一般文（TED）の訳を human=人の訳 / self=元のモデル自身の訳 / none=使わない / both=両方 / more=人の訳をほぼ全部足す / pure=more から TED を外す。ctx=日ネの行に前の会話と似た例文を付ける割合。from_best=前の run でいちばん良かった条件に上書き（条件ごとに from で選ぶ run を変えられる）。cpo=強化学習（正しい訳と誤った訳の対。rank=自分に何通りも訳させ、人の訳にいちばん近い訳を正・いまの訳を誤にする対。usual=これまでの対）、ann=仕上げ（人手の実対訳と忘れた文）。mixes=上位（a・b・c…）と本番（p）の重みを割合で足す",
  "runs": [
   {"id": "r1", "variants": [
    {"name": "mix-human"},
@@ -94,6 +94,36 @@
    {"a": 0.5, "b": 0.5},
    {"a": 0.34, "b": 0.33, "c": 0.33},
    {"a": 0.4, "b": 0.3, "p": 0.3}
+  ]},
+  {"id": "r7", "from_best": ["r1", "r2", "r3", "r4", "m1", "r5", "m2", "r6", "m3"], "variants": [
+   {"name": "rank", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "lr": 6e-06, "usual": false, "rank": {}}, "ann": null},
+   {"name": "rank-lr2", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "lr": 1.2e-05, "usual": false, "rank": {}}, "ann": null},
+   {"name": "rank-2pass", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 2, "lr": 6e-06, "usual": false, "rank": {}}, "ann": null},
+   {"name": "rank-pairs", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "lr": 6e-06, "usual": true, "rank": {}}, "ann": null},
+   {"name": "rank-t1", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "lr": 6e-06, "usual": false, "rank": {"temp": 1.0}}, "ann": null},
+   {"name": "rank-far3", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "lr": 6e-06, "usual": false, "rank": {"far": 3}}, "ann": null},
+   {"name": "rank-ann", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "lr": 6e-06, "usual": false, "rank": {}}, "ann": {}},
+   {"name": "soup-rank-pairs-ann", "from": ["r5", "m2"], "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "lr": 6e-06, "usual": true, "rank": {}}, "ann": {}}
+  ]},
+  {"id": "r8", "from_best": ["r7"], "variants": [
+   {"name": "again", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "lr": 6e-06, "usual": false, "rank": {"seed": 2}}, "ann": null},
+   {"name": "again-lr2", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "lr": 1.2e-05, "usual": false, "rank": {"seed": 2}}, "ann": null},
+   {"name": "again-n16", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "lr": 6e-06, "usual": false, "rank": {"seed": 2, "n": 16}}, "ann": null},
+   {"name": "again-most", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "lr": 6e-06, "usual": false, "rank": {"seed": 2, "gap": 0.05, "far": 2}}, "ann": null},
+   {"name": "again-pairs", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "lr": 6e-06, "usual": true, "rank": {"seed": 2}}, "ann": null},
+   {"name": "again-pairs-ann", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "lr": 6e-06, "usual": true, "rank": {"seed": 2}}, "ann": {}},
+   {"name": "again-ann", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "lr": 6e-06, "usual": false, "rank": {"seed": 2}}, "ann": {}},
+   {"name": "ann-only", "init": "@best", "p1": null, "p2": null, "cpo": null, "ann": {}}
+  ]},
+  {"id": "m4", "from_best": ["r1", "r2", "r3", "r4", "m1", "r5", "m2", "r6", "m3", "r7", "r8"], "mixes": [
+   {"a": 0.9},
+   {"a": 0.8, "p": 0.2},
+   {"a": 0.6, "p": 0.4},
+   {"a": 0.5, "b": 0.5},
+   {"a": 0.4, "b": 0.3, "c": 0.3},
+   {"a": 0.3, "b": 0.3, "c": 0.2, "d": 0.2},
+   {"a": 0.4, "b": 0.4, "p": 0.2},
+   {"a": 0.3, "b": 0.3, "c": 0.2, "p": 0.2}
   ]}
  ]
 }

@@ -103,7 +103,7 @@ def login() -> None:
     from IPython.display import HTML, display
     os.environ['KAGGLE_API_TOKEN'], os.environ['KAGGLE_USERNAME'] = userdata.get('KAGGLE_API_TOKEN'), userdata.get('KAGGLE_USERNAME')
     print('準備しています（1 分ほど）…', flush=True)
-    subprocess.check_call([sys.executable, '-m', 'pip', 'install', '-q', CLI, 'kaggle', 'cryptography'])
+    subprocess.check_call([sys.executable, '-m', 'pip', 'install', '-q', '-U', CLI, 'kaggle', 'cryptography'])   # Colab 標準の kaggle は古く、新しい形の鍵を読めない
     import importlib
     importlib.invalidate_caches()
     from importlib import resources
@@ -124,9 +124,12 @@ def login() -> None:
         return
     c = cfg['installed']
     info = {'type': 'authorized_user', 'client_id': c['client_id'], 'client_secret': c['client_secret'], 'refresh_token': got['refresh_token']}
-    print(usage(info).replace('Current balance', '残りのユニット').replace('Usage rate', 'いまの使用').replace('Active assignments', '動いている Colab').replace('compute units', ''))
-    store(seal(info, os.environ['KAGGLE_API_TOKEN']))
+    store(seal(info, os.environ['KAGGLE_API_TOKEN']))   # 確認より先に保存する（確認でつまずいても、許可をやり直さなくてよい）
     print('✅ 終わりました。暗号化して、あなたの Kaggle の非公開の置き場に保存しました。このページは閉じてかまいません')
+    try:
+        print(usage(info).replace('Current balance', '残りのユニット').replace('Usage rate', 'いまの使用').replace('Active assignments', '動いている Colab').replace('compute units', ''))
+    except Exception as e:   # noqa: BLE001 — 残りの表示は、おまけ
+        print(f'ℹ️ 残りのユニットは読めませんでした（許可は保存できています）: {type(e).__name__}')
 
 
 def revoke() -> None:

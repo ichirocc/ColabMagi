@@ -44,6 +44,7 @@ OPTIONAL = {'cpo': {'passes': 2, 'epochs': 2, 'lr': 6e-6, 'ratio': 1.0, 'warm': 
             'ann': {'epochs': 1, 'lr': 1.5e-5, 'ratio': 1.0, 'warm': 0.1, 'wd': 0.02, 'drop': 0.05, 'neft': 0.0, 'clip': 0.5, 'forgot': 1500}}
 PHASES = ('p1', 'p2', 'cpo', 'ann')
 PAIRS = 16  # CPO の 1 歩で見る組の数（GPU の実効バッチと同じ）
+LATE = r'claude_r[4-9]_'  # 今の本番（12-22 の昇格）の学習より後に作った対の型
 VIEWS = (('train', 'bf16'), ('app', 'q4'))  # 採点のしかた: 判定と同じ形、スマホと同じ形（アプリの書き方 ＋ 4 ビットの重み）
 
 
@@ -119,6 +120,7 @@ def supervise() -> int:
             log(f'===== run {rid} 終了コード {rc}')
             if rc == 0:
                 state['done'].append(rid)
+                bundle(state['done'])
             else:
                 state['failed'][rid] = plan.get('n')
             with open(os.path.join(OUT, 'state.json'), 'w', encoding='utf-8') as f:
@@ -137,6 +139,18 @@ def supervise() -> int:
             break
     log('終わり', json.dumps(state))
     return 0
+
+
+def bundle(runs: list, top: int = 8) -> None:
+    """受け取り用に、点の表と上位の重みを 1 つのファイルにまとめる（run が終わるたびに作り直す）。"""
+    path = os.path.join(OUT, 'top.tar')
+    with tarfile.open(path + '.part', 'w') as t:
+        for rid in runs:
+            for p in sorted(glob.glob(os.path.join(OUT, rid, '*.json'))):
+                t.add(p, os.path.relpath(p, OUT))
+        for _, rid, v in ranking(runs)[:top]:
+            t.add(os.path.join(OUT, rid, v['name']), f"{rid}/{v['name']}")
+    os.replace(path + '.part', path)
 
 
 # ---------------------------------------------------------------- 子: 材料の用意
@@ -534,7 +548,10 @@ class Session:
         self.stops = sorted({self.tok.eos_token_id, self.tok.convert_tokens_to_ids('<|plamo:tag|>')} - {None})
         self.rows = {k: read_jsonl(os.path.join(BUILD, self.pipe[f])) for k, f in (('p1', 'train_phase1_jsonl'), ('p2', 'train_phase2_jsonl'), ('val', 'val_jsonl_name'))}
         self.enc = Encoder(P, self.tok, self.rows['p1'])
-        self.dev = LS.dev_items(P, WORK, BUILD, self.pipe, {**LS.DEFAULTS, **((self.cfg['training']).get('lora_strength') or {})})
+        self.dev = LS.dev_items(P, WORK, BUILD, self.pipe, {**LS.DEFAULTS, **((self.cfg['training']).get('lora_strength') or {}), 'general_per_dir': 250})
+        field = self.field_items()
+        self.held = {(x['sl'], x['tl'], x['src']) for x in field}
+        self.dev += field
         if run.get('dev_max'):  # 手元の試験では問題を減らす
             self.dev = self.dev[::max(1, len(self.dev) // run['dev_max'])]
         self.max_new = int(run.get('max_new', 256))
@@ -551,6 +568,19 @@ class Session:
         log(f'{self.c.n} 台 | 開発用の問題', dict(collections.Counter(x['set'] for x in self.dev)), '| 学習', {k: len(v) for k, v in self.rows.items()})
 
     # ---- 開発用の問題
+    def field_items(self, per_dir: int = 40) -> list:
+        """現場の誤りの型の問題。いまの本番が学習に使っていない Claude の対（LATE の型）を、型が偏らないよう方向ごとに取り分け、正しい訳を正解にする。
+        ここに入れた文は TPU の強化学習に使わない（本番も新しい候補も、同じように初めて見る文で比べる）。"""
+        by = {}
+        for r in self.P._load_cpo_pairs(WORK, self.pipe)[0]:
+            if re.match(LATE, r.get('domain') or ''):
+                by.setdefault((r['src_lang'], r['tgt_lang']), {}).setdefault(r['domain'], []).append(r)
+        out = []
+        for _, kinds in sorted(by.items()):
+            qs = [sorted(v, key=lambda r: hashlib.md5(r['source'].encode('utf-8')).hexdigest()) for _, v in sorted(kinds.items())]
+            out += [q[j] for j in range(max(map(len, qs))) for q in qs if j < len(q)][:per_dir]
+        return [{'set': 'field', 'sl': r['src_lang'], 'tl': r['tgt_lang'], 'src': r['source'], 'ref': r['chosen'], 'bad': r['rejected']} for r in out]
+
     def dev_prompts(self, form: str) -> list:
         P = self.P
         ps = P._app_preprocess_fn((self.cfg.get('stat_eval') or {}).get('blind_promotion_gate') or {})
@@ -572,7 +602,9 @@ class Session:
                 pr = [text_of(self.tok, g) for g in gen[d]]
                 row = self.LS.table_row(sb, self.dev, pr)
                 fatal = sum(bool(self.P._faithfulness_issue(x['sl'], x['tl'], x['src'], y, inv)) for x, y in zip(self.dev, pr))
-                res.setdefault(n, {})[form] = {'table': row, 'mean': {s: round(sum(v.values()) / len(v), 3) for s, v in row.items()}, 'fatal': fatal}
+                near = lambda y, z: sb.sentence_chrf(y, [z], word_order=2).score
+                right = sum(near(y, x['ref']) > near(y, x['bad']) for x, y in zip(self.dev, pr) if x.get('bad'))  # 誤った訳より正しい訳に近い
+                res.setdefault(n, {})[form] = {'table': row, 'mean': {s: round(sum(v.values()) / len(v), 3) for s, v in row.items()}, 'fatal': fatal, 'right': right}
                 preds.setdefault(n, {})[form] = pr
             log(f'採点 {tag} {form}/{bname} {time.time() - t:.0f} 秒')
         with open(os.path.join(self.dir, f'preds_{tag}.json'), 'w', encoding='utf-8') as f:
@@ -580,12 +612,12 @@ class Session:
         return res
 
     def show(self, res: dict, ref: dict) -> dict:
-        """本番（ref）との差を 1 行ずつ。総合 = 2 つの見方 × 3 つのセットの平均。"""
+        """本番（ref）との差を 1 行ずつ。総合 = 2 つの見方 × 4 つのセットの平均。型 = 現場の誤りの型の問題のうち、誤った訳より正しい訳に近い数。"""
         out = {}
         for n, r in res.items():
             d = {f: {s: round(r[f]['mean'][s] - ref[f]['mean'][s], 2) for s in r[f]['mean']} for f in r}
             out[n] = {'diff': d, 'score': round(sum(x for v in d.values() for x in v.values()) / sum(map(len, d.values())), 3), 'fatal': {f: r[f]['fatal'] for f in r}}
-            log(f"  {n:22} 総合 {out[n]['score']:+.2f} | " + ' | '.join(f'{f} ' + ' '.join(f'{s} {x:+.2f}' for s, x in v.items()) + f" 致命 {r[f]['fatal']}" for f, v in d.items()))
+            log(f"  {n:22} 総合 {out[n]['score']:+.2f} | " + ' | '.join(f'{f} ' + ' '.join(f'{s} {x:+.2f}' for s, x in v.items()) + f" 致命 {r[f]['fatal']} 型 {r[f]['right']}" for f, v in d.items()))
         return out
 
     # ---- 学習
@@ -719,7 +751,7 @@ class Session:
         P._translate_batched_safe = lambda model, tok, prompts, stop_ids, **kw: self.translate_all(lora, prompts)
         P._PROMPT['form'] = 'train' if form == 'train' else 'app'
         src = P._pair_sources(*(os.path.join(BUILD, self.pipe[k]) for k in ('train_phase2_jsonl', 'train_phase1_jsonl')))
-        rows, info = P._load_cpo_pairs(WORK, self.pipe)
+        rows = [r for r in P._load_cpo_pairs(WORK, self.pipe)[0] if (r['src_lang'], r['tgt_lang'], r['source']) not in self.held]
         rows, op = P._build_on_policy_cpo_rows(Stub(), self.tok, rows, cfg)
         rows, pool = P._select_cpo_pool(rows, cc.get('claude_pool') or {}, seed + 53)
         have = lambda: {(r['src_lang'], r['tgt_lang'], r['source']) for r in rows}

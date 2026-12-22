@@ -1,0 +1,166 @@
+"""Colab と同じ中身（Google が配っている公開のイメージ）の中で、音声の学習の部品が入って動き出すかを確かめる。
+
+GPU の無い機械で動かすので、GPU の上の速さや VRAM は分からない。確かめるのは次の 5 つ:
+  1. asr/kaggle_asr.py が作る実行プログラムの、部品を入れる所をそのまま動かして、NeMo が読めるか
+  2. bitsandbytes に、この torch の CUDA 用の中身が入っているか
+  3. TDT の損失（NeMo が numba で GPU 用に翻訳する）を、GPU 用の命令に翻訳できるか
+  4. 本物の土台モデルと作り物の小さなデータで、学習・検証・保存・再開ができるか
+  5. 同じ機械で 2 回目を始めても動くか（部品はもう入っている）
+作り物のデータは雑音とネパール語の数の語だけ（録音や利用者のデータは使わない）。
+"""
+from __future__ import annotations
+
+import glob
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+WORK = '/tmp/envcheck'
+T0 = time.time()
+
+
+def say(*a):
+    print(f'[{time.time() - T0:5.0f}s]', *a, flush=True)
+
+
+def versions(*names):
+    import importlib.metadata as md
+    out = []
+    for n in names:
+        try:
+            out.append(f'{n} {md.version(n)}')
+        except md.PackageNotFoundError:
+            out.append(f'{n} なし')
+    return ' / '.join(out)
+
+
+NAMES = ('torch', 'torchaudio', 'torchvision', 'numpy', 'numba', 'llvmlite', 'nemo_toolkit', 'bitsandbytes', 'lightning', 'transformers', 'protobuf')
+
+
+def install() -> bool:
+    """実行プログラムの「部品を入れる所」をそのまま取り出して動かす（GPU があるかの確認だけ外す）。"""
+    from asr import kaggle_asr as ka
+    os.environ.setdefault('KAGGLE_USERNAME', 'check')  # プログラムを書き出すだけ。Kaggle へはつながない
+    os.makedirs(WORK, exist_ok=True)
+    ka.gpu_kernel(f'{WORK}/k', 'HEAD', with_store=True, budget_h=6)
+    src = open(f'{WORK}/k/entry.py', encoding='utf-8').read()
+    a = src.index('    import importlib.metadata as md\n    pins = []')
+    b = src.index('    # 保存済みラベルの直し表')
+    part = 'import os, subprocess, sys, time\n' + re.sub(r'^    ', '', src[a:b], flags=re.M)
+    assert part.count(' assert torch.cuda.is_available();') == 1
+    part = part.replace(' assert torch.cuda.is_available();', '')
+    sh = src[src.index('def sh('):src.index('def clone(')]
+    open(f'{WORK}/install.py', 'w', encoding='utf-8').write(part.replace('import os, subprocess, sys, time\n', 'import os, subprocess, sys, time\n' + sh, 1))
+    t = time.time()
+    r = subprocess.run([sys.executable, '-u', f'{WORK}/install.py'])
+    say(f'部品を入れる所: 終了コード {r.returncode}（{time.time() - t:.0f} 秒）')
+    return r.returncode == 0
+
+
+GPU_CHECK = r'''
+import glob, os, torch
+print("torch", torch.__version__, "CUDA", torch.version.cuda)
+import bitsandbytes as bnb
+v = (torch.version.cuda or "").replace(".", "")
+libs = sorted(os.path.basename(p) for p in glob.glob(os.path.dirname(bnb.__file__) + "/libbitsandbytes_*.so"))
+print("bitsandbytes の中身:", libs)
+print("RESULT bnb", "OK" if f"libbitsandbytes_cuda{v}.so" in libs else f"NG（CUDA {v} 用が無い）")
+import numba
+from numba.cuda.cuda_paths import get_cuda_paths
+print("numba", numba.__version__, {k: str(getattr(x, "info", x)) for k, x in get_cuda_paths().items()})
+from numba import cuda, types
+from numba.cuda.compiler import compile_ptx
+import math
+def f(out, x):
+    i = cuda.grid(0)
+    if i < out.size:
+        out[i] = math.log(math.exp(x[i]) + 1.0)
+ptx = compile_ptx(f, (types.float32[:], types.float32[:]))
+print("RESULT nvvm OK", len(ptx[0]))
+from nemo.collections.asr.parts.numba.rnnt_loss import rnnt_pytorch
+from nemo.core.utils import numba_utils
+print("RESULT nemo_numba", numba_utils.numba_cuda_is_supported(numba_utils.__NUMBA_MINIMUM_VERSION__), "(GPU が無いので False でもよい)")
+from nemo.collections.asr.parts.numba.rnnt_loss.utils.cuda_utils import gpu_rnnt_kernel as g
+print("TDT の部品:", [n for n in dir(g) if "tdt" in n.lower()])
+'''
+
+
+def data(d: str) -> None:
+    """作り物の小さなデータ（asr/prep_data.py の出力と同じ形）。"""
+    import numpy as np
+    import sentencepiece as spm
+    import soundfile as sf
+    words = 'एक दुई तीन चार पाँच छ सात आठ नौ दस बीस तीस पानी घर बिहान दिउँसो आज भोलि हिजो राम्रो'.split()
+    rng = np.random.default_rng(0)
+    os.makedirs(f'{d}/shards', exist_ok=True)
+    os.makedirs(f'{d}/manifests', exist_ok=True)
+    os.makedirs(f'{d}/tokenizer', exist_ok=True)
+    text = [' '.join(rng.choice(words, int(rng.integers(3, 9)))) for _ in range(400)]
+    open(f'{WORK}/t.txt', 'w', encoding='utf-8').write('\n'.join(text))
+    spm.SentencePieceTrainer.train(input=f'{WORK}/t.txt', model_prefix=f'{d}/tokenizer/tokenizer', vocab_size=60, model_type='bpe',
+                                   character_coverage=1.0, bos_id=-1, eos_id=-1, hard_vocab_limit=False)
+    sp = spm.SentencePieceProcessor(model_file=f'{d}/tokenizer/tokenizer.model')
+    open(f'{d}/tokenizer/vocab.txt', 'w', encoding='utf-8').write('\n'.join(sp.id_to_piece(i) for i in range(1, sp.get_piece_size())))
+    n = 0
+    with open(f'{d}/shards/a.bin', 'wb') as f:
+        for name, k, src in (('train_real', 24, 'real'), ('train_tts', 8, 'tts'), ('eval_explore', 4, 'real')):
+            with open(f'{d}/manifests/{name}.jsonl', 'w', encoding='utf-8') as m:
+                for _ in range(k):
+                    dur = float(rng.uniform(2, 5))
+                    b = io.BytesIO()
+                    sf.write(b, (rng.standard_normal(int(dur * 16000)) * 0.05).astype('float32'), 16000, format='FLAC')
+                    b = b.getvalue()
+                    m.write(json.dumps({'shard': 'a.bin', 'off': f.tell(), 'len': len(b), 'dur': dur, 'text': text[n], 'src': src}, ensure_ascii=False) + '\n')
+                    f.write(b)
+                    n += 1
+
+
+def train(d: str, base: str, steps: int) -> bool:
+    ck = f'{WORK}/ck'
+    if os.path.exists(f'{ck}/DONE'):  # 1 回目は歩数の上限まで進んで終わっている → 続きから
+        os.remove(f'{ck}/DONE')
+    cmd = [sys.executable, '-u', f'{ROOT}/asr/train_asr.py', '--data', d, '--base', base, '--ckpt-dir', ck, '--train-layers', '2', '--batch-sec', '24',
+           '--max-steps', str(steps), '--epochs', '4', '--val-every', '2', '--save-every', '1', '--warmup', '2', '--workers', '1']
+    r = subprocess.run(cmd, env=dict(os.environ, PYTHONUNBUFFERED='1', CUDA_VISIBLE_DEVICES=''), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
+    keep = [ln for ln in r.stdout.splitlines() if re.search(r'📈|🔎|⭐|⚠️|🛑|⏯️|✅|📐|🧠|Traceback|Error|学習データ|バッチ:', ln)]
+    print('\n'.join(ln[:300] for ln in keep[-40:]), flush=True)
+    st = json.load(open(f'{ck}/train_state.json')) if os.path.exists(f'{ck}/train_state.json') else {}
+    ok = r.returncode == 0 and st.get('gs') == steps and os.path.exists(f'{ck}/last.ckpt') and os.path.exists(f'{ck}/best.ckpt')
+    if not ok:
+        print(r.stdout[-6000:], flush=True)
+    say(f'学習 {steps} 歩まで: 終了コード {r.returncode} / 記録 {st.get("gs")} / 保存', sorted(os.path.basename(p) for p in glob.glob(ck + '/*')))
+    return ok
+
+
+def main() -> int:
+    say('Python', sys.version.split()[0], '/', versions(*NAMES))
+    res = {}
+    res['1 部品を入れる'] = install()
+    # 入れ直した部品は、このプログラムからは見えないことがある → 版は別のプロセスで見る
+    subprocess.run([sys.executable, '-c', f'import sys; sys.path.insert(0, {ROOT!r}); from asr import colab_env_check as c; print("入れた後:", c.versions(*c.NAMES))'])
+    r = subprocess.run([sys.executable, '-c', GPU_CHECK], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    print('\n'.join(r.stdout.splitlines()[-25:]), flush=True)
+    res['2 bitsandbytes の CUDA'] = 'RESULT bnb OK' in r.stdout
+    res['3 損失の翻訳'] = 'RESULT nvvm OK' in r.stdout and r.returncode == 0
+    d, base = f'{WORK}/data', f'{WORK}/base.nemo'
+    subprocess.run([sys.executable, '-c', f'import sys; sys.path.insert(0, {ROOT!r}); from asr import colab_env_check as c; c.data({d!r})'], check=True)
+    from asr import kaggle_asr as ka
+    subprocess.run(['curl', '-sSL', '--fail', '--retry', '3', '-o', base, ka._base_url()], check=True)
+    say('土台のモデル', round(os.path.getsize(base) / 1e9, 2), 'GB')
+    res['4 学習・検証・保存'] = train(d, base, 3)
+    res['4 再開'] = res['4 学習・検証・保存'] and train(d, base, 5)
+    res['5 2 回目の部品'] = install()
+    print()
+    for k, v in res.items():
+        print('RESULT', 'OK' if v else 'NG', k, flush=True)
+    return 0 if all(res.values()) else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

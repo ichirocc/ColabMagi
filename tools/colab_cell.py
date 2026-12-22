@@ -37,6 +37,7 @@ def main() -> None:
         with open(PID, 'w') as f:
             f.write(str(p.pid))
         print('WATCH started', flush=True)
+        time.sleep(3)   # 起動した直後は、まだプロセスの名前が読めないことがある
     t0 = time.time()
     while alive() and time.time() - t0 < float(e.get('MAGI_WATCH_S', 19000)):
         for _ in range(20):   # 5 分ごとに 1 行。終わったらすぐ抜ける

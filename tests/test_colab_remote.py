@@ -70,7 +70,7 @@ def test_watch_hands_over_when_time_is_up_and_stop_gives_the_machine_back(tmp_pa
 def test_cell_starts_once_and_reports_only_the_stage(tmp_path):
     run = tmp_path / 'ColabMagi/runner/colab_run.py'
     run.parent.mkdir(parents=True)
-    run.write_text("import sys, time\nprint('▶️ ステージ cpo 開始', flush=True); print('ひみつ', flush=True); time.sleep(5)\n")
+    run.write_text("import sys, time\nprint('▶️ ステージ cpo 開始', flush=True); print('ひみつ', flush=True); time.sleep(9)\n")
     with open(os.path.join(ROOT, 'tools/colab_cell.py'), encoding='utf-8') as f:
         src = f.read()
     for a, b in (("subprocess.run(f'rm -rf", "(lambda *a, **k: None)(f'rm -rf"), ('/content', str(tmp_path)), ('time.sleep(15)', 'time.sleep(0.1)')):

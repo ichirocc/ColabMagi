@@ -101,7 +101,7 @@ def test_made_candidate_that_fails_leaves_the_store_alone(dirs):
 
 
 def test_passing_candidate_is_copied_for_approval(dirs):
-    ok, f = _apply(dirs, True, True, {C.PROD: '本番', C.CAND: 'どれでも'})
+    ok, f = _apply(dirs, True, True, {C.PROD: '本番', C.CAND: '旧'})
     assert ok and set(f.values()) == {'新'}  # 本番ファイルは store.push(pending=True) が承認待ちに回す
 
 
@@ -110,9 +110,11 @@ def test_store_candidate_that_fails_saves_reports_only(dirs):
     assert not ok and list(f.values()) == ['旧', '本番', '旧', '新']
 
 
-def test_result_is_not_saved_when_production_changed_meanwhile(dirs):
+@pytest.mark.parametrize('start', [{C.PROD: '前の本番', C.CAND: '旧'}, {C.PROD: '本番', C.CAND: '前の候補'}])
+def test_result_is_not_saved_when_the_store_changed_meanwhile(dirs, start):
     with pytest.raises(SystemExit):
-        _apply(dirs, True, True, {C.PROD: '前の本番', C.CAND: '旧'})
+        _apply(dirs, True, True, start)
+    assert _sig(dirs[1], C.CAND) == '旧'
 
 
 def test_public_summary_has_no_sentences():

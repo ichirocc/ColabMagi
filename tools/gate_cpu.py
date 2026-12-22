@@ -7,7 +7,8 @@
 
 段取り（.github/workflows/gate-cpu.yml が順に呼ぶ。<判定> = 保管場所の中身を展開したフォルダ）:
   begin <判定>                                     重みの指紋を残し、GPU で計算した訳の控えを外す
-  make  <判定> <強さ> <llama.cpp> <元モデルの設定>   本番の追加学習を <強さ> 倍にした候補を作る（保管場所の候補をそのまま判定するときは不要）
+  make  <判定> <強さ> <llama.cpp> <元モデルの設定> [元]  追加学習を <強さ> 倍にした候補を作る（保管場所の候補をそのまま判定するときは不要）。
+                                                  元 = adapter_production_current（本番。省いたとき）か adapter_reboot_v2（保管場所の候補）
   ask   <判定> <asks.jsonl>                        判定を空回しして、訳す問題を集める
   tr    <判定> <asks.jsonl> <f16.gguf> <出力> i/n     訳す
   spec  <判定> <spec.json> <訳の表...>               判定役に聞く組を書き出す
@@ -100,20 +101,22 @@ def begin(argv: list) -> int:
 
 
 def make(argv: list) -> int:
-    """候補 = 本番の追加学習 × 強さ。重みに焼き込み、スマホ用のファイル（GGUF）も作り直す。"""
+    """候補 = 元の追加学習 × 強さ。重みに焼き込み、スマホ用のファイル（GGUF）も作り直す。"""
     import subprocess
     import lora_strength as LS
-    work, s, llama, base_cfg = argv[0], float(argv[1]), argv[2], argv[3]
+    work, s, llama, base_cfg, src = argv[0], float(argv[1]), argv[2], argv[3], (argv[4:] or [PROD])[0]
+    assert src in (PROD, CAND), f'元にできるのは {PROD} か {CAND} だけです: {src}'
     dst = os.path.join(work, CAND)
-    shutil.rmtree(dst, ignore_errors=True)
-    shutil.copytree(os.path.join(work, PROD), dst, copy_function=shutil.copy)  # copy = 更新時刻を今にする
+    if src != CAND:
+        shutil.rmtree(dst, ignore_errors=True)
+        shutil.copytree(os.path.join(work, src), dst, copy_function=shutil.copy)  # copy = 更新時刻を今にする
     LS.bake(dst, s)
     env = dict(os.environ, PYTHONPATH=os.path.join(llama, 'gguf-py'))
     subprocess.run([sys.executable, os.path.join(llama, 'convert_lora_to_gguf.py'), dst, '--base', base_cfg, '--outtype', 'f16',
                     '--outfile', os.path.join(work, STAGE_GGUF)], check=True, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     with open(os.path.join(work, _PIPE['loop_report_file']), 'w', encoding='utf-8') as f:
-        json.dump({'best_round': 0, 'history': [], 'lora_strength': {'strength': s, 'status': 'fixed', 'from': PROD}}, f, ensure_ascii=False)
-    print(f'🎚️ 候補 = 本番の追加学習 × {s:.2f}')
+        json.dump({'best_round': 0, 'history': [], 'lora_strength': {'strength': s, 'status': 'fixed', 'from': src}}, f, ensure_ascii=False)
+    print(f'🎚️ 候補 = {src} × {s:.2f}')
     return 0
 
 
@@ -264,11 +267,8 @@ def _copy(src: str, dst: str, rel: str) -> None:
 
 
 def apply_result(work: str, fresh: str, log: str, made: bool, start_sig: dict, sig, best=None) -> bool:
-    """判定の結果を、取り出し直した保管場所の中身 fresh に写す。戻り値 = 承認待ちに置くか。
-    本番（と、保管場所の候補を判定したときは候補）が判定の間に変わっていたら写さない。"""
-    for a in (PROD,) if made else (PROD, CAND):
-        if sig(fresh, a) != start_sig[a]:
-            raise SystemExit(f'❌ 判定の間に {a} が変わりました。結果は保存しません（やり直してください）')
+    """判定の結果を、取り出し直した保管場所の中身 fresh に写す。戻り値 = 承認待ちに置くか。made = 候補をここで作ったか。
+    本番か候補が判定の間に変わっていたら写さない（別の学習の結果を消さないため）。"""
     with open(os.path.join(work, 'stat_eval_2000_reboot_v2.json'), encoding='utf-8') as f:
         rep = json.load(f)
     ok = bool(rep.get('promoted'))
@@ -276,6 +276,9 @@ def apply_result(work: str, fresh: str, log: str, made: bool, start_sig: dict, s
     shutil.copy2(log, os.path.join(fresh, 'logs', time.strftime('%Y%m%d_%H%M', time.gmtime()) + '_gate-cpu.txt'))
     if made and not ok:
         return False  # 作った候補が不合格 → 保管場所の候補と報告はそのまま（記録はログだけ）
+    for a in (PROD, CAND):
+        if sig(fresh, a) != start_sig[a]:
+            raise SystemExit(f'❌ 判定の間に {a} が変わりました。結果は保存しません（やり直してください）')
     for fn in os.listdir(work):
         if fn.startswith(REPORTS):
             _copy(work, fresh, fn)

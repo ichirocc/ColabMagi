@@ -30,7 +30,8 @@ ROOT = os.path.dirname(HERE)
 sys.path[:0] = [HERE, os.path.join(ROOT, 'pipeline')]
 OUT = os.environ.get('TPU_OUT', '/kaggle/working')
 TMP = os.environ.get('TPU_TMP', '/tmp/tpu')
-WORK, BUILD, HF = os.path.join(TMP, 'work'), os.path.join(TMP, 'build'), os.path.join(TMP, 'hf')
+WORK, BUILD, BIG, HF = (os.path.join(TMP, d) for d in ('work', 'build', 'build_big', 'hf'))
+ALT_BACK = 'pivot_human_alt_vi_ja.jsonl'  # ALT（日→越の人の訳）を逆向きにしたもの
 MODEL, REV = 'pfnet/plamo-3-translate-0.8b', '81cf269eda669a128657aae7337fe6518eda772a'
 GGUF_REV = '7de4409f'
 LANES, LENGTH = 8, 384  # 1 歩で見る量 = 8 列 × 384 語 ≒ 32 文（GPU の学習の実効バッチと同じ）
@@ -170,12 +171,24 @@ def download(url: str, dst: str) -> str:
     return dst
 
 
-def clean_rules(cfg: dict) -> dict:
-    """学び直し用のデータの決まり（README「学習データの書き方」）: 人の一般文を混ぜ、字幕ふう・機械翻訳の対訳を使わない。"""
+def clean_rules(cfg: dict, big: bool = False) -> dict:
+    """学び直し用のデータの決まり（README「学習データの書き方」）: 人の一般文を混ぜ、字幕ふう・機械翻訳の対訳を使わない。
+    big = 人の訳を（ほぼ）全部使い、方向ごとの行数も増やす。"""
     prep = cfg['data_prep']
+    if big:
+        prep['human_general'].update(max_share=0.85, files=prep['human_general']['files'] + [ALT_BACK])
+        prep['target_per_direction'] = {d: 12000 for d in prep['target_per_direction']}
     prep['human_general']['enabled'] = True
     prep['opus_filter']['clean_style'] = True
     prep['opus_sources']['ja-ne'] = [s for s in prep['opus_sources']['ja-ne'] if s['name'].startswith('TED')]
+    return cfg
+
+
+def write_rules(big: bool) -> dict:
+    with open(os.path.join(ROOT, 'pipeline', 'reboot_v2_rules.json'), encoding='utf-8') as f:
+        cfg = clean_rules(json.load(f), big)
+    with open(os.path.join(WORK, 'reboot_v2_rules.json'), 'w', encoding='utf-8') as f:
+        json.dump(cfg, f, ensure_ascii=False)
     return cfg
 
 
@@ -194,10 +207,6 @@ def prepare() -> None:
                 if m.isfile() and not re.search(r'\.gguf$|^build/|backup|_cache', m.name):
                     t.extract(m, WORK + '.new', filter='data')
         os.replace(WORK + '.new', WORK)
-    with open(os.path.join(ROOT, 'pipeline', 'reboot_v2_rules.json'), encoding='utf-8') as f:
-        cfg = clean_rules(json.load(f))
-    with open(os.path.join(WORK, 'reboot_v2_rules.json'), 'w', encoding='utf-8') as f:
-        json.dump(cfg, f, ensure_ascii=False)
     base = f'https://huggingface.co/{MODEL}/resolve/{REV}/'
     for fn in ('config.json', 'generation_config.json', 'modeling_plamo.py', 'special_tokens_map.json', 'tokenization_plamo.py', 'tokenizer.jsonl',
                'tokenizer_config.json', 'model.safetensors'):
@@ -205,8 +214,18 @@ def prepare() -> None:
     download(f'https://huggingface.co/{MODEL}-GGUF/resolve/{GGUF_REV}/plamo-3-translate-0.8b-Q4_K_M.gguf', os.path.join(HF, 'q4km.gguf'))
     log(f'材料とモデルをそろえました {time.time() - t0:.0f} 秒')
     import reboot_v2_pipeline as P
-    if not os.path.exists(os.path.join(BUILD, cfg['pipeline']['val_jsonl_name'])):
-        P.prepare_reboot_v1_data(WORK, os.path.join(TMP, 'x'), BUILD)
+    with open(os.path.join(WORK, 'pivot_human_alt_ja_vi.jsonl'), encoding='utf-8') as f, open(os.path.join(WORK, ALT_BACK), 'w', encoding='utf-8') as g:
+        for r in map(json.loads, filter(str.strip, f)):  # 人の訳なので、逆向きにも使える
+            g.write(json.dumps({**r, 'src_lang': r['tgt_lang'], 'tgt_lang': r['src_lang'], 'source': r['target'], 'target': r['source']}, ensure_ascii=False) + '\n')
+    for big in (True, False):  # 決まりのファイルは、ふつうの量のものを最後に残す
+        cfg, out = write_rules(big), BIG if big else BUILD
+        if os.path.exists(os.path.join(out, cfg['pipeline']['val_jsonl_name'])):
+            continue
+        os.makedirs(os.path.join(TMP, 'opus_cache'), exist_ok=True)
+        os.makedirs(out, exist_ok=True)
+        if not os.path.exists(os.path.join(out, 'opus_cache')):
+            os.symlink(os.path.join(TMP, 'opus_cache'), os.path.join(out, 'opus_cache'))
+        P.prepare_reboot_v1_data(WORK, os.path.join(TMP, 'x'), out)
     open(mark, 'w').close()
     log(f'学習データを作りました {time.time() - t0:.0f} 秒')
 
@@ -551,11 +570,17 @@ class Session:
         self.tok = AutoTokenizer.from_pretrained(HF, trust_remote_code=True)
         self.stops = sorted({self.tok.eos_token_id, self.tok.convert_tokens_to_ids('<|plamo:tag|>')} - {None})
         self.rows = {k: read_jsonl(os.path.join(BUILD, self.pipe[f])) for k, f in (('p1', 'train_phase1_jsonl'), ('p2', 'train_phase2_jsonl'), ('val', 'val_jsonl_name'))}
+        big = os.path.join(BIG, self.pipe['train_phase1_jsonl'])
+        self.rows['big'] = read_jsonl(big) if os.path.exists(big) else self.rows['p1']
+        if run.get('rows_max'):  # 手元の試験では行を減らす
+            self.rows = {k: v[::max(1, len(v) // run['rows_max'])] for k, v in self.rows.items()}
         self.enc = Encoder(P, self.tok, self.rows['p1'])
         self.dev = LS.dev_items(P, WORK, BUILD, self.pipe, {**LS.DEFAULTS, **((self.cfg['training']).get('lora_strength') or {}), 'general_per_dir': 400})
         field = self.field_items()
         self.held = {(x['sl'], x['tl'], x['src']) for x in field}
         self.dev += field
+        seen = {norm(x[k]) for x in self.dev for k in ('src', 'ref')}  # 開発用の問題と同じ文は学ばせない（ふつうの量のほうは、問題を選ぶときに除いてある）
+        self.rows['big'] = [r for r in self.rows['big'] if not {norm(r['source']), norm(r['target'])} & seen]
         if run.get('dev_max'):  # 手元の試験では問題を減らす
             self.dev = self.dev[::max(1, len(self.dev) // run['dev_max'])]
         self.max_new = int(run.get('max_new', 256))
@@ -625,9 +650,11 @@ class Session:
         return out
 
     # ---- 学習
-    def general_rows(self, rows: list, mode: str, own: dict) -> list:
-        """一般文（TED）の扱い: human = 人の訳のまま / self = 元のモデル自身の訳に置き換え / none = 使わない / both = 両方。"""
-        if mode == 'human':
+    def general_rows(self, ph: str, mode: str, own: dict) -> list:
+        """一般文の扱い。TED を human = 人の訳のまま / self = 元のモデル自身の訳に置き換え / none = 使わない / both = 両方。
+        more = 人の訳（会話集・ALT・SMOL）をほぼ全部足す / pure = more から TED を外す（どちらも Phase 1 の行を増やす）。"""
+        rows = self.rows['big' if ph == 'p1' and mode in ('more', 'pure') else ph]
+        if mode in ('human', 'more'):
             return rows
         out = []
         for r in rows:
@@ -713,7 +740,7 @@ class Session:
         batches = []
         for v in self.pad:
             h, bs = v[ph], []
-            rows = self.general_rows(self.rows[ph], v['general'], own) if h else []
+            rows = self.general_rows(ph, v['general'], own) if h else []
             for ep in range(int(h['epochs']) if h else 0):
                 bs += self.M.pack(self.enc.epoch(rows, v['form'], off, ep, v['ctx'], v['seed']), LENGTH, LANES, random.Random(v['seed'] * 100 + ep))
             batches.append(bs)
@@ -933,6 +960,7 @@ def main(argv: list) -> int:
         return supervise()
     global LANES, LENGTH
     run = next(r for r in read_plan()['runs'] if r['id'] == argv[1])
+    run.update(json.loads(os.environ.get('TPU_TEST') or '{}'))  # 手元の試験で小さくするとき
     LANES, LENGTH = int(run.get('lanes', LANES)), int(run.get('length', LENGTH))
     prepare()
     Session(resolve(run)).go()

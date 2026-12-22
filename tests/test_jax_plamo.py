@@ -140,7 +140,7 @@ def test_plan_is_valid():
         assert 1 <= len(r['variants']) <= 8 and len({v['name'] for v in r['variants']}) == len(r['variants'])
         for v in r['variants']:
             m = T.merged(v)
-            assert set(v) <= set(T.DEFAULT) | {'name', 'from'} and m['form'] in ('train', 'app', 'mix') and m['general'] in ('human', 'self', 'none', 'both')
+            assert set(v) <= set(T.DEFAULT) | {'name', 'from'} and m['form'] in ('train', 'app', 'mix') and m['general'] in ('human', 'self', 'none', 'both', 'more', 'pure')
             assert all(set(v.get(p) or {}) <= set(T.DEFAULT[p] or T.OPTIONAL[p]) for p in T.PHASES)
 
 

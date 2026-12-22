@@ -201,8 +201,9 @@ def _block(h, w, ab, scale, cs, mask, key, p, kv=None, at=None):
 LAYER_KEYS = ['qkv', 'o', 'up', 'down', *NORMS]
 
 
-def hidden(base, lora, scale, ids, cs, mask, key=None, p=0.0, noise=None, remat=False):
-    """最後の正規化までの隠れ状態。ids [B, T]、cs [2, B, T, 2, HD]、mask [B, T, T]（見てよい所が真）。"""
+def hidden(base, lora, scale, ids, cs, mask, key=None, p=0.0, noise=None, remat=''):
+    """最後の正規化までの隠れ状態。ids [B, T]、cs [2, B, T, 2, HD]、mask [B, T, T]（見てよい所が真）。
+    remat = 学習で途中の値をどこまで残すか。'' = 全部残す（速い・メモリを使う）、'dots' = 掛け算の結果だけ、'full' = 残さず計算し直す。"""
     h = base['embed'][ids]
     if noise is not None:
         h = h + noise.astype(h.dtype)
@@ -212,7 +213,8 @@ def hidden(base, lora, scale, ids, cs, mask, key=None, p=0.0, noise=None, remat=
         w, ab, full, k = xs
         return _block(h, w, ab, scale, cs[full], mask, k, p)[0], None
     xs = ({k: base[k] for k in LAYER_KEYS}, lora, jnp.asarray(FULL), keys)
-    h, _ = jax.lax.scan(jax.checkpoint(body) if remat else body, h, xs)
+    pol = {'dots': jax.checkpoint_policies.dots_with_no_batch_dims_saveable, 'full': None}
+    h, _ = jax.lax.scan(jax.checkpoint(body, policy=pol[remat]) if remat else body, h, xs)
     return _rms(h, base['norm'], 1.0)
 
 
@@ -296,7 +298,7 @@ def pack_ctx(b, ropes):
     return cs, mask | jnp.eye(T, dtype=bool)[None]
 
 
-def pack_nll(base, lora, scale, ropes, b, key=None, p=0.0, neft=0.0, remat=False, chunk=0):
+def pack_nll(base, lora, scale, ropes, b, key=None, p=0.0, neft=0.0, remat='', chunk=0):
     """束の各位置の負の対数確率 [B, T] （数えるのは b['w'] が 1 の所）。neft = NEFTune の強さ（文の長さごとに HF と同じ大きさ）。"""
     cs, mask = pack_ctx(b, ropes)
     noise = None

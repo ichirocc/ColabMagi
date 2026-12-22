@@ -10,6 +10,7 @@ GitHub の今の計画を読み直し、足された run があれば続ける�
   python runner/tpu_train.py run <id>    1 つの run（子）
 """
 import collections
+import functools
 import glob
 import hashlib
 import json
@@ -19,6 +20,7 @@ import re
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 import traceback
 import urllib.request
@@ -67,7 +69,7 @@ def tpu_env() -> dict | None:
         if pkg and not pip('-U', pkg):
             continue
         try:
-            r = subprocess.run([sys.executable, '-c', code], env=e, capture_output=True, text=True, timeout=400)
+            r = subprocess.run([sys.executable, '-c', code], env=e, capture_output=True, text=True, timeout=240)
         except subprocess.TimeoutExpired:
             log('TPU の確認が時間切れ', pkg)
             continue
@@ -88,7 +90,9 @@ def supervise() -> int:
     limit = float(os.environ.get('TPU_LIMIT_H', '7.6')) * 3600
     os.makedirs(OUT, exist_ok=True)
     os.makedirs(TMP, exist_ok=True)
-    pip('gguf', 'sacrebleu', 'sentencepiece', 'safetensors', 'numba')
+    if not os.environ.get('TPU_FAKE'):
+        for pkg in ('transformers==5.27.1', 'gguf', 'sacrebleu', 'sentencepiece', 'safetensors', 'numba'):  # 1 つが失敗しても、ほかは入れる
+            pip(pkg)
     env = {**os.environ, 'JAX_PLATFORMS': 'cpu'} if os.environ.get('TPU_FAKE') else tpu_env()
     if env is None:
         log('TPU が使えないので終わります')
@@ -104,11 +108,14 @@ def supervise() -> int:
             with open(os.path.join(OUT, f'log_{rid}.txt'), 'a', encoding='utf-8') as lf:
                 p = subprocess.Popen([sys.executable, '-u', os.path.join(root, 'runner', 'tpu_train.py'), 'run', rid], env=env, cwd=root,
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                stop = threading.Timer(min(3600 * float(plan.get('run_max_h', 2.5)), t0 + limit - time.time()), p.kill)  # 固まったら打ち切って次へ
+                stop.start()
                 for ln in p.stdout:
                     lf.write(ln)
                     if '\r' not in ln:
                         print(ln, end='', flush=True)
                 rc = p.wait()
+                stop.cancel()
             log(f'===== run {rid} 終了コード {rc}')
             if rc == 0:
                 state['done'].append(rid)
@@ -340,12 +347,15 @@ class Chips:
     # ---- 学習の 1 歩（kind: sft = 訳の損失、cpo = 正しい訳と誤った訳の対）
     def step(self, kind, base, lora, opt, b, hp, s):
         jax, jnp, M = self.jax, self.jnp, self.M
+        name, args = 'step_' + kind, (base, lora, opt, self.ropes, b, hp, s)
+        if name in self.fns:
+            return self.fns[name](*args)
 
-        def f(base, lora, opt, ropes, b, hp, s):
+        def f(remat, base, lora, opt, ropes, b, hp, s):
             key = jax.random.fold_in(jax.random.key(hp['seed'], impl='rbg'), s)
 
             def loss(l):
-                nll = M.pack_nll(base, l, hp['scale'], ropes, b, key, hp['drop'], hp['neft'], chunk=128)
+                nll = M.pack_nll(base, l, hp['scale'], ropes, b, key, hp['drop'], hp['neft'], remat, chunk=128)
                 if kind == 'cpo':
                     return M.cpo_loss(nll, b, PAIRS, hp['beta'], hp['nll'])[0]
                 return (nll * b['w']).sum() / jnp.maximum(b['w'].sum(), 1.0)
@@ -353,7 +363,17 @@ class Chips:
             r = M.lr_at(s, hp['total'], hp['warm'])
             lora, opt, gn = M.adamw(lora, g, opt, hp['lr'] * r, hp['lr'] * hp['ratio'] * r, hp['wd'], hp['clip'], on=(s < hp['total']).astype(jnp.float32))
             return lora, opt, v
-        return self.each('step_' + kind, f)(base, lora, opt, self.ropes, b, hp, s)
+        # 途中の値を残すほど速い。空いているメモリに収まる作りのうち、いちばん速いものを使う
+        st = [d.memory_stats() or {} for d in self.devs]
+        free = min(m.get('bytes_limit', 1 << 60) - m.get('bytes_in_use', 0) for m in st)
+        for remat in ('', 'dots', 'full'):
+            t = time.time()
+            fn = self.each(name + remat, functools.partial(f, remat)).lower(*args).compile()
+            need = getattr(fn.memory_analysis(), 'temp_size_in_bytes', None) or 1 << 60  # 分からないときは、いちばん控えめな作りにする
+            log(f"[{kind}] 作り方 {remat or 'none'}: 作業用 {need / 2**30:.1f} GB・空き {min(free / 2**30, 999):.1f} GB・コンパイル {time.time() - t:.0f} 秒")
+            if need < 0.9 * free or remat == 'full':
+                self.fns[name] = fn
+                return fn(*args)
 
     def feed(self, batches: list, i: int):
         """i 番目の束を各台へ。束が尽きた台には空の束を渡す。"""
@@ -408,10 +428,15 @@ class Chips:
         out = [[None] * len(p) for p in prompts]
         st = np.asarray(sorted(stops), np.int32)
         jobs = []
-        for k in range(0, max(map(len, prompts)), bs):
+        k, most = 0, max(map(len, prompts))
+        while k < most:
             part = [o[k:k + bs] for o in order]
-            long = max((len(prompts[d][i]) for d in range(self.n) for i in part[d]), default=1)
-            P_ = next(b for b in BUCKETS if b >= long)
+            fit = lambda: next(b for b in BUCKETS if b >= max((len(prompts[d][i]) for d in range(self.n) for i in part[d]), default=1))
+            if fit() > 256 and bs > 32:  # 長い入力はメモリを使うので、1 度に訳す数を半分にする（以降はずっと長い）
+                bs //= 2
+                part = [o[k:k + bs] for o in order]
+            P_ = fit()
+            k += bs
             x = [M.left_pad([prompts[d][i] for i in part[d]] + [[int(st[0])]] * (bs - len(part[d])), P_) for d in range(self.n)]
             fn = self.each(f'gen{P_}_{max_new}_{bs}', lambda base, lora, scale, ropes, ids, n: M.generate(base, lora, scale, ropes, ids, n, jnp.asarray(st), max_new))
             jobs.append((part, fn(base, lora, scale, self.ropes, self.put([a for a, _ in x]), self.put([b for _, b in x]))))

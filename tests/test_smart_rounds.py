@@ -3,6 +3,8 @@ import json
 import os
 import sys
 
+import pytest
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'pipeline'))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'runner'))
 import reboot_v2_pipeline as P  # noqa: E402
@@ -96,3 +98,89 @@ def test_round_with_only_annealing_adopted_still_goes_to_gate():
     assert not rs.round_changed_weights({'cpo_adopted': False, 'opsd_adopted': False})
     assert rs.round_changed_weights({'cpo_adopted': False, 'opsd_adopted': False, 'annealing_adopted': True})
     assert rs.round_changed_weights({'opsd_adopted': True})
+
+
+def _round_dirs(tmp_path, **weights):
+    for n, t in weights.items():
+        (tmp_path / n).mkdir(exist_ok=True)
+        (tmp_path / n / 'adapter_config.json').write_text('{}')
+        (tmp_path / n / 'adapter_model.safetensors').write_text(t)
+    return lambda n: (tmp_path / n / 'adapter_model.safetensors').read_text()
+
+
+def test_round_after_promotion_starts_from_the_new_production(tmp_path):
+    """昇格のあとのラウンドが、昇格前の古い「最良」（12/20 のラウンド 1）から始まっていた不具合。"""
+    w = _round_dirs(tmp_path, adapter_reboot_v2='R7', adapter_reboot_v2_best='R1', adapter_production_current='R6=本番')
+    rd = {'rounds': 7, 'best': {'score': [-1, 0, 0, 0.144], 'round': 1, 'label': 'ラウンド 1'}, 'no_improve': 5, 'last_is_best': False}
+    assert R._sync_best_with_production(str(tmp_path), rd, P)
+    R._restore_best_if_worse(str(tmp_path), rd)
+    assert w('adapter_reboot_v2') == w('adapter_reboot_v2_best') == 'R6=本番' and rd['best']['label'] == R.PROD_LABEL and rd['no_improve'] == 0
+    # 本番が同じまま: 良い候補ができたら、次はそこから始める
+    (tmp_path / 'adapter_reboot_v2' / 'adapter_model.safetensors').write_text('R8')
+    R._track_best(str(tmp_path), rd, [-1, 0, 3, 0.5])
+    assert not R._sync_best_with_production(str(tmp_path), rd, P) and w('adapter_reboot_v2_best') == 'R8' and rd['last_is_best']
+
+
+def test_first_round_after_full_training_keeps_the_trained_candidate_as_best(tmp_path):
+    w = _round_dirs(tmp_path, adapter_reboot_v2='学習直後', adapter_reboot_v2_best='学習直後', adapter_production_current='本番')
+    rd = {'rounds': 0, 'best': {'score': [-2, 0, 0, 0.0], 'round': 0, 'label': '学習直後'}, 'last_is_best': True}
+    assert not R._sync_best_with_production(str(tmp_path), rd, P) and w('adapter_reboot_v2_best') == '学習直後' and rd['prod_sig']
+
+
+def test_start_strength_only_for_the_named_production(tmp_path, monkeypatch):
+    import lora_strength as LS
+    baked = []
+    monkeypatch.setattr(LS, 'bake', lambda d, s: baked.append((os.path.basename(d), s)))
+    _round_dirs(tmp_path, adapter_reboot_v2='x', adapter_production_current='本番')
+    rd = {'rounds': 7, 'last_is_best': False}
+    R._sync_best_with_production(str(tmp_path), rd, P)
+    cfg = {'training': {'lora_strength': {'round_start': {'production_sig': rd['prod_sig'], 'strength': 0.8}}}}
+    assert R._weaken_start(str(tmp_path), rd, cfg) == 0.8 and baked == [('adapter_reboot_v2', 0.8)]
+    assert R._weaken_start(str(tmp_path), {**rd, 'prod_sig': '次の本番'}, cfg) == 1.0  # 下げた重みから育てた本番は、もう下げない
+    assert R._weaken_start(str(tmp_path), {**rd, 'last_is_best': True}, cfg) == 1.0  # 良い候補から続けるラウンドでは下げない
+    assert R._weaken_start(str(tmp_path), {**rd, 'best': {'label': 'ラウンド 8'}}, cfg) == 1.0
+    assert R._weaken_start(str(tmp_path), rd, {}) == 1.0 and len(baked) == 1
+
+
+def test_forgotten_rows_come_back_with_weights_untouched(tmp_path):
+    """いまの重みで損失が本番より大きくなった行だけを、差の大きい順・方向を交互に選ぶ。重みは元のまま。"""
+    torch = pytest.importorskip('torch')
+    pytest.importorskip('peft')
+    from peft import LoraConfig, get_peft_model, get_peft_model_state_dict
+    from safetensors.torch import save_file
+    from transformers import LlamaConfig, LlamaForCausalLM
+    torch.manual_seed(0)
+    base = LlamaForCausalLM(LlamaConfig(vocab_size=64, hidden_size=32, intermediate_size=48, num_hidden_layers=1, num_attention_heads=2))
+    model = get_peft_model(base, LoraConfig(r=4, target_modules=['q_proj', 'v_proj', 'mlp.down_proj'], task_type='CAUSAL_LM'))
+    rows = [{'src_lang': a, 'tgt_lang': b, 'source': f's{i}', 'target': f't{i}'} for i, (a, b) in enumerate([('ne', 'ja'), ('ja', 'vi')] * 6)]
+    ids = {f's{i}': [3 + i, 20 + i, 40 + i] for i in range(12)}
+
+    def tok_fn(r, is_train=True, phase_parity=0):
+        assert is_train is False  # 用語集を落とす癖は、損失を比べるときは使わない
+        x = ids[r['source']]
+        return {'input_ids': x, 'attention_mask': [1] * 3, 'labels': [-100, *x[1:]]}
+    # 本番 = 今の重みから、奇数番目の行の正解だけ当てやすくしたもの（数歩だけ学習）
+    start = {k: v.clone() for k, v in get_peft_model_state_dict(model).items()}
+    opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=0.05)
+    col = lambda fs: {k: torch.tensor([f[k] for f in fs]) for k in ('input_ids', 'attention_mask', 'labels')}
+    for _ in range(30):
+        model(**col([tok_fn(rows[i], is_train=False) for i in (1, 2, 3)])).loss.backward()
+        opt.step()
+        opt.zero_grad()
+    save_file({k: v.contiguous() for k, v in get_peft_model_state_dict(model).items()}, str(tmp_path / 'adapter_model.safetensors'))
+    from peft import set_peft_model_state_dict
+    set_peft_model_state_dict(model, start)
+    model.train()
+    got = P._forgotten_rows(model, rows + [rows[2]], str(tmp_path), tok_fn, col, {'max_rows': 3, 'min_gap': 0.3, 'max_tokens': 12}, False, False,
+                            leak_keys={('ja', 'vi', 's1')})
+    assert {r['source'] for r in got[:2]} == {'s2', 's3'} and all(r['source'] != 's1' for r in got)  # 評価と重なる行は使わない
+    assert got[0]['src_lang'] != got[1]['src_lang'] and len(got) <= 3 and set(got[0]) == {'src_lang', 'tgt_lang', 'source', 'target'}
+    now = get_peft_model_state_dict(model)
+    assert all(torch.equal(now[k], start[k]) for k in start) and model.training
+    assert P._forgotten_rows(model, rows, str(tmp_path / 'none'), tok_fn, col, {'max_rows': 3}, False, False) == []
+
+
+def test_recover_step_is_on_in_rules():
+    rules = json.load(open(os.path.join(os.path.dirname(__file__), '..', 'pipeline', 'reboot_v2_rules.json'), encoding='utf-8'))
+    rc = rules['training']['phase4_annealing']['recover']
+    assert rc['enabled'] and 0 < rc['max_rows'] <= 3000 and rc['min_gap'] > 0

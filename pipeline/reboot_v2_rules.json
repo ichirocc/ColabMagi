@@ -8795,7 +8795,10 @@
       "min_per_dir": 15,
       "weights": {"general": 1.0, "app": 1.0, "care": 1.0},
       "max_drop": {"app": 0.5, "care": 0.5},
-      "min_gain": 0.2
+      "min_gain": 0.2,
+      "in_rounds": false,
+      "round_start": {"production_sig": "d6562e56f62d5be0", "strength": 0.8},
+      "_comment_round_start": "強化ラウンドでは最後に下げず、始めに 1 度だけ下げる。最後に下げるだけだと現場の言い方（FieldReg-48）も落ちて判定に通らないと分かったため、下げてから CPO と仕上げで取り戻す。production_sig = この本番（adapter_production_current の重みの指紋）から始めるときだけ効く"
     },
     "phase3_cpo": {
       "enabled": true,
@@ -8877,6 +8880,8 @@
         {"file": "pivot_human_smol_ja_ne.jsonl", "max_rows": 275},
         {"file": "human_phrases_app_ja_ne.jsonl", "max_rows": 1200, "rotate": true}
       ],
+      "recover": {"enabled": true, "max_rows": 1500, "min_gap": 0.05},
+      "_comment_recover": "強化ラウンドの仕上げに足す「忘れた文」。介護の学習データのうち、CPO のあとの重みでの損失が本番より min_gap（1 語あたり）以上大きい行を、差の大きい順に max_rows まで",
       "_comment_extra_files": "pivot_human_* = 英語を軸に突き合わせた公開の人訳（一般文）。human_phrases_app = アプリの会話集（オーナーの定型文と教材の日ネ対訳）。rotate は強化ラウンドごとに続きの所を使う。悪化したら該当の行を消せばその分だけ外れる"
     }
   },

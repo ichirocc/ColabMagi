@@ -3022,6 +3022,79 @@ def _annealing_extra_rows(work_dir: str, ann_cfg: dict, leak_keys: set | None = 
     return out
 
 
+def _forgotten_rows(model, rows: list, ref_dir: str, tok_fn, collator, rc: dict, use_bf16: bool, has_cuda: bool, leak_keys: set | None = None) -> list:
+    """仕上げ（Phase 4）に足す「忘れた文」。学習データの rows のうち、いまの重みでの損失（1 語あたり）が基準のアダプター
+    （ref_dir = 本番）より min_gap 以上大きい行を、差の大きい順に max_rows まで返す（方向が偏らないよう 1 行ずつ取る）。
+    追加学習の強さを下げてから始めるラウンドや CPO で一緒に落ちた現場の言い方を、仕上げで思い出させるため。評価の問題は使わない。
+    重みは必ず元に戻す。読めない・計算できないときは空（仕上げは続ける）。"""
+    import os, unicodedata
+    import torch
+    from peft import get_peft_model_state_dict, set_peft_model_state_dict
+    from safetensors.torch import load_file
+    def _n(t):
+        return re.sub(r'\s+', ' ', unicodedata.normalize('NFKC', t or '')).strip()
+    ref_p, cap, gap_min = os.path.join(ref_dir, 'adapter_model.safetensors'), int(rc.get('max_rows', 0)), float(rc.get('min_gap', 0.05))
+    if not rows or cap <= 0 or not os.path.isfile(ref_p):
+        return []
+    uniq = {}
+    for r in rows:
+        k, back = (r['src_lang'], r['tgt_lang'], _n(r['source'])), (r['tgt_lang'], r['src_lang'], _n(r['target']))
+        if not (leak_keys and (k in leak_keys or back in leak_keys)):
+            uniq.setdefault(k, r)
+    rows = list(uniq.values())
+    feats = [tok_fn(r, is_train=False) for r in rows]
+    # 長さの近い行をまとめ、1 束の大きさ（行数 × いちばん長い行）を max_tokens 以下にする
+    lim, batches = int(rc.get('max_tokens', 4096)), []
+    for i in sorted(range(len(rows)), key=lambda i: len(feats[i]['input_ids'])):
+        if batches and (len(batches[-1]) + 1) * len(feats[i]['input_ids']) <= lim:
+            batches[-1].append(i)
+        else:
+            batches.append([i])
+    dev, was_training = next(model.parameters()).device, model.training
+    cur = {k: v.detach().cpu().clone() for k, v in get_peft_model_state_dict(model).items()}
+
+    def _losses():
+        out = [0.0] * len(rows)
+        with torch.no_grad():
+            for ix in batches:
+                b = {k: v.to(dev) for k, v in collator([feats[i] for i in ix]).items()}
+                with torch.amp.autocast('cuda', dtype=torch.bfloat16, enabled=(has_cuda and use_bf16)):
+                    lg = model(input_ids=b['input_ids'], attention_mask=b['attention_mask']).logits
+                lab = b['labels'][:, 1:]
+                ce = torch.nn.functional.cross_entropy(lg[:, :-1].float().transpose(1, 2), lab, ignore_index=-100, reduction='none')
+                for i, v in zip(ix, (ce.sum(1) / (lab != -100).sum(1).clamp(min=1)).tolist()):
+                    out[i] = v
+                del lg, ce
+        return out
+
+    try:
+        model.eval()
+        now = _losses()
+        set_peft_model_state_dict(model, load_file(ref_p))
+        ref = _losses()
+    except (torch.cuda.OutOfMemoryError, RuntimeError, ValueError, KeyError) as e:
+        print(f'⚠️ [Phase4:Annealing] 忘れた文を探せませんでした（この分は入りません）: {type(e).__name__}: {str(e)[:160]}', flush=True)
+        return []
+    finally:
+        set_peft_model_state_dict(model, cur)
+        model.train(was_training)
+        if has_cuda:
+            torch.cuda.empty_cache()
+    by = {}
+    for i, r in enumerate(rows):
+        if now[i] - ref[i] >= gap_min:
+            by.setdefault(f"{r['src_lang']}->{r['tgt_lang']}", []).append((now[i] - ref[i], i))
+    qs = [sorted(v, reverse=True) for _, v in sorted(by.items())]
+    picked = [q[j][1] for j in range(max(map(len, qs), default=0)) for q in qs if j < len(q)][:cap]
+    n_dir = {}
+    for i in picked:
+        k = f"{rows[i]['src_lang']}->{rows[i]['tgt_lang']}"
+        n_dir[k] = n_dir.get(k, 0) + 1
+    print(f'🧠 [Phase4:Annealing] 忘れた文: 介護の学習データ {len(rows)} 行の損失は 本番 {sum(ref) / len(ref):.3f} → いま {sum(now) / len(now):.3f}。'
+          f'{gap_min:g} 以上離れた {sum(map(len, qs))} 行から {len(picked)} 行を仕上げに足します {n_dir}', flush=True)
+    return [{'src_lang': rows[i]['src_lang'], 'tgt_lang': rows[i]['tgt_lang'], 'source': rows[i]['source'], 'target': rows[i]['target']} for i in picked]
+
+
 def _add_prompt_history(rows: list, frac: float, seed: int = 20261222, max_chars: int = 40) -> list:
     """アプリの形で学習するとき、日本語とネパール語の行の割合 frac に「前の会話」を 1〜3 組付ける（アプリが履歴を付けるのはこの方向だけ）。
     履歴は同じ方向の短い行から選ぶ。学習するのは今の文の訳だけで、履歴は見せるだけ。学習用の形（train）のときは何もしない。"""
@@ -4404,11 +4477,19 @@ def train_reboot_v1(
             _ann_fn = pipe.get('annealing_file', '')
             _ann_path = os.path.join(work_dir, _ann_fn) if _ann_fn else ''
             if ann_cfg.get('enabled', False) and (not cpo_only or ann_cfg.get('in_rounds', True)) and _ann_path and os.path.isfile(_ann_path):
+                _ann_leak = leak_keys_for_annealing(work_dir, pipe)
+                _ann_extra = _annealing_extra_rows(work_dir, ann_cfg, _ann_leak)
+                _rec_cfg = ann_cfg.get('recover') or {}
+                if cpo_only and _rec_cfg.get('enabled', False):
+                    with open(P2_JSONL, encoding='utf-8') as _f:  # 介護の文だけ（ウェブや字幕から集めた opus_* は思い出させない）
+                        _care = [r for r in (json.loads(_ln) for _ln in _f if _ln.strip()) if not str(r.get('domain') or '').startswith('opus')]
+                    _ann_extra += _forgotten_rows(model, _care, os.path.join(work_dir, 'adapter_production_current'), tok_fn, collator,
+                                                  _rec_cfg, use_bf16, has_cuda, _ann_leak)
+                    del _care
                 cpo_info['annealing'] = _run_phase4_annealing(
                     model, _ann_path, ann_cfg, tok_fn, collator, ds_val, _eval_val_loss_for_cpo, out_dir,
                     per_dev_bs, grad_accum, use_bf16, has_cuda, cpu_workers, ta_params,
-                    leak_keys=leak_keys_for_annealing(work_dir, pipe),
-                    extra_rows=_annealing_extra_rows(work_dir, ann_cfg, leak_keys_for_annealing(work_dir, pipe)))
+                    leak_keys=_ann_leak, extra_rows=_ann_extra)
                 if cpo_info['annealing'].get('adopted'):
                     final_loss = cpo_info['annealing']['post']
             del p2_backup_sd
@@ -5142,8 +5223,11 @@ def run_smart_loop_and_triage(
 
     # [ColabMagi 2026-12-22] 追加学習を効かせる強さの調整: 学習の採否は介護文の検証損失だけで決めていて、一般文の低下が見えない。
     # 開発用の問題（学習にも判定にも使わない）で強さごとに訳し、介護文を落とさずに一般文が戻る強さを重みに焼き込んでから判定へ進む
+    # 強化ラウンドでは行わない（in_rounds: false）: 出発点の強さは決まっていて、学習のあとにまた下げると取り戻した現場の言い方が落ちるため
     strength_info = None
-    if (tr_cfg.get('lora_strength') or {}).get('enabled', False):
+    _ls_cfg = tr_cfg.get('lora_strength') or {}
+    _ls_round = int((_read_json_safe(os.path.join(work_dir, 'distill_rounds.json')) or {}).get('rounds') or 0)
+    if _ls_cfg.get('enabled', False) and (_ls_round == 0 or _ls_cfg.get('in_rounds', True)):
         try:
             import importlib, sys
             _here = os.path.dirname(os.path.abspath(__file__))

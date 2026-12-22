@@ -369,6 +369,43 @@ def _maybe_start_from_production(work_dir: str, rd: dict, cfg: dict) -> None:
     print('🏛️ [強化ラウンド] 最初のラウンドは本番の重みから始めます（学習し直した候補は最良候補として保持済み・判定の良いほうを残す）')
 
 
+PROD_LABEL = '本番'
+
+
+def _sync_best_with_production(work_dir: str, rd: dict, P) -> bool:
+    """本番が前のラウンドのあとで新しくなっていたら（昇格した）、「最良の候補」を今の本番に置き換え、次のラウンドは本番から始める。
+    判定の良さは「そのときの本番との差」なので、本番が変われば前の最良とは比べられない。
+    2026-12-22 に見つけた不具合: 合格した候補は最良として残らず、昇格のあとのラウンドも昇格前の古い候補（12/20 のラウンド 1）から
+    始まっていたため、改善が積み上がらなかった。"""
+    prod = 'adapter_production_current'
+    if not hasattr(P, '_adapter_sig') or not os.path.isfile(os.path.join(work_dir, prod, 'adapter_config.json')):
+        return False
+    sig, old = P._adapter_sig(work_dir, prod), rd.get('prod_sig')
+    rd['prod_sig'] = sig
+    if sig == old or (old is None and not rd.get('rounds')):  # 変わっていない / 一から学習した直後（最初のラウンドの決まりに従う）
+        return False
+    dst = os.path.join(work_dir, BEST_ADAPTER)
+    shutil.rmtree(dst, ignore_errors=True)
+    shutil.copytree(os.path.join(work_dir, prod), dst)
+    # 本番どうしを比べたときの判定の良さ = 「昇格の決め手なし」の 1 件だけで、差はすべて 0
+    rd.update(best={'score': [-1, 0, 0, 0.0], 'round': int(rd.get('rounds', 0)), 'label': PROD_LABEL}, no_improve=0, last_is_best=False)
+    print('🏛️ [強化ラウンド] 本番が新しくなっているので、ここからは今の本番を出発点にします')
+    return True
+
+
+def _weaken_start(work_dir: str, rd: dict, cfg: dict) -> float:
+    """本番から始めるラウンドで、追加学習の強さを下げてから学習を始める（rules training.lora_strength.round_start）。
+    強さを下げると一般文の力が戻り、同時に落ちる現場の言い方は、いまのモデルが間違えたペアを選ぶ CPO と仕上げの学習で取り戻す。
+    production_sig の本番だけに効く（下げた重みから育てた候補が次の本番になったとき、もう一度下げないため）。"""
+    rs = ((cfg.get('training') or {}).get('lora_strength') or {}).get('round_start') or {}
+    s = float(rs.get('strength') or 1.0)
+    if s == 1.0 or rd.get('last_is_best', True) or (rd.get('best') or {}).get('label') != PROD_LABEL or rs.get('production_sig') != rd.get('prod_sig'):
+        return 1.0
+    importlib.import_module('lora_strength').bake(os.path.join(work_dir, 'adapter_reboot_v2'), s)
+    print(f'🎚️ [強化ラウンド] 追加学習の強さを {s:.2f} 倍に下げてから始めます（一般文の力を戻し、現場の言い方は学習で取り戻す）')
+    return s
+
+
 def _restore_best_if_worse(work_dir: str, rd: dict) -> None:
     """前のラウンドの判定が最良より悪ければ、最良の候補アダプターに戻してから次のラウンドを始める。"""
     if rd.get('last_is_best', True) or not rd.get('best'):
@@ -379,7 +416,10 @@ def _restore_best_if_worse(work_dir: str, rd: dict) -> None:
     dst = os.path.join(work_dir, 'adapter_reboot_v2')
     shutil.rmtree(dst, ignore_errors=True)
     shutil.copytree(src, dst)
-    print(f"↩️ [強化ラウンド] 前のラウンドは最良より悪かったので、最良の候補（{rd['best'].get('label')}）から始めます")
+    if rd['best'].get('label') == PROD_LABEL:
+        print('↩️ [強化ラウンド] 今の本番から始めます')
+    else:
+        print(f"↩️ [強化ラウンド] 前のラウンドは最良より悪かったので、最良の候補（{rd['best'].get('label')}）から始めます")
 
 
 def _want_next_round(cfg: dict, rd: dict, mine: dict, promoted: bool, plan: dict = None) -> bool:
@@ -476,9 +516,12 @@ def _run_one_impl(P, a, st, build, result, sync):
             if not os.path.isfile(src):
                 raise RuntimeError(f'{fn} がありません。先に prepare を実行してください')
             shutil.copy2(src, os.path.join(a.out_dir, fn))
-        rd = _read_rounds(a.work_dir)
+        rd, _cfg = _read_rounds(a.work_dir), P._load_rules_cfg(a.work_dir)
+        _sync_best_with_production(a.work_dir, rd, P)
         _restore_best_if_worse(a.work_dir, rd)
-        _maybe_start_from_production(a.work_dir, rd, P._load_rules_cfg(a.work_dir))
+        _maybe_start_from_production(a.work_dir, rd, _cfg)
+        _write_rounds(a.work_dir, rd)  # 途中で切れても、出発点の決まりを保管場所に残す
+        result['start_strength'] = _weaken_start(a.work_dir, rd, _cfg)
         rd['rounds'] = int(rd.get('rounds', 0)) + 1
         if sync and hasattr(P, '_RoundCkpt'):
             # 保管場所と直接やり取りできる環境（Colab）: CPO の各回・自己蒸留のあとに途中保存を送る。
@@ -520,6 +563,9 @@ def _run_one_impl(P, a, st, build, result, sync):
             except Exception as e:
                 print(f'⚠️ 蒸留用の誤訳採取を省略: {type(e).__name__}: {e}')
             plan = None
+            if promoted and hasattr(P, 'gate_round_score'):  # 合格した候補も最良として残す（承認を待つ間の次のラウンドはここから）
+                _track_best(a.work_dir, rd, P.gate_round_score(rep), P)
+                _write_rounds(a.work_dir, rd)
             if hasattr(P, 'plan_next_distill_round') and not promoted:
                 try:
                     plan = P.plan_next_distill_round(work_dir=a.work_dir, rep=rep)

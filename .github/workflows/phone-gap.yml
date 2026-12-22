@@ -1,7 +1,7 @@
 # スマホで動く形（4 ビット圧縮・アプリのプロンプト）と、学習・判定で使う形との差を GitHub の計算機（CPU）で測る。GPU の枠は使わない
 # 起動: tools/phone_gap_run.json を push する（key = 受け取る側の公開鍵、conds = 条件、shards = 分割数、sizes = 問題数）
 #   条件は「モデル-追加学習-プロンプト」: モデル f16（圧縮なし）/ q4km（アプリと同じ）、
-#   追加学習 lora（本番）/ cand（直近のラウンドの候補）/ none（なし）/ lora70・cand70（強さ 0.70 倍）、
+#   追加学習 lora（本番）/ cand（直近のラウンドの候補）/ phase（Phase 1 だけ終えた時点）/ none（なし）/ lora70・cand70（強さ 0.70 倍）、
 #   プロンプト train / app / app_hist
 # 公開リポジトリなので、問題文と訳は出さない: 入力は秘密の値で暗号化してキャッシュに、訳は公開鍵で暗号化して成果物に置く。
 #   点は手元で tools/phone_gap_cpu.py report で出す
@@ -40,7 +40,7 @@ jobs:
           print('matrix=' + json.dumps({'include': [{'cond': c, 'model': c.split('-')[0], 'lora': c.split('-')[1], 'form': c.split('-')[2], 'i': i}
                                                     for c in r['conds'] for i in range(r['shards'])]}))
           PY
-      - name: 評価の問題と本番の追加学習を取り出して暗号化
+      - name: 評価の問題と追加学習を取り出す
         run: |
           pip install -q -U kaggle six
           mkdir -p /tmp/in /tmp/pg && cd /tmp/in
@@ -50,12 +50,12 @@ jobs:
             '*eval_benchmark_care_ref_200.jsonl' '*eval_benchmark_field_regression.jsonl' '*eval_benchmark_field_regression_weak.jsonl' \
             '*eval_benchmark_glossary_50.jsonl' '*eval_benchmark_fresh_judge.jsonl' '*external_bench_flores200_devtest_4dir.jsonl.gz' \
             '*personal_lora_reboot_v2.gguf' '*external_bench_flores200_dev_4dir.jsonl.gz' '*human_phrases_dev_ja_ne.jsonl' \
-            '*build/reboot_v2_val.jsonl' '*build/reboot_v2_phase1_train.jsonl' '*build/reboot_v2_phase2_train.jsonl'
+            '*build/reboot_v2_val.jsonl' '*build/reboot_v2_phase1_train.jsonl' '*build/reboot_v2_phase2_train.jsonl' \
+            '*adapter_reboot_v2_phase1/adapter_*'
           W=$(dirname "$(find w -name personal_lora.gguf | head -1)")
           cp "$GITHUB_WORKSPACE/pipeline/reboot_v2_rules.json" "$W/"
           ls "$W" | wc -l
-          tar -czf in.tgz -C "$W" .
-          openssl enc -aes-256-cbc -pbkdf2 -iter 300000 -salt -pass env:KAGGLE_API_TOKEN -in in.tgz -out /tmp/pg/in.enc
+          echo "W=/tmp/in/$W" >> "$GITHUB_ENV"
       - name: 計算エンジン（llama.cpp）を作る
         run: |
           CMAKE_BUILD_PARALLEL_LEVEL=4 CMAKE_ARGS="-DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON" \
@@ -72,6 +72,11 @@ jobs:
             curl -fsSL --retry 5 -o "/tmp/hf/$f" "https://huggingface.co/$MODEL/resolve/$MODEL_REV/$f"; done
           PYTHONPATH="$V/gguf-py" python "$V/convert_hf_to_gguf.py" /tmp/hf --outtype f16 --outfile /tmp/pg/f16.gguf 2>&1 | tail -2
           curl -fsSL --retry 5 -o /tmp/pg/q4km.gguf "https://huggingface.co/$MODEL-GGUF/resolve/$GGUF_REV/plamo-3-translate-0.8b-Q4_K_M.gguf"
+          PYTHONPATH="$V/gguf-py" python "$V/convert_lora_to_gguf.py" "$W/adapter_reboot_v2_phase1" --base /tmp/hf --outtype f16 --outfile "$W/phase1.gguf" > /dev/null 2>&1
+          rm -rf "$W/adapter_reboot_v2_phase1"
+      - name: 問題と追加学習を暗号化して渡す
+        run: |
+          tar -cz -C "$W" . | openssl enc -aes-256-cbc -pbkdf2 -iter 300000 -salt -pass env:KAGGLE_API_TOKEN -out /tmp/pg/in.enc
           ls -la /tmp/pg
       - uses: actions/cache/save@v4
         with:
@@ -108,7 +113,7 @@ jobs:
           set -eo pipefail
           pip install -q /tmp/pg/wheel/*.whl numpy sacrebleu cryptography
           mkdir -p /tmp/w && openssl enc -d -aes-256-cbc -pbkdf2 -iter 300000 -pass env:KAGGLE_API_TOKEN -in /tmp/pg/in.enc | tar -xz -C /tmp/w
-          L=none; case "$LORA" in lora*) L=/tmp/w/personal_lora.gguf;; cand*) L=/tmp/w/personal_lora_reboot_v2.gguf;; esac
+          L=none; case "$LORA" in lora*) L=/tmp/w/personal_lora.gguf;; cand*) L=/tmp/w/personal_lora_reboot_v2.gguf;; phase*) L=/tmp/w/phase1.gguf;; esac
           case "$LORA" in *[0-9]) L="$L@0.${LORA//[a-z]/}";; esac
           ARGS=$(python -c "import json; r = json.load(open('tools/phone_gap_run.json')); print(' '.join(f'{k}={v}' for k, v in r['sizes'].items()), '$I/' + str(r['shards']))")
           grep -m1 'model name' /proc/cpuinfo

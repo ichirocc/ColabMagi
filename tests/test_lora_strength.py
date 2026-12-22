@@ -1,6 +1,7 @@
 """追加学習を効かせる強さの調整（pipeline/lora_strength.py）を確かめる。"""
 import json
 import os
+import re
 import sys
 
 import pytest
@@ -58,7 +59,11 @@ def test_dev_items_skip_questions_seen_in_training(tmp_path):
 def test_rules_turn_the_step_on_and_loop_uses_it():
     rules = json.load(open(os.path.join(HERE, '..', 'pipeline', 'reboot_v2_rules.json'), encoding='utf-8'))
     sc = rules['training']['lora_strength']
-    assert sc['enabled'] and 1.0 in sc['grid'] and set(sc['max_drop']) == {'app', 'care'} and set(sc) - {'_note'} <= set(LS.DEFAULTS)
+    own = {'in_rounds', 'round_start'}  # 強化ラウンドの決まり（読むのは run_stage.py と改善ループ）
+    assert sc['enabled'] and 1.0 in sc['grid'] and set(sc['max_drop']) == {'app', 'care'}
+    assert {k for k in sc if not k.startswith('_')} - own <= set(LS.DEFAULTS)
+    assert sc['in_rounds'] is False and 0.5 <= sc['round_start']['strength'] <= 1.0
+    assert re.fullmatch(r'[0-9a-f]{16}', sc['round_start']['production_sig'])
     src = open(os.path.join(HERE, '..', 'pipeline', 'reboot_v2_pipeline.py'), encoding='utf-8').read()
     loop = src[src.index('def run_smart_loop_and_triage('):src.index('def _single_digit_words_ok(')]
     assert loop.index("import_module('lora_strength').calibrate(") < loop.index('shutil.copytree(BEST_ADAPTER_DIR, ADAPTER_DIR)') < loop.index('convert_lora_to_gguf.py')

@@ -4,6 +4,7 @@ import glob
 import json
 import os
 import sys
+import tarfile
 import textwrap
 import time
 
@@ -119,6 +120,24 @@ def test_gentle_retry_counts_as_newer(tmp_path):
     new = g['progress_all'](str(tmp_path))
     old = {'state': {'gs': 3000, 'layers': 24, 'has_ckpt': True}}
     assert ka.ahead(new, old) and not ka.ahead(old, new)
+
+
+def test_removing_the_judged_state_is_not_a_rollback(tmp_path):
+    # 仕上げの段の場所を空けるため、判定が済んだ学習の続き（last.ckpt）を消しても、保管場所の見張りが「巻き戻り」と見て捨てないこと
+    d = tmp_path / 'state'
+    d.mkdir()
+    (d / 'train_state.json').write_text(json.dumps({'gs': 49000, 'layers_changed': {'from': 12, 'to': 24}}))
+    for f in ('last.ckpt', 'best.ckpt', 'DONE'):
+        (d / f).write_text('49000' if f == 'DONE' else 'x')
+    old = ka.progress_all(str(tmp_path))
+    (d / 'GATED').write_text('{}')
+    (d / 'last.ckpt').unlink()
+    new = ka.progress_all(str(tmp_path))
+    assert new == old and not ka.ahead(old, new)
+    with tarfile.open(tmp_path / 'p.pack', 'w') as t:
+        t.add(d, arcname='state')
+    assert ka.pack_info(str(tmp_path / 'p.pack'))['progress'] == new  # 展開せずに読んでも同じ
+    assert ka.ahead(dict(new, state_s3a={'gs': 400, 'layers': 0, 'has_ckpt': True}), old)
 
 
 def test_one_crash_after_the_switch_is_not_the_end(tmp_path):

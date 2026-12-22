@@ -98,14 +98,19 @@ def build_entries_rl(data: str, rl_data: str, seed: int, replay_frac: float = 0.
     return pos + neg + real + sil, {'rl_pos': len(pos), 'rl_neg': len(neg), 'real_replay': len(real), 'silence': n_sil}
 
 
-def probe_batch_sec(model, enc_top, head, tok_vocab: int, candidates, vram_frac: float, lr_enc, lr_head, reserve: int = 0) -> float:
+def probe_batch_sec(model, enc_top, head, tok_vocab: int, candidates, vram_frac: float, reserve: int = 0) -> float:
     """一番長い発話（12秒）で埋めたバッチで 1 ステップ（順伝播・逆伝播・8bit AdamW）を回し、ピーク VRAM が
-    vram_frac × 全容量 に収まる最大の「バッチ秒数」を返す。reserve = 学習中に GPU に置く重みの平均（EMA）のバイト数（測定にも含める）。"""
+    vram_frac × 全容量 に収まる最大の「バッチ秒数」を返す。reserve = 学習中に GPU に置く重みの平均（EMA）のバイト数（測定にも含める）。
+    測るだけで、モデルは変えない: 学習率 0・勾配 0 で更新し、BatchNorm の統計も止める。12-23 までは雑音とでたらめな正解での更新が
+    重みに残り、学習の出発点が悪くなっていた（GPU の試しでは、仕上げの学習が文字の誤り 22% ではなく 56% から始まった）。"""
     dev = torch.device('cuda')
     total = torch.cuda.get_device_properties(0).total_memory
     model.to(dev)
     model.train()
-    opt = make_optimizer(enc_top, head, lr_enc, lr_head)
+    for m in model.modules():
+        if isinstance(m, torch.nn.modules.batchnorm._BatchNorm):
+            m.eval()
+    opt = make_optimizer(enc_top, head, 0.0, 0.0)
     held = torch.empty(reserve, dtype=torch.uint8, device=dev) if reserve else None  # noqa: F841  測定の間だけ場所を取る
     for sec in candidates:
         n = max(1, int(sec // 12))
@@ -119,6 +124,9 @@ def probe_batch_sec(model, enc_top, head, tok_vocab: int, candidates, vram_frac:
             with torch.autocast('cuda', dtype=torch.float16):
                 loss = am.loss_fn(model, (X, xl, Y, yl))
             loss.backward()
+            for p in (*enc_top, *head):
+                if p.grad is not None:
+                    p.grad.zero_()  # 桁あふれした勾配（inf）は、学習率 0 でも重みを NaN にする
             opt.step()
             opt.zero_grad(set_to_none=True)
             peak = torch.cuda.max_memory_allocated()
@@ -310,7 +318,7 @@ def main():
             tot_gib = torch.cuda.get_device_properties(0).total_memory / 2**30
             cands = [c for c in [1920, 1440, 1200, 960, 720, 600, 480, 360, 240, 180, 120, 60] if c <= tot_gib * a.vram_frac / 0.035]
             batch_sec = probe_batch_sec(model, enc_top, head, model.tokenizer.vocab_size,
-                                        cands or [60], a.vram_frac, a.lr_enc, a.lr_head, reserve=ema_bytes if ema_gpu else 0)
+                                        cands or [60], a.vram_frac, reserve=ema_bytes if ema_gpu else 0)
             model.cpu()
             torch.cuda.empty_cache()
             st['batch_gpu_gib'] = round(torch.cuda.get_device_properties(0).total_memory / 2**30, 1)
@@ -667,6 +675,7 @@ def main():
         log('💥 OOM: バッチを半分にして続きから再開してもらいます', msg)
         os._exit(EXIT_OOM)  # DDP の相手を待たずに即終了（相手は NCCL のタイムアウトで終わる）
 
+    model.train()  # 凍結した層は評価の形に（apply_freeze）。Lightning は始めに呼ばないので、続きからの学習では凍結した層の統計が動いていた
     try:
         trainer.fit(model, datamodule=dm, ckpt_path=ckpt if os.path.exists(ckpt) else None)
     except torch.cuda.OutOfMemoryError as e:

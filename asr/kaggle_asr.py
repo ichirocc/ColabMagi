@@ -30,7 +30,8 @@ def progress_all(store_dir):
     for sd in sorted(glob.glob(f'{store_dir}/state*')):
         if not os.path.isdir(sd):
             continue
-        p = {'gs': -1, 'layers': 0, 'status': '', 'data_id': '', 'has_ckpt': os.path.exists(f'{sd}/last.ckpt')}
+        # 判定が済んだ段（GATED）は、続きの保存を消してあることがある。「保存がまだ無い」とは数えない（数えると巻き戻しに見える）
+        p = {'gs': -1, 'layers': 0, 'status': '', 'data_id': '', 'has_ckpt': os.path.exists(f'{sd}/last.ckpt') or os.path.exists(f'{sd}/GATED')}
         try:
             st = json.load(open(f'{sd}/train_state.json'))
             p['gs'] = int(st.get('gs', -1))
@@ -438,6 +439,11 @@ try:
             rl = '/tmp/asr_rl'
         PHASES = (('s3a', ['--epochs', '2', '--lr-head', '1e-4', '--lr-enc', '1e-5', '--warmup', '200']),
                   ('s3b', ['--epochs', '1', '--lr-head', '5e-5', '--lr-enc', '5e-6', '--warmup', '100', '--grpo']))
+        # Kaggle の保存場所は 20GB まで。判定が済んだ学習の続き（全 24 層で約 3.6GB）を残したままだと、仕上げの段の保存が入らない
+        old_last = f'{STATE}/last.ckpt'
+        if os.path.exists(f'{STATE}/GATED') and os.path.exists(old_last) and shutil.disk_usage(STORE_OUT).free < 14e9:
+            os.remove(old_last)
+            print('🧹 ディスクが狭いので、判定が済んだ学習の続きの保存を消しました（最良の重みは残す）', flush=True)
         for name, more in PHASES:
             S3 = f'{STORE_OUT}/state_{name}'
             os.makedirs(S3, exist_ok=True)
@@ -886,7 +892,7 @@ def pack_info(pack_path: str) -> dict:
     import tempfile
     tmp = tempfile.mkdtemp(prefix='packinfo_')
     gen = 0
-    small = ('train_state.json', 'PAUSED', 'DONE', 'DATA_ID')
+    small = ('train_state.json', 'PAUSED', 'DONE', 'DATA_ID', 'GATED')
     with tarfile.open(pack_path) as t:
         for m in t:
             parts = [x for x in m.name.split('/') if x not in ('', '.')]

@@ -1,0 +1,5 @@
+{
+ "queue": "magi-tpu-train",
+ "n": 1,
+ "note": "この番号を変えて push すると、Kaggle の TPU の順番待ちに並び直す（起動役 runner/tpu_boot.py）"
+}

@@ -1,0 +1,44 @@
+# Kaggle の TPU（TpuV5E8・週 20 時間の別枠）で翻訳の学習をする。GPU の週枠は使わない
+# tools/tpu_queue.json を push すると順番待ちに並ぶ。動き始めたときに起動役（runner/tpu_boot.py）が GitHub の最新のコードを取る
+# 待ち時間が長いので、ここでは並ぶだけで終わりを待たない。結果は kaggle-tpu-probe.yml の collect_only（kernel を指定）で見る
+name: TPU の学習に並ぶ（Kaggle）
+on:
+  push:
+    branches: ['claude/**']
+    paths: ['tools/tpu_queue.json']
+concurrency: magi-tpu-queue
+permissions:
+  contents: read
+env:
+  KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+  KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+jobs:
+  queue:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -q -U kaggle six
+      - name: TPU の枠と、前の版の状態
+        run: |
+          kaggle quota || true
+          kaggle kernels status "$KAGGLE_USERNAME/magi-tpu-test2" || true
+          kaggle kernels status "$KAGGLE_USERNAME/$(python -c "import json;print(json.load(open('tools/tpu_queue.json'))['queue'])")" || true
+      - name: 順番待ちに並ぶ
+        run: |
+          mkdir -p /tmp/k && cp runner/tpu_boot.py /tmp/k/tpu_boot.py
+          python - <<'PY'
+          import json, os
+          u, k = os.environ['KAGGLE_USERNAME'], json.load(open('tools/tpu_queue.json'))['queue']
+          meta = {'id': f'{u}/{k}', 'title': k, 'code_file': 'tpu_boot.py', 'language': 'python', 'kernel_type': 'script',
+                  'is_private': True, 'enable_gpu': False, 'enable_tpu': True, 'enable_internet': True, 'machine_shape': 'TpuV5E8',
+                  'dataset_sources': [f'{u}/magi-store'], 'competition_sources': [], 'kernel_sources': [], 'model_sources': []}
+          json.dump(meta, open('/tmp/k/kernel-metadata.json', 'w'), indent=1)
+          PY
+          kaggle kernels push -p /tmp/k
+          sleep 30
+          kaggle kernels status "$KAGGLE_USERNAME/$(python -c "import json;print(json.load(open('tools/tpu_queue.json'))['queue'])")" || true
+          kaggle kernels status "$KAGGLE_USERNAME/magi-tpu-test2" || true

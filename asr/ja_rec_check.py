@@ -53,25 +53,25 @@ def press():
 
 def main():
     os.makedirs(REC)
-    truth, ja, ne = {}, clips('ja_jp', 10), clips('ne_np', 2)
+    truth, ja, ne = {}, clips('ja_jp', 10), clips('ne_np', 6)
     for i, (w, t) in enumerate(ja[:7]):
         truth[record(i, w, 'ja')] = t
     for i, (w, t) in enumerate(ne):
         record(100 + i, w, 'ja+ne')
     first = press()
     rows = open(OUT + '/ja_rec.txt', encoding='utf-8').read().splitlines()
-    ok = {'1 回目に 9 本': len(rows) == 10, '終わりの印': '✅' in first}
+    ok = {'1 回目に 13 本': len(rows) == 14, '終わりの印': '✅' in first}
     for i, (w, t) in enumerate(ja[7:]):          # 録音が増えたあとに、もう一度押す
         truth[record(200 + i, w, 'ja')] = t
     second = press()
     rows = [x.split('\t') for x in open(OUT + '/ja_rec.txt', encoding='utf-8').read().splitlines()]
-    ok['2 回目は残りの 3 本だけ'] = len(rows) == 13 and '読めた録音 3 本' in second
+    ok['2 回目は残りの 3 本だけ'] = len(rows) == 17 and '読めた録音 3 本' in second
     ok['どの行も同じ列の数'] = len({len(x) for x in rows}) == 1
-    ok['言語'] = all(x[4].startswith('ne' if 'ja+ne' in x[0] else 'ja') for x in rows[1:])
+    ok['日本語かどうか'] = all(x[4].startswith('ja') == ('ja+ne' not in x[0]) for x in rows[1:])       # ネパール語はヒンディー語と聞くことがある
     sheet = [x.split('\t') for x in open(OUT + '/asr_eval_sheet.tsv', encoding='utf-8').read().splitlines()]
     ok['表は日本語の録音だけ'] = sheet[0] == ['file', 'hyp', 'ref', 'note'] and {x[0] for x in sheet[1:]} == set(truth)
     ok['表の列'] = all(len(x) == 4 for x in sheet)
-    ok['画面に文を出さない'] = not any(len(x) > 5 and x in first + second for r in rows[1:] for x in r[5:9])
+    ok['画面に文を出さない'] = not any(len(x) > 5 and x in first + second for r in rows[1:] for x in r[5:10])
     sys.path.insert(0, REPO)
     from asr.ja_compare import bare
     import difflib

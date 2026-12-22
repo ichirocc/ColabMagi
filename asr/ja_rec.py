@@ -28,6 +28,26 @@ def find(src):
 HEAD = ['録音', '秒', '声dB', '差dB', '言語']
 
 
+class Reazon:
+    """ReazonSpeech-k2-v2（Apache-2.0、Zipformer）。軽いので、GPU の無い機械で票を増やすのに使う。"""
+
+    def __init__(self):
+        import sherpa_onnx
+        from asr import ja_compare as jc
+        f = {n: jc.get(f'{jc.HF}/reazon-research/reazonspeech-k2-v2/resolve/main/{n}', f'reazon/{n}')
+             for n in ('encoder-epoch-99-avg-1.int8.onnx', 'decoder-epoch-99-avg-1.onnx', 'joiner-epoch-99-avg-1.int8.onnx', 'tokens.txt')}
+        e, d, j, t = f.values()
+        self.r = sherpa_onnx.OfflineRecognizer.from_transducer(encoder=e, decoder=d, joiner=j, tokens=t, num_threads=os.cpu_count() or 2, sample_rate=SR, feature_dim=80)
+
+    def __call__(self, path):
+        import soundfile as sf
+        x, _ = sf.read(path, dtype='float32')
+        s = self.r.create_stream()
+        s.accept_waveform(SR, np.pad(x, SR * 9 // 10))       # 公開の実行例と同じく、前後に 0.9 秒の無音を足す
+        self.r.decode_stream(s)
+        return s.result.text
+
+
 def before(path, cols):
     """前に途中まで調べた結果（列の並びが同じときだけ使う）。{録音の名前: 行}"""
     try:
@@ -111,7 +131,7 @@ def main():
     os.chdir(a.work)
     from asr import ja_compare as jc
     from asr.sound_repair import SoundTerms
-    fs = [(m, jc.MODELS[m][0]()) for m in models]
+    fs = [(m, Reazon() if m == 'reazon' else jc.MODELS[m][0]()) for m in models]
 
     app = dict(fs).get('parakeet')
     sound = app and SoundTerms(app.vocab)
@@ -132,7 +152,8 @@ def main():
             break
         clean = lambda s: ' '.join(s.split())
         try:
-            r['text'] = [clean(f(r['wav'])) for _, f in fs]
+            pieces, h = app.pieces(r['wav']) if app else ([], None)
+            r['text'] = [clean(''.join(app.vocab[i] for i, _ in pieces).replace('▁', ' ') if m == 'parakeet' else f(r['wav'])) for m, f in fs]
             x = sf.read(r['wav'], dtype='float32')[0]      # 配列で渡す（ファイル名だと、PyAV の版の違いで開けないことがある）
             seg, info = wm.transcribe(x, beam_size=5, condition_on_previous_text=False)
             top = sorted(info.all_language_probs or [(info.language, info.language_probability)], key=lambda x: -x[1])[:2]
@@ -140,7 +161,6 @@ def main():
             if info.language != 'ja':        # 日本語として聞くとどうなるかも見る
                 seg, _ = wm.transcribe(x, beam_size=5, condition_on_previous_text=False, language='ja')
             r['text'].append(clean(''.join(s.text for s in seg)))
-            pieces, h = app.pieces(r['wav']) if app else ([], None)
             r['text'].append(' '.join('%s→%s(%.1f,%.2f)' % f for f in sound.repair(app.ctc(h), pieces, theta=-20)[1]) if pieces else '')
         except Exception as e:  # noqa: BLE001  1 本の失敗で全部を止めない
             print('読めない録音を飛ばします:', type(e).__name__, flush=True)

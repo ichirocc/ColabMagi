@@ -199,6 +199,8 @@ try:
         shutil.copytree(data, '/tmp/asr_data', dirs_exist_ok=True)
         data = '/tmp/asr_data'
         print(f'📦 ローカルディスクへ展開しました（{time.time() - t0:.0f} 秒）', flush=True)
+    else:
+        print('⚠️ ローカルディスクが足りないので、添付データセットから直接読みます', flush=True)
     # RAM に余裕があれば、音声を裏で一度読んでおく（OS のページキャッシュに載り、1 周目から読み込み待ちが消える。Colab の L4 は RAM 約 53GB）
     try:
         avail = int(next(l for l in open('/proc/meminfo') if l.startswith('MemAvailable')).split()[1]) * 1024
@@ -216,8 +218,6 @@ try:
             print(f'RAM 空き {avail / 1e9:.1f}GB → 先読みはしません', flush=True)
     except Exception as e:  # noqa: BLE001
         print('先読みを見送り:', repr(e)[:120], flush=True)
-    else:
-        print('⚠️ ローカルディスクが足りないので、添付データセットから直接読みます', flush=True)
     rep = json.load(open(f'{data}/prep_report.json'))
     data_id = rep.get('finished', '') + '|base=' + __BASE_NAME__  # 元モデルが変わっても途中の ckpt は使わない
     old_id = open(f'{STATE}/DATA_ID').read().strip() if os.path.exists(f'{STATE}/DATA_ID') else ''
@@ -278,28 +278,31 @@ try:
                    '--deadline', str(dl), '--devices', str(dv['n']), '--heartbeat', hb] + targs
             rc, why = supervise(cmd, wall_ts=dl + 0.25 * 3600, hb=hb, env=env)
             print(f'学習プロセス終了 rc={rc} 理由={why}（{attempt + 1} 回目）', flush=True)
-            if os.path.exists(f'{sdir}/DONE'):
-                status = 'trained'; break
-            pl_f, dv_f = f'{sdir}/PLATEAU', f'{sdir}/DIVERGED'
-            if os.path.exists(pl_f) or os.path.exists(dv_f):
-                # 頭打ち/悪化（ユーザー決定 12-22: 上 12 層で検証 CER 20% を切れなければ全 24 層。崩れたら 12 層の最良に戻す）
+            pl_f, dv_f, done_f = f'{sdir}/PLATEAU', f'{sdir}/DIVERGED', f'{sdir}/DONE'
+            if os.path.exists(done_f) or os.path.exists(pl_f) or os.path.exists(dv_f):
+                # 最後まで学んだ・頭打ち・悪化（ユーザー決定 12-22: 上 12 層で検証 CER 20% を切れなければ全 24 層。崩れたら最良に戻す）。
+                # 大きい GPU では 1 周のステップ数が減り、頭打ちの判定（検証 8 回以上）より先に全周が終わる → 「最後まで学んだ」も同じ扱い
                 layers = int(targs[targs.index('--train-layers') + 1]) if '--train-layers' in targs else 6
                 try:
                     best = json.load(open(f'{sdir}/train_state.json')).get('best_val') or 1.0
                 except Exception:
                     best = 1.0
-                plateau = os.path.exists(pl_f)
-                for f in (pl_f, dv_f):
+                how = 'diverged' if os.path.exists(dv_f) else 'plateau' if os.path.exists(pl_f) else 'finished'
+                for f in (pl_f, dv_f, done_f):
                     if os.path.exists(f):
                         os.remove(f)
-                if plateau and layers < 24 and best > 0.20 and sdir == STATE and time.time() < dl - 1800:
+                if how != 'diverged' and layers < 24 and best > 0.20 and sdir == STATE:
                     open(f'{STATE}/LAYERS', 'w').write('24')  # FLAGS はコードが変わると消すので別ファイルに残す
                     targs[:] = layer_args(targs, 24)
-                    print(f'🔁 上 {layers} 層で頭打ち（最良 CER {best * 100:.1f}% > 20%）→ 全 24 層に切り替えて続けます', flush=True)
-                    continue
-                # 24 層で頭打ち・悪化、または線を切った: 学習はここまで。最良（best.ckpt。悪化した区切りでは上書きされない）で判定へ
-                print(('⏹️ 頭打ち' if plateau else '↩️ 悪化したので止めました') + f'（上 {layers} 層・最良 CER {best * 100:.1f}%）→ 最良で判定へ', flush=True)
-                open(f'{sdir}/DONE', 'w').write('plateau' if plateau else 'diverged')
+                    print(f'🔁 上 {layers} 層の学習が{"頭打ち" if how == "plateau" else "最後まで終了"}（最良 CER {best * 100:.1f}% > 20%）→ 全 24 層に切り替えて続けます', flush=True)
+                    if time.time() < dl - 1800:
+                        continue
+                    print('⏸️ 残り時間が少ないので、全 24 層の学習は次の実行で始めます', flush=True)
+                    status = 'paused'; break
+                # 24 層まで終わった・悪化した・線を切った: 学習はここまで。最良（best.ckpt。悪化した区切りでは上書きされない）で判定へ
+                print({'plateau': '⏹️ 頭打ち', 'diverged': '↩️ 悪化したので止めました', 'finished': '✅ 最後まで学習しました'}[how]
+                      + f'（上 {layers} 層・最良 CER {best * 100:.1f}%）→ 最良で判定へ', flush=True)
+                open(done_f, 'w').write(how)
                 status = 'trained'; break
             if os.path.exists(f'{sdir}/PAUSED') or why == 'wall':
                 status = 'paused'; break

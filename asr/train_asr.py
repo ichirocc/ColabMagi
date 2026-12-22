@@ -525,10 +525,10 @@ def main():
             if not math.isfinite(v) or not safe_save(trainer, 'last.ckpt'):
                 return
             # 頭打ち・悪化の見張り（この区切り＝今の層の数での学習の中だけで数える）
+            # 全 rank で同じ値を数える（v は配布済み）。rank 0 だけで数えると、2 枚のとき 2 枚目の一覧が空で落ち、止める判断もずれる
             hist = st.setdefault('phase_vals', [])
-            if trainer.is_global_zero:
-                hist.append(round(v, 5))
-                save_state()
+            hist.append(round(v, 5))
+            save_state()  # 書くのは rank 0 だけ
             ph_best = min(hist)
             start = hist[0]
             if len(hist) >= 3 and all(x > start + 0.03 for x in hist[-3:]) and (self.best is None or v > self.best):
@@ -540,7 +540,6 @@ def main():
                 log(f'⏹️ 頭打ち: 直近 6 回の検証で 0.3 ポイント以上の改善なし（この区切りの最良 {ph_best * 100:.2f}%）')
                 if trainer.is_global_zero:
                     open(os.path.join(a.ckpt_dir, 'PLATEAU'), 'w').write(f'{a.train_layers} {ph_best}')
-                    safe_save(trainer, 'last.ckpt')
                 trainer.should_stop = True
             if self.best is None or v < self.best:
                 self.best = v

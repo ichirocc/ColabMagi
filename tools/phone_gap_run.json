@@ -19,6 +19,6 @@
     "words": 0,
     "ask": 10000
   },
-  "run": "hint-prod",
+  "run": "hint-prod-2",
   "metricx": false
 }

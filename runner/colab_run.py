@@ -200,6 +200,7 @@ def main() -> int:
         return colab_lock.BUSY_RC
     stages = [s.strip() for s in a.stages.split(',') if s.strip()]
     holder = f'colab-{int(t0)}'
+    os.environ['MAGI_HOLDER'] = holder   # 続けて動かす音声に、終わった翻訳の札の名前を伝える（colab_next.py）
     prev = colab_lock.read()
     if colab_lock.is_held(prev) and colab_lock.is_asr(prev):
         print(f"⛔ 音声の Colab が動作中です（期限 {prev.get('until_utc')}）。無料の Colab は GPU 1 枚なので同時には動かしません。"

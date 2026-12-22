@@ -77,7 +77,7 @@ ASR = '''
     n = 'n.txt'
     k = int(open(n).read()) if os.path.exists(n) else 0
     open(n, 'w').write(str(k + 1))
-    print('引数', sys.argv[1:], '回', k, flush=True)
+    print('引数', sys.argv[1:], '回', k, 'よけいな環境変数', [x for x in os.environ if x.startswith(('MAGI_', 'HF_'))], flush=True)
     if os.environ.get('BUSY') and k == 0:
         sys.exit(6)
     try:
@@ -99,17 +99,16 @@ def _start(tmp_path, rc, **env):
         import colab_next as N
         N.CONTENT, N.RAM_DISK = {str(tmp_path / "content")!r}, {str(tmp_path / "ram")!r}
         N.conf = lambda: dict(enabled=True, branch='asr', url={str(src)!r}, max_hours=6)
-        N.colab_lock.wait_free = lambda *a, **k: True
         N.refresh = lambda: True
         N.pip_list = lambda: {{}}
-        _f, _s = N.follow, time.sleep
-        N.follow = lambda p, log: _f(p, log, 0.1)
+        N.gpu_used_mb = lambda: 0
+        _s = time.sleep
         N.time.sleep = lambda s: _s(min(s, 0.2))
         _run = N.subprocess.run
         N.subprocess.run = lambda cmd, **k: _run(cmd, **k) if cmd[0] == 'git' else None
         sys.exit(N.after({rc}, ['--stages', 'gate', '--skip-pip']))
     '''), encoding='utf-8')
-    e = dict(os.environ, **env)
+    e = dict(os.environ, MAGI_HOLDER='colab-17', HF_HOME='/x', **env)
     e.pop('MAGI_RETRY', None)
     return subprocess.Popen([sys.executable, '-u', str(drv)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=tmp_path, env=e, start_new_session=True)
 
@@ -118,13 +117,14 @@ def test_speech_runs_after_translation(tmp_path):
     p = _start(tmp_path, 0, BUSY='1')   # 1 回目は、下ろしたばかりの札が見えて始まらない → 待ってやり直す
     out = p.communicate(timeout=60)[0]
     assert p.returncode == 0, out
-    assert "['run', '--max-hours', '6'] 回 0" in out and '回 1' in out and '音声おわり' in out and '1 分待って' in out
+    assert "['run', '--max-hours', '6', '--after', 'colab-17'] 回 0 よけいな環境変数 []" in out
+    assert '回 1' in out and '音声おわり' in out and '1 分待って' in out
     assert (tmp_path / 'content/asr_runner.pid').exists() and '音声おわり' in (tmp_path / 'content/asr_runner.log').read_text(encoding='utf-8')
     assert '🔁' not in out
 
 
 def test_failed_translation_is_tried_again_after_speech(tmp_path):
-    p = _start(tmp_path, 1, PATH=os.environ['PATH'])
+    p = _start(tmp_path, 1)
     out = p.communicate(timeout=60)[0]
     assert out.index('音声おわり') < out.index('🔁 翻訳を') < out.index('GPU がありません')   # 新しいコードの colab_run.py に入れ替わった
     assert p.returncode == 2
@@ -139,3 +139,25 @@ def test_stop_button_reaches_speech_and_waits_for_its_clean_up(tmp_path):
     os.killpg(os.getpgid(p.pid), signal.SIGINT)
     out = p.communicate(timeout=60)[0]
     assert '音声の後片付け' in out and '🔁' not in out and p.returncode != 0
+
+
+def test_room_is_made_only_when_the_disk_is_short(tmp_path, monkeypatch):
+    monkeypatch.setattr(N, 'CONTENT', str(tmp_path))
+    monkeypatch.setattr(N, 'RAM_DISK', str(tmp_path / 'ram'))
+    monkeypatch.setattr(N, 'gpu_used_mb', lambda: 5)
+    free = [100e9]
+    monkeypatch.setattr(N.shutil, 'disk_usage', lambda p: type('U', (), {'free': free[0]}))
+
+    def fill():
+        for d in ('ram', 'magi_fast_cache', 'magi'):
+            (tmp_path / d).mkdir(exist_ok=True)
+    fill()
+    N.make_room(True)
+    assert sorted(os.listdir(tmp_path)) == ['magi', 'magi_fast_cache']   # 空きがあれば、消すのは RAM 上の作業場所だけ
+    free[0] = 10e9
+    fill()
+    N.make_room(False)                                                    # 翻訳が途中で止まったとき、作業フォルダは残す
+    assert os.listdir(tmp_path) == ['magi']
+    fill()
+    N.make_room(True)
+    assert os.listdir(tmp_path) == []

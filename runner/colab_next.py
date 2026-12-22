@@ -4,6 +4,7 @@
   翻訳が動いている間に切り替えても効く。
 - 音声の中身は音声のノートブック（asr_colab_run.ipynb）と同じ: 音声のブランチを取ってきて asr/colab_asr.py run を動かす。
   PID とログの置き場所も同じ。画面（翻訳のノートブックのセル）にも流し、「⏹ 学習を止める」ボタンは音声にも効く。
+  下ろしたばかりの札は古いまま読まれることがあるので、終わった翻訳の札の名前を --after で渡す（音声の担当との取り決め）。
 - 翻訳が失敗で終わっていたら、音声のあとに最新のコードで 1 回だけやり直す（途中保存から続く）。
 """
 from __future__ import annotations
@@ -12,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -23,6 +25,8 @@ import colab_lock  # noqa: E402
 CONTENT = '/content'
 URL = 'https://github.com/ichirocc/ColabMagi.git'
 RAM_DISK = '/dev/shm/magi_fast_cache'   # 翻訳の作業場所（RAM 上）。残すと音声の学習データの先読みに使えるメモリが減る
+NEED_GB = 60                             # 音声の学習に要るディスクの空き
+OURS = re.compile(r'^(MAGI_|PYTORCH_|HF_|PYTHONPATH$|CUDA_VISIBLE_DEVICES$)')   # 音声には渡さない環境変数
 
 
 def pip_list() -> dict:
@@ -104,9 +108,15 @@ def hand_over(rc: int, argv: list) -> None:
         swap(['--after', str(rc), *argv])
 
 
-def follow(p: subprocess.Popen, log: str, poll_s: float = 3.0) -> int:
-    """子プロセスの記録を画面にも流しながら終わりを待つ。止めるボタンが押されたら、音声の後片付けが済むのを待ってから止まる。"""
+def follow(p: subprocess.Popen, log: str, poll_s: float = 3.0, grace_s: float = 240) -> int:
+    """音声の記録を画面にも流しながら終わりを待つ。止めるボタンが押されたら音声にも伝え、ドライブへの最後の写しが済むのを待ってから止まる。"""
     pos, stop = 0, None
+
+    def tell(sig) -> None:
+        try:
+            os.killpg(p.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
     while True:
         try:
             done = p.poll() is not None
@@ -119,14 +129,39 @@ def follow(p: subprocess.Popen, log: str, poll_s: float = 3.0) -> int:
                 sys.stdout.flush()
             elif done:
                 break
-            if stop and time.time() - stop > 600:
-                p.kill()
+            if stop and time.time() - stop > grace_s:
+                tell(signal.SIGKILL)
             time.sleep(0 if done else poll_s)
         except KeyboardInterrupt:
-            stop = stop or time.time()
+            if stop is None:
+                stop = time.time()
+                tell(signal.SIGINT)
     if stop:
         raise KeyboardInterrupt
     return p.returncode
+
+
+def gpu_used_mb() -> int:
+    try:
+        r = subprocess.run(['nvidia-smi', '--query-gpu=memory.used', '--format=csv,noheader,nounits'], capture_output=True, text=True)
+        return max(int(x) for x in r.stdout.split())
+    except (OSError, ValueError):
+        return 0
+
+
+def make_room(ok: bool, wait_s: float = 120) -> None:
+    """翻訳のプロセスが GPU に残っていないことを確かめ、メモリとディスクを空ける。ok = 翻訳が最後まで終わって保存も済んでいる。"""
+    t = time.time()
+    while gpu_used_mb() > 1500 and time.time() - t < wait_s:
+        time.sleep(5)
+    if gpu_used_mb() > 1500:   # 翻訳の子が残っている（このファイルと同じフォルダのコードを動かしているものだけを止める）
+        subprocess.run(['pkill', '-9', '-f', os.path.join(HERE, 'run_stage.py')])
+        time.sleep(10)
+    shutil.rmtree(RAM_DISK, ignore_errors=True)
+    for d in [f'{CONTENT}/magi_fast_cache'] + ([f'{CONTENT}/magi'] if ok else []):   # 取り直せるもの → 保管場所に保存済みのもの
+        if shutil.disk_usage(CONTENT).free < NEED_GB * 1e9:
+            shutil.rmtree(d, ignore_errors=True)
+    print(f'GPU の使用中メモリ {gpu_used_mb()} MB / ディスクの空き {shutil.disk_usage(CONTENT).free / 1e9:.0f} GB', flush=True)
 
 
 def run_asr(cfg: dict) -> int:
@@ -138,11 +173,13 @@ def run_asr(cfg: dict) -> int:
         return 1
     subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', '-U', 'kaggle'], check=False)
     log, rc = f'{CONTENT}/asr_runner.log', 1
-    for k in range(4):   # 札を下ろした直後は、古い札（翻訳が使用中）が読めてしまうことがある → 少し待ってやり直す
-        colab_lock.wait_free(300, poll_s=20)
+    cmd = [sys.executable, '-u', f'{code}/asr/colab_asr.py', 'run', '--max-hours', str(cfg.get('max_hours', 6))]
+    if os.environ.get('MAGI_HOLDER'):
+        cmd += ['--after', os.environ['MAGI_HOLDER']]
+    env = {k: v for k, v in os.environ.items() if not OURS.match(k)}
+    for k in range(4):   # ほかが使用中と読めたとき（札の行き違いなど）は、少し待ってやり直す
         with open(log, 'wb') as f:
-            p = subprocess.Popen([sys.executable, '-u', f'{code}/asr/colab_asr.py', 'run', '--max-hours', str(cfg.get('max_hours', 6))],
-                                 stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=dict(os.environ))
+            p = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env, start_new_session=True)
         with open(f'{CONTENT}/asr_runner.pid', 'w') as f:
             f.write(str(p.pid))
         rc = follow(p, log)
@@ -157,10 +194,9 @@ def after(rc: int, argv: list) -> int:
     cfg = conf()
     if not cfg.get('enabled'):
         return rc
-    free = shutil.disk_usage('/').free / 1e9
     print(f'\n➡️ 翻訳は{"終わりました" if rc == 0 else f"途中で止まりました（終了コード {rc}。音声のあとにやり直します）"}。'
-          f'続けて同じ Colab で音声の学習を始めます（最長 {cfg.get("max_hours", 6)} 時間）。画面はこのまま開いておいてください / ディスクの空き {free:.0f} GB', flush=True)
-    shutil.rmtree(RAM_DISK, ignore_errors=True)
+          f'続けて同じ Colab で音声の学習を始めます（最長 {cfg.get("max_hours", 6)} 時間）。画面はこのまま開いておいてください', flush=True)
+    make_room(rc == 0)
     undo_pip()
     r = run_asr(cfg)
     print(f'🏁 音声の学習のプロセスが終わりました（終了コード {r}）', flush=True)

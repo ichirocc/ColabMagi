@@ -24,8 +24,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: ['', '--train']
-        base: [nvidia, indic]   # indic = 元モデルをネパール語のモデルに替えたとき（asr/BASE）
+        # 機械は翻訳の作業と分け合うので、いま要るものだけにする。--train は、学習なしの確認（mode: ''）も含む。元モデルは asr/BASE の候補
+        include:
+          - {mode: '--train', base: indic}
     steps:
       - uses: actions/checkout@v4
       - name: 空きを作る（イメージは約 20GB、開くとその 2〜3 倍）

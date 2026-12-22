@@ -18,7 +18,8 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'pipeline'))
 
 DIRS = ['ja->ne', 'ne->ja', 'ja->vi', 'vi->ja']
-SETS = {'flores': 300, 'care_ref': 10 ** 6, 'field_reg': 10 ** 6, 'weak': 10 ** 6, 'glossary': 10 ** 6, 'blind': 600}
+SETS = {'flores': 300, 'care_ref': 10 ** 6, 'field_reg': 10 ** 6, 'weak': 10 ** 6, 'glossary': 10 ** 6, 'fresh': 10 ** 6, 'blind': 600}
+CHRF_SETS = ('flores', 'care_ref', 'fresh')  # 正解訳との近さで測るセット（fresh = アプリの会話集などから抜いた、まっさらな問題）
 TAG = '<|plamo:tag|>'
 
 
@@ -48,6 +49,8 @@ def load_items(work: str, sizes: dict) -> list:
         add('weak', P._weak_area_rows(work, pipe))
     if sizes.get('glossary'):
         add('glossary', P._glossary50_rows(work, pipe))
+    if sizes.get('fresh'):
+        add('fresh', [r for r in P._fresh_judge_rows(work) if r.get('ref')])
     if sizes.get('blind'):
         with open(os.path.join(work, 'eval_benchmark_2000.json'), encoding='utf-8') as f:
             rows = json.load(f)['items']
@@ -218,7 +221,7 @@ def score(work: str, items: list, runs: dict) -> dict:
         for n in names:
             pr = [runs[n][x['id']] for x in xs]
             r = {'n': len(xs), 'same_as_base': sum(a == runs[base][x['id']] for a, x in zip(pr, xs))}
-            if st in ('flores', 'care_ref'):
+            if st in CHRF_SETS:
                 refs = [x['ref'] for x in rows]
                 ch = lambda ix: round(sb.corpus_chrf([pr[i] for i in ix], [[refs[i] for i in ix]], word_order=2).score, 2)
                 r['chrf'] = {'all': ch(range(len(xs))), **{d: ch([i for i, k in enumerate(keys) if k == d]) for d in DIRS if d in keys}}

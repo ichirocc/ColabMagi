@@ -72,3 +72,17 @@ def test_app_form_uses_digits_and_adds_history():
         assert ''.join(chr(c) for c in x['input_ids']).count('<|plamo:tag|>input') == 1
     finally:
         P._PROMPT['form'] = 'train'
+
+
+def test_fresh_set_uses_only_rows_with_reference(tmp_path):
+    import shutil
+    shutil.copy(os.path.join(HERE, '..', 'pipeline', 'reboot_v2_rules.json'), tmp_path)
+    rows = [{'id': 'fj-0', 'set': 'owner', 'sl': 'ja', 'tl': 'ne', 'src': 'あ', 'ref': 'क'}, {'id': 'fj-1', 'set': 'owner', 'sl': 'ja', 'tl': 'vi', 'src': 'あ', 'ref': None}]
+    with open(tmp_path / P.FRESH_JUDGE_FILE, 'w', encoding='utf-8') as f:
+        f.writelines(json.dumps(r, ensure_ascii=False) + '\n' for r in rows)
+    zero = {k: 0 for k in Q.SETS}
+    items = Q.load_items(str(tmp_path), {**zero, 'fresh': 10})
+    assert [x['id'] for x in items] == ['fresh:0'] and Q.load_items(str(tmp_path), zero) == []
+    runs = {'a': {'fresh:0': 'क'}, 'b': {'fresh:0': 'ख'}}
+    out = Q.score(str(tmp_path), items, runs)['fresh']
+    assert out['a']['chrf']['all'] == 100.0 and out['b']['diff']['overall']['delta'] < 0

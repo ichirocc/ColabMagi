@@ -47,7 +47,7 @@ jobs:
           for z in *.zip; do [ -f "$z" ] && unzip -qo "$z" && rm "$z"; done
           mkdir w && tar -xf store.pack -C w --wildcards '*personal_lora.gguf' '*reboot_v2_care_core.jsonl' '*eval_benchmark_2000.json' \
             '*eval_benchmark_care_ref_200.jsonl' '*eval_benchmark_field_regression.jsonl' '*eval_benchmark_field_regression_weak.jsonl' \
-            '*eval_benchmark_glossary_50.jsonl' '*external_bench_flores200_devtest_4dir.jsonl.gz'
+            '*eval_benchmark_glossary_50.jsonl' '*eval_benchmark_fresh_judge.jsonl' '*external_bench_flores200_devtest_4dir.jsonl.gz'
           W=$(dirname "$(find w -name personal_lora.gguf | head -1)")
           cp "$GITHUB_WORKSPACE/pipeline/reboot_v2_rules.json" "$W/"
           ls "$W" | wc -l

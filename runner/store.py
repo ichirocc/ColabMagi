@@ -36,6 +36,9 @@ PULL_PATTERNS = [
     'reboot_v2_*.jsonl',             # v2: care_core / cpo_pairs
     'reboot_v4_*.jsonl',             # Drive v4: 用語集つき対訳（glossary_train）・Annealing 用の実対訳
     'pivot_human_*.jsonl',           # 英語を軸に突き合わせた公開の人訳（ALT 日越・SMOL 日ネ, CC BY 4.0）。仕上げに少量混ぜる
+    'human_phrases_*.jsonl',         # アプリの会話集（オーナーの定型文・教材の日ネ対訳）。仕上げに回ごとに続きを混ぜる
+    'eval_benchmark_fresh_judge.jsonl',  # まっさらな問題（参考表示だけ。学習・採取から隔離）
+    'fresh_judge_cache.json',
     'eval_benchmark_glossary_*.jsonl',  # Drive v4: 用語集つき 50 問（Quad-Gate・学習から隔離）
     'glossary50_cache.json',         # Glossary-50 の訳（同じアダプターなら再利用）
     'eval_benchmark_field_regression*.jsonl',  # Drive v4: 現場回帰 FieldReg-48（Penta-Gate・学習から隔離）
@@ -101,6 +104,8 @@ PUSH_PATTERNS = [
     'stat_eval_semantic_*.json',
     'stat_eval_weak_area_*.json',   # 弱点評価（本番の弱い分野）の点と訳
     'weak_area_cache.json',
+    'stat_eval_fresh_*.json',       # まっさらな問題の集計（文と訳は入れない）
+    'fresh_judge_cache.json',
     'stat_eval_rescore*',
     'logs/*',                        # Kaggle の実行ログ全体（Actions には末尾しか出ないため）
 ]
@@ -397,7 +402,7 @@ MIRROR_PREFIXES = ('adapter_production_current/',)
 # 学習データ（build/）を作り直さなくてよい追加ファイル。Phase 3 が実行時に直接読む（Claude 作成の強化学習ペア）。
 # SOURCE_PATTERNS に無い名前は取り込み時に黙って捨てられるので、届けるファイルは必ずどちらかに載せる
 SIDE_PATTERNS = ['distill_cpo_claude.jsonl', 'eval_benchmark_field_regression_weak.jsonl', 'pivot_human_*.jsonl',
-                 'care_ref_anchor_*.json']  # 弱点評価と累積の比較相手は判定の参考だけ（prepare のやり直し不要）
+                 'human_phrases_*.jsonl', 'eval_benchmark_fresh_judge.jsonl', 'care_ref_anchor_*.json']  # 弱点評価と累積の比較相手は判定の参考だけ（prepare のやり直し不要）
 
 
 def _sha(p: str) -> str:

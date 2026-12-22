@@ -2970,9 +2970,11 @@ def leak_keys_for_annealing(work_dir: str, pipe: dict) -> set:
         b1 = json.load(open(p159, encoding='utf-8'))
         for sl, tl, s_ in b1.get('std_tests', []) + b1.get('unseen_tests', []):
             keys.add((sl, tl, _n(s_)))
-    for r in _care_ref_rows(work_dir) + _glossary50_rows(work_dir, pipe) + _field_reg_rows(work_dir, pipe) + _weak_area_rows(work_dir, pipe):
+    for r in (_care_ref_rows(work_dir) + _glossary50_rows(work_dir, pipe) + _field_reg_rows(work_dir, pipe) + _weak_area_rows(work_dir, pipe)
+              + _fresh_judge_rows(work_dir)):
         keys.add((r['sl'], r['tl'], _n(r['src'])))
-        keys.add((r['tl'], r['sl'], _n(r['ref'])))
+        if r.get('ref'):
+            keys.add((r['tl'], r['sl'], _n(r['ref'])))
     return keys
 
 
@@ -2980,6 +2982,7 @@ def _annealing_extra_rows(work_dir: str, ann_cfg: dict, leak_keys: set | None = 
     """仕上げ（Phase 4）に混ぜる追加の人訳（英語を軸に突き合わせた公開の人訳: ALT・SMOL）。
     rules の phase4_annealing.extra_files = [{"file": 名前, "max_rows": 数}]。ファイルは使う順に並べてあるので、
     評価と一致する行を除いたうえで先頭から max_rows 行だけ取る。ファイルが無ければその分は入れない（学習は止めない）。
+    "rotate": true のファイルは、強化ラウンドの番号ごとに続きの所を使う（大きいファイルを何回かに分けて一巡させる。同じ回の再開では同じ行）。
     行には origin（出どころ）を残す。悪化したら extra_files を空にすれば、この分だけ外してやり直せる。"""
     import json, os, unicodedata
     def _n(t):
@@ -2993,10 +2996,11 @@ def _annealing_extra_rows(work_dir: str, ann_cfg: dict, leak_keys: set | None = 
         if not os.path.isfile(path):
             print(f'⚠️ [Phase4:Annealing] 追加の人訳 {fn} が見つかりません（この分は入りません）', flush=True)
             continue
-        got = skip = 0
+        rotate = bool(spec.get('rotate'))
+        rows, skip = [], 0
         with open(path, encoding='utf-8') as f:
             for ln in f:
-                if got >= cap:
+                if len(rows) >= cap and not rotate:
                     break
                 if not ln.strip():
                     continue
@@ -3007,9 +3011,14 @@ def _annealing_extra_rows(work_dir: str, ann_cfg: dict, leak_keys: set | None = 
                                   or (r['tgt_lang'], r['src_lang'], _n(r['target'])) in leak_keys):
                     skip += 1
                     continue
-                out.append({'src_lang': r['src_lang'], 'tgt_lang': r['tgt_lang'], 'source': r['source'], 'target': r['target']})
-                got += 1
-        print(f'🌐 [Phase4:Annealing] 追加の人訳 {fn}: {got} 行（除外: ベンチと一致 {skip}）', flush=True)
+                rows.append({'src_lang': r['src_lang'], 'tgt_lang': r['tgt_lang'], 'source': r['source'], 'target': r['target']})
+        start = 0
+        if rotate and len(rows) > cap:
+            start = (int((_read_json_safe(os.path.join(work_dir, 'distill_rounds.json')) or {}).get('rounds', 0)) * cap) % len(rows)
+            rows = (rows[start:] + rows[:start])[:cap]
+        out.extend(rows)
+        print(f'🌐 [Phase4:Annealing] 追加の人訳 {fn}: {len(rows)} 行' + (f'（{start + 1} 行目から）' if rotate else '')
+              + f'（除外: ベンチと一致 {skip}）', flush=True)
     return out
 
 
@@ -5426,6 +5435,21 @@ def plan_next_distill_round(work_dir: str = DEFAULT_WORK_DIR, rep: dict = None) 
 
 
 SEMANTIC_CACHE_FILE = 'semantic_cache.json'
+FRESH_JUDGE_FILE = 'eval_benchmark_fresh_judge.jsonl'
+FRESH_JUDGE_CACHE_FILE = 'fresh_judge_cache.json'
+
+
+def _fresh_judge_rows(work_dir: str) -> list:
+    """まっさらな問題（参考表示だけ）。アプリの会話集などから決まった乱数で抜いた文で、学習・採取・ほかの評価に入れず、
+    対訳を作る側（Claude）も中身を読まない。負けの内容を読んで対訳を作っている Blind・CareRef では、作り込みすぎに気づけないため。
+    1 行 = {"id","set","sl","tl","src","ref"（無ければ null）}。無ければ空。"""
+    import json, os
+    path = os.path.join(work_dir, FRESH_JUDGE_FILE)
+    if not os.path.isfile(path):
+        return []
+    with open(path, encoding='utf-8') as f:
+        rows = [json.loads(ln) for ln in f if ln.strip()]
+    return [r for r in rows if r.get('sl') and r.get('tl') and (r.get('src') or '').strip()]
 
 
 def _import_semantic():
@@ -5436,8 +5460,9 @@ def _import_semantic():
     return importlib.import_module('semantic_eval')
 
 
-def _semantic_spec(gate: dict, flores=None, care_ref=None, blind=None) -> dict:
-    """COMET・判定役 LLM の入力を組む。flores/care_ref = (items, cand_preds, base_preds)、blind = (items, cand, base, cand_pass, base_pass, idx)。"""
+def _semantic_spec(gate: dict, flores=None, care_ref=None, blind=None, fresh=None) -> dict:
+    """COMET・判定役 LLM の入力を組む。flores/care_ref = (items, cand_preds, base_preds)、blind = (items, cand, base, cand_pass, base_pass, idx)。
+    fresh = まっさらな問題の (items, cand_preds, base_preds)。参考表示だけなので、合否に使う comet_sets / judge_items には混ぜず *_ref に分ける。"""
     sem = gate.get('semantic') or {}
     sets, judge_items = {}, []
     for name, part in (('general', flores), ('care_ref', care_ref)):
@@ -5470,8 +5495,19 @@ def _semantic_spec(gate: dict, flores=None, care_ref=None, blind=None) -> dict:
     _se = _import_semantic()
     judge_items = _se.judge_pairs(judge_items, [jc[x['_i']] for x in judge_items], [jb[x['_i']] for x in judge_items],
                                   int(sem.get('judge_max_items', 800)))
-    return {'comet_sets': sets, 'judge_items': judge_items, 'judge_model': sem.get('judge_model', _se.JUDGE_MODEL),
-            'judge_margin': float(sem.get('judge_margin', 0.1)), 'n_boot': int(sem.get('bootstrap_samples', 1000))}
+    spec = {'comet_sets': sets, 'judge_items': judge_items, 'judge_model': sem.get('judge_model', _se.JUDGE_MODEL),
+            'judge_margin': float(sem.get('judge_margin', 0.1)), 'n_boot': int(sem.get('bootstrap_samples', 1000)),
+            'judge_meaning': bool(sem.get('judge_meaning', False))}
+    if fresh:
+        its, c, b = fresh
+        ix = [i for i, x in enumerate(its) if x.get('ref')]
+        spec['comet_sets_ref'] = {'fresh': {'src': [its[i]['src'] for i in ix], 'ref': [its[i]['ref'] for i in ix],
+                                            'cand': [c[i] or '' for i in ix], 'base': [b[i] or '' for i in ix],
+                                            'dirs': [f"{its[i]['sl']}->{its[i]['tl']}" for i in ix]}} if ix else {}
+        spec['judge_items_ref'] = _se.judge_pairs(
+            [{'_i': i, 'id': x.get('id', i), 'set': x.get('set', 'fresh'), 'sl': x['sl'], 'tl': x['tl'], 'src': x['src'], 'ref': x.get('ref')}
+             for i, x in enumerate(its)], list(c), list(b), int(sem.get('fresh_max_items', 500)))
+    return spec
 
 
 def _run_semantic_eval(work_dir: str, spec: dict, timeout_s: int = 3600) -> dict:
@@ -5496,12 +5532,36 @@ def _run_semantic_eval(work_dir: str, spec: dict, timeout_s: int = 3600) -> dict
     try:
         subprocess.run([sys.executable, '-u', script, sp], env=env, timeout=timeout_s, check=False)
     except subprocess.TimeoutExpired:
-        return {'comet': None, 'judge': None, 'errors': [f'timeout {timeout_s}s']}
+        if not (_read_json_safe(op) or {}).get('judge'):  # 本体（COMET・判定役）が終わっていれば、参考表示の途中で切れても使う
+            return {'comet': None, 'judge': None, 'errors': [f'timeout {timeout_s}s']}
+        print(f'ℹ️ [COMET・判定役] 参考表示の途中で {timeout_s} 秒に達しました。合否に使う分は終わっています')
     res = _read_json_safe(op) or {'comet': None, 'judge': None, 'errors': ['子プロセスが結果を書かずに終了']}
     if not res.get('errors'):
         cache[key] = res
         _write_json_safe(cache_p, cache)
     return res
+
+
+def _fresh_judge_chrf(sacrebleu, items: list, cand: list, base: list, dirs, n_boot: int = 1000) -> dict:
+    """まっさらな問題のうち正解訳つきの分の chrF++（候補−本番）。集計だけを返す。"""
+    ix = [i for i, x in enumerate(items) if x.get('ref')]
+    keys, refs = [f"{items[i]['sl']}->{items[i]['tl']}" for i in ix], [items[i]['ref'] for i in ix]
+    c, b = [cand[i] or '' for i in ix], [base[i] or '' for i in ix]
+    out = {'n': len(items), 'n_ref': len(ix), 'delta_overall': 0.0, 'p_two_sided': 1.0, 'candidate': None, 'baseline': None, 'delta_by_dir': {}, 'n_by_dir': {}}
+    for x in items:
+        d = f"{x['sl']}->{x['tl']}"
+        out['n_by_dir'][d] = out['n_by_dir'].get(d, 0) + 1
+    if not ix:
+        return out
+    boot = _bootstrap_by_dir(sacrebleu, keys, c, b, refs, dirs, n_boot=n_boot)
+    chrf = lambda p, r: round(sacrebleu.corpus_chrf(p, [r], word_order=2).score, 3)
+    out.update(delta_overall=round(float(boot['overall']['delta']), 3), p_two_sided=boot['overall']['p_two_sided'],
+               ci95=boot['overall']['ci95'], candidate=chrf(c, refs), baseline=chrf(b, refs))
+    for d in dirs:
+        k = [i for i, x in enumerate(keys) if x == d]
+        if k:
+            out['delta_by_dir'][d] = round(chrf([c[i] for i in k], [refs[i] for i in k]) - chrf([b[i] for i in k], [refs[i] for i in k]), 3)
+    return out
 
 
 def _semantic_guards(res: dict, gate: dict) -> dict:
@@ -6347,6 +6407,41 @@ def run_blind_statistical_gate_2000(
             except Exception as _wae:
                 print(f'⚠️ 弱点評価を省略: {type(_wae).__name__}: {_wae}')
 
+            # --- [ColabMagi 2026-12-22] まっさらな問題（参考表示だけ・昇格の条件に入れない）: 対訳を作る側が読んでいない文での候補と本番の差 ---
+            # 文と訳は表示しない。結果のファイルにも集計だけを残す
+            fresh_summary, _fj_part = None, None
+            try:
+                _fj_items = _fresh_judge_rows(work_dir)
+                if _fj_items and compare_baseline and base_name:
+                    _fj_cache_path = os.path.join(work_dir, FRESH_JUDGE_CACHE_FILE)
+                    _fj_cache = _read_json_safe(_fj_cache_path)
+                    _fj_prompts = [_build_pfml3_prefix({'src_lang': x['sl'], 'tgt_lang': x['tl'], 'source': _ps(x['sl'], x['src'])}) for x in _fj_items]
+                    _fj_sig = _flores_items_sig([{'sl': x['sl'], 'tl': x['tl'], 'src': _ps(x['sl'], x['src']), 'ref': x.get('ref') or ''} for x in _fj_items])
+
+                    def _eval_fj(adp_name: str):
+                        _key = f"{adp_name}|{_adapter_sig(work_dir, adp_name)}|{_fj_sig}|{MODEL_ID}|{eval_dtype}"
+                        if _key in _fj_cache and _fj_cache[_key].get('preds'):
+                            return _fj_cache[_key]['preds']
+                        _bm = AutoModelForCausalLM.from_pretrained(MODEL_ID, trust_remote_code=True, dtype=eval_dtype, device_map=({'': 0} if has_cuda else 'cpu'))
+                        _adp_dir = _stage_adapter_from_drive(work_dir, out_dir, adp_name, local_prefix='stat_stage_', force_sync=False)
+                        _md = PeftModel.from_pretrained(_bm, _adp_dir)
+                        _md.eval()
+                        _pr = list(_translate_batched_safe(_md, tokenizer, _fj_prompts, STOP_IDS, init_bs=init_bs, max_new_toks=192, label=f'Fresh:{adp_name}'))
+                        del _md, _bm
+                        gc.collect()
+                        if has_cuda:
+                            torch.cuda.empty_cache()
+                        _fj_cache[_key] = {'preds': _pr}
+                        _write_json_safe(_fj_cache_path, _fj_cache)
+                        return _pr
+                    _fjc, _fjb = _eval_fj(cand_name), _eval_fj(base_name)
+                    _fj_part = (_fj_items, _fjc, _fjb)
+                    fresh_summary = _fresh_judge_chrf(_import_sacrebleu(), _fj_items, _fjc, _fjb, DIRS, int(stat_cfg.get('bootstrap_samples', 1000)))
+                    print(f"🆕 [まっさらな問題 {len(_fj_items)}問・参考] chrF++ 候補−本番 {fresh_summary['delta_overall']:+.2f} (p={fresh_summary['p_two_sided']}, "
+                          f"正解訳つき {fresh_summary['n_ref']}問) | by_dir={fresh_summary['delta_by_dir']}")
+            except Exception as _fje:
+                print(f'ℹ️ まっさらな問題の評価は省略: {type(_fje).__name__}: {_fje}')
+
             # --- [ColabMagi 2026-12-20 ユーザー選択] 意味の近さ: COMET（参照訳つき）と判定役 LLM（訳が違う問題の一対比較）---
             # どちらも「本番より有意に悪い」なら昇格しない。動かなかったときは止めずに「未測定」として記録する。
             semantic_summary = None
@@ -6358,7 +6453,7 @@ def run_blind_statistical_gate_2000(
                         _sem_fl = (_f_items, _fc['preds'], _fb['preds'])
                     _sem_cr = (_cr_items, _crc, _crb) if care_ref_summary else None
                     _sem_bl = (items, cand_sc['gens'], base_sc['gens'], cand_sc['per_pass'], base_sc['per_pass'], blind_indices)
-                    _sem_spec = _semantic_spec(gate, _sem_fl, _sem_cr, _sem_bl)
+                    _sem_spec = _semantic_spec(gate, _sem_fl, _sem_cr, _sem_bl, fresh=_fj_part)
                     _sem_sets_txt = ', '.join('%s %d問' % (k, len(v['src'])) for k, v in _sem_spec['comet_sets'].items())
                     print(f"🧠 [COMET・判定役] COMET {_sem_sets_txt} / 判定役 {len(_sem_spec['judge_items'])}問（候補と本番の訳が違う問題）")
                     _t_sem = time.time()
@@ -6370,6 +6465,8 @@ def run_blind_statistical_gate_2000(
                     with open(os.path.join(work_dir, f'stat_eval_semantic_{cand_name}.json'), 'w', encoding='utf-8') as _fse:
                         json.dump(dict(semantic_summary, judge_items=(_sem_res.get('judge') or {}).get('items')), _fse, ensure_ascii=False, indent=2)
                     print(f"🧠 [COMET・判定役] guard_ok={semantic_ok} {' / '.join(_sem_g['fails'] + _sem_g['notes'])} ({semantic_summary['sec']}s)")
+                    if fresh_summary is not None:
+                        fresh_summary['semantic'] = _sem_res.get('ref')
                 except Exception as _sme:
                     import traceback as _tb
                     _tb.print_exc()
@@ -6377,6 +6474,11 @@ def run_blind_statistical_gate_2000(
                     if os.environ.get('MAGI_SEMANTIC_REQUIRED') == '1':
                         semantic_ok = False
                         print('⛔ この環境（Colab）では未測定のまま合格にしません → Kaggle での再判定に回します')
+
+            if fresh_summary is not None:  # 参考表示の集計（文と訳は入れない）
+                semantic_summary = semantic_summary if semantic_summary is None else dict(semantic_summary, fresh=fresh_summary)
+                with open(os.path.join(work_dir, f'stat_eval_fresh_{cand_name}.json'), 'w', encoding='utf-8') as _ffj:
+                    json.dump(fresh_summary, _ffj, ensure_ascii=False, indent=1)
 
             # [ColabMagi 2026-12-20] 非劣性ゲート（rules non_inferiority.enabled）: Blind は両者 99% 台で「有意な改善」が出にくいので、
             # 「どの物差しでも有意に悪くない」＋「どこかで勝つ」でも昇格候補にする。昇格そのものは今までどおり人の承認が要る
@@ -6743,7 +6845,8 @@ def _distill_bench_index(work_dir: str, pipe: dict):
                 _add(it.get('tl') or it.get('tgt_lang'), it.get('ref') or it.get('reference') or it.get('target'))
         except Exception as e:
             print(f'⚠️ [蒸留] 追加ベンチを読めません {os.path.basename(p)}: {e}')
-    for it in _care_ref_rows(work_dir) + _glossary50_rows(work_dir, pipe) + _field_reg_rows(work_dir, pipe) + _weak_area_rows(work_dir, pipe):  # CareRef-200・Glossary-50・FieldReg-48 と似た文は採取・自己蒸留に使わない
+    for it in (_care_ref_rows(work_dir) + _glossary50_rows(work_dir, pipe) + _field_reg_rows(work_dir, pipe) + _weak_area_rows(work_dir, pipe)
+               + _fresh_judge_rows(work_dir)):  # CareRef-200・Glossary-50・FieldReg-48・まっさらな問題と似た文は採取・自己蒸留に使わない
         _add(it.get('sl'), it.get('src'))
         _add(it.get('tl'), it.get('ref'))
     return {k: sorted(v) for k, v in texts.items()}

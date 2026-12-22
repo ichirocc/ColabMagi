@@ -109,6 +109,22 @@ def judge_prompt(it: dict, first: str, second: str) -> str:
             "Answer with a single letter: A or B.")
 
 
+def error_prompt(it: dict, hyp: str) -> str:
+    """訳 1 つに「意味の誤り」があるかを聞く（言い回しの好みと分けるため。参考表示だけに使う）。"""
+    sl, tl = LANG_NAMES.get(it['sl'], it['sl']), LANG_NAMES.get(it['tl'], it['tl'])
+    ref = f"Reference translation ({tl}, may be one of several valid ways): {it['ref']}\n" if it.get('ref') else ''
+    return (f"Source ({sl}): {it['src']}\n{ref}Translation ({tl}): {hyp}\n\n"
+            "Does the translation change the meaning of the source? Answer Yes if something is omitted or added, a negation or "
+            "prohibition is wrong, a number, time, day or amount is wrong, the person who acts is wrong, or a word means something else. "
+            "Answer No if only the wording, politeness or style is different. Answer with a single word: Yes or No.")
+
+
+def meaning_verdict(err_cand: float, err_base: float, thr: float = 0.5) -> int:
+    """片方だけに意味の誤りがあるときの勝ち負け。+1 = 本番だけが誤り（候補の勝ち）、-1 = 候補だけが誤り、0 = 両方正しい・両方誤り。"""
+    c, b = err_cand >= thr, err_base >= thr
+    return 0 if c == b else (-1 if c else 1)
+
+
 # ---------------------------------------------------------------- COMET（wmt22-comet-da を組み直したもの）
 def _sparsemax(z):
     import torch
@@ -215,6 +231,14 @@ class Judge:
 
     def prob_first(self, prompts: list, bs: int = 8) -> list:
         """各プロンプトで「A」と答える確率（A/B の 2 択に正規化）。"""
+        return self._prob_two(prompts, self.a, self.b, bs)
+
+    def prob_yes(self, prompts: list, bs: int = 8) -> list:
+        """各プロンプトで「Yes」と答える確率（Yes/No の 2 択に正規化）。"""
+        y, n = (self.tok.encode(w, add_special_tokens=False)[0] for w in ('Yes', 'No'))
+        return self._prob_two(prompts, y, n, bs)
+
+    def _prob_two(self, prompts: list, first: int, second: int, bs: int) -> list:
         import torch
         msgs = [self.tok.apply_chat_template([{'role': 'system', 'content': 'You are a careful professional translation evaluator for elderly-care communication.'},
                                               {'role': 'user', 'content': p}], tokenize=False, add_generation_prompt=True) for p in prompts]
@@ -228,38 +252,103 @@ class Judge:
                     lg = self.m.get_output_embeddings()(hs.to(self.m.get_output_embeddings().weight.device)).float()
                 except (AttributeError, TypeError):
                     lg = self.m(**b).logits[:, -1, :].float()
-                two = torch.stack([lg[:, self.a], lg[:, self.b]], dim=1)
+                two = torch.stack([lg[:, first], lg[:, second]], dim=1)
                 two = torch.nan_to_num(two, nan=0.0, posinf=1e4, neginf=-1e4)
                 out.extend(torch.softmax(two, dim=1)[:, 0].tolist())
         return out
 
 
+def _score_comet_sets(sc, sets: dict, n_boot: int) -> dict:
+    out = {}
+    for name, s in (sets or {}).items():
+        if not s.get('src'):
+            continue
+        c = sc.score(s['src'], s['cand'], s['ref'])
+        b = sc.score(s['src'], s['base'], s['ref'])
+        summ = paired_bootstrap_mean(c, b, n_boot=n_boot)
+        dirs = s.get('dirs') or []
+        by_dir = {}
+        for d in sorted(set(dirs)):
+            ix = [i for i, x in enumerate(dirs) if x == d]
+            by_dir[d] = paired_bootstrap_mean([c[i] for i in ix], [b[i] for i in ix], n_boot=n_boot)
+        summ['by_dir'] = by_dir
+        out[name] = summ
+        print(f"🧠 [COMET {name}] 候補 {summ['candidate']:.4f} / 本番 {summ['baseline']:.4f} 差 {summ['delta']:+.4f} "
+              f"(95%CI {summ['ci95'][0]:+.4f}〜{summ['ci95'][1]:+.4f}, p={summ['p_two_sided']}, n={summ['n']})", flush=True)
+    return out
+
+
+def _judge_items(j, items: list, margin: float) -> tuple:
+    """A/B の順を入れ替えて 2 回聞き、勝ち負けを数える。戻り値 (集計, 問題ごとの結果)。"""
+    p1 = j.prob_first([judge_prompt(x, x['cand'], x['base']) for x in items])   # A=候補
+    p2 = j.prob_first([judge_prompt(x, x['base'], x['cand']) for x in items])   # A=本番
+    wins = losses = ties = 0
+    agree = disagree = 0
+    by_dir, per = {}, []
+    for x, a, b in zip(items, p1, p2):
+        v = judge_verdict(a, 1.0 - b, margin)
+        wins += v > 0
+        losses += v < 0
+        ties += v == 0
+        d = by_dir.setdefault(f"{x['sl']}->{x['tl']}", {'wins': 0, 'losses': 0, 'ties': 0})
+        d['wins' if v > 0 else ('losses' if v < 0 else 'ties')] += 1
+        if x.get('rule_cand') is not None and x.get('rule_cand') != x.get('rule_base') and v != 0:
+            agree += (v > 0) == bool(x['rule_cand'])
+            disagree += (v > 0) != bool(x['rule_cand'])
+        per.append({'id': x.get('id'), 'set': x.get('set'), 'dir': f"{x['sl']}->{x['tl']}", 'src': x['src'],
+                    'cand': x['cand'], 'base': x['base'], 'p_cand': round((a + 1.0 - b) / 2, 4), 'verdict': v})
+    for d in by_dir.values():
+        d['p_sign'] = sign_test(d['wins'], d['losses'])
+    return ({'n': len(items), 'wins': wins, 'losses': losses, 'ties': ties, 'p_sign': sign_test(wins, losses), 'by_dir': by_dir,
+             'rule_agreement': ({'agree': agree, 'disagree': disagree,
+                                 'rate': round(agree / (agree + disagree), 4) if agree + disagree else None})}, per)
+
+
+def _judge_meaning(j, items: list, per: list) -> dict:
+    """勝ち負けがついた問題のうち、意味の誤りが片方だけにあるものを数える（参考表示。言い回しの好みによる勝ち負けを除いて見るため）。"""
+    ix = [i for i, r in enumerate(per) if r['verdict'] != 0]
+    if not ix:
+        return {'n': 0, 'wins': 0, 'losses': 0, 'both_wrong': 0, 'both_right': 0, 'p_sign': 1.0, 'by_dir': {}}
+    ec = j.prob_yes([error_prompt(items[i], items[i]['cand']) for i in ix])
+    eb = j.prob_yes([error_prompt(items[i], items[i]['base']) for i in ix])
+    out = {'n': len(ix), 'wins': 0, 'losses': 0, 'both_wrong': 0, 'both_right': 0}
+    by_dir = {}
+    for i, c, b in zip(ix, ec, eb):
+        v = meaning_verdict(c, b)
+        k = 'wins' if v > 0 else ('losses' if v < 0 else ('both_wrong' if c >= 0.5 else 'both_right'))
+        out[k] += 1
+        d = by_dir.setdefault(per[i]['dir'], {'wins': 0, 'losses': 0, 'both_wrong': 0, 'both_right': 0})
+        d[k] += 1
+        per[i]['err_cand'], per[i]['err_base'] = round(c, 4), round(b, 4)
+    for d in list(by_dir.values()) + [out]:
+        d['p_sign'] = sign_test(d['wins'], d['losses'])
+    out['by_dir'] = by_dir
+    return out
+
+
 def run(spec: dict) -> dict:
+    """spec の comet_sets / judge_items が合否に使う本体。comet_sets_ref / judge_items_ref は参考表示だけ（res['ref'] に入れ、合否と errors には混ぜない）。
+    judge_items_ref は集計だけを返し、文は結果に残さない（対訳を作る側が読むと、まっさらな問題でなくなるため）。"""
     import time
     import torch
     res = {'comet': None, 'judge': None, 'errors': []}
+    ref = {'comet': None, 'judge': None, 'errors': []}
+    has_ref = bool(spec.get('comet_sets_ref') or spec.get('judge_items_ref') or spec.get('judge_meaning'))
+    if has_ref:
+        res['ref'] = ref
+    n_boot = int(spec.get('n_boot', 1000))
     cuda = torch.cuda.is_available()
     # --- COMET ---
     t0 = time.time()
     try:
         sc = CometScorer(device='cuda:0' if cuda else 'cpu', dtype=torch.float16 if cuda else torch.float32)
-        comet = {}
-        for name, s in (spec.get('comet_sets') or {}).items():
-            if not s.get('src'):
-                continue
-            c = sc.score(s['src'], s['cand'], s['ref'])
-            b = sc.score(s['src'], s['base'], s['ref'])
-            summ = paired_bootstrap_mean(c, b, n_boot=int(spec.get('n_boot', 1000)))
-            dirs = s.get('dirs') or []
-            by_dir = {}
-            for d in sorted(set(dirs)):
-                ix = [i for i, x in enumerate(dirs) if x == d]
-                by_dir[d] = paired_bootstrap_mean([c[i] for i in ix], [b[i] for i in ix], n_boot=int(spec.get('n_boot', 1000)))
-            summ['by_dir'] = by_dir
-            comet[name] = summ
-            print(f"🧠 [COMET {name}] 候補 {summ['candidate']:.4f} / 本番 {summ['baseline']:.4f} 差 {summ['delta']:+.4f} "
-                  f"(95%CI {summ['ci95'][0]:+.4f}〜{summ['ci95'][1]:+.4f}, p={summ['p_two_sided']}, n={summ['n']})", flush=True)
-        res['comet'] = comet
+        res['comet'] = _score_comet_sets(sc, spec.get('comet_sets'), n_boot)
+        if spec.get('comet_sets_ref'):
+            try:
+                ref['comet'] = _score_comet_sets(sc, spec['comet_sets_ref'], n_boot)
+            except Exception as e:  # noqa: BLE001
+                ref['errors'].append(f'COMET: {type(e).__name__}: {str(e)[:300]}')
+                print(f'ℹ️ 参考の COMET は省略: {e}', flush=True)
         del sc
         if cuda:
             torch.cuda.empty_cache()
@@ -269,49 +358,60 @@ def run(spec: dict) -> dict:
     res['comet_sec'] = round(time.time() - t0, 1)
     # --- 判定役 LLM ---
     t1 = time.time()
+    j, margin = None, float(spec.get('judge_margin', 0.1))
     try:
         items = spec.get('judge_items') or []
-        if items:
+        if items or spec.get('judge_items_ref'):
             j = Judge(spec.get('judge_model') or JUDGE_MODEL)
-            p1 = j.prob_first([judge_prompt(x, x['cand'], x['base']) for x in items])   # A=候補
-            p2 = j.prob_first([judge_prompt(x, x['base'], x['cand']) for x in items])   # A=本番
-            wins = losses = ties = 0
-            agree = disagree = 0
-            by_dir, per = {}, []
-            for x, a, b in zip(items, p1, p2):
-                v = judge_verdict(a, 1.0 - b, float(spec.get('judge_margin', 0.1)))
-                wins += v > 0
-                losses += v < 0
-                ties += v == 0
-                d = by_dir.setdefault(f"{x['sl']}->{x['tl']}", {'wins': 0, 'losses': 0, 'ties': 0})
-                d['wins' if v > 0 else ('losses' if v < 0 else 'ties')] += 1
-                if x.get('rule_cand') is not None and x.get('rule_cand') != x.get('rule_base') and v != 0:
-                    agree += (v > 0) == bool(x['rule_cand'])
-                    disagree += (v > 0) != bool(x['rule_cand'])
-                per.append({'id': x.get('id'), 'set': x.get('set'), 'dir': f"{x['sl']}->{x['tl']}", 'src': x['src'],
-                            'cand': x['cand'], 'base': x['base'], 'p_cand': round((a + 1.0 - b) / 2, 4), 'verdict': v})
-            for d in by_dir.values():
-                d['p_sign'] = sign_test(d['wins'], d['losses'])
-            res['judge'] = {'model': spec.get('judge_model') or JUDGE_MODEL, 'n': len(items), 'wins': wins, 'losses': losses,
-                            'ties': ties, 'p_sign': sign_test(wins, losses), 'by_dir': by_dir,
-                            'rule_agreement': ({'agree': agree, 'disagree': disagree,
-                                                'rate': round(agree / (agree + disagree), 4) if agree + disagree else None}),
+        if items:
+            summ, per = _judge_items(j, items, margin)
+            res['judge'] = {'model': spec.get('judge_model') or JUDGE_MODEL, **summ,
                             'max_memory': {str(k): v for k, v in j.max_memory.items()}, 'items': per}
-            print(f"⚖️ [判定役 {res['judge']['model']}] {len(items)}問（訳が違う問題）: 候補の勝ち {wins} / 本番の勝ち {losses} / 引き分け {ties} "
-                  f"p={res['judge']['p_sign']} | ルール判定との一致 {agree}/{agree + disagree}", flush=True)
-            del j
+            ra = summ['rule_agreement']
+            print(f"⚖️ [判定役 {res['judge']['model']}] {len(items)}問（訳が違う問題）: 候補の勝ち {summ['wins']} / 本番の勝ち {summ['losses']} / 引き分け {summ['ties']} "
+                  f"p={summ['p_sign']} | ルール判定との一致 {ra['agree']}/{ra['agree'] + ra['disagree']}", flush=True)
     except Exception as e:  # noqa: BLE001
         res['errors'].append(f'judge: {type(e).__name__}: {str(e)[:300]}')
         print(f'⚠️ 判定役 LLM を動かせませんでした: {e}', flush=True)
     res['judge_sec'] = round(time.time() - t1, 1)
+    # --- 参考表示（合否に使わない）。ここで時間切れになっても本体の結果が残るよう、先に書いておく ---
+    if j is not None and has_ref:
+        if spec.get('out'):
+            _write(spec['out'], res)
+        t2 = time.time()
+        try:
+            if spec.get('judge_meaning') and res.get('judge'):
+                res['judge']['meaning'] = m = _judge_meaning(j, spec['judge_items'], res['judge']['items'])
+                print(f"🧩 [意味の誤りだけ・参考] 勝ち負けがついた {m['n']}問のうち、本番だけが誤り {m['wins']} / 候補だけが誤り {m['losses']} "
+                      f"(p={m['p_sign']}) | 両方とも意味は正しい {m['both_right']} / 両方誤り {m['both_wrong']}", flush=True)
+            if spec.get('judge_items_ref'):
+                summ, per = _judge_items(j, spec['judge_items_ref'], margin)
+                if spec.get('judge_meaning'):
+                    summ['meaning'] = _judge_meaning(j, spec['judge_items_ref'], per)
+                by_set = {}
+                for r in per:
+                    d = by_set.setdefault(str(r['set']), {'wins': 0, 'losses': 0, 'ties': 0})
+                    d['wins' if r['verdict'] > 0 else ('losses' if r['verdict'] < 0 else 'ties')] += 1
+                ref['judge'] = dict(summ, by_set=by_set)
+                print(f"🆕 [まっさらな問題・参考] 判定役 {summ['n']}問（訳が違う問題）: 候補の勝ち {summ['wins']} / 本番の勝ち {summ['losses']} / "
+                      f"引き分け {summ['ties']} p={summ['p_sign']}", flush=True)
+        except Exception as e:  # noqa: BLE001
+            ref['errors'].append(f'judge: {type(e).__name__}: {str(e)[:300]}')
+            print(f'ℹ️ 参考の判定は省略: {e}', flush=True)
+        ref['judge_sec'] = round(time.time() - t2, 1)
     return res
+
+
+def _write(path: str, res: dict) -> None:
+    tmp = path + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(res, f, ensure_ascii=False)
+    os.replace(tmp, path)
 
 
 def main() -> int:
     spec = json.load(open(sys.argv[1], encoding='utf-8'))
-    res = run(spec)
-    with open(spec['out'], 'w', encoding='utf-8') as f:
-        json.dump(res, f, ensure_ascii=False)
+    _write(spec['out'], run(spec))
     return 0
 
 

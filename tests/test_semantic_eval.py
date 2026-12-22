@@ -81,3 +81,74 @@ def test_sparsemax():
     torch = pytest.importorskip('torch')
     assert torch.allclose(SE._sparsemax(torch.tensor([1.0, 1.0])), torch.tensor([0.5, 0.5]))
     assert torch.allclose(SE._sparsemax(torch.tensor([3.0, 0.0, -1.0])), torch.tensor([1.0, 0.0, 0.0]))
+
+
+def test_fresh_and_meaning_are_reference_only(monkeypatch, tmp_path):
+    """まっさらな問題と「意味の誤りだけ」の数は参考表示。合否に使う部分・errors に混ざらず、まっさらな問題の文は結果に残らない。"""
+    import pytest
+    pytest.importorskip('torch')
+
+    class Comet:
+        def __init__(self, **k):
+            pass
+
+        def score(self, src, mt, ref, bs=32):
+            return [0.9 if 'good' in m else 0.1 for m in mt]
+
+    class J:
+        max_memory = {'cpu': 'all'}
+
+        def __init__(self, *_a):
+            pass
+
+        def prob_first(self, prompts, bs=8):
+            return [0.9 if 'good' in p.split('Translation A')[1].split('Translation B')[0] else 0.1 for p in prompts]
+
+        def prob_yes(self, prompts, bs=8):
+            if any('BOOM' in p for p in prompts):
+                raise RuntimeError('boom')
+            return [0.9 if 'WRONG' in p else 0.1 for p in prompts]
+    monkeypatch.setattr(SE, 'CometScorer', Comet)
+    monkeypatch.setattr(SE, 'Judge', J)
+    cr = ([{'sl': 'ja', 'tl': 'ne', 'src': 'k1', 'ref': 'r'}, {'sl': 'ja', 'tl': 'ne', 'src': 'k2', 'ref': 'r'}],
+          ['good', 'x WRONG'], ['y WRONG', 'good'])
+    fresh_items = [{'id': 'fj-0', 'set': 'owner', 'sl': 'ja', 'tl': 'vi', 'src': 'SECRET', 'ref': None},
+                   {'id': 'fj-1', 'set': 'owner', 'sl': 'ne', 'tl': 'ja', 'src': 'SECRET2', 'ref': 'rr'}]
+    spec = P._semantic_spec(GATE, None, cr, None, fresh=(fresh_items, ['good', 'good'], ['z', 'z']))
+    assert 'fresh' not in spec['comet_sets'] and all(x['set'] == 'care_ref' for x in spec['judge_items'])
+    assert len(spec['comet_sets_ref']['fresh']['src']) == 1 and len(spec['judge_items_ref']) == 2 and spec['judge_meaning']
+    out = str(tmp_path / 'o.json')
+    res = SE.run(dict(spec, out=out))
+    assert res['errors'] == [] and (res['judge']['wins'], res['judge']['losses']) == (1, 1)
+    assert (res['judge']['meaning']['wins'], res['judge']['meaning']['losses']) == (1, 1)
+    assert res['ref']['judge']['wins'] == 2 and res['ref']['judge']['meaning']['both_right'] == 2 and res['ref']['judge']['by_set'] == {'owner': {'wins': 2, 'losses': 0, 'ties': 0}}
+    assert 'SECRET' not in json.dumps(res['ref'])
+    early = json.load(open(out))  # 参考表示の前に本体の結果を書いてある（時間切れでも残る）
+    assert early['judge']['wins'] == 1 and early['ref']['judge'] is None
+    g = P._semantic_guards(res, GATE)
+    assert g['ok'] and not g['fails']
+    # 参考表示が失敗しても、本体の結果と errors は変わらない
+    bad = P._semantic_spec(GATE, None, cr, None, fresh=([dict(fresh_items[0], src='BOOM')], ['good'], ['z']))
+    r2 = SE.run(bad)
+    assert r2['errors'] == [] and r2['judge']['wins'] == 1 and r2['ref']['errors']
+
+
+def test_timeout_during_reference_part_keeps_main_result(monkeypatch, tmp_path):
+    import subprocess
+
+    def fake_run(cmd, env=None, timeout=None, check=None):
+        spec = json.load(open(cmd[-1], encoding='utf-8'))
+        if spec['n_boot'] == 1:
+            json.dump({'comet': {}, 'judge': {'wins': 3, 'losses': 1, 'p_sign': 1.0}, 'errors': []}, open(spec['out'], 'w'))
+        raise subprocess.TimeoutExpired(cmd, timeout)
+    monkeypatch.setattr(subprocess, 'run', fake_run)
+    assert P._run_semantic_eval(str(tmp_path), {'n_boot': 1}, 5)['judge']['wins'] == 3
+    assert P._run_semantic_eval(str(tmp_path), {'n_boot': 2}, 5)['errors'] == ['timeout 5s']
+
+
+def test_fresh_chrf_summary_has_no_text():
+    sb = P._import_sacrebleu()
+    items = [{'sl': 'ja', 'tl': 'ne', 'src': 'SECRET', 'ref': 'म घर जान्छु'}, {'sl': 'ja', 'tl': 'vi', 'src': 'SECRET', 'ref': None}] * 3
+    s = P._fresh_judge_chrf(sb, items, ['म घर जान्छु', 'a'] * 3, ['अर्को कुरा', 'b'] * 3, ['ja->ne', 'ja->vi'], n_boot=20)
+    assert s['n'] == 6 and s['n_ref'] == 3 and s['delta_overall'] > 0 and s['n_by_dir'] == {'ja->ne': 3, 'ja->vi': 3}
+    assert 'SECRET' not in json.dumps(s) and list(s['delta_by_dir']) == ['ja->ne']

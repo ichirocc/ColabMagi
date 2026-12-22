@@ -8863,8 +8863,10 @@
       "in_rounds": true,
       "extra_files": [
         {"file": "pivot_human_alt_ja_vi.jsonl", "max_rows": 275},
-        {"file": "pivot_human_smol_ja_ne.jsonl", "max_rows": 275}
-      ]
+        {"file": "pivot_human_smol_ja_ne.jsonl", "max_rows": 275},
+        {"file": "human_phrases_app_ja_ne.jsonl", "max_rows": 1200, "rotate": true}
+      ],
+      "_comment_extra_files": "pivot_human_* = 英語を軸に突き合わせた公開の人訳（一般文）。human_phrases_app = アプリの会話集（オーナーの定型文と教材の日ネ対訳）。rotate は強化ラウンドごとに続きの所を使う。悪化したら該当の行を消せばその分だけ外れる"
     }
   },
   "autoloop": {
@@ -9030,6 +9032,9 @@
         "judge_model": "Qwen/Qwen2.5-7B-Instruct",
         "judge_max_items": 800,
         "judge_margin": 0.1,
+        "judge_meaning": true,
+        "fresh_max_items": 500,
+        "_comment_reference_only": "judge_meaning（意味の誤りが片方だけにある勝ち負け）と、まっさらな問題（eval_benchmark_fresh_judge.jsonl）は参考表示だけで、昇格の条件には使わない",
         "bootstrap_samples": 1000,
         "timeout_s": 3600
       },

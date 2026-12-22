@@ -77,7 +77,7 @@ def history_turns(work: str, items: list, n: int = 3) -> list:
 class Llama:
     """llama.cpp で複数の文をまとめて貪欲に訳す。止める印と 1 行目だけ使う点は判定と同じ。"""
 
-    def __init__(self, model: str, lora: str | None, seqs: int = 8, ctx_per_seq: int = 1024, threads: int | None = None):
+    def __init__(self, model: str, lora: str | None, seqs: int = 8, ctx_per_seq: int = 1024, threads: int | None = None, lora_scale: float = 1.0):
         import llama_cpp as L
         self.L, self.seqs, self.ctx_per_seq = L, seqs, ctx_per_seq
         self._quiet = L.llama_log_callback(lambda level, text, ud: None)
@@ -97,7 +97,7 @@ class Llama:
         if lora:
             ad = L.llama_adapter_lora_init(self.model, lora.encode())
             assert ad, f'追加学習を読めません: {lora}'
-            rc = L.llama_set_adapters_lora(self.ctx, (L.llama_adapter_lora_p_ctypes * 1)(ad), 1, (ctypes.c_float * 1)(1.0))
+            rc = L.llama_set_adapters_lora(self.ctx, (L.llama_adapter_lora_p_ctypes * 1)(ad), 1, (ctypes.c_float * 1)(lora_scale))
             assert rc == 0, f'追加学習を適用できません: {rc}'
         self.batch = L.llama_batch_init(2048, 0, 1)
         self.stop = {self.tokenize(TAG, False)[0], L.llama_vocab_eos(self.vocab), L.llama_vocab_bos(self.vocab)}
@@ -192,12 +192,13 @@ def gen(argv: list) -> int:
         turns = history_turns(work, items) if form == 'app_hist' else [()] * len(items)
         prompts = [P._app_prompt(x['sl'], x['tl'], x['in'], x['glossary'], h) for x, h in zip(items, turns)]
     t0 = time.time()
-    eng = Llama(model, None if lora == 'none' else lora)
+    lora, _, scale = lora.partition('@')  # 「ファイル@0.7」= 追加学習を 0.7 倍の強さで効かせる
+    eng = Llama(model, None if lora == 'none' else lora, lora_scale=float(scale or 1.0))
     preds = eng.translate(prompts, [256 if x['set'] in ('flores', 'care_ref') else 128 for x in items], log=200)
     with open(out, 'w', encoding='utf-8') as f:
         for x, p in zip(items, preds):
             f.write(json.dumps({'id': x['id'], 'pred': p}, ensure_ascii=False) + '\n')
-    print(f'✅ {len(items)} 問 {time.time() - t0:.0f} 秒 | {os.path.basename(model)} | 追加学習 {"なし" if lora == "none" else "あり"} | プロンプト {form}')
+    print(f'✅ {len(items)} 問 {time.time() - t0:.0f} 秒 | {os.path.basename(model)} | 追加学習 {"なし" if lora == "none" else "あり（強さ " + (scale or "1") + "）"} | プロンプト {form}')
     return 0
 
 

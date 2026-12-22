@@ -145,7 +145,48 @@ def test_annealing_extra_rows_take_first_rows_and_skip_eval(tmp_path):
     assert store._match('pivot_human_alt_ja_vi.jsonl', store.SIDE_PATTERNS)
     rules = json.load(open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'pipeline', 'reboot_v2_rules.json'), encoding='utf-8'))
     ex = rules['training']['phase4_annealing']['extra_files']
-    assert sum(x['max_rows'] for x in ex) <= 600 and all(store._match(x['file'], store.PULL_PATTERNS) for x in ex)
+    assert sum(x['max_rows'] for x in ex if x['file'].startswith('pivot_')) <= 600  # 一般文は少量だけ
+    assert all(store._match(x['file'], store.PULL_PATTERNS) and store._match(x['file'], store.SIDE_PATTERNS) for x in ex)
+
+
+def test_annealing_rotates_through_big_file_by_round(tmp_path):
+    import json
+    import importlib
+    pl = importlib.import_module('pipeline.reboot_v2_pipeline')
+    with open(tmp_path / 'human_phrases_a.jsonl', 'w', encoding='utf-8') as f:
+        for i in range(7):
+            f.write(json.dumps({'src_lang': 'ja', 'tgt_lang': 'ne', 'source': f's{i}', 'target': f't{i}'}) + '\n')
+    cfg = {'extra_files': [{'file': 'human_phrases_a.jsonl', 'max_rows': 3, 'rotate': True}]}
+    seen = []
+    for rnd in range(3):
+        json.dump({'rounds': rnd}, open(tmp_path / 'distill_rounds.json', 'w'))
+        got = [r['source'] for r in pl._annealing_extra_rows(str(tmp_path), cfg)]
+        assert got == [r['source'] for r in pl._annealing_extra_rows(str(tmp_path), cfg)]  # 同じ回の再開では同じ行
+        seen.append(got)
+    assert seen == [['s0', 's1', 's2'], ['s3', 's4', 's5'], ['s6', 's0', 's1']]
+    (tmp_path / 'distill_rounds.json').unlink()  # 番号が無ければ先頭から
+    assert [r['source'] for r in pl._annealing_extra_rows(str(tmp_path), cfg)] == ['s0', 's1', 's2']
+
+
+def test_fresh_judge_rows_are_isolated_from_training(tmp_path):
+    import json
+    import importlib
+    import store
+    pl = importlib.import_module('pipeline.reboot_v2_pipeline')
+    assert pl._fresh_judge_rows(str(tmp_path)) == []
+    rows = [{'id': 'fj-0', 'set': 'owner', 'sl': 'ja', 'tl': 'ne', 'src': 'お茶をどうぞ召し上がってください', 'ref': 'चिया पिउनुहोस्'},
+            {'id': 'fj-1', 'set': 'owner', 'sl': 'ja', 'tl': 'vi', 'src': 'お茶をどうぞ召し上がってください', 'ref': None}]
+    with open(tmp_path / pl.FRESH_JUDGE_FILE, 'w', encoding='utf-8') as f:
+        for r in rows:
+            f.write(json.dumps(r, ensure_ascii=False) + '\n')
+    keys = pl.leak_keys_for_annealing(str(tmp_path), {})
+    assert ('ja', 'ne', rows[0]['src']) in keys and ('ne', 'ja', rows[0]['ref']) in keys and ('vi', 'ja', '') not in keys
+    bench = pl._distill_bench_index(str(tmp_path), {})
+    assert pl._distill_too_similar('ja', 'お茶をどうぞ召し上がってくださいね', bench)  # 似た文も採取・自己蒸留に使わない
+    for pats in (store.PULL_PATTERNS, store.SIDE_PATTERNS):
+        assert store._match(pl.FRESH_JUDGE_FILE, pats)
+    assert not store._match(pl.FRESH_JUDGE_FILE, store.SOURCE_PATTERNS)  # 届けても prepare のやり直しにしない
+    assert store._match(pl.FRESH_JUDGE_CACHE_FILE, store.PULL_PATTERNS) and store._match(pl.FRESH_JUDGE_CACHE_FILE, store.PUSH_PATTERNS)
 
 
 def test_stale_pending_promotion_is_dropped(tmp_path):

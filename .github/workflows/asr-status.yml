@@ -21,9 +21,9 @@ jobs:
       - name: Colab の札とログの要点
         run: python asr/colab_asr.py lock-show || true
       - run: |
-          for K in magi-asr-ne-gpu magi-asr-ne-data; do echo "== $K"; kaggle kernels status "$KAGGLE_USERNAME/$K" 2>&1 || true; done
-          echo "== quota"; kaggle quota 2>&1 || true
+          for K in magi-asr-ne-rl magi-asr-ne-gpu; do echo "== $K"; kaggle kernels status "$KAGGLE_USERNAME/$K" 2>&1 | tee /tmp/st.txt || true; done
           for S in magi-asr-store magi-asr-store-indic; do echo "== $S"; kaggle datasets files "$KAGGLE_USERNAME/$S" 2>&1 | tail -4 || true; done
+          grep -qi running /tmp/st.txt || exit 0   # Kaggle の GPU で学習していなければ、記録は Colab の札にある（上）
           K="$KAGGLE_USERNAME/magi-asr-ne-gpu"
           timeout 240 kaggle kernels logs -f "$K" > /tmp/log.txt 2>&1 || true
           # Kaggle のログは UTF-8 が latin-1 として二重に符号化されて届くことがある → 戻せる行だけ戻す

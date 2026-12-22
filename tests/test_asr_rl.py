@@ -104,26 +104,26 @@ def test_resumed_download(monkeypatch):
 
         def do_GET(self):
             r = self.headers.get('Range')
-            pos = int(r.split('=')[1].split('-')[0]) if r else 0
+            pos, end = (int(x) for x in r.split('=')[1].split('-'))
             if self.path == '/down':
                 return self.send_error(503)
             if self.path == '/norange':  # 続きからと言われても、いつも頭から返す
-                pos, r = 0, None
+                pos, end, r = 0, len(data) - 1, None
             self.send_response(206 if r else 200)
             if r:
-                self.send_header('Content-Range', f'bytes {pos}-{len(data) - 1}/{len(data)}')
-            self.send_header('Content-Length', str(len(data) - pos))
+                self.send_header('Content-Range', f'bytes {pos}-{end}/{len(data)}')
+            self.send_header('Content-Length', str(end + 1 - pos))
             self.end_headers()
-            self.wfile.write(data[pos:pos + 1_000_000])  # 途中で切る
+            self.wfile.write(data[pos:min(end + 1, pos + 700_000)])  # 途中で切る
 
     srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     base = f'http://127.0.0.1:{srv.server_port}'
     monkeypatch.setenv('no_proxy', '127.0.0.1')
     try:
-        s = rl_data.Resumed([base + p for p in ('/down', '/cut', '/norange')], len(data))
+        s = rl_data.Resumed([base + p for p in ('/down', '/cut', '/norange')], len(data), part=1_300_000, ahead=2)
         got = b''.join(iter(lambda: s.read(65536), b''))
-        assert got == data and s.n == 8  # 止まっている 3 回・切れながら 3 回・続きに対応しない 2 回
+        assert got == data and s.pos == len(data)
         with pytest.raises(OSError):
             rl_data.Resumed([base + '/down'], len(data), tries=3).read(10)
     finally:

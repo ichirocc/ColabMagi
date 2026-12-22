@@ -28,7 +28,9 @@ MagiTranslator リポジトリの決まった版（APP_SHA）から実行時に�
 from __future__ import annotations
 
 import argparse
+import collections
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -37,6 +39,8 @@ import subprocess
 import sys
 import tarfile
 import time
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import soundfile as sf
@@ -52,7 +56,7 @@ APP_SHA = '8962de0acea5447cd829008688cec282dd583809'  # magi.410。版を固定�
 FLEURS_JA = 'https://huggingface.co/datasets/google/fleurs/resolve/main/data/ja_jp'
 PIPER_JA = 'https://huggingface.co/rhasspy/piper-voices/resolve/main/ja/ja_JP/kokoro/medium/ja_JP-kokoro-medium'  # CC0
 # 本家と、その写し 2 つ（中身は同じ 11GB）。12-21 の 2 回目の作り直しでは本家が止まっていて、環境音が 1 本も入らなかった
-MUSAN = [f'https://{h}/resources/17/musan.tar.gz' for h in ('www.openslr.org', 'openslr.trmal.net', 'openslr.magicdatatech.com')]
+MUSAN = [f'https://{h}/resources/17/musan.tar.gz' for h in ('openslr.elda.org', 'www.openslr.org', 'openslr.trmal.net')]  # 速い順（12-23 に測った）
 MUSAN_BYTES = 11086114085
 # 息を伴う音・鼻母音を出せる声だけ（google-x_low は出せない: खुट्टा が「कुटा」に聞こえる。12-21 の机上検証）
 NE_VOICES = ('google-medium', 'chitwan-medium')
@@ -304,34 +308,53 @@ def fleurs_ja(tmp: str, sw: pd.ShardWriter, report: dict, seed: int = 51, splits
 
 
 class Resumed:
-    """大きなファイルを保存せずに流し読みする。途中で切れたら、同じファイルを置いた次の配布元につなぎ、続きの位置から読む。"""
+    """大きなファイルを保存せずに流し読みする。塊（32MB）を 4 つ先まで同時に取り、順に渡す（1 本の接続では配布元が遅い）。
+    途中で切れた・遅すぎる塊は、同じファイルを置いた次の配布元につなぎ、続きの位置から取る。"""
 
-    def __init__(self, urls: list[str], size: int, tries: int = 20):
-        self.urls, self.size, self.tries, self.pos, self.n, self.p = urls, size, tries, 0, 0, None
+    def __init__(self, urls: list[str], size: int, tries: int = 20, part: int = 32 << 20, ahead: int = 4):
+        self.urls, self.size, self.tries, self.part, self.ahead = urls, size, tries, part, ahead
+        self.pool, self.jobs, self.asked = ThreadPoolExecutor(ahead), collections.deque(), 0
+        self.buf, self.at, self.pos = b'', 0, 0
+        self.t0 = self.said = time.time()
+
+    def _part(self, start: int) -> bytes:
+        got, end, why = bytearray(), min(start + self.part, self.size), ''
+        for i in range(self.tries):
+            if i:
+                time.sleep(min(60, 3 * i))
+            t0, n0 = time.time(), len(got)
+            try:
+                q = urllib.request.Request(self.urls[i % len(self.urls)], headers={'Range': f'bytes={start + n0}-{end - 1}'})
+                with urllib.request.urlopen(q, timeout=60) as r:
+                    if r.status != 206:
+                        raise OSError('続きの位置からの読み出しに対応していない')
+                    while len(got) < end - start and (b := r.read(1 << 20)):
+                        got += b
+                        sec = time.time() - t0
+                        if sec > 60 and (len(got) - n0) / sec < 300_000:
+                            raise OSError(f'遅い（毎秒 {(len(got) - n0) / sec / 1000:.0f}kB）')
+            except (OSError, http.client.HTTPException) as e:
+                why = repr(e)[:150]
+            if len(got) == end - start:
+                return bytes(got)
+        raise OSError(f'{self.tries} 回つないでも読み切れませんでした（{start + len(got):,} / {self.size:,} バイト）: {why}')
 
     def read(self, n: int) -> bytes:
-        while self.pos < self.size:
-            b = self.p.stdout.read(min(n, self.size - self.pos)) if self.p else b''
-            if b:
-                self.pos += len(b)
-                return b
-            self.close()
-            if self.n >= self.tries:
-                raise OSError(f'{self.n} 回つないでも読み切れませんでした（{self.pos:,} / {self.size:,} バイト）')
-            if self.n:
-                log(f'⚠️ 途中で切れたので、続きから読みます（{self.pos:,} / {self.size:,} バイト）')
-                time.sleep(min(60, 3 * self.n))
-            # -C: 続きの位置から（配布元が対応していなければ失敗する）。-Y / -y: 1 分のあいだ毎秒 100kB を下回ったら見切る
-            self.p = subprocess.Popen(['curl', '-sSL', '--fail', '-Y', '100000', '-y', '60', *(['-C', str(self.pos)] if self.pos else []),
-                                       self.urls[self.n % len(self.urls)]], stdout=subprocess.PIPE)
-            self.n += 1
-        return b''
+        if self.at == len(self.buf):
+            while self.asked < self.size and len(self.jobs) < self.ahead:
+                self.jobs.append(self.pool.submit(self._part, self.asked))
+                self.asked += self.part
+            self.buf, self.at = self.jobs.popleft().result() if self.jobs else b'', 0
+            if time.time() - self.said > 60:  # 黙っていると、番犬が「固まった」と見て打ち切る（12-23 は 90 分で打ち切られた）
+                self.said = time.time()
+                log(f'  書庫を読んでいます {self.pos / 1e9:.1f} / {self.size / 1e9:.1f}GB（毎秒 {self.pos / (self.said - self.t0) / 1e6:.1f}MB）')
+        b = self.buf[self.at:self.at + n]
+        self.at += len(b)
+        self.pos += len(b)
+        return b
 
     def close(self):
-        if self.p:
-            self.p.kill()
-            self.p.wait()
-            self.p = None
+        self.pool.shutdown(wait=False, cancel_futures=True)
 
 
 def musan_noise(tmp: str, sw: pd.ShardWriter, report: dict, seed: int = 61, per_file: int = 4, max_files: int = 0):
@@ -494,6 +517,20 @@ def main():
         except Exception as e:  # noqa: BLE001  取れなくても残りは作る（報告に残す）
             report['fleurs_ja_error'] = repr(e)[:300]
             log('⚠️ FLEURS ja_jp を取れませんでした:', report['fleurs_ja_error'])
+
+    def save():
+        sw.f.flush()
+        for name, rows in (('rl_pos', pos), ('rl_neg', neg), ('eval_care2', care2), ('eval_short', short), ('eval_foreign', foreign), ('eval_noise', noise_ev)):
+            pd.write_jsonl(f'{m}/{name}.jsonl', rows)
+        report['counts'] = {'rl_pos': len(pos), 'rl_neg': len(neg), 'eval_care2': len(care2), 'eval_short': len(short),
+                            'eval_foreign': len(foreign), 'eval_noise': len(noise_ev),
+                            'neg_by_kind': {k: sum(1 for e in neg if e.get('kind') == k) for k in sorted({e.get('kind') for e in neg})}}
+        report['hours'] = {'rl_pos': round(sum(e['dur'] for e in pos) / 3600, 2), 'rl_neg': round(sum(e['dur'] for e in neg) / 3600, 2)}
+        report['finished'] = time.strftime('%Y-%m-%d %H:%M:%S')
+        report['shards'] = sorted(os.listdir(os.path.join(a.out, 'shards')))
+        report['shard_gb'] = round(sum(os.path.getsize(os.path.join(a.out, 'shards', s)) for s in report['shards']) / 1e9, 2)
+        json.dump(report, open(os.path.join(a.out, 'rl_report.json'), 'w'), ensure_ascii=False, indent=1)
+    save()  # 雑音の書庫（11GB）で止まっても、ここまでの分（約 1 時間 40 分ぶん）は使える
     if 'musan' not in skip:
         try:
             n3, noise_ev = musan_noise(a.tmp, sw, report, max_files=a.limit)
@@ -501,22 +538,8 @@ def main():
         except Exception as e:  # noqa: BLE001
             report['musan_error'] = repr(e)[:300]
             log('⚠️ MUSAN を取れませんでした:', report['musan_error'])
+    save()
     sw.close()
-
-    pd.write_jsonl(f'{m}/rl_pos.jsonl', pos)
-    pd.write_jsonl(f'{m}/rl_neg.jsonl', neg)
-    pd.write_jsonl(f'{m}/eval_care2.jsonl', care2)
-    pd.write_jsonl(f'{m}/eval_short.jsonl', short)
-    pd.write_jsonl(f'{m}/eval_foreign.jsonl', foreign)
-    pd.write_jsonl(f'{m}/eval_noise.jsonl', noise_ev)
-    report['counts'] = {'rl_pos': len(pos), 'rl_neg': len(neg), 'eval_care2': len(care2), 'eval_short': len(short),
-                        'eval_foreign': len(foreign), 'eval_noise': len(noise_ev),
-                        'neg_by_kind': {k: sum(1 for e in neg if e.get('kind') == k) for k in sorted({e.get('kind') for e in neg})}}
-    report['hours'] = {'rl_pos': round(sum(e['dur'] for e in pos) / 3600, 2), 'rl_neg': round(sum(e['dur'] for e in neg) / 3600, 2)}
-    report['finished'] = time.strftime('%Y-%m-%d %H:%M:%S')
-    report['shards'] = sorted(os.listdir(os.path.join(a.out, 'shards')))
-    report['shard_gb'] = round(sum(os.path.getsize(os.path.join(a.out, 'shards', s)) for s in report['shards']) / 1e9, 2)
-    json.dump(report, open(os.path.join(a.out, 'rl_report.json'), 'w'), ensure_ascii=False, indent=1)
     log('完了', json.dumps(report, ensure_ascii=False))
 
 

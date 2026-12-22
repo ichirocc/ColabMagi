@@ -113,3 +113,10 @@ jobs:
             sleep $(( i * 5 ))
           done
           echo "📦 受け渡しファイル: ブランチ asr-drop-rl の drop/$NAME.bin" | tee -a "$GITHUB_STEP_SUMMARY"
+          # 欠けた種類があれば失敗にして気づけるようにする（12-21 は、環境音が 0 本のまま「成功」で終わっていた）
+          python - <<'PY'
+          import json
+          r = json.load(open('/tmp/rl/result.json')); c = (r.get('rl') or {}).get('counts') or {}
+          lack = [k for k in ('rl_pos', 'rl_neg', 'eval_care2', 'eval_short', 'eval_foreign', 'eval_noise') if not c.get(k)]
+          raise SystemExit(f'🛑 作れなかったもの: {lack}' if lack or not r.get('ok') else 0)
+          PY

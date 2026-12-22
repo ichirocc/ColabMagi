@@ -51,7 +51,8 @@ APP_RAW = 'https://raw.githubusercontent.com/ichirocc/MagiTranslator'
 APP_SHA = '8962de0acea5447cd829008688cec282dd583809'  # magi.410。版を固定（辞書が変わったら、ここを変えて作り直す）
 FLEURS_JA = 'https://huggingface.co/datasets/google/fleurs/resolve/main/data/ja_jp'
 PIPER_JA = 'https://huggingface.co/rhasspy/piper-voices/resolve/main/ja/ja_JP/kokoro/medium/ja_JP-kokoro-medium'  # CC0
-MUSAN = 'https://www.openslr.org/resources/17/musan.tar.gz'
+# 本家と、その写し 2 つ（中身は同じ 11GB）。12-21 の 2 回目の作り直しでは本家が止まっていて、環境音が 1 本も入らなかった
+MUSAN = [f'https://{h}/resources/17/musan.tar.gz' for h in ('www.openslr.org', 'openslr.trmal.net', 'openslr.magicdatatech.com')]
 # 息を伴う音・鼻母音を出せる声だけ（google-x_low は出せない: खुट्टा が「कुटा」に聞こえる。12-21 の机上検証）
 NE_VOICES = ('google-medium', 'chitwan-medium')
 HELDOUT_SPK = pd.HELDOUT_TTS_SPEAKERS  # {16, 17}: 評価だけに使う話者（Stage 1 と同じ）
@@ -302,13 +303,29 @@ def fleurs_ja(tmp: str, sw: pd.ShardWriter, report: dict, seed: int = 51, splits
 
 
 def musan_noise(tmp: str, sw: pd.ShardWriter, report: dict, seed: int = 61, per_file: int = 4, max_files: int = 0):
-    """本物の環境音（MUSAN の noise。約 6 時間・930 ファイル）。約 11GB の書庫を保存せずに流し読みして noise/ だけ取り出す。
-    ファイル名で 15% を取り置いて eval_noise にする（探索 / 確認は名前で半々）。"""
+    """本物の環境音（MUSAN の noise。約 6 時間・930 ファイル）。取れなければ別の配布元から取り直し、いちばん多く取れたものを使う。"""
+    best: tuple = ([], [], 0)
+    for url in MUSAN:
+        got = _musan_once(url, sw, report, seed, per_file, max_files)
+        best = max(best, got, key=lambda g: g[2])
+        if best[2] >= 800 or max_files and best[2]:
+            break
+        log(f'⚠️ 環境音を取り切れませんでした（{got[2]} ファイル）:', url)
+    neg, ev, n = best
+    if n >= 800:
+        report.pop('musan_partial', None)  # 前の配布元でのつまずき
+    report['musan'] = {**report.get('musan', {}), 'files': n, 'neg': len(neg), 'eval': len(ev), 'hours': round(sum(r['dur'] for r in neg) / 3600, 2)}
+    log('MUSAN noise:', report['musan'])
+    return neg, ev
+
+
+def _musan_once(url: str, sw: pd.ShardWriter, report: dict, seed: int, per_file: int, max_files: int) -> tuple[list, list, int]:
+    """約 11GB の書庫を保存せずに流し読みして noise/ だけ取り出す。ファイル名で 15% を取り置いて eval_noise にする（探索 / 確認は名前で半々）。"""
     rng = np.random.default_rng(seed)
     neg, ev = [], []
     n = 0
     t0 = time.time()
-    p = subprocess.Popen(['curl', '-sSL', '--fail', '-m', '2400', MUSAN], stdout=subprocess.PIPE)  # 40 分で打ち切る
+    p = subprocess.Popen(['curl', '-sSL', '--fail', '-m', '4800', url], stdout=subprocess.PIPE)  # 80 分で打ち切る（写しは毎秒 5MB ほどのことがある）
     try:
         with tarfile.open(fileobj=p.stdout, mode='r|gz') as t:
             for m in t:
@@ -340,10 +357,8 @@ def musan_noise(tmp: str, sw: pd.ShardWriter, report: dict, seed: int = 61, per_
     finally:
         p.kill()
         p.wait()
-    report['musan'] = {'files': n, 'neg': len(neg), 'eval': len(ev), 'sec': round(time.time() - t0),
-                       'hours': round(sum(r['dur'] for r in neg) / 3600, 2)}
-    log('MUSAN noise:', report['musan'])
-    return neg, ev
+    report['musan'] = {'url': url, 'sec': round(time.time() - t0)}
+    return neg, ev, n
 
 
 # ---------------------------------------------------------------- 仕上げの確認

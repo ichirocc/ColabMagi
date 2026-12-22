@@ -28,7 +28,7 @@ jobs:
           python-version: '3.11'
       - name: 準備
         run: |
-          pip install -q numpy scipy soundfile tokenizers
+          pip install -q numpy scipy soundfile
           git clone -q --depth 1 https://github.com/ichirocc/MagiTranslator app && git -C app log --oneline -1
           cp asr/app_whisper/whisper_ne_clips.rs app/rtranslator-native/examples/
           (cd app/rtranslator-native && cargo build -q --release --example whisper_ne_clips 2>&1 | grep -E "^error" -A9 || true) &

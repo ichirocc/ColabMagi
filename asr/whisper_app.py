@@ -14,7 +14,6 @@ import argparse
 import io
 import json
 import os
-import re
 import statistics
 import subprocess
 import sys
@@ -63,19 +62,30 @@ def prep(shard: str, out: str):
     print('FLEURS test', i, '本のうち', sum(r['set'] == 'fleurs' for r in rows), '本、無音', sum(r['set'] == 'silence' for r in rows), '本')
 
 
+class Detokenizer:
+    """番号の並びを文に戻す（Whisper の語彙はバイトの切れ端。1 バイトを 1 文字に置き換えて書いてある）。"""
+
+    def __init__(self, path: str):
+        shown = [*range(33, 127), *range(161, 173), *range(174, 256)]        # そのままの字で書いてあるバイト。残りは 256 から順に
+        self.byte = {chr(b): b for b in shown} | {chr(256 + i): b for i, b in enumerate(b for b in range(256) if b not in shown)}
+        self.piece = {i: p for p, i in json.load(open(path, encoding='utf-8'))['model']['vocab'].items() if i < 50257}    # 50257 から先は印
+
+    def __call__(self, ids: list[int]) -> str:
+        return bytes(self.byte[c] for i in ids for c in self.piece.get(i, '')).decode('utf-8', errors='replace')
+
+
 def final_text(tok, x: list[str]) -> str:
     """Recognizer の、ネパール語 1 言語のときの決まり。"""
     ids = [int(t) for t in x[1].split(',') if t]
     score, no_speech, hit = float(x[2]) / max(1, int(x[3])), float(x[4]), x[5] == '1'
-    s = re.sub(r'<\|[^>]*\|>\s*', '', tok.decode(ids, skip_special_tokens=True)).strip()
+    s = tok(ids).strip()
     if (no_speech > SILENT and score < UNSURE) or hit or '\ufffd' in s:
         return ''
     return s.replace('...', '')
 
 
 def score(data: str, raw: str, out: str, tokenizer: str):
-    from tokenizers import Tokenizer
-    tok = Tokenizer.from_file(tokenizer)
+    tok = Detokenizer(tokenizer)
     rows = {r['file']: r for r in json.load(open(data + '/list.json', encoding='utf-8'))}
     res = []
     for line in open(raw, encoding='utf-8'):

@@ -176,6 +176,21 @@ def test_mixes_name_the_best_adapters(tmp_path, monkeypatch):
     assert r['variants'][0]['mix'] == [['a/m', .8], ['adapter_production_current', .2]] and r['variants'][1]['mix'] == [['a/k', 1]]
 
 
+def test_saving_memory_does_not_change_the_training():
+    """途中の値を残さず計算し直す作り（TPU の 16GB に収めるため）でも、損失と勾配は同じ（ドロップアウトとノイズも同じ乱数）。"""
+    base, lora, ropes = model()
+    b = {k: v for k, v in M.pack(sents(), 48, 2, None)[0].items() if k != 'rows'}
+
+    def run(remat):
+        key = jax.random.key(3, impl='rbg')
+        return jax.value_and_grad(lambda l: (M.pack_nll(base, l, jnp.float32(2), ropes, b, key, .1, 5.0, remat, chunk=16) * b['w']).sum())(lora)
+    want = run('')
+    for r in ('dots', 'full'):
+        got = run(r)
+        assert float(got[0]) == pytest.approx(float(want[0]), rel=1e-5)
+        jax.tree.map(lambda x, y: np.testing.assert_allclose(x, y, rtol=1e-3, atol=1e-4), got[1], want[1])
+
+
 def test_pairs_stay_together_and_loss_matches_by_hand():
     base, lora, ropes = model()
     rows = sents(14, 5)
@@ -209,3 +224,47 @@ def test_forgotten_rows_alternate_directions():
     rows = [{'src_lang': 'ja', 'tgt_lang': t, 'source': str(i)} for i, t in enumerate(['ne', 'ne', 'ne', 'vi', 'vi'])]
     got = T.forgotten(rows, [.1, .5, .3, .2, .01], 3, .05)
     assert [r['source'] for r in got] == ['1', '3', '2']
+
+
+def test_waits_for_a_fix_when_the_tpu_is_not_usable(tmp_path, monkeypatch):
+    """TPU が見えないときは枠を手放さずに待ち、直したコードが届いたら入れ替えて続ける。届かなければ fix_min で終わる。"""
+    import shutil
+    import time
+
+    import tpu_boot
+    clock = [1000.0]
+    monkeypatch.setattr(time, 'time', lambda: clock[0])
+    monkeypatch.setattr(time, 'sleep', lambda s: clock.__setitem__(0, clock[0] + s))
+    monkeypatch.setattr(T, 'OUT', str(tmp_path / 'out'))
+    monkeypatch.setattr(T, 'TMP', str(tmp_path / 'tmp'))
+    monkeypatch.setattr(T, 'pip', lambda *a: True)
+    monkeypatch.setattr(T, 'tpu_env', lambda: None)
+    monkeypatch.delenv('TPU_FAKE', raising=False)
+    monkeypatch.delenv('TPU_T0', raising=False)
+    new_code = [False]
+
+    def fetch(dst):
+        shutil.rmtree(dst, ignore_errors=True)
+        for d in ('runner', 'tools'):
+            os.makedirs(os.path.join(dst, d))
+        with open(os.path.join(ROOT, 'runner', 'tpu_train.py'), encoding='utf-8') as f, open(os.path.join(dst, 'runner', 'tpu_train.py'), 'w', encoding='utf-8') as g:
+            g.write(f.read() + ('# 直した\\n' if new_code[0] and clock[0] > 5000 else ''))
+        with open(os.path.join(dst, 'tools', 'tpu_train.json'), 'w') as f:
+            json.dump({'n': 1, 'fix_min': 90, 'idle_min': 1, 'runs': [{'id': 'x', 'variants': []}]}, f)
+        return True
+    monkeypatch.setattr(tpu_boot, 'fetch', fetch)
+    assert T.supervise() == 1 and 90 * 60 < clock[0] - 1000 < 95 * 60  # 直しが来ない
+
+    class Swap(Exception):
+        pass
+
+    def execve(exe, argv, env):
+        assert argv[-1].endswith('cm/runner/tpu_train.py') and env['TPU_T0'] == str(start)
+        raise Swap
+    monkeypatch.setattr(os, 'execve', execve)
+    monkeypatch.delenv('TPU_T0', raising=False)
+    clock[0], new_code[0] = 1000.0, True
+    start = 1000.0
+    with pytest.raises(Swap):
+        T.supervise()
+    assert 5000 < clock[0] < 5400

@@ -3,7 +3,8 @@
 流れ: TPU と部品の確認 → 保管場所（読むだけ）から材料を取り出す → 字幕ふうの悪い対訳を外したデータを作る →
       8 本を 1 歩ずつそろえて学習（Phase 1 → Phase 2）→ 開発用の問題（判定には入れていない）を訳して採点 → 重みと点を残す。
 何を試すかは tools/tpu_train.json の runs。run ごとに別のプロセスで動かすので、1 つが失敗しても次へ進む。run が全部終わると
-GitHub の今の計画を読み直し、足された run があれば続ける（失敗した run も、n を増やして push すればやり直す）。なければ idle_min 分で終わる。
+GitHub の今の計画を読み直し、足された run があれば続ける（失敗した run も、n を増やして push すればやり直す）。なければ idle_min 分で終わる
+（失敗が残っているときは、直す時間として fix_min 分まで待つ）。
 記録には点だけを出し、問題文や訳は出さない。本番にも保管場所にも書き込まない。
 
   python runner/tpu_train.py             全体（親。JAX は読み込まない）
@@ -50,6 +51,14 @@ VIEWS = (('train', 'bf16'), ('app', 'q4'))  # 採点のしかた: 判定と同�
 WEIGHT = {'general': 0.3, 'app': 0.3, 'field': 0.2, 'care': 0.2}  # 総合点での重み。問題が少なくて点がぶれやすいセットは軽くする
 
 
+def digest(path: str) -> str:
+    with open(path, 'rb') as f:
+        return hashlib.md5(f.read()).hexdigest()
+
+
+ME = digest(os.path.abspath(__file__))
+
+
 def log(*a):
     print(time.strftime('%H:%M:%S', time.gmtime(time.time() + 9 * 3600)), *a, flush=True)
 
@@ -88,23 +97,27 @@ def read_plan(root: str = ROOT) -> dict:
 
 
 def supervise() -> int:
+    """run を順番に子で動かす。直したコードや足した計画は、動いている間でも GitHub から取り直して続ける。
+    TPU が使えない・run が失敗したときは、直す時間として fix_min 分だけ枠を手放さずに待つ（並び直すと 1 日以上かかるため）。"""
     import tpu_boot
-    t0 = time.time()
+    t0, fake = float(os.environ.setdefault('TPU_T0', str(time.time()))), bool(os.environ.get('TPU_FAKE'))
     limit = float(os.environ.get('TPU_LIMIT_H', '7.6')) * 3600
     os.makedirs(OUT, exist_ok=True)
     os.makedirs(TMP, exist_ok=True)
-    if not os.environ.get('TPU_FAKE'):
+    if not fake:
         for pkg in ('transformers==5.27.1', 'gguf', 'sacrebleu', 'sentencepiece', 'safetensors', 'numba'):  # 1 つが失敗しても、ほかは入れる
             pip(pkg)
-    env = {**os.environ, 'JAX_PLATFORMS': 'cpu'} if os.environ.get('TPU_FAKE') else tpu_env()
+    env = {**os.environ, 'JAX_PLATFORMS': 'cpu'} if fake else tpu_env()
     if env is None:
-        log('TPU が使えないので終わります')
-        return 1
-    env['TPU_T_END'] = str(t0 + limit)
-    root, state, idle = ROOT, {'done': [], 'failed': {}}, time.time()
+        log('TPU が使えません。直したコードが届くのを待ちます')
+    path, state = os.path.join(OUT, 'state.json'), {'done': [], 'failed': {}}
+    if os.path.exists(path):  # 途中でコードを入れ替えたとき
+        with open(path, encoding='utf-8') as f:
+            state = json.load(f)
+    root, idle = ROOT, time.time()
     while time.time() - t0 < limit - 600:
         plan = read_plan(root)
-        todo = [r for r in plan.get('runs', []) if r['id'] not in state['done'] and state['failed'].get(r['id']) != plan.get('n')]
+        todo = [r for r in plan.get('runs', []) if r['id'] not in state['done'] and state['failed'].get(r['id']) != plan.get('n')] if env else []
         if todo:
             rid = todo[0]['id']
             log(f'===== run {rid} を始めます')
@@ -125,22 +138,22 @@ def supervise() -> int:
                 bundle(state['done'])
             else:
                 state['failed'][rid] = plan.get('n')
-            with open(os.path.join(OUT, 'state.json'), 'w', encoding='utf-8') as f:
+            with open(path, 'w', encoding='utf-8') as f:
                 json.dump(state, f)
             idle = time.time()
-            if len(todo) > 1:
-                continue
-        elif time.time() - idle > 60 * float(plan.get('idle_min', 20)):
-            log('次の計画がないので終わります')
-            break
         else:
-            time.sleep(60)
-        if not os.environ.get('TPU_FAKE') and tpu_boot.fetch(TMP + '/cm'):  # 動いている間に足された計画と直されたコードを取る
+            stuck = env is None or any(r not in state['done'] for r in state['failed'])
+            if fake or time.time() - idle > 60 * float(plan.get('fix_min', 180) if stuck else plan.get('idle_min', 20)):
+                break
+            time.sleep(120)
+        if not fake and tpu_boot.fetch(TMP + '/cm'):  # 動いている間に足された計画と直されたコードを取る
             root = TMP + '/cm'
-        elif os.environ.get('TPU_FAKE'):
-            break
+            code = os.path.join(root, 'runner', 'tpu_train.py')
+            if digest(code) != ME:
+                log('コードが新しくなったので、入れ替えて続けます')
+                os.execve(sys.executable, [sys.executable, '-u', code], dict(os.environ))
     log('終わり', json.dumps(state))
-    return 0
+    return 0 if state['done'] else 1
 
 
 def bundle(runs: list, top: int = 8) -> None:

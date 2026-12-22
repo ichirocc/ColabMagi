@@ -74,7 +74,8 @@ def load_items(work: str, sizes: dict) -> list:
         if sizes.get(name):
             with open(path, encoding='utf-8') as f:
                 rows = [json.loads(l) for l in f if l.strip()]
-            add(name, [{'sl': d[:2], 'tl': d[-2:], 'src': r[d[:2]], 'ref': r[d[-2:]], 'key': r['key'][d[-2:]]} for d in DIRS for r in rows])
+            # gloss = アプリの用語のヒントを付けて訳させるとき（方向ごとの [[元の語, 訳], …]）
+            add(name, [{'sl': d[:2], 'tl': d[-2:], 'src': r[d[:2]], 'ref': r[d[-2:]], 'key': r['key'][d[-2:]], 'glossary': (r.get('gloss') or {}).get(d)} for d in DIRS for r in rows])
     if sizes.get('blind'):
         with open(os.path.join(work, 'eval_benchmark_2000.json'), encoding='utf-8') as f:
             rows = json.load(f)['items']

@@ -114,8 +114,10 @@ def test_word_sets_count_the_key_word(tmp_path):
     items = Q.load_items(str(tmp_path), {**zero, 'words': 1000})
     assert len(items) == 224 and all(re.search(x['row']['key'], x['row']['ref'] + ' ', re.I) for x in items)
     with open(tmp_path / 'ask_words.jsonl', 'w', encoding='utf-8') as f:
-        f.write(json.dumps({'ja': '痰が出ます。', 'ne': 'खकार आउँछ।', 'vi': 'Tôi có đờm.', 'key': {'ja': '痰|たん', 'ne': 'खकार', 'vi': 'đờm'}}, ensure_ascii=False) + '\n')
+        f.write(json.dumps({'ja': '痰が出ます。', 'ne': 'खकार आउँछ।', 'vi': 'Tôi có đờm.', 'key': {'ja': '痰|たん', 'ne': 'खकार', 'vi': 'đờm'},
+                            'gloss': {'ja->ne': [['痰', 'खकार']]}}, ensure_ascii=False) + '\n')
     items = Q.load_items(str(tmp_path), {**zero, 'ask': 10})
+    assert [x['glossary'] for x in items] == [[['痰', 'खकार']], [], [], []]  # 用語のヒントは、書いてある方向にだけ付く
     runs = {'a': {x['id']: x['row']['ref'] for x in items}, 'b': {x['id']: 'खेल' for x in items}}
     out = Q.score(str(tmp_path), items, runs)['ask']
     assert len(items) == 4 and out['a']['hits'] == 4 and out['b']['hits'] == 0 and out['a']['by_dir']['ja->ne'] == '1/1'

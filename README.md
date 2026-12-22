@@ -42,3 +42,10 @@ Google Drive も Hugging Face も使わずに、GitHub Actions（＋Kaggle の�
 - GitHub: Settings → Environments → `production` に Required reviewers（自分）
 - Colab: 🔑 シークレットに `KAGGLE_API_TOKEN` と `KAGGLE_USERNAME`（ノートブックからのアクセス ON）
 - 移行: Colab で `tools/migrate_from_drive.ipynb` を1回実行（Drive は読むだけ）
+
+## 学習に使う公開の人訳データ（出典）
+
+仕上げの学習に、英語を軸に突き合わせた次の人訳を少量混ぜています（データ本体はこのリポジトリには置いていません）。
+
+- Asian Language Treebank (ALT) Parallel Corpus, NICT — CC BY 4.0 — https://att-astrec.nict.go.jp/member/mutiyama/ALT/
+- SMOL (SmolSent / SmolDoc), Google — CC BY 4.0 — https://huggingface.co/datasets/google/smol

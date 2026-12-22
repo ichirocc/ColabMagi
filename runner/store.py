@@ -35,6 +35,7 @@ PULL_PATTERNS = [
     'care_*.jsonl',                  # priority_datasets_ordered + fix_bank_files + cpo_pairs_file + glob(care_*.jsonl)
     'reboot_v2_*.jsonl',             # v2: care_core / cpo_pairs
     'reboot_v4_*.jsonl',             # Drive v4: 用語集つき対訳（glossary_train）・Annealing 用の実対訳
+    'pivot_human_*.jsonl',           # 英語を軸に突き合わせた公開の人訳（ALT 日越・SMOL 日ネ, CC BY 4.0）。仕上げに少量混ぜる
     'eval_benchmark_glossary_*.jsonl',  # Drive v4: 用語集つき 50 問（Quad-Gate・学習から隔離）
     'glossary50_cache.json',         # Glossary-50 の訳（同じアダプターなら再利用）
     'eval_benchmark_field_regression*.jsonl',  # Drive v4: 現場回帰 FieldReg-48（Penta-Gate・学習から隔離）
@@ -374,7 +375,7 @@ SOURCE_PATTERNS = ['care_*.jsonl', 'eval_benchmark_care_ref_*.jsonl', 'eval_benc
 MIRROR_PREFIXES = ('adapter_production_current/',)
 # 学習データ（build/）を作り直さなくてよい追加ファイル。Phase 3 が実行時に直接読む（Claude 作成の強化学習ペア）。
 # SOURCE_PATTERNS に無い名前は取り込み時に黙って捨てられるので、届けるファイルは必ずどちらかに載せる
-SIDE_PATTERNS = ['distill_cpo_claude.jsonl', 'eval_benchmark_field_regression_weak.jsonl']  # 弱点評価は判定の参考だけ（prepare のやり直し不要）
+SIDE_PATTERNS = ['distill_cpo_claude.jsonl', 'eval_benchmark_field_regression_weak.jsonl', 'pivot_human_*.jsonl']  # 弱点評価は判定の参考だけ（prepare のやり直し不要）
 
 
 def _sha(p: str) -> str:

@@ -79,3 +79,25 @@ def test_care_ref_anchor_seeded_once_from_previous_gate(tmp_path):
     assert pl._care_ref_anchor(w, items, 'adapter_x')['preds'] == ['b1', 'b2']
     # 問題が変わったら使わない
     assert pl._care_ref_anchor(w, items[:1], 'adapter_x') is None
+
+
+def test_annealing_extra_rows_take_first_rows_and_skip_eval(tmp_path):
+    import json
+    import importlib
+    import store
+    pl = importlib.import_module('pipeline.reboot_v2_pipeline')
+    rows = [{'src_lang': 'ja', 'tgt_lang': 'vi', 'source': f's{i}', 'target': f't{i}', 'origin': 'x'} for i in range(6)]
+    with open(tmp_path / 'pivot_human_a.jsonl', 'w', encoding='utf-8') as f:
+        for r in rows:
+            f.write(json.dumps(r) + '\n')
+    cfg = {'extra_files': [{'file': 'pivot_human_a.jsonl', 'max_rows': 3}, {'file': 'pivot_human_missing.jsonl', 'max_rows': 5}]}
+    got = pl._annealing_extra_rows(str(tmp_path), cfg, {('ja', 'vi', 's1'), ('vi', 'ja', 't2')})
+    assert [r['source'] for r in got] == ['s0', 's3', 's4']  # s1 = 原文が評価と一致、s2 = 訳文が逆向きの評価と一致
+    assert set(got[0]) == {'src_lang', 'tgt_lang', 'source', 'target'}
+    assert pl._annealing_extra_rows(str(tmp_path), {}, None) == []
+    # 保管場所から取り出す対象・追加ファイルとして届く対象の両方に入っている
+    assert store._match('pivot_human_alt_ja_vi.jsonl', store.PULL_PATTERNS)
+    assert store._match('pivot_human_alt_ja_vi.jsonl', store.SIDE_PATTERNS)
+    rules = json.load(open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'pipeline', 'reboot_v2_rules.json'), encoding='utf-8'))
+    ex = rules['training']['phase4_annealing']['extra_files']
+    assert sum(x['max_rows'] for x in ex) <= 600 and all(store._match(x['file'], store.PULL_PATTERNS) for x in ex)

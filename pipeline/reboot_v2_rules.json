@@ -8860,7 +8860,11 @@
       "max_grad_norm": 0.5,
       "max_val_loss_increase": 0.015,
       "seed": 2026121904,
-      "in_rounds": true
+      "in_rounds": true,
+      "extra_files": [
+        {"file": "pivot_human_alt_ja_vi.jsonl", "max_rows": 275},
+        {"file": "pivot_human_smol_ja_ne.jsonl", "max_rows": 275}
+      ]
     }
   },
   "autoloop": {

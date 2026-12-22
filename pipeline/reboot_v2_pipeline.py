@@ -2946,9 +2946,46 @@ def leak_keys_for_annealing(work_dir: str, pipe: dict) -> set:
     return keys
 
 
+def _annealing_extra_rows(work_dir: str, ann_cfg: dict, leak_keys: set | None = None) -> list:
+    """仕上げ（Phase 4）に混ぜる追加の人訳（英語を軸に突き合わせた公開の人訳: ALT・SMOL）。
+    rules の phase4_annealing.extra_files = [{"file": 名前, "max_rows": 数}]。ファイルは使う順に並べてあるので、
+    評価と一致する行を除いたうえで先頭から max_rows 行だけ取る。ファイルが無ければその分は入れない（学習は止めない）。
+    行には origin（出どころ）を残す。悪化したら extra_files を空にすれば、この分だけ外してやり直せる。"""
+    import json, os, unicodedata
+    def _n(t):
+        return re.sub(r'\s+', ' ', unicodedata.normalize('NFKC', t or '')).strip()
+    out = []
+    for spec in (ann_cfg.get('extra_files') or []):
+        fn, cap = spec.get('file', ''), int(spec.get('max_rows', 0))
+        path = os.path.join(work_dir, fn)
+        if not fn or cap <= 0:
+            continue
+        if not os.path.isfile(path):
+            print(f'⚠️ [Phase4:Annealing] 追加の人訳 {fn} が見つかりません（この分は入りません）', flush=True)
+            continue
+        got = skip = 0
+        with open(path, encoding='utf-8') as f:
+            for ln in f:
+                if got >= cap:
+                    break
+                if not ln.strip():
+                    continue
+                r = json.loads(ln)
+                if not (r.get('source') and r.get('target') and r.get('src_lang') and r.get('tgt_lang')):
+                    continue
+                if leak_keys and ((r['src_lang'], r['tgt_lang'], _n(r['source'])) in leak_keys
+                                  or (r['tgt_lang'], r['src_lang'], _n(r['target'])) in leak_keys):
+                    skip += 1
+                    continue
+                out.append({'src_lang': r['src_lang'], 'tgt_lang': r['tgt_lang'], 'source': r['source'], 'target': r['target']})
+                got += 1
+        print(f'🌐 [Phase4:Annealing] 追加の人訳 {fn}: {got} 行（除外: ベンチと一致 {skip}）', flush=True)
+    return out
+
+
 def _run_phase4_annealing(model, ann_path: str, ann_cfg: dict, tok_fn, collator, ds_val, eval_fn, out_dir: str,
                           bs: int, grad_accum: int, use_bf16: bool, has_cuda: bool, cpu_workers: int, ta_params: set,
-                          leak_keys: set | None = None) -> dict:
+                          leak_keys: set | None = None, extra_rows: list | None = None) -> dict:
     """[Drive v4 準拠] Phase 4 Annealing。戻り値: {'adopted', 'pre', 'post', 'rows', ...}。失敗・悪化時は重みを戻す。"""
     import gc, json, os, shutil, time, unicodedata
     import torch
@@ -2972,7 +3009,10 @@ def _run_phase4_annealing(model, ann_path: str, ann_cfg: dict, tok_fn, collator,
                 skipped += 1
                 continue
             rows.append({'src_lang': r['src_lang'], 'tgt_lang': r['tgt_lang'], 'source': r['source'], 'target': r['target']})
-    info = {'rows': len(rows), 'skipped_bench': skipped, 'adopted': False}
+    n_extra = len(extra_rows or []) if rows else 0
+    if rows and extra_rows:
+        rows = rows + list(extra_rows)
+    info = {'rows': len(rows), 'extra_rows': n_extra, 'skipped_bench': skipped, 'adopted': False}
     if not rows:
         info['status'] = 'no_rows'
         return info
@@ -4303,7 +4343,8 @@ def train_reboot_v1(
                 cpo_info['annealing'] = _run_phase4_annealing(
                     model, _ann_path, ann_cfg, tok_fn, collator, ds_val, _eval_val_loss_for_cpo, out_dir,
                     per_dev_bs, grad_accum, use_bf16, has_cuda, cpu_workers, ta_params,
-                    leak_keys=leak_keys_for_annealing(work_dir, pipe))
+                    leak_keys=leak_keys_for_annealing(work_dir, pipe),
+                    extra_rows=_annealing_extra_rows(work_dir, ann_cfg, leak_keys_for_annealing(work_dir, pipe)))
                 if cpo_info['annealing'].get('adopted'):
                     final_loss = cpo_info['annealing']['post']
             del p2_backup_sd

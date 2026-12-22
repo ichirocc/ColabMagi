@@ -163,3 +163,18 @@ def test_candidate_can_come_from_the_tpu_results(tmp_path):
     assert sorted(os.listdir(got)) == ['adapter_config.json', 'adapter_model.safetensors']
     with pytest.raises(KeyError):
         C.tpu([str(work), tar, 'r4/none'])
+
+
+def test_candidate_can_come_from_a_small_local_training(tmp_path):
+    """手元で少しだけ学ばせた重みは、保管場所に届き（SIDE）、保存しても残り（KEEP）、本番と同じ設定で候補の元になる。測る側・判定する側の呼び名もそろえる。"""
+    sys.path.insert(0, os.path.join(HERE, '..', 'runner'))
+    import store
+    fn = 'adapter_try_a1.safetensors'
+    assert store._match(fn, store.SIDE_PATTERNS) and store._match(fn, store.KEEP_PATTERNS) and not store._match(fn, store.PROMOTION_PATTERNS + store.SOURCE_PATTERNS)
+    _w(str(tmp_path / fn), 'new')
+    _w(str(tmp_path / C.PROD / 'adapter_config.json'), {'r': 32})
+    _w(str(tmp_path / C.FROM_TPU / 'old.txt'), 'x')
+    assert C.tried([str(tmp_path), 'a1']) == 0
+    assert sorted(os.listdir(tmp_path / C.FROM_TPU)) == ['adapter_config.json', 'adapter_model.safetensors'] and _r(tmp_path / C.FROM_TPU / 'adapter_model.safetensors') == 'new'
+    wf = {n: open(os.path.join(HERE, '..', '.github', 'workflows', n), encoding='utf-8').read() for n in ('phone-gap.yml', 'gate-cpu.yml')}
+    assert 'try:*) python tools/gate_cpu.py tried' in wf['gate-cpu.yml'] and 'try_*) L="/tmp/w/$LORA.gguf"' in wf['phone-gap.yml'] and '"$W/adapter_$t.safetensors"' in wf['phone-gap.yml']

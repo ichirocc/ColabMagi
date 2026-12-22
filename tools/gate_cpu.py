@@ -9,9 +9,10 @@
   begin <判定>                                     重みの指紋を残し、GPU で計算した訳の控えを外す
   make  <判定> <強さ> <llama.cpp> <元モデルの設定> [元 [割合]]  追加学習を <強さ> 倍にした候補を作る（保管場所の候補をそのまま判定するときは不要）。
                                                   元 = adapter_production_current（本番。省いたとき）か adapter_reboot_v2（保管場所の候補）か
-                                                       adapter_tpu（次の tpu で取り出したもの）
+                                                       adapter_tpu（次の tpu か tried で取り出したもの）
                                                   割合 = 0〜1。渡すと、元 × 割合 ＋ 本番 × (1 − 割合) を候補にする（新しい学習の良さと本番の良さの釣り合いを取る）
   tpu   <判定> <top.tar> <run>/<条件>                TPU の学習（runner/tpu_train.py）の結果から、候補の元にする重みを取り出す
+  tried <判定> <名前>                               保管場所の adapter_try_<名前>.safetensors（手元で少しだけ学ばせた重み）を候補の元にする
   ask   <判定> <asks.jsonl>                        判定を空回しして、訳す問題を集める
   tr    <判定> <asks.jsonl> <f16.gguf> <出力> i/n     訳す
   spec  <判定> <spec.json> <訳の表...>               判定役に聞く組を書き出す
@@ -116,6 +117,18 @@ def tpu(argv: list) -> int:
             with t.extractfile(f'{name}/{fn}') as r, open(os.path.join(dst, fn), 'wb') as w:
                 shutil.copyfileobj(r, w)
     print(f'📥 TPU の学習の結果 {name} を候補の元にします')
+    return 0
+
+
+def tried(argv: list) -> int:
+    """保管場所の adapter_try_<名前>.safetensors を <判定>/adapter_tpu に置く（設定は本番と同じ）。"""
+    work, name = argv
+    dst = os.path.join(work, FROM_TPU)
+    shutil.rmtree(dst, ignore_errors=True)
+    os.makedirs(dst)
+    shutil.copy(os.path.join(work, f'adapter_try_{name}.safetensors'), os.path.join(dst, 'adapter_model.safetensors'))
+    shutil.copy(os.path.join(work, PROD, 'adapter_config.json'), dst)
+    print(f'📥 手元で学ばせた重み {name} を候補の元にします')
     return 0
 
 
@@ -366,4 +379,4 @@ def summary(argv: list) -> int:
 
 
 if __name__ == '__main__':
-    sys.exit({f.__name__: f for f in (begin, tpu, make, ask, tr, spec, judge, comet, final, save, summary)}[sys.argv[1]](sys.argv[2:]))
+    sys.exit({f.__name__: f for f in (begin, tpu, tried, make, ask, tr, spec, judge, comet, final, save, summary)}[sys.argv[1]](sys.argv[2:]))

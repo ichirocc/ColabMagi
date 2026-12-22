@@ -2,6 +2,7 @@
 
   python tools/tpu_ctl.py inspect <kernel>     状態と、取り消しに使う実行番号を調べる（中身や秘密の値は表示しない）
   python tools/tpu_ctl.py cancel <kernel>      自分で並ばせた実行を取り消す（TPU は 1 人 1 つしか並べないため、並び直すときに使う）
+  python tools/tpu_ctl.py delete <kernel>      番号が分からず取り消せないとき、お試し用のノートブックごと消す（名前が magi-tpu- で始まるものだけ）
   python tools/tpu_ctl.py logs <kernel> [秒]   実行中の記録を読む（終わった後は全部の記録）
 """
 import json
@@ -41,15 +42,14 @@ def session_ids(client, user: str, slug: str) -> tuple:
     text = json.dumps(st) + json.dumps(out)
     # 並んでいる間は番号が返らないことがある。記録の入口・一覧・1 つ前の版からも探す
     http = client._http_client
-    base = http._endpoint
-    for path in (f'/api/v1/kernels/logs/stream/{user}/{slug}', f'/api/v1/kernels/output/{user}/{slug}?pageSize=1',
-                 f'/api/v1/kernels/list?user={user}&search={slug}'):
+    base = http._endpoint.rstrip('/')
+    for path in (f'/v1/kernels/logs/stream/{user}/{slug}', f'/v1/kernels/status/{user}/{slug}', f'/v1/kernels/output/{user}/{slug}?pageSize=1'):
         try:
             r = http._session.get(base + path, headers=http._session.headers, auth=http._session.auth, timeout=25, stream=True)
             t = next(r.iter_content(1500), b'').decode('utf-8', 'ignore')
         except Exception as e:  # noqa: BLE001
             r, t = None, f'{type(e).__name__}: {str(e)[:120]}'
-        print('  ', path.split('?')[0].split('/')[4], getattr(r, 'status_code', '-'), re.sub(r'https?://\S+', '<url>', t)[:500].replace('\n', ' '))
+        print('  ', path.split('/')[3], getattr(r, 'status_code', '-'), re.sub(r'https?://\S+', '<url>', t)[:500].replace('\n', ' '))
         text += t
     ids = {int(x) for x in re.findall(r'kf/(\d+)', text)} | {int(x) for x in re.findall(r'"\w*[sS]ession\w*[iI]d"\s*:\s*"?(\d+)', text)}
     return st, sorted(ids)
@@ -72,12 +72,16 @@ def main(argv: list) -> int:
             return 0
         st, ids = session_ids(c, user, slug)
         print('実行番号の候補', ids)
-        if cmd == 'cancel':
+        if cmd in ('cancel', 'delete'):
             for i in ids:
                 r = _raw(c, 'CancelKernelSession', {'kernelSessionId': i})
                 print('取り消し', i, r.get('http'), json.dumps(r.get('json') or r.get('text'), ensure_ascii=False)[:300])
             time.sleep(8)
-            print('取り消し後', a.kernels_status(f'{user}/{slug}').status)
+            now = str(a.kernels_status(f'{user}/{slug}').status)
+            print('取り消し後', now)
+            if cmd == 'delete' and slug.startswith('magi-tpu-') and ('QUEUED' in now or 'RUNNING' in now):
+                a.kernels_delete(f'{user}/{slug}', no_confirm=True)
+                time.sleep(10)
     return 0
 
 

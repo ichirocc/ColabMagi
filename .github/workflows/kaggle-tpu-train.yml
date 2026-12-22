@@ -36,7 +36,7 @@ jobs:
           kaggle kernels status "$KAGGLE_USERNAME/${{ steps.q.outputs.target }}" || true
       - name: 状態・取り消し・記録
         if: ${{ steps.q.outputs.action != 'queue' }}
-        run: python tools/tpu_ctl.py ${{ contains(steps.q.outputs.action, 'cancel') && 'cancel' || steps.q.outputs.action }} ${{ steps.q.outputs.target }}
+        run: python tools/tpu_ctl.py ${{ contains(steps.q.outputs.action, 'delete') && 'delete' || contains(steps.q.outputs.action, 'cancel') && 'cancel' || steps.q.outputs.action }} ${{ steps.q.outputs.target }}
       - name: 順番待ちに並ぶ
         if: ${{ contains(steps.q.outputs.action, 'queue') }}
         run: |

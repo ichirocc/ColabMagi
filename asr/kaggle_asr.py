@@ -827,14 +827,32 @@ def guard_store(cur: dict | None, started: dict | None) -> str:
     return ''
 
 
-def collect(outdir: str, store_dir: str, current_pack: str | None = None, run_id: str = '') -> dict:
+def write_pack(src: str, pack: str, free: bool = False) -> None:
+    """保管場所の中身 src を 1 ファイル（tar）にまとめる。free=True なら入れたものから消す（回収用のマシンはディスクが狭く、
+    全 24 層ぶんの重み約 8GB を 2 つ置けない）。入れないもの: 書きかけ（.tmp / .part）と、続きの保存（last.ckpt）ができて
+    役目を終えた「層を増やす前の出発点」（layers*_last.ckpt）。"""
+    import tarfile
+    with tarfile.open(pack, 'w') as t:
+        for root, dirs, files in os.walk(src):
+            dirs.sort()
+            rel = os.path.relpath(root, src)
+            t.add(root, arcname='.' if rel == '.' else f'./{rel}', recursive=False)
+            for f in sorted(files):
+                p = os.path.join(root, f)
+                old_start = f.startswith('layers') and f.endswith('_last.ckpt') and 'last.ckpt' in files
+                if not f.endswith(('.tmp', '.part')) and not old_start:
+                    t.add(p, arcname=os.path.normpath(os.path.join(rel, f)) if rel == '.' else f'./{rel}/{f}', recursive=False)
+                if free:
+                    os.remove(p)
+
+
+def collect(outdir: str, store_dir: str, current_pack: str | None = None, run_id: str = '', free: bool = False) -> dict:
     """GPU ノートブックの出力 → 保管場所の新しい中身。成果物が無ければ空のまま（保管場所を上書きしない）。
     current_pack: 今の保管場所の塊（無ければ ''、確かめない旧来の動きは None）。巻き戻りの検査に使う。"""
     rp = os.path.join(outdir, 'result.json')
     res = json.load(open(rp)) if os.path.exists(rp) else {'ok': False, 'missing': True}
     src = os.path.join(outdir, 'store')
     if os.path.isdir(src) and os.path.exists(os.path.join(src, 'STORE_ID')):
-        import tarfile
         if current_pack is not None:
             cur = pack_info(current_pack) if current_pack else None
             pv = os.path.join(src, 'PREV.json')
@@ -858,8 +876,9 @@ def collect(outdir: str, store_dir: str, current_pack: str | None = None, run_id
                 os.remove(os.path.join(ld, old))
         os.makedirs(store_dir, exist_ok=True)
         # 1 ファイルにまとめる（拡張子 .tar だと Kaggle が勝手に展開するため .pack）
-        with tarfile.open(os.path.join(store_dir, 'asr_store.pack'), 'w') as t:
-            t.add(src, arcname='.')
+        if free and current_pack and os.path.exists(current_pack):
+            os.remove(current_pack)  # 照合は済んだ（正本は Kaggle にある）
+        write_pack(src, os.path.join(store_dir, 'asr_store.pack'), free)
         meta = {'title': STORE_SLUG, 'id': f'{_user()}/{STORE_SLUG}', 'licenses': [{'name': 'other'}]}
         json.dump(meta, open(os.path.join(store_dir, 'dataset-metadata.json'), 'w'))
         res['store_ready'] = True
@@ -1052,7 +1071,7 @@ def main():
     elif a.cmd == 'gpu-kernel':
         gpu_kernel(a.dir, a.sha, a.with_store, a.budget_h, a.with_rl)
     else:
-        res = collect(a.outdir, a.store_dir, a.current, a.run_id)
+        res = collect(a.outdir, a.store_dir, a.current, a.run_id, free=True)
         print(json.dumps(res, ensure_ascii=False, indent=1))
         nxt = ''
         if res.get('status') == 'paused' or res.get('train_status') == 'paused':

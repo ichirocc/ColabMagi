@@ -212,11 +212,40 @@ def test_colab_coexist(tmp_path):
     open(so / 'state' / 'train_state.json', 'w').write('{"gs": 5}')
     open(so / 'state' / 'PAUSED', 'w').write('5')
     dd = tmp_path / 'd2'; seen = {}
-    assert ca.mirror_to_drive(str(so), str(dd), seen) == 2 and not (dd / 'state' / 'last.ckpt').exists()  # 書いた直後の重みは待つ
-    old = time.time() - 300; os.utime(so / 'state' / 'last.ckpt', (old, old))
-    assert ca.mirror_to_drive(str(so), str(dd), seen) == 1 and (dd / 'state' / 'last.ckpt').exists()
+    open(so / 'state' / 'last.ckpt.tmp', 'wb').write(b'x')                                       # 学習側の書きかけは写さない
+    (dd / 'state').mkdir(parents=True)
+    open(dd / 'state' / 'layers6_last.ckpt', 'wb').write(b'x')                                   # 役目を終えた出発点は消す
+    assert ca.mirror_to_drive(str(so), str(dd), seen) == 3
+    assert sorted(os.listdir(dd / 'state')) == ['PAUSED', 'last.ckpt', 'train_state.json']
     assert ca.mirror_to_drive(str(so), str(dd), seen) == 0
     os.remove(so / 'state' / 'PAUSED')
     ca.mirror_to_drive(str(so), str(dd), seen)
     assert not (dd / 'state' / 'PAUSED').exists()
     assert 'wer:3' not in ca.key_lines('x wer:319] WER reference:abc\n10:00 📈 epoch 0 step 5\n') and '📈' in ca.key_lines('10:00 📈 epoch')
+
+
+def test_write_pack(tmp_path):
+    """保管場所の塊: 書きかけと役目を終えた出発点は入れない。free=True は入れたものから消す（中身は同じ）。"""
+    import tarfile
+    from asr import kaggle_asr as ka
+    def build(name, with_last=True):
+        src = tmp_path / name
+        (src / 'state').mkdir(parents=True); (src / 'adopted').mkdir()
+        (src / 'STORE_GEN').write_text('7')
+        (src / 'state' / 'train_state.json').write_text('{"gs": 5}')
+        (src / 'state' / 'layers12_last.ckpt').write_bytes(b'old')
+        (src / 'state' / 'last.ckpt.tmp').write_bytes(b'part')
+        if with_last:
+            (src / 'state' / 'last.ckpt').write_bytes(b'new')
+        return src
+    for free in (False, True):
+        src = build(f's{free}')
+        ka.write_pack(str(src), str(tmp_path / f'{free}.pack'), free)
+        names = sorted(m.name.lstrip('./') for m in tarfile.open(tmp_path / f'{free}.pack') if m.isfile())
+        assert names == ['STORE_GEN', 'state/last.ckpt', 'state/train_state.json']
+        info = ka.pack_info(str(tmp_path / f'{free}.pack'))
+        assert info['gen'] == 7 and info['progress']['state']['has_ckpt'] and info['progress']['state']['gs'] == 5
+        assert (src / 'state' / 'last.ckpt').exists() is (not free)
+    src = build('nolast', with_last=False)  # 層を増やした直後に切れた: 出発点だけが頼り → 残す
+    ka.write_pack(str(src), str(tmp_path / 'n.pack'))
+    assert any(m.name.endswith('layers12_last.ckpt') for m in tarfile.open(tmp_path / 'n.pack'))

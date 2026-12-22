@@ -41,5 +41,5 @@ jobs:
           PY
           echo "--- log: $(wc -l < /tmp/log2.txt) 行 ---"
           echo "--- 要点 ---"
-          grep -E "VRAM|📈|🔎|⭐|⚠️|🛑|💥|🧊|⏸️|⏯️|✅|↩️|📦|❌|RESULT|学習プロセス|固定|nemo |Traceback|Error|データ|件|GPU" /tmp/log2.txt | grep -v "nemo_logging\|wer:3" | tail -n 60
+          grep -E "VRAM|📈|🔎|⭐|⚠️|🛑|💥|🧊|⏸️|⏯️|✅|↩️|📦|❌|🔧|🔁|⏹️|📐|🧠|出発点|層ごと|RESULT|学習プロセス|固定|nemo |Traceback|Error|データ|件|GPU" /tmp/log2.txt | grep -v "nemo_logging\|wer:3" | tail -n 60
           echo "--- 末尾 ---"; grep -v "wer:3\|Numba\|warn(" /tmp/log2.txt | tail -n 15

@@ -196,6 +196,82 @@ def load_trainable(model, state: dict, widened: bool = False) -> None:
             raise RuntimeError(f'学習済みの重みが足りません: {bad[:5]}')
 
 
+def ckpt_weights(ck: dict) -> dict:
+    """保存（*.ckpt）から使う重みを取り出す。平均した重み（EMA）が入っていればそちらを優先する（検証・判定と同じ重み）。
+    平均が入るのは再開用の last.ckpt だけ。best.ckpt は初めから平均した重みそのもの。"""
+    sd = dict(ck.get('state_dict', ck))
+    avg = (ck.get('ema') or {}).get('avg') if isinstance(ck, dict) else None
+    for k, v in (avg or {}).items():
+        if k in sd:
+            sd[k] = v.to(sd[k].dtype)
+    return sd
+
+
+class Ema:
+    """学習中の重みの移動平均（EMA）。1 回ごとの更新のゆれをならした重みを、検証・最良の保存・判定に使う。
+    学習そのものは元の重みで続ける（平均は学習に影響しない）。
+
+      step()   更新 1 回ごとに呼ぶ。every 回に 1 度だけ平均を進める（平均の速さは every によらず同じ）。
+               始めのうちは平均の幅を短くする（(1+n)/(10+n)）ので、古い重みを引きずらない
+      swap()   モデルの重みと平均を入れ替える（検証の前後で 1 回ずつ。値はその場で入れ替えるので、オプティマイザの参照は変わらない）
+      state() / load()   再開用（容量を抑えるため重みは半精度。BatchNorm の統計は桁が大きくなり得るので元の精度）"""
+
+    def __init__(self, model, prefixes, decay: float = 0.999, every: int = 10, device=None):
+        pnames = {id(p): 1 for p in model.parameters()}
+        sd = model.state_dict(keep_vars=True)
+        self.keys, self.live, self.is_param, ptrs = [], [], [], set()
+        for k, v in sd.items():
+            if not k.startswith(tuple(prefixes)) or not v.is_floating_point():
+                continue
+            if v.data_ptr() in ptrs and v.numel():  # 同じ実体を 2 度入れ替えると元に戻ってしまう
+                continue
+            ptrs.add(v.data_ptr())
+            self.keys.append(k)
+            self.live.append(v.detach())  # 実体は共有（学習で変わる値がそのまま見える）
+            self.is_param.append(id(v) in pnames)
+        if not self.keys:
+            raise ValueError('平均する重みがありません')
+        self.dev = torch.device(device) if device is not None else self.live[0].device
+        self.avg = [v.to(self.dev, dtype=torch.float32, copy=True) for v in self.live]
+        self.decay, self.every, self.n, self.swapped = float(decay), max(1, int(every)), 0, False
+
+    @torch.no_grad()
+    def step(self) -> None:
+        assert not self.swapped, '検証中（重みを入れ替えた状態）に平均を進めようとしました'
+        self.n += 1
+        if self.n % self.every:
+            return
+        w = 1.0 - min(self.decay, (1 + self.n) / (10 + self.n)) ** self.every
+        if self.dev == self.live[0].device:
+            torch._foreach_lerp_(self.avg, [v.float() for v in self.live], w)
+        else:
+            for a, v in zip(self.avg, self.live):
+                a.lerp_(v.to(self.dev, dtype=torch.float32), w)
+
+    @torch.no_grad()
+    def swap(self) -> None:
+        for a, v in zip(self.avg, self.live):
+            t = v.clone()
+            v.copy_(a)
+            a.copy_(t)
+        self.swapped = not self.swapped
+
+    def state(self) -> dict:
+        assert not self.swapped, '重みを入れ替えた状態では保存しません'
+        return {'n': self.n, 'decay': self.decay,
+                'avg': {k: (a.half() if p else a.clone()).cpu() for k, a, p in zip(self.keys, self.avg, self.is_param)}}
+
+    @torch.no_grad()
+    def load(self, s: dict | None) -> bool:
+        avg = (s or {}).get('avg') or {}
+        if any(k not in avg or avg[k].shape != a.shape for k, a in zip(self.keys, self.avg)):
+            return False
+        for k, a in zip(self.keys, self.avg):
+            a.copy_(avg[k])
+        self.n = int(s.get('n', 0))
+        return True
+
+
 def loss_fn(model, batch):
     """NeMo の training_step と同じ損失（TDT ＋ ctc_loss_weight × CTC）を、Trainer なしで計算する（VRAM 測定・試験用）。"""
     signal, signal_len, transcript, transcript_len = batch

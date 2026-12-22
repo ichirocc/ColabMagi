@@ -85,10 +85,10 @@ def read_lock(slug: str = LOCK_SLUG) -> tuple[dict | None, str]:
     return lock, tail
 
 
-def key_lines(text: str, n: int = 80) -> str:
+def key_lines(text: str, n: int = 200) -> str:
     """ログの要点（進み具合・警告・結果）。文字起こしの中身（正解文・認識文）は載せない。"""
-    marks = ('VRAM', '📈', '🔎', '⭐', '⚠️', '🛑', '💥', '🧊', '⏸️', '⏯️', '✅', '↩️', '📦', '❌', '🔧', '🔁', 'RESULT',
-             '学習プロセス', '固定', 'Traceback', 'Error', '学習データ', 'バッチ:', '保管場所', 'ドライブ')
+    marks = ('VRAM', '📈', '🔎', '⭐', '⚠️', '🛑', '💥', '🧊', '⏸️', '⏯️', '✅', '↩️', '📦', '❌', '🔧', '🔁', '⏹️', '📐', '🧠', 'RESULT',
+             '学習プロセス', '固定', 'Traceback', 'Error', '学習データ', 'バッチ:', '保管場所', 'ドライブ', '出発点', '層ごと')
     out = [ln[:300] for ln in text.replace('\r', '\n').split('\n')
            if any(m in ln for m in marks) and 'wer:3' not in ln and 'nemo_logging' not in ln]
     return '\n'.join(out[-n:])
@@ -170,18 +170,36 @@ def lineage_ok(drive_store: str, cur: dict | None) -> bool:
     return int(lin.get('gen', -1)) == int(cur['gen']) and ka._prog_key(lin.get('progress')) == ka._prog_key(cur['progress'])
 
 
+# 途中経過の写しを始めるのに要るドライブの空き: 上 12 層で last 約 2.5GB ＋ best 約 1.3GB ＋ 入れ替え中の 1 つ 約 2.5GB。
+# 全 24 層ではこの約 2 倍になる → 足りなくなる前に止めるよう、写すたびにも空きを確かめる（使い切るとメールや写真にも響く）
+DRIVE_NEED_GB = 8
+DRIVE_KEEP_GB = 1.5  # 写した後もこれだけは残す
+
+
 def copy_atomic(src: str, dst: str) -> None:
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     tmp = dst + '.part'
-    shutil.copyfile(src, tmp)
-    os.replace(tmp, dst)
+    try:
+        shutil.copyfile(src, tmp)
+        os.replace(tmp, dst)
+    except OSError:
+        if os.path.exists(tmp):  # 容量切れなどの書きかけを残すと、空きがさらに減る
+            os.remove(tmp)
+        raise
 
 
 def mirror_to_drive(store_out: str, drive_store: str, seen: dict) -> int:
     """保管場所の中身（state/ adopted/ など）のうち、前回から変わったファイルだけをドライブへ写す。写した数を返す。
-    last.ckpt は約 2GB。書きかけを読まれないよう、別名で写してから入れ替える。"""
+    重みは大きい（上 12 層で約 2.5GB、全 24 層で約 5GB）。書きかけを読まれないよう、別名で写してから入れ替える。
+    学習側も別名で書いてから入れ替えるので、ここで開いた重みは必ず書き終わったもの。"""
     n = 0
     names = []
+    # 要らなくなったものを先に消す（空きを作る）: 層を増やす前の出発点。学習側に続きの保存ができて消えたときだけ
+    if os.path.exists(os.path.join(store_out, 'state', 'last.ckpt')) and os.path.isdir(os.path.join(drive_store, 'state')):
+        for f in os.listdir(os.path.join(drive_store, 'state')):
+            if f.startswith('layers') and f.endswith('_last.ckpt') and not os.path.exists(os.path.join(store_out, 'state', f)):
+                os.remove(os.path.join(drive_store, 'state', f))
+                seen.pop(f'state/{f}', None)
     for root, _, files in os.walk(store_out):
         for f in files:
             if f.endswith(('.tmp', '.part')):
@@ -196,8 +214,12 @@ def mirror_to_drive(store_out: str, drive_store: str, seen: dict) -> int:
             continue
         if seen.get(rel) == sig:
             continue
-        if rel.endswith('.ckpt') and time.time() - sig[1] < 90:
-            continue  # 学習側が書いている最中かもしれない（約 2GB の書き込みに数十秒）→ 次の回に写す
+        if sig[0] > 50e6:
+            os.makedirs(drive_store, exist_ok=True)
+            free = shutil.disk_usage(drive_store).free
+            if free < sig[0] + DRIVE_KEEP_GB * 1e9:
+                log(f'⚠️ ドライブの空きが足りないので写しません（{rel} {sig[0] / 1e9:.1f}GB・空き {free / 1e9:.1f}GB）')
+                continue
         try:
             copy_atomic(src, os.path.join(drive_store, rel))
             seen[rel] = sig
@@ -205,7 +227,7 @@ def mirror_to_drive(store_out: str, drive_store: str, seen: dict) -> int:
         except OSError as e:
             log(f'⚠️ ドライブへ写せませんでした（{rel}）:', repr(e)[:150])
     # 一時停止・完了の印は消えることがある（再開時）→ 消えたものはドライブからも消す
-    for mark in ('PAUSED', 'DONE', 'OOM', 'NAN'):
+    for mark in ('PAUSED', 'DONE', 'OOM', 'NAN', 'PLATEAU', 'DIVERGED'):
         d = os.path.join(drive_store, 'state', mark)
         if os.path.exists(d) and not os.path.exists(os.path.join(store_out, 'state', mark)):
             os.remove(d)
@@ -297,8 +319,9 @@ def run(max_hours: float, sha: str, use_drive: bool = True) -> int:
             elif os.path.isdir(drive_store):
                 log('ℹ️ ドライブの途中経過は今の保管場所の続きではないので使いません（保管場所から始めます）')
                 shutil.rmtree(drive_store, ignore_errors=True)
-            if free < 6e9 and not overlay:
-                log('⚠️ ドライブの空きが 6GB 未満なので、途中経過の写しは行いません（切れたら保管場所からやり直し）')
+            need_d = DRIVE_NEED_GB * 1e9
+            if free < need_d and not overlay:
+                log(f'⚠️ ドライブの空きが {DRIVE_NEED_GB}GB 未満なので、途中経過の写しは行いません（切れたら保管場所からやり直し）')
                 drive_store = ''
         if drive_store:
             os.makedirs(drive_store, exist_ok=True)

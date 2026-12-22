@@ -45,7 +45,7 @@ def make_recognizer(spec: str, base: str, data: str, with_ctc: bool = False):
         model = am.build_model(base, f'{data}/tokenizer', spec_aug_strength=1.0)
         am.apply_freeze(model, int(os.environ.get('ASR_TRAIN_LAYERS', '6')))
         ck = torch.load(path, map_location='cpu', weights_only=False)
-        am.load_trainable(model, ck['state_dict'])
+        am.load_trainable(model, am.ckpt_weights(ck))
         dev = 'cuda' if torch.cuda.is_available() else 'cpu'
         model.to(dev).eval()
         if with_ctc:  # (TDT の結果, CTC 側の結果)

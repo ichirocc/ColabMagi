@@ -84,14 +84,15 @@ def build_entries_rl(data: str, rl_data: str, seed: int, replay_frac: float = 0.
     return pos + neg + real + sil, {'rl_pos': len(pos), 'rl_neg': len(neg), 'real_replay': len(real), 'silence': n_sil}
 
 
-def probe_batch_sec(model, enc_top, head, tok_vocab: int, candidates, vram_frac: float, lr_enc, lr_head) -> float:
+def probe_batch_sec(model, enc_top, head, tok_vocab: int, candidates, vram_frac: float, lr_enc, lr_head, reserve: int = 0) -> float:
     """一番長い発話（12秒）で埋めたバッチで 1 ステップ（順伝播・逆伝播・8bit AdamW）を回し、ピーク VRAM が
-    vram_frac × 全容量 に収まる最大の「バッチ秒数」を返す。"""
+    vram_frac × 全容量 に収まる最大の「バッチ秒数」を返す。reserve = 学習中に GPU に置く重みの平均（EMA）のバイト数（測定にも含める）。"""
     dev = torch.device('cuda')
     total = torch.cuda.get_device_properties(0).total_memory
     model.to(dev)
     model.train()
     opt = make_optimizer(enc_top, head, lr_enc, lr_head)
+    held = torch.empty(reserve, dtype=torch.uint8, device=dev) if reserve else None  # noqa: F841  測定の間だけ場所を取る
     for sec in candidates:
         n = max(1, int(sec // 12))
         try:
@@ -154,6 +155,8 @@ def main():
     ap.add_argument('--lr-enc', type=float, default=3e-5)
     ap.add_argument('--warmup', type=int, default=500)
     ap.add_argument('--llrd', type=float, default=1.0, help='層ごとの学習率の減衰（全層を学ぶとき 0.9 など。1 = しない）')
+    ap.add_argument('--ema-decay', type=float, default=0.999, help='重みの移動平均（検証・最良の保存・判定に使う）。0 = 使わない')
+    ap.add_argument('--ema-every', type=int, default=10, help='平均を進める間隔（更新の回数）')
     ap.add_argument('--accum', type=int, default=1)
     ap.add_argument('--batch-sec', type=float, default=0, help='0 なら VRAM を測って決める')
     ap.add_argument('--vram-frac', type=float, default=0.80, help='測定ピークの上限（実学習は音声長のばらつきで少し増える）')
@@ -183,6 +186,9 @@ def main():
     from datetime import timedelta
 
     os.makedirs(a.ckpt_dir, exist_ok=True)
+    if int(os.environ.get('LOCAL_RANK', '0')) == 0:
+        for f in glob.glob(os.path.join(a.ckpt_dir, '*.tmp')):  # 前回、書いている途中で落ちた残り
+            os.remove(f)
     cuda = torch.cuda.is_available()
     pl.seed_everything(a.seed, workers=True)
     model = am.build_model(a.base, f'{a.data}/tokenizer')
@@ -192,10 +198,17 @@ def main():
     lc = os.path.join(a.ckpt_dir, 'last.ckpt')
     st_lc = json.load(open(os.path.join(a.ckpt_dir, 'train_state.json'))).get('layers_changed') if os.path.exists(os.path.join(a.ckpt_dir, 'train_state.json')) else None
     if os.path.exists(lc) and int(os.environ.get('LOCAL_RANK', '0')) == 0:
-        old_l = torch.load(lc, map_location='cpu', weights_only=False).get('asr_meta', {}).get('train_layers', a.train_layers)
+        ck_l = torch.load(lc, map_location='cpu', weights_only=False)
+        old_l = ck_l.get('asr_meta', {}).get('train_layers', a.train_layers)
         if int(old_l) != a.train_layers:
             keep = os.path.join(a.ckpt_dir, f'layers{old_l}_last.ckpt')
-            os.replace(lc, keep)
+            # 出発点には重みだけを残す（オプティマイザの状態は使えない。保管場所とドライブの容量を抑える）。平均した重みがあればそれを使う
+            torch.save({'state_dict': am.ckpt_weights(ck_l), 'asr_meta': ck_l.get('asr_meta', {}),
+                        'global_step': ck_l.get('global_step', 0)}, keep + '.tmp')
+            os.replace(keep + '.tmp', keep)
+            for f in glob.glob(os.path.join(a.ckpt_dir, 'layers*_last.ckpt')):  # さらに前の出発点は不要
+                if f != keep:
+                    os.remove(f)
             sp = os.path.join(a.ckpt_dir, 'train_state.json')
             if os.path.exists(sp):
                 st0 = json.load(open(sp))
@@ -203,19 +216,27 @@ def main():
                     st0.pop(k, None)
                 st0['layers_changed'] = {'from': int(old_l), 'to': a.train_layers}
                 json.dump(st0, open(sp + '.tmp', 'w')); os.replace(sp + '.tmp', sp)
+            os.remove(lc)  # 出発点と記録を書き終えてから消す（途中で切れても、次の起動で同じ切り替えをやり直せる）
             a.init_from = a.init_from or keep
             st_lc = st0.get('layers_changed') if os.path.exists(sp) else {'from': int(old_l)}
             log(f'🔧 学習する層を {old_l} -> {a.train_layers} に変更: {os.path.basename(keep)} の重みから新しい区切りで学び直します')
+        del ck_l
     if st_lc and os.path.exists(lc) and int(os.environ.get('LOCAL_RANK', '0')) == 0:  # 新しい区切りの保存ができた → 古い出発点は不要（保管場所を軽く）
         for f in glob.glob(os.path.join(a.ckpt_dir, 'layers*_last.ckpt')):
             os.remove(f)
     if st_lc and not a.init_from and not os.path.exists(lc):  # 層を増やした直後に切れて last.ckpt がまだ無い: 同じ出発点から
         a.init_from = os.path.join(a.ckpt_dir, f"layers{st_lc['from']}_last.ckpt")
-    if a.init_from and not os.path.exists(os.path.join(a.ckpt_dir, 'last.ckpt')):
+    # 出発点・続きの保存に入っている重みは、今回は学習しない層のぶんも保存し続ける。全 24 層を学習したモデルから
+    # 上 12 層だけの追加学習（Stage 3）をすると、下 12 層が保存から抜け、読み直したときに元の日本語モデルの層に戻ってしまうため
+    carry: set[str] = set()
+    if a.init_from and not os.path.exists(lc):
         ck_i = torch.load(a.init_from, map_location='cpu', weights_only=False)
-        am.load_trainable(model, ck_i.get('state_dict', ck_i), widened=bool(st_lc))
-        log(f'出発点: {a.init_from}（global_step {ck_i.get("global_step", "?")}）')
-        del ck_i
+        w_i = am.ckpt_weights(ck_i)
+        # 保存に無いエンコーダ層（今回から学習する層）は元のモデルの重みから始める
+        am.load_trainable(model, w_i, widened=True)
+        carry = set(w_i)
+        log(f'出発点: {a.init_from}（global_step {ck_i.get("global_step", "?")}・上 {(ck_i.get("asr_meta") or {}).get("train_layers", "?")} 層ぶんの重み）')
+        del ck_i, w_i
     L = model.encoder.layers  # 上の層から順に、学習する層のパラメータ（層ごとの学習率の減衰用）
     enc_layers = [list(L[i].parameters()) for i in range(len(L) - 1, len(L) - 1 - a.train_layers, -1)]
     if a.llrd < 1.0:
@@ -258,6 +279,9 @@ def main():
             st.setdefault('legacy_batch_sec', st['batch_sec'])
             st.pop('batch_sec', None)
     batch_sec = a.batch_sec or st.get('batch_sec') or 0
+    # 重みの平均（EMA）の置き場所: 大きい GPU（L4・A100）は GPU、T4 は RAM（10 回に 1 度だけ写すので遅くならない）
+    ema_gpu = bool(cuda and a.ema_decay > 0 and torch.cuda.get_device_properties(0).total_memory >= 20 * 2**30)
+    ema_bytes = sum(p.numel() for p in enc_top + head) * 4
     if not batch_sec:
         if cuda:
             # 試す大きさは GPU の容量から絞る（T4 15GB / Colab Pro の L4 23GB・A100 40GB）。実測では 12 秒 × 20 件（240 秒）で
@@ -266,7 +290,7 @@ def main():
             tot_gib = torch.cuda.get_device_properties(0).total_memory / 2**30
             cands = [c for c in [1920, 1440, 1200, 960, 720, 600, 480, 360, 240, 180, 120, 60] if c <= tot_gib * a.vram_frac / 0.035]
             batch_sec = probe_batch_sec(model, enc_top, head, model.tokenizer.vocab_size,
-                                        cands or [60], a.vram_frac, a.lr_enc, a.lr_head)
+                                        cands or [60], a.vram_frac, a.lr_enc, a.lr_head, reserve=ema_bytes if ema_gpu else 0)
             model.cpu()
             torch.cuda.empty_cache()
             st['batch_gpu_gib'] = round(torch.cuda.get_device_properties(0).total_memory / 2**30, 1)
@@ -406,11 +430,23 @@ def main():
         log(f'🎯 報酬つきの学習（§4.3）: 候補 3 つ（そのまま／加工あり／正解）・重要語 {len(terms) if terms else "既定"} 語・手本の重み {a.grpo_anchor}')
     model.strict_loading = False
 
-    def on_save_checkpoint(checkpoint):  # 凍結部分（変わらない約4.6億パラメータ）は保存しない
-        checkpoint['state_dict'] = {k: v for k, v in checkpoint['state_dict'].items() if k.startswith(prefixes)}
+    if os.path.exists(lc):
+        carry |= set(torch.load(lc, map_location='cpu', weights_only=False, mmap=True).get('state_dict', {}))
+    ema_box = {'ema': None, 'load': None}  # 重みの平均（学習が始まってモデルが GPU に載ってから作る）
+
+    def on_save_checkpoint(checkpoint):  # 凍結部分（元のモデルから変わらない重み）は保存しない
+        checkpoint['state_dict'] = {k: v for k, v in checkpoint['state_dict'].items() if k.startswith(prefixes) or k in carry}
         checkpoint['asr_meta'] = {'tokenizer_vocab': tok.vocab_size, 'train_layers': a.train_layers, 'batch_sec': batch_sec, 'loss': 'tdt'}
+        ema = ema_box['ema']
+        if ema is not None and ema.swapped:  # 平均した重みでの保存（best.ckpt）: 重みだけ。再開には使わない
+            checkpoint['asr_meta']['ema'] = True
+            for k in ('optimizer_states', 'lr_schedulers', 'loops', 'callbacks'):
+                checkpoint.pop(k, None)
+        elif ema is not None:
+            checkpoint['ema'] = ema.state()
 
     model.on_save_checkpoint = on_save_checkpoint
+    model.on_load_checkpoint = lambda checkpoint: ema_box.update(load=checkpoint.get('ema'))
 
     def weights_finite() -> bool:
         ps = [p for p in model.parameters() if p.requires_grad]
@@ -424,7 +460,11 @@ def main():
                 open(os.path.join(a.ckpt_dir, 'NAN'), 'w').write(str(trainer.global_step))
             trainer.should_stop = True
             return False
-        trainer.save_checkpoint(os.path.join(a.ckpt_dir, name))
+        # 別名で書いてから入れ替える（書いている途中で落ちたり、ドライブへの写しと重なったりしても、読める保存が必ず残る）
+        dst = os.path.join(a.ckpt_dir, name)
+        trainer.save_checkpoint(dst + '.tmp')
+        if trainer.is_global_zero:
+            os.replace(dst + '.tmp', dst)
         if name == 'last.ckpt' and trainer.is_global_zero:
             st['gs'] = int(trainer.global_step)
             save_state()
@@ -472,6 +512,13 @@ def main():
             self.t_start = now
 
         def on_train_start(self, trainer, pl_module):
+            if a.ema_decay > 0:
+                ema = am.Ema(pl_module, prefixes, a.ema_decay, a.ema_every, None if (ema_gpu or not cuda) else 'cpu')
+                back = ema.load(ema_box['load'])
+                ema_box['ema'], ema_box['load'] = ema, None
+                self.ema_gs = trainer.global_step
+                log(f'📐 重みの平均を使います（{"続きから" if back else "今の重みから"}・{ema_bytes / 1e9:.1f}GB・{"RAM" if cuda and not ema_gpu else ema.dev.type}・'
+                    f'更新 {a.ema_every} 回ごと）。検証・最良・判定は平均した重みです')
             bp = trainer.fit_loop.epoch_loop.batch_progress.current
             done = int(getattr(bp, 'completed', 0) or 0)
             if done:
@@ -489,6 +536,9 @@ def main():
                 except OSError:
                     pass
             gs = trainer.global_step
+            if ema_box['ema'] is not None and gs != self.ema_gs:
+                self.ema_gs = gs
+                ema_box['ema'].step()
             if trainer.is_global_zero and time.time() - self.last_log > 120:
                 self.last_log = time.time()
                 mem = torch.cuda.max_memory_allocated() / 2**30 if cuda else 0
@@ -512,10 +562,20 @@ def main():
                 if safe_save(trainer, 'last.ckpt') and trainer.is_global_zero:
                     open(os.path.join(a.ckpt_dir, 'PAUSED'), 'w').write(str(gs))
                 trainer.should_stop = True
+            # 最後のバッチ: 検証の間隔の端数で、最後の（ふつう一番よい）重みが測られないまま終わるのを防ぐ
+            if (trainer.fit_loop.epoch_loop.batch_progress.is_last_batch and trainer.current_epoch >= a.epochs - 1) or (a.max_steps and gs >= a.max_steps):
+                trainer.should_stop = True  # 止める合図を出すと、Lightning が終わる前に検証を 1 回行う
+
+        def on_validation_start(self, trainer, pl_module):
+            if ema_box['ema'] is not None and not trainer.sanity_checking:
+                ema_box['ema'].swap()
 
         def on_validation_end(self, trainer, pl_module):
             if trainer.sanity_checking:
                 return
+            ema = ema_box['ema']
+            if ema is not None and ema.swapped:
+                ema.swap()  # 学習中の重みに戻す（last.ckpt はこちらで保存する）
             m = trainer.callback_metrics
             v = m.get('val_wer')
             if v is None:
@@ -543,7 +603,12 @@ def main():
                 trainer.should_stop = True
             if self.best is None or v < self.best:
                 self.best = v
-                if safe_save(trainer, 'best.ckpt') and trainer.is_global_zero:
+                if ema is not None:
+                    ema.swap()  # 測ったのは平均した重み → 最良もそれを保存する
+                saved = safe_save(trainer, 'best.ckpt')
+                if ema is not None:
+                    ema.swap()
+                if saved and trainer.is_global_zero:
                     st['best_val'], st['best_step'] = v, trainer.global_step
                     st['metric'] = METRIC
                     save_state()

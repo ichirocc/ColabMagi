@@ -47,7 +47,7 @@ def load_model(base: str, tok: str | None, ckpt: str | None, n_train_layers: int
         if ckpt:
             am.apply_freeze(model, n_train_layers)
             ck = torch.load(ckpt, map_location='cpu', weights_only=False)
-            am.load_trainable(model, ck.get('state_dict', ck))
+            am.load_trainable(model, am.ckpt_weights(ck))
     else:
         import nemo.collections.asr as nemo_asr
         model = nemo_asr.models.ASRModel.restore_from(base, map_location='cpu')

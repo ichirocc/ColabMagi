@@ -4,6 +4,8 @@ import os
 import sys
 import tarfile
 
+import pytest
+
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
 sys.path.insert(0, os.path.join(ROOT, 'runner'))
 import colab_lab as L  # noqa: E402
@@ -45,3 +47,36 @@ def test_a_run_can_start_from_a_candidate_in_the_store(monkeypatch):
     assert T.adapter_path('try:lab_6') == '/w/adapter_try_lab_6.safetensors'
     assert T.adapter_path('adapter_production_current') == '/w/adapter_production_current/adapter_model.safetensors'
     assert T.adapter_path('k5/digits') == '/o/k5/digits/adapter_model.safetensors'
+
+
+def test_every_file_a_run_reads_is_named():
+    v = {'name': 'x', 'init': 'try:lab_7', 'cpo': {'helped': {}, 'kept': True, 'mined': False}}
+    assert T.wanted({'variants': [v]}) == ['adapter_try_lab_7.safetensors', T.HINTED, T.KEPT]
+    assert T.wanted({'variants': [{'name': 'm', 'mix': [['try:lab_4', 0.5], ['adapter_production_current', 0.5]]}]}) == ['adapter_try_lab_4.safetensors']
+    assert T.wanted({'variants': [{'name': 'p', 'init': 'adapter_production_current', 'cpo': None}]}) == []
+
+
+def test_waits_for_new_material_and_stops_before_the_long_work(tmp_path, monkeypatch):
+    run, calls = {'variants': [{'name': 'x', 'cpo': {'kept': True}}]}, []
+    monkeypatch.setattr(T, 'WORK', str(tmp_path / 'work'))
+    monkeypatch.setattr(T, 'TMP', str(tmp_path))
+    monkeypatch.setattr(T.time, 'sleep', lambda s: None)
+    monkeypatch.setenv('TPU_PACK', 'x')
+    (tmp_path / 'work').mkdir()
+
+    def prepare():
+        (tmp_path / 'prepared').write_text('0')
+        if len(calls) == 3:   # 3 回目に、新しい版が届く
+            (tmp_path / 'work' / T.KEPT).write_text('')
+    monkeypatch.setattr(T, 'renew', lambda: calls.append(1))
+    monkeypatch.setattr(T, 'prepare', prepare)
+    prepare()
+    T.fetch_wanted(run)
+    assert len(calls) == 3
+    T.fetch_wanted(run)
+    assert len(calls) == 3   # そろっていれば取り直さない
+    (tmp_path / 'work' / T.KEPT).unlink()
+    monkeypatch.delenv('TPU_PACK')
+    with pytest.raises(FileNotFoundError, match=T.KEPT):   # 取り直せない所では、すぐに止まる
+        T.fetch_wanted(run)
+    assert len(calls) == 3

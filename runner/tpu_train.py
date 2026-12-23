@@ -41,6 +41,7 @@ ALT_BACK = 'pivot_human_alt_vi_ja.jsonl'  # ALT（日→越の人の訳）を逆
 MINED = 'distill_cpo_mined.jsonl'  # 本番が実際にまちがえた文の対（正 = 人の訳、誤 = 本番の訳。保管場所だけに置く）
 KEPT = 'own_kept_rows.jsonl'  # 学習のあとも訳を変えたくない自作の文と、その訳（hold と一緒に使う。保管場所だけに置く）
 HINTED = 'app_path_rows.jsonl'  # アプリが言い換えたりヒントを付けたりする文（helped の材料。保管場所だけに置く）
+FETCH_TRIES = 8  # 保管場所に足したばかりのファイルが届くのを待つ回数（1 回に 2 分ほど）
 MODEL, REV = 'pfnet/plamo-3-translate-0.8b', '81cf269eda669a128657aae7337fe6518eda772a'
 GGUF_REV = '7de4409f'
 LANES, LENGTH = 8, 384  # 1 歩で見る量 = 8 列 × 384 語 ≒ 32 文（GPU の学習の実効バッチと同じ）
@@ -1271,6 +1272,34 @@ def adapter_path(init: str) -> str:
     return os.path.join(WORK if init == 'adapter_production_current' else OUT, init, 'adapter_model.safetensors')
 
 
+def wanted(run: dict) -> list:
+    """この run が読む、保管場所だけにあるファイル（候補の重みと、足した材料）。"""
+    out = set()
+    for v in run.get('variants', []):
+        for init in [v.get('init')] + [p for p, _ in v.get('mix') or []]:
+            if str(init).startswith('try:'):
+                out.add(os.path.basename(adapter_path(init)))
+        h = v.get('cpo') or {}
+        out |= {fn for k, fn in (('mined', MINED), ('helped', HINTED), ('kept', KEPT)) if h.get(k) not in (None, False)}
+    return sorted(out)
+
+
+def fetch_wanted(run: dict) -> None:
+    """読むファイルがそろうまで、保管場所から取り直す。無ければ、時間のかかる訳の用意を始める前に止める。
+    [2026-12-24] 材料を保管場所に足した 3 分後に始めた回で、足す前の版が届いた。材料が無いことは 30 分訳したあとで初めて分かり、4.5 ユニットを失った。"""
+    missing = lambda: [f for f in wanted(run) if not os.path.exists(os.path.join(WORK, f))]
+    for _ in range(FETCH_TRIES if os.environ.get('TPU_PACK') else 0):  # Kaggle の TPU では、始めに渡された版しか読めない
+        if not missing():
+            break
+        log('保管場所の新しい版を待ちます。まだ無いもの:', ' '.join(missing()))
+        time.sleep(60)
+        os.remove(os.path.join(TMP, 'prepared'))
+        renew()
+        prepare()
+    if missing():
+        raise FileNotFoundError('保管場所にありません: ' + ' '.join(missing()))
+
+
 def best_pair(hyps: list, by: str, gap: float) -> tuple | None:
     """hyps = [(訳, chrF++, 採点モデルの点, 決まりに反するか), ...]（先頭が貪欲）→ (正, 誤, 誤の種類, 差) か None。
     近さ = chrF++ を 100 点 → 1、採点モデルを 0 〜 25 点 → 1 〜 0 とみたものの平均。正は決まりに反しない訳だけ。"""
@@ -1403,7 +1432,9 @@ def main(argv: list) -> int:
     run.update(json.loads(os.environ.get('TPU_TEST') or '{}'))  # 手元の試験で小さくするとき
     LANES, LENGTH = int(run.get('lanes', LANES)), int(run.get('length', LENGTH))
     prepare()
-    s = Session(resolve(run))
+    run = resolve(run)
+    fetch_wanted(run)
+    s = Session(run)
     s.regrade() if run.get('regrade') else s.go()
     return 0
 

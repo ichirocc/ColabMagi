@@ -139,6 +139,8 @@ def decide(r: dict, ask: float | None = None, take: float = 0.0, words: int = 1)
             return 'vi', 'vi', ms
         if r['ja_sure']:
             return 'ja', 'ja', ms
+        if not r['ja_chars'] and not r['vi_words']:                      # どちらのモデルも何も書かない: 声は無かった
+            return '', '', ms
     if not r['ja_chars'] and r['voiced'] <= 0.84:                         # PhraseSplit.emptyShortInDual（声が約 0.12 秒 × 7 回以下）
         return '', '', ms
     ms += w
@@ -174,30 +176,45 @@ def table(rows: list[dict], rules: dict):
                 print(line, ' ', what)
 
 
+def sums(rows: list[dict], rule) -> dict:
+    """1 つの決め方の、まとめの数（%）。ベトナム語とされなかった声は、全部の語が誤り。"""
+    share = lambda sets, lang: 100 * statistics.mean(rule(r)[0] == lang for r in rows if r['set'] in sets)  # noqa: E731
+    said = [(r['errors'], rule(r)) for r in rows if r['errors']]
+    return {'vi': share(VI_SETS, 'vi'), 'wrong': 100 * sum(e[x[1]] if x[0] == 'vi' else e['n'] for e, x in said) / sum(e['n'] for e, _ in said),
+            'ja_vi': share(JA_SETS, 'vi'), 'ja': share(JA_SETS, 'ja'), 'noise': 100 - share(NO_SETS, ''),
+            **{'ms_' + k: statistics.mean(rule(r)[2] for r in rows if r['set'] in sets) for k, sets in (('vi', VI_SETS), ('ja', JA_SETS), ('no', NO_SETS))}}
+
+
+def choose(rows: list[dict]) -> tuple[float, float, int]:
+    """先に VietASR に聞くときの線。日本語をベトナム語としてしまう割合と、声の無い音に書く割合が今より増えず、日本語とされる日本語の声も減らない中で、
+    ベトナム語の声がベトナム語とされる割合のいちばん高いもの。同じなら、声の無い音に書く割合、日本語をベトナム語としてしまう割合の順に、低いほう。
+    確かな日本語はそこで決まりのままにする（日本語の動作を変えない）ので、聞く線は SURE から動かさない。"""
+    now, ok = sums(rows, today), []
+    for take in (-0.6, -0.5, -0.4, -0.3, -0.2, -0.15, -0.1):
+        for words in (1, 2, 3, 4):
+            a = sums(rows, lambda r: decide(r, SURE, take, words))
+            if a['ja_vi'] <= now['ja_vi'] and a['noise'] <= now['noise'] and a['ja'] >= now['ja']:
+                ok.append((-a['vi'], a['noise'], a['ja_vi'], -take, -words))
+    if not ok:
+        raise SystemExit('どの線も、今より悪くなる所がある')
+    *_, take, words = min(ok)
+    return SURE, -take, -words
+
+
 def report(files: list[str], out: str):
     rows = sorted((r for f in files for r in json.load(open(f))), key=lambda r: (r['set'], r['id']))
     json.dump(rows, open(out, 'w'))
-    table(rows, {'今のアプリ（日本語を先に聞く設定）': today, '文だけ VietASR': decide})
-    first = lambda ask, take, words: lambda r: decide(r, ask, take, words)  # noqa: E731
-    share = lambda rs, rule, lang: 100 * sum(rule(r)[0] == lang for r in rs) / max(1, len(rs))  # noqa: E731
-    print('\n######## 先に VietASR に聞くときの線（日本語の点数 / VietASR の点数 / 語数）########')
-    best = None
-    for h, name in ((0, '線を選ぶ半分'), (1, '確かめる半分')):
-        rs = [r for r in rows if lang_app.half(r) == h]
-        vi, ja, no = ([r for r in rs if r['set'] in s] for s in (VI_SETS, JA_SETS, NO_SETS))
-        print(f'{name}: ベトナム語の声 {len(vi)} 本、日本語の声 {len(ja)} 本、声の無い音 {len(no)} 本')
-        for ask in (-0.3, -0.2, -0.16, -0.12, -0.08):
-            for take in (-0.6, -0.4, -0.3, -0.2, -0.15, -0.1):
-                for words in (1, 2, 3):
-                    f = first(ask, take, words)
-                    a, b, c = share(vi, f, 'vi'), share(ja, f, 'vi'), 100 - share(no, f, '')
-                    if h == 0 and b <= 1 and (best is None or a - c > best[0]):        # 日本語をベトナム語としてしまうのが 1% までの中で、いちばん良いもの
-                        best = (a - c, (ask, take, words))
-                    if words == 2:
-                        print(f'  {ask:5.2f} / {take:5.2f} / {words}: ベトナム語の声 {a:5.1f}%、日本語をベトナム語に {b:4.1f}%、声の無い音に書く {c:4.1f}%')
-    if best:
-        print('\n選んだ線:', best[1])
-        table([r for r in rows if lang_app.half(r)], {'今のアプリ': today, '文だけ VietASR': decide, '先に VietASR': first(*best[1])})
+    half = [[r for r in rows if lang_app.half(r) == h] for h in (0, 1)]
+    line = choose(half[0])
+    print(f'選んだ線（音の半分で選び、残りの半分で確かめる）: 日本語の点数が {line[0]} に届かないとき先に聞き、VietASR が {line[2]} 語以上を点数 {line[1]} 以上で書けばベトナム語')
+    rules = {'今のアプリ': today, '文だけ VietASR': decide, '先に VietASR': lambda r: decide(r, *line)}
+    for rs, name in zip(half, ('線を選ぶ半分', '確かめる半分')):
+        print(f'\n{name}: {len(rs)} 本')
+        for what, rule in rules.items():
+            a = sums(rs, rule)
+            print(f"  ベトナム語の声: ベトナム語とされる {a['vi']:5.1f}%  語の誤り {a['wrong']:5.1f}%  {a['ms_vi']:5.0f} ms / 日本語の声: ベトナム語とされる {a['ja_vi']:4.2f}%  日本語とされる {a['ja']:5.1f}%"
+                  f"  {a['ms_ja']:5.0f} ms / 声の無い音に書く {a['noise']:4.1f}%  {a['ms_no']:5.0f} ms   {what}")
+    table(half[1], rules)
 
 
 def main():

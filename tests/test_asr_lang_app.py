@@ -26,6 +26,18 @@ def test_nepali_model_is_asked_when_japanese_is_not_quite_sure():
     assert la.decide({**r, 'ne_chars': 9, 'ne_score': -0.6}, NOW) == ('ja', 300)  # 点数の低い文は、その場では受け取らない
 
 
+def test_short_replies_are_heard_by_both_models():
+    rule = 'J(-0.16)+S(-0.06,0.25)+N(-0.5)+W?'
+    r = clip(ja_sure=True, ja_score=-0.1, voiced=0.6, ne_chars=4, ne_score=-0.3)
+    assert la.decide(r, NOW) == ('ja', 100) and la.decide(r, rule) == ('ne', 300)
+    assert la.decide({**r, 'ne_score': -0.4}, rule) == ('ja', 300)                 # 日本語よりずっと点数が低い
+    assert la.decide({**r, 'ne_chars': 0, 'ne_score': 0.0}, rule) == ('ja', 300)   # 何も書かない
+    assert la.decide({**r, 'ja_score': -0.05}, rule) == ('ja', 100)                # はっきりした日本語には、聞き足さない
+    assert la.decide({**r, 'voiced': 1.3}, rule) == ('ja', 100)
+    for other in (clip(), clip(ja_chars=0), clip(ja_sure=True, ja_score=-0.2, ne_chars=9, ne_score=-0.2)):
+        assert la.decide(other, rule) == la.decide(other, NOW)
+
+
 def test_whisper_decides_the_rest():
     assert la.decide(clip(ja_chars=0), NOW) == ('', 300)                          # どちらも何も書かなければ、そこで終わる
     low = clip(ne_chars=9, ne_score=-0.6)

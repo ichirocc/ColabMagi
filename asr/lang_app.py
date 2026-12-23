@@ -217,15 +217,21 @@ SURE = -0.3      # アプリの決まり（ParakeetJa.sure）: 日本語のモ�
 def decide(r: dict, rule: str) -> tuple[str, int]:
     """決め方 rule での (言葉, かかる時間 ms)。J(-0.16) = 日本語のモデルの点数が -0.16 に届かなければ、ネパール語のモデルにも聞く。
     N(-0.5) = ネパール語のモデルの点数が -0.5 に届かなければ、その場ではネパール語と決めない（Whisper もネパール語と言えば、その文を使う）。
+    S(-0.06,0.25) = 短い声（SHORT 秒まで）では、確かな日本語でも、-0.06 に届かなければネパール語のモデルにも聞き、その点数が日本語より 0.25 低い所までならネパール語とする。
     W? = 2 つのモデルがどちらも何も書かなければ、そこで終わる。"""
     ja, ne, w = r['ms']
-    first = [x for x in rule.split('+') if x[0] != 'W']               # Whisper より先に聞くモデルの順
+    first = [x for x in rule.split('+') if x[0] not in 'WS']          # Whisper より先に聞くモデルの順
+    short = re.search(r'S\(([-\d.]+),([-\d.]+)\)', rule)
     line = {x[0]: float(x[2:-1]) for x in first if '(' in x}
     asks = any(x[0] == 'N' for x in first)
     ms = 0
     for x in first:
         ms += ja if x[0] == 'J' else ne
         if x[0] == 'J' and r['ja_sure'] and r['ja_score'] >= line.get('J', SURE):
+            if short and r['voiced'] <= SHORT and r['ja_score'] < float(short[1]):
+                ms += ne
+                if r['ne_chars'] and r['ne_score'] >= r['ja_score'] - float(short[2]):
+                    return 'ne', ms
             return 'ja', ms
         if x[0] == 'N' and r['ne_chars'] and r['ne_score'] >= line.get('N', -99):
             return 'ne', ms
@@ -245,11 +251,13 @@ def decide(r: dict, rule: str) -> tuple[str, int]:
 
 
 LINE = -0.16     # half() = 0 の音声で選んだ線。1 の音声で確かめる
+SHORT, SURER, BEHIND = 1.2, -0.06, 0.25       # 短い返事や数。日本語のモデルは、短いネパール語の 6 本に 1 本を、日本語の短い言葉として、かなり確かに書く。これも half() = 0 で選んだ
 TAKE = -0.5      # これより低い点数の、ネパール語のモデルの文は、4〜6 割の字が違う。本物の録音（日本語の声）でも 1 本、-0.61 の文が出た
 RULES = {'W': '今のアプリ（初めの設定。Whisper が決める）', 'J+W': '今のアプリ（日本語を先に聞く設定）',
          'J+N+W': '日本語 → 確かでなければネパール語のモデル → Whisper', f'J({LINE})+N+W': f'同じ順で、日本語が {LINE} に届かなければネパール語のモデルにも聞く',
          f'J({LINE})+N+W?': 'さらに、どちらも何も書かなければ、そこで終わる',
-         f'J({LINE})+N({TAKE})+W?': f'さらに、ネパール語の文の点数が {TAKE} に届かなければ、その場では決めない（アプリに渡す変更）', f'J({LINE})+N': 'その順で、Whisper は使わない', 'N+J+W': 'ネパール語のモデル → 日本語 → Whisper', 'N+W': 'ネパール語のモデル → Whisper'}
+         f'J({LINE})+N({TAKE})+W?': f'さらに、ネパール語の文の点数が {TAKE} に届かなければ、その場では決めない（いまのアプリ、magi.439）',
+         f'J({LINE})+S({SURER},{BEHIND})+N({TAKE})+W?': f'さらに、声が {SHORT} 秒までなら、日本語が {SURER} に届かないときもネパール語のモデルに聞く（アプリに渡す変更）', f'J({LINE})+N': 'その順で、Whisper は使わない', 'N+J+W': 'ネパール語のモデル → 日本語 → Whisper', 'N+W': 'ネパール語のモデル → Whisper'}
 
 
 def half(r: dict) -> int:
@@ -279,6 +287,7 @@ def report(files: list[str], out: str):
             both = sum(r['ja_sure'] and r['ne_chars'] > 0 for r in rs)
             print(f'  日本語のモデルが確かとした {pct(sum(r["ja_sure"] for r in rs), len(rs))}、ネパール語のモデルが書いた {pct(sum(r["ne_chars"] > 0 for r in rs), len(rs))}、両方 {both} 本')
     for what, rule, lines in (('日本語のモデルを確かとする線を変えると（日本語 → 届かなければネパール語のモデル → Whisper）', 'J({})+N+W', (SURE, -0.25, -0.2, -0.18, LINE, -0.14, -0.12, -0.1, -0.05, 9.0)),
+                              ('短い声で、日本語を確かとする線を変えると', f'J({LINE})+S({{}},{BEHIND})+N({TAKE})+W?', (LINE, -0.1, -0.08, -0.07, SURER, -0.05, -0.04, -0.02, 0.0)),
                               ('ネパール語のモデルの文を、その場で受け取る線を変えると（いまのアプリの順）', f'J({LINE})+N({{}})+W?', (-9.0, -0.6, TAKE, -0.45, -0.4, -0.35, -0.3, -0.25, -0.2))):
         print(f'\n######## {what}########')
         for h, name in ((0, '線を選ぶ半分'), (1, '確かめる半分')):

@@ -44,7 +44,8 @@ GGUF_REV = '7de4409f'
 LANES, LENGTH = 8, 384  # 1 歩で見る量 = 8 列 × 384 語 ≒ 32 文（GPU の学習の実効バッチと同じ）
 BUCKETS = (96, 160, 256, 448)  # 訳すときの入力の長さ（決まった長さにそろえるほどコンパイルが少ない）
 # bare = ネ→日の行のうち、原文の句読点を外して見せる割合（アプリのネパール語の音声認識は「।」「,」「?」を書かない）
-DEFAULT = {'init': 'new', 'scale': 1.0, 'form': 'mix', 'general': 'human', 'ctx': 0.0, 'bare': 0.0, 'base': 'bf16', 'seed': 1,
+# answers = 強化学習の対の「正しい訳」（数・日・禁止など、現場の誤りの型の文）を、訳の学習（p1）の行にも足す回数。一から学ぶと、この型だけが本番に大きく負けるため
+DEFAULT = {'init': 'new', 'scale': 1.0, 'form': 'mix', 'general': 'human', 'ctx': 0.0, 'bare': 0.0, 'answers': 0, 'base': 'bf16', 'seed': 1,
            'p1': {'epochs': 2, 'lr': 1.2e-4, 'ratio': 4.0, 'warm': 0.06, 'wd': 0.03, 'drop': 0.05, 'neft': 5.0, 'clip': 1.0},
            'p2': {'epochs': 2, 'lr': 2e-5, 'ratio': 2.0, 'warm': 0.1, 'wd': 0.03, 'drop': 0.05, 'neft': 0.0, 'clip': 0.5},
            'cpo': None, 'ann': None}
@@ -602,8 +603,8 @@ def resolve(run: dict) -> dict:
     rid, best = top[0][1:] if top else (None, {})
     if top:
         log('ここまでの上位:', ' / '.join(f"{r}/{v['name']} {x:+.2f}" for x, r, v in top[:5]))
-    if run.get('mixes'):  # 割合の表 → 条件。名前は割合そのもの
-        where = {'p': 'adapter_production_current', **{k: f"{r}/{v['name']}" for k, (_, r, v) in zip('abcdef', top)}}
+    if run.get('mixes'):  # 割合の表 → 条件。名前は割合そのもの。a = いちばん良い条件、b = 2 番目 …、run の id = その run でいちばん良い条件、p = 本番
+        where = {'p': 'adapter_production_current', **{r: f"{r}/{v['name']}" for _, r, v in reversed(top)}, **{k: f"{r}/{v['name']}" for k, (_, r, v) in zip('abcdef', top)}}
         vs = [{**best, 'name': '+'.join(f'{k}{w:g}' for k, w in m.items()), 'mix': [[where[k], w] for k, w in m.items()]} for m in run['mixes'] if all(k in where for k in m)]
         return {**run, 'variants': vs, 'best': [rid, best.get('name')]}
     out, first = [], [rid, best.get('name')]
@@ -751,6 +752,11 @@ class Session:
                 out.append({**r, 'target': y})
         return out
 
+    def answers(self) -> list:
+        """強化学習の対の「正しい訳」を、訳の学習の行にしたもの（開発用の問題に取り分けた文は除く）。"""
+        return list({(r['src_lang'], r['tgt_lang'], r['source']): {**{k: r[k] for k in ('src_lang', 'tgt_lang', 'source')}, 'target': r['chosen'], 'domain': 'answer_' + str(r.get('domain') or '')}
+                     for r in self.P._load_cpo_pairs(WORK, self.pipe)[0] if (r['src_lang'], r['tgt_lang'], r['source']) not in self.held}.values())
+
     def own_targets(self) -> dict:
         """一般文を、追加学習なしの元のモデルに訳させる（8 台で手分け）。壊れた訳は使わない。"""
         P, path = self.P, os.path.join(TMP, 'own.json')
@@ -824,6 +830,8 @@ class Session:
         for v in self.pad:
             h, bs = v[ph], []
             rows = self.general_rows(ph, v['general'], own) if h else []
+            if h and ph == 'p1' and v['answers']:
+                rows = rows + self.answers() * int(v['answers'])
             for ep in range(int(h['epochs']) if h else 0):
                 bs += self.M.pack(self.enc.epoch(rows, v['form'], off, ep, v['ctx'], v['seed'], v['bare']), LENGTH, LANES, random.Random(v['seed'] * 100 + ep))
             batches.append(bs)

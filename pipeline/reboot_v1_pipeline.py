@@ -675,7 +675,7 @@ def prepare_reboot_v1_data(
     if enable_opus_download:
         opus_cache_dir = os.path.join(out_dir, 'opus_cache')
         os.makedirs(opus_cache_dir, exist_ok=True)
-        ua = 'MagiTranslator-DatasetBuilder/1.0 (+https://github.com/ichirocc/magi7ichiro)'
+        ua = 'Mozilla/5.0 (compatible; dataset-builder/1.0)'
         res_rng = random.Random(prep['train_seed'] + 77)
         for pair_key, src_list in prep.get('opus_sources', {}).items():
             l1, l2 = pair_key.split('-')  # l1='ja', l2='ne'|'vi'

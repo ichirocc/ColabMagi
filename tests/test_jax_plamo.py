@@ -7,6 +7,7 @@ import os
 import random
 import sys
 import time
+import types
 
 import pytest
 
@@ -174,7 +175,7 @@ def test_plan_is_valid():
         assert r['id'] not in done and set(r.get('from_best', [])) | {x for v in r.get('variants', []) for x in v.get('from', [])} <= set(done)
         done.append(r['id'])
         if 'mixes' in r:
-            assert 1 <= len(r['mixes']) <= 8 and all(set(m) <= set('pabcdef') for m in r['mixes'])
+            assert 1 <= len(r['mixes']) <= 8 and all(set(m) <= {*'pabcdef', *r['from_best']} for m in r['mixes'])
             continue
         assert 1 <= len(r['variants']) <= 8 and len({v['name'] for v in r['variants']}) == len(r['variants'])
         for v in r['variants']:
@@ -224,6 +225,22 @@ def test_mixes_name_the_best_adapters(tmp_path, monkeypatch):
     r = T.resolve({'id': 'x', 'from_best': ['a'], 'mixes': [{'a': .8, 'p': .2}, {'b': 1}, {'c': 1}]})
     assert [v['name'] for v in r['variants']] == ['a0.8+p0.2', 'b1'] and r['variants'][0]['form'] == 'app'
     assert r['variants'][0]['mix'] == [['a/m', .8], ['adapter_production_current', .2]] and r['variants'][1]['mix'] == [['a/k', 1]]
+
+
+def test_a_run_can_be_mixed_by_its_name(tmp_path, monkeypatch):
+    monkeypatch.setattr(T, 'OUT', str(tmp_path))
+    for rid, pts in (('k1', {'x': 1, 'y': 5}), ('n3', {'z': -3})):
+        os.makedirs(tmp_path / rid)
+        json.dump({'run': {'variants': [{'name': n} for n in pts]}, 'result': {'p1': {n: {'score': p} for n, p in pts.items()}}}, open(tmp_path / rid / 'result.json', 'w'))
+    r = T.resolve({'id': 'm', 'from_best': ['k1', 'n3'], 'mixes': [{'k1': .6, 'n3': .4}, {'p': .5, 'n3': .5}]})
+    assert [v['mix'] for v in r['variants']] == [[['k1/y', .6], ['n3/z', .4]], [['adapter_production_current', .5], ['n3/z', .5]]]
+
+
+def test_answers_of_the_pairs_become_rows_without_the_questions_kept_for_scoring():
+    s = T.Session.__new__(T.Session)
+    row = lambda k, **x: {'src_lang': 'ja', 'tgt_lang': 'ne', 'source': k, 'chosen': k + '正', 'rejected': k + '誤', **x}
+    s.P, s.pipe, s.held = types.SimpleNamespace(_load_cpo_pairs=lambda w, p: ([row('一', domain='day'), row('二'), row('一', domain='day')], {})), {}, {('ja', 'ne', '二')}
+    assert s.answers() == [{'src_lang': 'ja', 'tgt_lang': 'ne', 'source': '一', 'target': '一正', 'domain': 'answer_day'}]
 
 
 def test_saving_memory_does_not_change_the_training():

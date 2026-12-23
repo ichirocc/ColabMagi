@@ -201,23 +201,25 @@ class Parakeet:
         return ((m - mu) / (np.sqrt(((m - mu) ** 2).sum(axis=1, keepdims=True) / max(1, t - 1)) + 1e-5)).astype(np.float32)
 
     def pieces(self, path):
-        """書いた字の番号とフレーム、encoder の出力。"""
+        """書いた字の番号とフレーム、encoder の出力。self.score = 書いた字の対数確率の平均（アプリが文を使うかどうかを決める数字）。"""
         x, _ = sf.read(path, dtype='float32')
         f, c = self.mel(np.concatenate([x, TAIL])), self.c
         e, n = self.enc.run(None, {k.name: v for k, v in zip(self.enc.get_inputs(), (f[None], np.array([f.shape[1]], np.int64)))})[:2]
         blank, V, h = c['blank'], c['vocab_size'], np.zeros((c['pred_layers'], 1, c['pred_hidden']), np.float32)
         g, h2, c2 = self.dec.run(None, {'targets': np.array([[blank]], np.int32), 'h_in': h, 'c_in': h})
-        toks, t, same = [], 0, 0
+        toks, t, same, logp = [], 0, 0, []
         while t < int(n[0]):
             y = self.joint.run(None, {'encoder_frame': e[:, :, t:t + 1].transpose(0, 2, 1), 'pred': g})[0].reshape(-1)
             k, step = int(np.argmax(y[:V + 1])), c['durations'][int(np.argmax(y[V + 1:]))]
             if k != blank:
                 toks.append((k, t))
+                logp.append(-np.log(np.exp(y[:V + 1] - y[k]).sum()))
                 g, h2, c2 = self.dec.run(None, {'targets': np.array([[k]], np.int32), 'h_in': h2, 'c_in': c2})
                 same += 1
             if step > 0 or k == blank or same >= 10:
                 t += max(1, step)
                 same = 0
+        self.score = float(np.mean(logp)) if logp else 0.0
         return toks, e[0].T[:int(n[0])]
 
     def ctc(self, h):

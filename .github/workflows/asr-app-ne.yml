@@ -67,7 +67,7 @@ jobs:
       - name: 公開したモデルを、アプリに書いた場所から取る
         run: |
           F=app/app/src/main/java/nie/translator/rtranslator
-          NAME=$(grep -oE 'Parakeet_ne_v[0-9]+' $F/Global.java | head -1); VER=${NAME##*_}
+          NAME=$(grep -oE 'directUrl\("Parakeet_ne_v[0-9]+' $F/Global.java | cut -d'"' -f2); VER=${NAME##*_}
           URL=$(grep -o "https://github.com/[^\"]*$NAME.zip" $F/downloader/ModelSources.java)
           SHA=$(grep -A1 "$NAME.zip\"," $F/downloader/ModelSources.java | grep -oE '[0-9a-f]{64}')
           echo "$NAME $SHA"

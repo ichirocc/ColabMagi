@@ -3,7 +3,7 @@
   "conds": [
     "q4km-lora-app"
   ],
-  "shards": 16,
+  "shards": 14,
   "sizes": {
     "flores": 0,
     "care_ref": 0,
@@ -19,7 +19,7 @@
     "words": 0,
     "ask": 0
   },
-  "run": "dialogue-mine1",
+  "run": "speech-form-1",
   "metricx": true,
-  "part": "mine1"
+  "part": "sp1"
 }

@@ -442,7 +442,6 @@ class DurationBatchSampler(torch.utils.data.Sampler):
 
 # ------------------------------------------------------------------ 推論
 
-@torch.no_grad()
 def lower_blank(model, less: float) -> None:
     """何も書かない（blank）の点数を less だけ下げる。最後の層の定数を変えるだけなので、書き出したファイルにもそのまま残り、アプリの変更は要らない。
     durations の無い RNN-T だけ（TDT は最後の出力が blank ではない）。"""
@@ -452,16 +451,19 @@ def lower_blank(model, less: float) -> None:
         model.joint.joint_net[-1].bias[-1] -= less
 
 
+@torch.no_grad()
 def transcribe(model, arrays: list[np.ndarray], batch_sec: float = 240.0, device: str | None = None,
-               with_ctc: bool = False, less: list[float] | None = None):
+               with_ctc: bool = False, less: list[float] | None = None, times: bool = False):
     """TDT（RNNT 側）の貪欲デコード。長さ順に並べて batch_sec 分ずつ流す。
     with_ctc=True なら (TDT の結果, CTC 側の結果) を返す（アプリは CTC 側も照合に使う。誤り分析用）。
+    times=True なら (TDT の結果, CTC 側の結果, CTC 側の [(音節片, 秒)])。声を文の途中で切るときに使う（long_clips.words_of）。
     less=[0, 1, 2] なら、blank の点数をそれだけ下げて読んだ結果を、その数ごとに返す（重い encoder は 1 回だけ）。"""
     device = device or ('cuda' if torch.cuda.is_available() else 'cpu')
     model.eval()
     order = sorted(range(len(arrays)), key=lambda i: len(arrays[i]))
     out = [''] * len(arrays)
     out_ctc = [''] * len(arrays)
+    out_times = [[] for _ in arrays]
     outs = [[''] * len(arrays) for _ in less or ()]
 
     def texts(hyps):
@@ -498,10 +500,15 @@ def transcribe(model, arrays: list[np.ndarray], batch_sec: float = 240.0, device
             continue
         for n, h in zip(ids, decode()):
             out[n] = h
-        if with_ctc:
+        if with_ctc or times:
             lp = model.ctc_decoder(encoder_output=enc.float())
             ch = model.ctc_decoding.ctc_decoder_predictions_tensor(lp, decoder_lengths=enc_len, return_hypotheses=False)
             for n, h in zip(ids, texts(ch)):
                 out_ctc[n] = h
+            if times:
+                for n, best, length in zip(ids, lp.argmax(-1).cpu().numpy(), enc_len.tolist()):
+                    at = [t for t in range(length) if best[t] != lp.shape[-1] - 1 and (t == 0 or best[t] != best[t - 1])]
+                    frame = len(arrays[n]) / SR / max(1, length)
+                    out_times[n] = [(model.tokenizer.ids_to_tokens([int(best[t])])[0], t * frame) for t in at]
         i = j
-    return outs if less else (out, out_ctc) if with_ctc else out
+    return outs if less else (out, out_ctc, out_times) if times else (out, out_ctc) if with_ctc else out

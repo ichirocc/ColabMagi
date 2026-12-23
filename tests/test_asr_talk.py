@@ -2,6 +2,9 @@
 import os
 import sys
 
+import pytest
+
+pytest.importorskip('soundfile')
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from asr import talk_data as td  # noqa: E402
 
@@ -35,3 +38,25 @@ def test_which_texts_are_used():
     assert td.verdict(text + ' १०', text, 3, ok) == '数字'
     assert td.verdict(text + ' x', text, 3, ok) == '書けない文字'
     assert td.verdict('हो', 'हो', 9, ok) == '速さ' == td.verdict(text, text, 0.5, ok)
+
+
+def test_short_replies_between_pauses():
+    np = pytest.importorskip('numpy')
+    rng, sr = np.random.default_rng(0), td.pd.SR
+
+    def sound(parts):
+        """(語の数, 後ろの静かな秒) → 音と、語の時刻（1 語 0.4 秒）。"""
+        x, words, t = [], [], 0.0
+        for n, quiet in parts:
+            x += [rng.standard_normal(int(0.4 * n * sr)) * 0.2, rng.standard_normal(int(quiet * sr)) * 0.0005]
+            words += [('क' * (len(words) + k + 3), t + 0.4 * k + 0.05, t + 0.4 * k + 0.3) for k in range(n)]
+            t += 0.4 * n + quiet
+        return np.concatenate(x).astype(np.float32), words
+    x, words = sound([(2, 0.4), (12, 0.3), (1, 0.1), (3, 0.0)])
+    text = ' '.join(w for w, _, _ in words)
+    got = td.pieces(x, words, text)
+    assert [t.split() for _, t in got] == [[w for w, _, _ in words[:2]], [w for w, _, _ in words[14:]]]      # 12 語の所は 3.5 秒より長い。0.1 秒の間では切らない
+    assert abs(len(got[0][0]) / sr - 1.0) < 0.03                                                              # 0.8 秒の声と、間の半分
+    differ = [*words[:1], ('खखखख', *words[1][1:]), *words[2:]]
+    assert [t for _, t in td.pieces(x, differ, text)] == [got[1][1]]                                          # 2 つの出力が違う所は使わない
+    assert td.pieces(*sound([(3, 0.0)]), text) == []                                                          # 間が無い

@@ -296,12 +296,14 @@ def test_lower_score_for_writing_nothing():
     last = torch.nn.Linear(2, 3)
     with torch.no_grad():
         last.weight.zero_(); last.bias.copy_(torch.tensor([1.0, 0.0, 2.5]))
-    model = SimpleNamespace(eval=lambda: None, forward=lambda input_signal, input_signal_length: (torch.zeros(len(input_signal), 1, 2), input_signal_length),
+    grads = []
+    model = SimpleNamespace(eval=lambda: grads.append(torch.is_grad_enabled()),
+                            forward=lambda input_signal, input_signal_length: (torch.zeros(len(input_signal), 1, 2), input_signal_length),
                             joint=SimpleNamespace(joint_net=[last], num_extra_outputs=0),
                             decoding=SimpleNamespace(rnnt_decoder_predictions_tensor=lambda encoder_output, encoded_lengths, return_hypotheses:
                                                      ['ab '[int(last(e).argmax())].strip() for e in encoder_output[:, 0]]))
     assert am.transcribe(model, [[0.0] * 9, [0.0] * 5], device='cpu', less=[0, 1, 2]) == [['', ''], ['', ''], ['a', 'a']]
-    assert last.bias.tolist() == [1.0, 0.0, 2.5]
+    assert last.bias.tolist() == [1.0, 0.0, 2.5] and grads == [False]      # 読むだけなので、勾配の用意（メモリを使う）はしない
     model.joint.num_extra_outputs = 5
     with pytest.raises(ValueError):
         am.lower_blank(model, 1.0)

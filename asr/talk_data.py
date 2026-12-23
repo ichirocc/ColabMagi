@@ -11,6 +11,8 @@
     食い違い 30% まで残せば 80% の本数が残り、正解との語の誤りは 28.6% → 24.8% になる
   ・数字のある文は使わない（数の書き方は、正解の分かっている声で教える）
   ・12-23 の試しでは、話し声 240 本のうち、いまのモデルだけが何も書かなかったものが 31 本あった
+  ・（12-24）声の途中の間（ま）で切った、短い返事や言いかけも足す。学び直したモデルも、「हो」「हजुर」のような 1 秒ほどの本物の返事の 1 割に、
+    何も書かなかった。アプリは間で声を切るので、短い声は多い。2 つの出力が、1 字も違わない所だけを使う
 動画の持ち主の権利があるので、音も文も配らない（非公開のノートブックの出力に置くだけ）。
 
 出力（--out）: shards/*.bin（FLAC の塊）、manifests/train_talk.jsonl、manifests/eval_talk.jsonl（学習に使わない動画。書いた割合を見るため）、talk_report.json
@@ -33,13 +35,15 @@ import numpy as np
 import soundfile as sf
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from asr import augment, prep_data as pd, textnorm  # noqa: E402
+from asr import augment, long_clips, prep_data as pd, textnorm  # noqa: E402
 from asr.ne_real import distance  # noqa: E402
 
 URL = 'https://cs.taltech.ee/staff/tanel.alumae/data/voxlingua107/ne.zip'       # 作者の配布元（7.5GB）
 LONGEST = 11.6         # 学習は 12 秒まで（long_clips.py と同じ）
 APART = 0.3            # RNNT と CTC の食い違い（語）の上限
 PACE = (0.4, 6.0)      # 1 秒あたりの語数。外れるものは、歌や、声ではない音が多い
+PIECE = (0.4, 3.5)     # 間（ま）で切った短い声の長さ（秒）
+PAUSE = 0.25           # そのとき、間とみなす静かさの長さ（秒）
 
 
 def choose(names: list[tuple[str, float]], per_video: int) -> list[str]:
@@ -79,6 +83,18 @@ def verdict(rnnt: str, ctc: str, sec: float, writable) -> str:
     return '食い違い' if distance(a, b) > APART * len(a) else ''
 
 
+def pieces(x: np.ndarray, words: list[tuple[str, float, float]], text: str) -> list[tuple[np.ndarray, str]]:
+    """間（ま）ではさまれた短い声 [(音, 文)]。words = CTC 側の語と時刻、text = RNNT 側の文。1 本がまるごと 1 つになるもの（間が無い）は入れない。"""
+    ref = text.split()
+    cuts = [p[:3] for p in long_clips.cut_points(x, words, ref) if p[3] >= PAUSE]
+    edges, out = [(0.0, 0, 0), *cuts, (len(x) / pd.SR, len(words), len(ref))], []
+    for (t0, i0, j0), (t1, i1, j1) in zip(edges, edges[1:]) if cuts else ():
+        said = ref[j0:j1]
+        if said and said == [w for w, _, _ in words[i0:i1]] and PIECE[0] <= t1 - t0 <= PIECE[1]:
+            out.append((x[int(t0 * pd.SR):int(t1 * pd.SR)], ' '.join(said)))
+    return out
+
+
 def build(out: str, base: str, per_video: int, limit: int = 0) -> dict:
     from asr import asr_model as am
     import nemo.collections.asr as nemo_asr
@@ -100,20 +116,23 @@ def build(out: str, base: str, per_video: int, limit: int = 0) -> dict:
             x, sr = sf.read(io.BytesIO(z.read(n)), dtype='float32')
             xs.append(augment.trim_silence(pd.to16k(x, sr)))
         tail = np.zeros(pd.SR // 2, np.float32)                                    # アプリと同じく、声の後ろに静かな 0.5 秒
-        got = am.transcribe(model, [np.concatenate([x, tail]) for x in xs], batch_sec=60, with_ctc=True)
-        for n, x, a, b in zip(part, xs, *got):
+        got = am.transcribe(model, [np.concatenate([x, tail]) for x in xs], batch_sec=60, times=True)
+        for n, x, a, b, when in zip(part, xs, *got):
             a, b, sec = textnorm.normalize(a), textnorm.normalize(b), len(x) / pd.SR
             no = verdict(a, b, sec, lambda t: not am.unknown_chars(tok, t))
             why[no or '使う'] += 1
             if not no:
-                e = sw.add_array(x) | {'dur': round(sec, 3), 'text': a, 'src': 'talk', 'video': hashlib.md5(video(n).encode()).hexdigest()[:8], 'trim': False}
-                rows['eval' if held_out(n) else 'train'].append(e)
+                words = [(textnorm.normalize(w), t0, t1) for w, t0, t1 in long_clips.words_of(*zip(*when))] if when else []
+                for y, text, short in [(x, a, False)] + [(y, t, True) for y, t in pieces(x, words, a)]:
+                    e = sw.add_array(y) | {'dur': round(len(y) / pd.SR, 3), 'text': text, 'src': 'talk', 'video': hashlib.md5(video(n).encode()).hexdigest()[:8],
+                                           'trim': False, 'piece': short}
+                    rows['eval' if held_out(n) else 'train'].append(e)
         if s // 64 % 10 == 0:
             print(f'{s + len(part)}/{len(todo)} 本 {time.time() - t1:.0f} 秒', dict(why), flush=True)
     sw.close()
     for k, v in rows.items():
         pd.write_jsonl(f'{out}/manifests/{k}_talk.jsonl', v)
-    rep = {'finished': time.strftime('%Y-%m-%d %H:%M:%S'), 'train': len(rows['train']), 'eval': len(rows['eval']),
+    rep = {'finished': time.strftime('%Y-%m-%d %H:%M:%S'), 'train': len(rows['train']), 'eval': len(rows['eval']), 'pieces': sum(e['piece'] for e in rows['train']),
            'hours': round(sum(e['dur'] for e in rows['train']) / 3600, 2), 'videos': len({e['video'] for e in rows['train']}), 'why': dict(why),
            'minutes': round((time.time() - t0) / 60, 1)}
     json.dump(rep, open(f'{out}/talk_report.json', 'w'), ensure_ascii=False)

@@ -1,9 +1,9 @@
 {
-  "note": "2 回目の判定。1 回目の候補（try:lab_1）は、本番（a2e1）より 1 問少なく不合格だった。その候補と本番を半分ずつ混ぜ、ネパール語の「忘れませんでした」（…बिर्सिनँ）を「忘れました」と訳す弱い所だけを小さな学習（その言葉だけを教え、ほかの文は元の確率に固定）で直した重みを try:lab_4 に置いた。混ぜる計算は済んでいるので mix は使わない。基準は同じ。本番の訳は、前の判定（51122843057 の候補 = いまの本番）のものを使い回す。",
+  "note": "3 回目の判定。2 回目の候補（try:lab_4）は、1,841 問の試験で本番と同点だったが、現場 48 問が 42 問で、本番の 43 問に 1 問足りなかった。落とした問題の種類のうち、ベトナム語の小文字の曜日（thứ ba などを 1 日あとの曜日に訳す）と「あさって」（ngày mốt）は、本番にもある弱い所。その言葉だけを、本番の正しい訳（大文字の thứ Ba で書いたときの訳）を手本に、小さな学習（ほかの言葉と文は元の確率に固定）で直した重みを try:lab_5 に置いた。手本の自作の文は、判定用の問題と似たもの（7 割以上）を外してある。基準は同じ。本番の訳は、前の判定（51122843057 の候補 = いまの本番）のものを使い回す。",
   "key": "MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAqbmU6fUzdqeQbRTzPlj3k_MPo68Ur-kzxOwNsB5zdwmzAfvydOmA1kMuIoeouQaYkh4jMRXnclGU-odRyWETMXZmgUHdT4THo7Og4W83oIO6Ptc9AOF9thKrQArXMdSVIiIEV4QqAXHExAHFuCd8rtAqbiYWOMokJWY7xbxg9HJo0z90FtrZER03BLYbFUYeXJd-a8RX74gAliBIQ_STfmPsnyKcrPphtDgwbxqP5f-TidgijVHkZGZigji5DVRLsrvihwaLaUFR47ste-RfIHydaTlCV27q1YzQ4HTlYD-MVXse6ZEvbLXsORhZR7ohMeeiYW1lIjbQBobGJjeuZaBWtCsQYFCgUcFC-0MRxSR-KTAnLhopVajNxsVNUsMR4EHJcF8hNFt5vytlexbd7I9keFAWdc_Pb0_7NKmyzdEW-5jJwuBctKm6KkHwLsGKaJug-1HewjTsl_Z0OgUsoXrSFwSd5US9KGluxyxRl3iOAjoizpqXtFred9gsPkMxAgMBAAE",
   "strength": 1.0,
   "mix": null,
-  "from": "try:lab_4",
+  "from": "try:lab_5",
   "shards": 14,
   "judge_shards": 14,
   "save": true,

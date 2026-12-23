@@ -103,12 +103,12 @@
    "id": "m3",
    "refs": 1,
    "from_best": ["k2", "n3", "k3"],
-   "mixes": [{"k2": 0.7, "k3": 0.3}, {"k2": 0.5, "k3": 0.5}, {"k2": 0.3, "k3": 0.7}, {"k2": 0.7, "n3": 0.3}, {"k2": 0.5, "n3": 0.5}]
+   "mixes": [{"k2": 0.3, "n3": 0.7}, {"k2": 0.5, "n3": 0.5}, {"k2": 0.7, "n3": 0.3}, {"k3": 0.7, "k2": 0.3}, {"k3": 0.5, "k2": 0.5}]
   },
   {
    "id": "k4",
    "refs": 1,
-   "from_best": ["k2", "n3", "k3", "m3"],
+   "from_best": ["k2", "n3", "k3", "m2", "m3"],
    "variants": [
     {"name": "again", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "epochs": 1, "lr": 3e-05, "hard": null, "easy": 0.0, "nll": 0.2, "drop": 0.0, "hold": 1.0, "usual": false, "rank": {"seed": 4}}},
     {"name": "both", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "epochs": 1, "lr": 3e-05, "hard": 1.0, "easy": 0.0, "nll": 0.2, "drop": 0.0, "hold": 1.0, "rank": {"seed": 4}}}

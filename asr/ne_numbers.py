@@ -1,11 +1,12 @@
 """ネパール語の数詞 -> アラビア数字（評価用の写し）。
 
-正本は MagiTranslator app/src/main/java/nie/translator/rtranslator/jane/NeNumberNormalizer.java（PR 150 の 8e2ec13, 2026-12-24）。
+正本は MagiTranslator app/src/main/java/nie/translator/rtranslator/jane/NeNumberNormalizer.java（PR 150 の f174c59, 2026-12-24）。
 アプリでは ne->ja 翻訳の入口（forNeJa）で音声認識の結果にもかかるので、ASR 側のアプリには重ねて入れない（二重変換を防ぐ）。
 ここは評価（認識結果と正解の両方をそろえてから比べる）専用。Java の走査をそのまま写している。表や規則を変えたら写し直す
 （tests/test_asr_ne_numbers.py がアプリのテストと同じ例で確かめる）。
 写していないもの: 翻訳に渡す文を読みやすくするために、語を足したり言いかえたりする所（_usual: 3 चोटि → 3 पटक、हजुर → तपाईं など。_degree: 38.5 → 38.5 डिग्री。
-_reading: बिहान 97 → बिहान नाप्दा 97。どれも pipeline/ne_numbers.py の側）。ここに入れると、聞きまちがえた語まで同じ語に直って、誤りとして数えられなくなる。
+_reading: बिहान 97 → बिहान नाप्दा 97。_amounts: औषधि बिहान 1 → बिहान एउटा。ROOM: 205मा → 205 नम्बर कोठामा。HARDLY: 19-20 को फरक → थोरै मात्र फरक。
+どれも pipeline/ne_numbers.py の側）。ここに入れると、聞きまちがえた語まで同じ語に直って、誤りとして数えられなくなる。
 """
 import re
 from decimal import Decimal
@@ -142,7 +143,9 @@ FORMS = [
     ('अठारा', 18), ('उनाइस', 19), ('अठाइस', 28), ('उनतिस', 29), ('उन्तिस', 29), ('उन्चालिस', 39), ('ब्यालिस', 42), ('तिरचालिस', 43),
     ('चौवालिस', 44), ('सैतालिस', 47), ('उनपचास', 49), ('उनन्पचास', 49), ('एकावन्न', 51), ('बावन्न', 52), ('चौवन्न', 54), ('सन्तावन्न', 57),
     ('अन्ठावन्न', 58), ('एकसाठी', 61), ('बैसट्ठी', 62), ('छैसट्ठी', 66), ('सतसाठी', 67), ('छ्यासी', 86), ('ब्यानब्बे', 92), ('पञ्चानब्बे', 95),
-    ('पंचानब्बे', 95), ('छ्यानब्बे', 96), ('तिन', 3), ('दुइ', 2), ('दूई', 2), ('पांच', 5),
+    ('पंचानब्बे', 95), ('छ्यानब्बे', 96), ('त्रिपन', 53), ('चवन्न', 54), ('पचपन', 55), ('सत्ताउन्न', 57), ('अट्ठाउन्न', 58), ('उनान्साठी', 59),
+    ('बासट्ठी', 62), ('पैसठी', 65), ('उनान्सत्तरी', 69), ('छिहत्तर', 76), ('त्रियाशी', 83), ('चौराशी', 84), ('उनन्सय', 99),
+    ('तिन', 3), ('दुइ', 2), ('दूई', 2), ('पांच', 5),
 ]
 
 
@@ -387,8 +390,8 @@ BEFORE = {'अगाडि', 'अगाडी', 'अघि', 'पहिले', 
 MORE = {'बढी', 'बढि', 'कम', 'माथि', 'तल', 'धेरै', 'ज्यादा', 'घटी'}
 TIME_ENDING = {'मा', 'सम्म', 'देखि', 'तिर', 'पछि', 'अघि', 'बाट', 'सम्ममा', 'देखिनै', 'पछिको'}
 WITH_HALF = ('किलो', 'केजी', 'लिटर', 'मिटर', 'ग्राम', 'मिलि', 'सेन्टि', 'प्रतिशत')
-RISES = tuple('झर|झार|पुग|पुर|बढ|घट|ओर्ल|उक्ल|खस'.split('|'))
-MEASURED = tuple('सुगर|चिनी|तौल|वजन|हिमोग्लोबिन|प्रेसर|अक्सिजन|तापक्रम|तापमान|ज्वरो|दाम|भाउ|मूल्य'.split('|'))
+RISES, IS = tuple('झर|झार|पुग|पुर|बढ|घट|ओर्ल|उक्ल|खस|अड'.split('|')), {'छ', 'छन्', 'थियो', 'भयो'}
+MEASURED = tuple('सुगर|चिनी|तौल|वजन|हिमोग्लोबिन|अक्सिजन|दाम|भाउ|मूल्य'.split('|'))
 
 
 def _unsaid(n, q, after, value):
@@ -416,9 +419,9 @@ def _range(tok, joined, k):
     return (_number(t) is not None or _half(t) is not None) and _unit_or_scale(unit) and not unit.startswith('बजे')
 
 
-def _rises(tok, k, verb):
-    """語 k の前に測るものがあり、その値へ上がる・下がる: सुगर साढे सातमा झर्यो。"""
-    return verb < len(tok) and tok[verb].startswith(RISES) and any(t.startswith(MEASURED) for t in tok[:k])
+def _valued(tok, k, verb):
+    """語 k の半端は時刻でなく値: सुगर साढे सातमा झर्यो、अक्सिजन साढे दुईमा छ（脈・血圧・体温はそんなに小さくない）。"""
+    return verb < len(tok) and (tok[verb].startswith(RISES) or tok[verb] in IS) and any(t.startswith(MEASURED) for t in tok[:k])
 
 
 DIGIT_WORDS = ['शून्य', 'एक', 'दुई', 'तीन', 'चार', 'पाँच', 'छ', 'सात', 'आठ', 'नौ']
@@ -426,8 +429,13 @@ _D = '(?:शून्य|जिरो|एक|दुई|तीन|चार|प�
 ONE_BY_ONE = re.compile(f'(?<![\u0900-\u097F0-9.,:/-]){_D}(?:{_S}{_D}){{2,10}}(?=(?:को|मा|लाई|बाट|ले|मै)?(?![{_L}0-9.:/-]))')
 
 
+# 1 けたずつ言った番号と分かる語: 前の कोठा・नम्बर、後ろの फोन・बिरामी
+CALLED = re.compile(r'(?:कोठा|रुम|नम्बर|फोन|बेड|वार्ड)[ \t\n\x0b\f\r]+$')
+CALLS = re.compile(r'^(?:मा|को|बाट|लाई)?[ \t\n\x0b\f\r]*(?:फोन|कल|डायल|नम्बर|कोठा|बिरामी|घण्टी|बेल)')
+
+
 def _one_by_one(s):
-    """1 けたずつ言う番号: एक एक नौमा -> 119मा、कोठा दुई शून्य तीन -> 203。ゼロの入った番号、119、部屋・番号・電話の後だけ（एक दुई तीन は数えている）。"""
+    """1 けたずつ言う番号: एक एक नौमा फोन -> 119मा、कोठा दुई शून्य तीन -> 203。部屋と電話だけ（औषधि एक शून्य एक は薬の量、एक दुई तीन は数えている）。"""
     out, pos = [], 0
     for m in ONE_BY_ONE.finditer(s):
         w = m[0].split()
@@ -435,9 +443,10 @@ def _one_by_one(s):
         end = m.end()
         if w[-1] == 'छ' and not s[end:].startswith(('को', 'मा', 'लाई', 'बाट', 'ले')):  # 最後の छ は「です」
             d, end = d[:-1], m.start() + len(m[0][:m[0].rindex('छ')].rstrip())
-        rising = all(int(b) == int(a) + 1 for a, b in zip(d, d[1:]))
-        known = '0' in d or d == '119' or (re.search(f'(?:कोठा|रुम|नम्बर|फोन){_S}$', s[max(0, m.start() - 14):m.start()]) is not None and not rising)
-        if len(d) < 3 or not known or _unit_or_scale(s[end:].strip() or None):
+        step = {int(b) - int(a) for a, b in zip(d, d[1:])}
+        after = s[end:].strip()
+        known = d == '119' or (step not in ({1}, {-1}) and (CALLED.search(s[:m.start()]) is not None or CALLS.search(after) is not None))
+        if len(d) < 3 or not known or _unit_or_scale(after or None):
             continue
         out.append(s[pos:m.start()] + d)
         pos = end
@@ -461,14 +470,19 @@ def _apart(s):
         j = i
         while j < n and _word_char(s[j]):
             j += 1
-        out.append(_apart_word(s[i:j], before, first, s.startswith(' दशक', j)))
+        out.append(_apart_word(s[i:j], before, first, s[j:j + 12]))
         first, before, i = before, s[i:j], j
     return ''.join(out)
 
 
-def _apart_word(t, before, first, decade):
-    if _word(t) is not None or _scale(t) > 0:
+# बिसको असर（毒の影響）、असिको धार（刀の刃）は 20 と 80 ではない
+OTHER_WORD = re.compile(r'^(?:बिसको (?:असर|प्रभाव|औषध|लक्षण|कारण|मात्रा|सेवन)|असिको (?:धार|म्यान)|बिसले(?![\u0900-\u097F]))')
+
+
+def _apart_word(t, before, first, after):
+    if _word(t) is not None or _scale(t) > 0 or OTHER_WORD.search(t + after):
         return t
+    decade = after.startswith(' दशक')
     fraction = _quarters(before) != 0 or _half(before) is not None
     scaled = (_scale(before) > 0 and (_number(first) is not None or _half(first) is not None)) or _attached_number(before) is not None
     for h in range(len(t) - 2, 0, -1):
@@ -626,7 +640,7 @@ def _normalize(text):
                 continue
             n = _whole(v if q else Decimal(int(half)))
             after2 = _at(tok, joined, num_at + 2)
-            value = (not _unit_or_scale(after) and _rises(tok, k, num_at + 2)) or (after == 'भन्दा' and after2 in MORE)
+            value = (not _unit_or_scale(after) and _valued(tok, k, num_at + 2)) or (after == 'भन्दा' and after2 in MORE)
             bare = None if _range(tok, joined, num_at + 1) else _unsaid(n, q or 2, 'अघि' if after == 'भन्दा' and after2 in BEFORE else after, value)
             if bare is None and after is not None and q != 2 and after.startswith(('भयो', 'भइ')) and (k == 0 or not joined[k] or tok[k - 1] in NOW):
                 bare = _unsaid(n, q or 2, 'मा', False)  # पौने नौ भयो を 59 歳と訳した。साढे सात भयो は正しく訳せる

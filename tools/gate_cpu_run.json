@@ -1,9 +1,9 @@
 {
-  "note": "x6（いまの本番 a2e1 に、知らない言葉の部分だけを学ばせて 0.6 の強さで足したもの）を、12-23 8:23 からの本番（a2e1）と比べて判定する。訳は 2 つとも前の判定にあるので使い回す（51122843057 の候補 = いまの本番、51190336718 の候補 = x6）。",
+  "note": "Colab の学習でいちばん良かった候補（名前は下の from。中身は lab_report の rank.json で確かめた）を、12-23 8:23 からの本番（a2e1）と比べて判定する。本番の訳は、前の判定（51122843057 の候補 = いまの本番）のものを使い回す。",
   "key": "MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAqbmU6fUzdqeQbRTzPlj3k_MPo68Ur-kzxOwNsB5zdwmzAfvydOmA1kMuIoeouQaYkh4jMRXnclGU-odRyWETMXZmgUHdT4THo7Og4W83oIO6Ptc9AOF9thKrQArXMdSVIiIEV4QqAXHExAHFuCd8rtAqbiYWOMokJWY7xbxg9HJo0z90FtrZER03BLYbFUYeXJd-a8RX74gAliBIQ_STfmPsnyKcrPphtDgwbxqP5f-TidgijVHkZGZigji5DVRLsrvihwaLaUFR47ste-RfIHydaTlCV27q1YzQ4HTlYD-MVXse6ZEvbLXsORhZR7ohMeeiYW1lIjbQBobGJjeuZaBWtCsQYFCgUcFC-0MRxSR-KTAnLhopVajNxsVNUsMR4EHJcF8hNFt5vytlexbd7I9keFAWdc_Pb0_7NKmyzdEW-5jJwuBctKm6KkHwLsGKaJug-1HewjTsl_Z0OgUsoXrSFwSd5US9KGluxyxRl3iOAjoizpqXtFred9gsPkMxAgMBAAE",
   "strength": 1.0,
   "mix": null,
-  "from": "try:x6",
+  "from": "try:lab_1",
   "shards": 14,
   "judge_shards": 14,
   "save": true,
@@ -12,10 +12,6 @@
     {
       "run": 51122843057,
       "prod": "cand"
-    },
-    {
-      "run": 51190336718,
-      "cand": "cand"
     }
   ]
 }

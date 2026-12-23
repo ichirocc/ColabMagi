@@ -24,6 +24,11 @@ def text(src: str, hyp: str, ref: str) -> str:
     return f'source: {src} candidate: {hyp} reference: {ref}'
 
 
+def text_qe(src: str, hyp: str) -> str:
+    """正解の訳がないとき（hybrid のモデルは両方の形で学んでいる）。"""
+    return f'source: {src} candidate: {hyp}'
+
+
 def load(path: str, dtype=jnp.bfloat16) -> dict:
     """pytorch_model.bin → 層を重ねた配列の辞書（numpy）。使わないもの（出力の表のうち点の語以外）は捨てる。"""
     import torch

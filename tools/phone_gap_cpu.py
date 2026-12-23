@@ -69,7 +69,8 @@ def load_items(work: str, sizes: dict) -> list:
         add('field', LS.field_held(LS._read([os.path.join(work, 'distill_cpo_claude.jsonl')])))
     if sizes.get('draw'):
         with open(os.path.join(work, 'draw_sources.jsonl'), encoding='utf-8') as f:
-            add('draw', [{'sl': r['src_lang'], 'tl': r['tgt_lang'], 'src': r['source'], 'ref': r['target']} for r in map(json.loads, f)])
+            # gloss = アプリの規則が付けた用語のヒント（アプリと同じ形で訳させて、まちがいを探すとき）
+            add('draw', [{'sl': r['src_lang'], 'tl': r['tgt_lang'], 'src': r['source'], 'ref': r.get('target'), 'glossary': r.get('gloss'), 'pair': r.get('pair')} for r in map(json.loads, f)])
     for name, path in (('words', os.path.join(os.path.dirname(P.__file__), 'dev_words_claude.jsonl')), ('ask', os.path.join(work, 'ask_words.jsonl'))):
         if sizes.get(name):
             with open(path, encoding='utf-8') as f:
@@ -242,7 +243,8 @@ def mx(argv: list) -> int:
     import jax_metricx as X
     import numpy as np
     work, path, folder = argv[:3]
-    items = {x['id']: x for x in load_items(work, _sizes(argv[3:])[0]) if x['row'].get('ref')}
+    # pair = 人の訳の付いた文を集めるとき: 自分の訳ではなく、原文と人の訳が合っているかを、正解なしの形で採点する
+    items = {x['id']: x for x in load_items(work, _sizes(argv[3:])[0]) if x['row'].get('ref') or x['row'].get('pair')}
     with open(path, encoding='utf-8') as f:
         rows = [json.loads(ln) for ln in f]
 
@@ -255,7 +257,10 @@ def mx(argv: list) -> int:
         fast = 'amx_bf16' in f.read()
     t0, tok, ask = time.time(), X.Tokens(spm), [r for r in rows if r['id'] in items]
     p, f = jax.tree.map(jnp.asarray, X.load(weights, jnp.bfloat16 if fast else jnp.float32)), jax.jit(X.score)
-    for part, ids, n in X.batches([tok(items[r['id']]['src'], r['pred'], items[r['id']]['row']['ref']) for r in ask], 16):
+    def words(x, y):
+        z = x['row'].get('pair')
+        return tok.sp.encode(X.text_qe(x['src'], z))[:X.BUCKETS[-1]] if z else tok(x['src'], y, x['row']['ref'])
+    for part, ids, n in X.batches([words(items[r['id']], r['pred']) for r in ask], 16):
         s = np.asarray(f(p, ids, n))
         for j, i in enumerate(part):
             ask[i]['mx'] = round(float(s[j]), 4)

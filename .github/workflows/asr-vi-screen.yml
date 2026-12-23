@@ -70,7 +70,7 @@ jobs:
           public class Get {
               public static void main(String[] a) throws Exception {
                   for (String f : a) {
-                      try (InputStream in = URI.create(ModelSources.downloadUrl(f)).toURL().openStream()) { Files.copy(in, Paths.get(f)); }
+                      try (InputStream in = URI.create(ModelSources.downloadUrl(f)).toURL().openStream()) { Files.copy(in, Paths.get(f), StandardCopyOption.REPLACE_EXISTING); }
                       if (!ModelSources.verify(new File(f), f)) throw new IOException(f + ": 中身が違います");
                       System.out.println(f + " " + Files.size(Paths.get(f)) / 1024 + " KB、中身はアプリに書いた値と同じ");
                   }
@@ -79,5 +79,9 @@ jobs:
           EOF
           javac -d m app/app/src/main/java/nie/translator/rtranslator/downloader/ModelSources.java m/Get.java
           grep -o 'vietAsrFile("[^)]*)' app/app/src/main/java/nie/translator/rtranslator/Global.java
-          java -cp m Get $(grep -oE 'vietAsrFile\("[^"]+' app/app/src/main/java/nie/translator/rtranslator/Global.java | cut -d'"' -f2)
+          for wait in 60 180 0; do      # 公開元が一時的に 504 を返すことがある（12-23）
+            java -cp m Get $(grep -oE 'vietAsrFile\("[^"]+' app/app/src/main/java/nie/translator/rtranslator/Global.java | cut -d'"' -f2) && break
+            [ $wait -gt 0 ] || exit 1
+            sleep $wait
+          done
         shell: bash

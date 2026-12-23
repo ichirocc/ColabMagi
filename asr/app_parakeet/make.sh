@@ -3,6 +3,8 @@
 #   bash asr/app_parakeet/make.sh 条件のファイル
 # 条件の 1 行目: store = 保管場所で採用中のモデル / indic = 公開されたままの IndicConformer / mix A B x less = 混ぜた重み（asr/mix_eval.py）
 set -eo pipefail
+# 位置の表（sin・cos）の最後の桁は、CPU の種類で変わる（12-24 の公開で、測ったファイルと合わずに止まった）。どの機械で作っても同じファイルになるよう、共通の計算に揃える
+export MKL_CBWR=COMPATIBLE
 sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /usr/share/swift &
 pip install -q kaggle six cryptography numpy scipy soundfile
 read -r M A B X LESS < "$1"

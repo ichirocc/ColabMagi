@@ -19,7 +19,7 @@
     "words": 0,
     "ask": 0
   },
-  "run": "speech-form-1",
+  "run": "tatoeba-mine1",
   "metricx": true,
-  "part": "sp1"
+  "part": "tat1"
 }

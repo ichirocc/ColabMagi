@@ -209,18 +209,20 @@ SURE = -0.3      # アプリの決まり（ParakeetJa.sure）: 日本語のモ�
 
 def decide(r: dict, rule: str) -> tuple[str, int]:
     """決め方 rule での (言葉, かかる時間 ms)。J(-0.16) = 日本語のモデルの点数が -0.16 に届かなければ、ネパール語のモデルにも聞く。
+    N(-0.5) = ネパール語のモデルの点数が -0.5 に届かなければ、その場ではネパール語と決めない（Whisper もネパール語と言えば、その文を使う）。
     W? = 2 つのモデルがどちらも何も書かなければ、そこで終わる。"""
     ja, ne, w = r['ms']
     first = [x for x in rule.split('+') if x[0] != 'W']               # Whisper より先に聞くモデルの順
-    asks = 'N' in first
+    line = {x[0]: float(x[2:-1]) for x in first if '(' in x}
+    asks = any(x[0] == 'N' for x in first)
     ms = 0
     for x in first:
         ms += ja if x[0] == 'J' else ne
-        if x[0] == 'J' and r['ja_sure'] and r['ja_score'] >= (float(x[2:-1]) if '(' in x else SURE):
+        if x[0] == 'J' and r['ja_sure'] and r['ja_score'] >= line.get('J', SURE):
             return 'ja', ms
-        if x == 'N' and r['ne_chars']:
+        if x[0] == 'N' and r['ne_chars'] and r['ne_score'] >= line.get('N', -99):
             return 'ne', ms
-    if first and first[0][0] == 'J' and r['ja_sure']:                 # ネパール語のモデルは何も書かなかった: 今までどおり日本語
+    if first and first[0][0] == 'J' and r['ja_sure']:                 # ネパール語のモデルは何も書かなかったか、不確か: 今までどおり日本語
         return 'ja', ms
     if 'W' not in rule:
         return 'ja' if r['ja_chars'] else '', ms
@@ -236,9 +238,11 @@ def decide(r: dict, rule: str) -> tuple[str, int]:
 
 
 LINE = -0.16     # half() = 0 の音声で選んだ線。1 の音声で確かめる
+TAKE = -0.5      # これより低い点数の、ネパール語のモデルの文は、4〜6 割の字が違う。本物の録音（日本語の声）でも 1 本、-0.61 の文が出た
 RULES = {'W': '今のアプリ（初めの設定。Whisper が決める）', 'J+W': '今のアプリ（日本語を先に聞く設定）',
          'J+N+W': '日本語 → 確かでなければネパール語のモデル → Whisper', f'J({LINE})+N+W': f'同じ順で、日本語が {LINE} に届かなければネパール語のモデルにも聞く',
-         f'J({LINE})+N+W?': 'さらに、どちらも何も書かなければ、そこで終わる（アプリに渡す変更）', f'J({LINE})+N': 'その順で、Whisper は使わない', 'N+J+W': 'ネパール語のモデル → 日本語 → Whisper', 'N+W': 'ネパール語のモデル → Whisper'}
+         f'J({LINE})+N+W?': 'さらに、どちらも何も書かなければ、そこで終わる',
+         f'J({LINE})+N({TAKE})+W?': f'さらに、ネパール語の文の点数が {TAKE} に届かなければ、その場では決めない（アプリに渡す変更）', f'J({LINE})+N': 'その順で、Whisper は使わない', 'N+J+W': 'ネパール語のモデル → 日本語 → Whisper', 'N+W': 'ネパール語のモデル → Whisper'}
 
 
 def half(r: dict) -> int:

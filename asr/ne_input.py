@@ -14,10 +14,23 @@
     確認側では、選んだものだけを今と対で比べ、差の 95% の幅がすべて 0 より上なら採る
   2 書き直しは、探索側で「正しく増えた数」が「間違って増えた数」を上回り、声の無い音と日本語の声に何か書く割合が 1 ポイントを超えて増えないものだけを採る
 記録に出すのは数だけ。確認側は発話ごとには見ない。
+
+結果（12-23、公開の読み上げの録音 50 本から切り出した、本物の声の 1〜4 語 259 本。読みが合う割合 / 何も書かない割合）
+                              声だけに切り詰めた音      前後に静かな間がある音（アプリの切り出しに近い形）
+  今のアプリ                    65.3% / 10.8%            63.7% / 3.9%
+  計算に入れない                25.5% / 13.1%            64.9% / 6.2%
+  足さない                      62.2% / 14.7%            61.8% / 4.2%
+  後ろ 1 秒                     61.8% / 14.7%            64.5% / 6.6%
+  前 1 秒と後ろ 0.5 秒          64.9% / 11.6%            63.7% / 6.6%
+  前後 0.5 秒の雑音             66.0% /  6.2%            59.8% / 6.6%
+アプリの切り出しに近い音では、どの渡し方も今より良くならない。渡し方は今のままでよい。parakeetValidLength（計算に入れない）は、静かな間の無い短い音を
+大きく悪くするので、ネパール語ではオンにしない。何も書かないときの書き直しは、間違って増える文のほうが多く、使わない。短い言葉は、学習で直すしかない。
 """
 from __future__ import annotations
 
 import argparse
+import difflib
+import hashlib
 import json
 import zlib
 
@@ -32,7 +45,7 @@ HOW = {  # 名前: (前に足す秒, 後ろに足す秒, 声の大きさをそ�
     '前後 0.5 秒': (.5, .5, True, False), '前 1 秒と後ろ 0.5 秒': (1, .5, True, False), '後ろ 0.5 秒の雑音': (0, .5, True, True),
     '前後 0.5 秒の雑音': (.5, .5, True, True), '前 1 秒と後ろ 0.5 秒の雑音': (1, .5, True, True)}
 LESS = (1, 2, 3, 4)
-VOICE = {'short': '短い言葉', 'short_room': '短い言葉、前後に部屋の音', 'care': '介護の文', 'care_room': '介護の文、前後に部屋の音', 'fleurs': '読み上げ（本物の声）'}
+VOICE = {'phrase': '読み上げから切り出した 1〜4 語（本物の声）', 'phrase_room': '同じ切れ端、前後に部屋の音', 'short': '短い言葉', 'short_room': '短い言葉、前後に部屋の音', 'care': '介護の文', 'care_room': '介護の文、前後に部屋の音', 'fleurs': '読み上げ（本物の声）'}
 NONE = {'silence': '無音・作った雑音', 'noise': '本物の環境音', 'foreign': '日本語の声'}
 
 
@@ -59,6 +72,40 @@ def given(x: np.ndarray, how: tuple) -> tuple[np.ndarray, tuple | None]:
     return y, None if count else (lead, lead + len(x))
 
 
+def phrases(m, x: np.ndarray, ref: str) -> list[tuple[int, int, str]]:
+    """読み上げの録音から、文の中では正しく書けた 1〜4 語の切れ端（0.5〜2.2 秒）を取り出す: (始め, 終わり, 正解)。語の間のいちばん静かな所で切る。
+    本物の声の短い言葉の録音が無いため。文の中で正しく書けた所だけを使うので、短く切ったせいで減る分が分かる。"""
+    words, out = [], []                                  # [語, 初めの字のフレーム, 終わりの字のフレーム]。1 フレーム = 40 ms = 640 点
+    for k, t in m.decode(m.encode(m.mel(*given(x, HOW['今のアプリ'])))):
+        p = m.vocab[k]
+        if p[0] == '▁' or not words:
+            words.append(['', t, t])
+        words[-1][0] += p.strip('▁')
+        words[-1][2] = t
+    words = [w for w in words if w[0]]
+    hyp = [textnorm.normalize(w[0]) for w in words]
+
+    def edge(k):                                         # 語 k の手前の切れ目
+        lo = words[k - 1][2] * 640 + 320 if k else 0
+        hi = min(len(x), words[k][1] * 640 + 640 if k < len(words) else len(x))
+        return min(range(lo, max(lo + 1, hi - 320), 80), key=lambda a: float(np.mean(x[a:a + 320] ** 2))) + 160
+
+    for j, _, n in difflib.SequenceMatcher(None, hyp, ref.split(), autojunk=False).get_matching_blocks():
+        end = j + n
+        while j < end:
+            a, got = edge(j), None
+            for z in range(j + 1, min(j + 4, end) + 1):
+                sec = (edge(z) - a) / SR
+                if .5 <= sec <= 2.2:
+                    got = z
+                if sec >= 1 + .08 * ((7 * j + len(x)) % 10):      # 1〜1.7 秒ぐらいで、長さをばらけさせる
+                    break
+            if got:
+                out.append((a, edge(got), ' '.join(hyp[j:got])))
+            j = got or j + 1
+    return out
+
+
 def run(data: str, out: str):
     from asr.ja_compare import NE_MODEL, Parakeet
     m, res = Parakeet('ne_model', NE_MODEL), []
@@ -68,11 +115,18 @@ def run(data: str, out: str):
         t = textnorm.normalize(m.text(ids))
         return [KINDS.index(kind(ref, t)) if ref else 0 if t else 5, textnorm.cer_counts(ref, t)[0] if ref else 0]
 
+    todo = []
     for r in json.load(open(data + '/list.json', encoding='utf-8')):
-        if len(r['files']) > 1 or r['set'] == 'fleurs' and zlib.crc32(r['id'].encode()) % 3:
-            continue
-        x, ref = np.fromfile(r['files'][0], '<f4'), r['ref'] or ''
-        for s, y in ((r['set'], x), *([(r['set'] + '_room', room(x, zlib.crc32(r['id'].encode())))] if r['set'] in ('short', 'care') else [])):
+        if len(r['files']) == 1:
+            x = np.fromfile(r['files'][0], '<f4')
+            if r['set'] != 'fleurs' or not zlib.crc32(r['id'].encode()) % 3:
+                todo.append((r, x))
+            if r['set'] == 'fleurs':
+                side = ('explore', 'confirm')[hashlib.md5(r['id'].encode()).digest()[0] & 1]      # 同じ録音の切れ端は、同じ側に置く
+                todo += [({'set': 'phrase', 'id': f"{r['id']}/{a}", 'side': side, 'ref': t, 'dur': round((b - a) / SR, 3)}, x[a:b]) for a, b, t in phrases(m, x, r['ref'])]
+    for r, x in todo:
+        ref = r['ref'] or ''
+        for s, y in ((r['set'], x), *([(r['set'] + '_room', room(x, zlib.crc32(r['id'].encode())))] if r['set'] in ('short', 'care', 'phrase') else [])):
             row = {'set': s, 'side': r.get('side', ''), 'id': r['id'], 'dur': r['dur'], 'n': len(ref), 'how': {}}
             for name, how in HOW.items():
                 e = m.encode(m.mel(*given(y, how)))

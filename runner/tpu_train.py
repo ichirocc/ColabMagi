@@ -39,6 +39,7 @@ TMP = os.environ.get('TPU_TMP', '/tmp/tpu')
 WORK, BUILD, BIG, HF = (os.path.join(TMP, d) for d in ('work', 'build', 'build_big', 'hf'))
 ALT_BACK = 'pivot_human_alt_vi_ja.jsonl'  # ALT（日→越の人の訳）を逆向きにしたもの
 MINED = 'distill_cpo_mined.jsonl'  # 本番が実際にまちがえた文の対（正 = 人の訳、誤 = 本番の訳。保管場所だけに置く）
+HINTED = 'app_path_rows.jsonl'  # アプリが言い換えたりヒントを付けたりする文（helped の材料。保管場所だけに置く）
 MODEL, REV = 'pfnet/plamo-3-translate-0.8b', '81cf269eda669a128657aae7337fe6518eda772a'
 GGUF_REV = '7de4409f'
 LANES, LENGTH = 8, 384  # 1 歩で見る量 = 8 列 × 384 語 ≒ 32 文（GPU の学習の実効バッチと同じ）
@@ -56,13 +57,16 @@ DEFAULT = {'init': 'new', 'scale': 1.0, 'form': 'mix', 'general': 'human', 'ctx'
 #   苦手な型だけを hard で学ばせて hold で残りを守るのが、12-23 に手元で本番の訳をいちばん良くした学ばせ方（一般文 +1.5・現場の型も本番より上）
 #   もう見分けられる対まで何周も学ばせると、正しい訳そのものの丸暗記が進んで、一般文と介護文の訳が悪くなる（12-22 の候補: 学習の前より、開発用の 3 セットとも意味の近さが悪化）
 OPTIONAL = {'cpo': {'passes': 2, 'epochs': 2, 'lr': 6e-6, 'ratio': 1.0, 'warm': 0.1, 'wd': 0.01, 'drop': 0.05, 'neft': 0.0, 'clip': 1.0, 'beta': 1.5, 'nll': 1.0,
-                    'usual': True, 'mined': False, 'rank': None, 'hard': None, 'easy': 0.1, 'hold': 0.0, 'hold_rows': 2000},
+                    'usual': True, 'mined': False, 'rank': None, 'helped': None, 'hard': None, 'easy': 0.1, 'hold': 0.0, 'hold_rows': 2000},
             'ann': {'epochs': 1, 'lr': 1.5e-5, 'ratio': 1.0, 'warm': 0.1, 'wd': 0.02, 'drop': 0.05, 'neft': 0.0, 'clip': 0.5, 'forgot': 1500}}
 # 自分の訳を並べて作る対: 方向ごとに src 文を、1 文 n 通りずつ抽選で訳し、人の訳に近いものを正・遠いものを誤にする。by = 近さの測り方（both / chrf / mx）。
 # 誤が「いまの訳」の対はすべて使い（合わせて most 組まで）、「遠い訳」の対はその far 倍まで足す。val_up = 検証損失の悪化の上限（limits を見よ）。
 # digits = 数字の対も方向ごとにこの組まで足す（written を見よ）。numbers = 訳させる文のうち、数字の入った文から選ぶ割合。
 # temp: いまの本番で試すと（学習用の介護 48 文）、いまの訳より良い訳が見つかる文は 0.6 で 38%、1.0 で 23%（1.0 は崩れた訳が増える）
 RANK = {'src': 3000, 'n': 8, 'temp': 0.6, 'top_p': 0.95, 'seed': 1, 'by': 'both', 'gap': 0.1, 'far': 1.0, 'most': 8000, 'val_up': 0.06, 'digits': 0, 'numbers': 0.0}
+# helped = アプリの道で訳したものを手本にする対。材料（HINTED）の 1 行 = 原文 source・アプリが言い換えた文 read・ヒント glossary・人の訳 target（自作の文では空）。
+# told: ヒントを付けた形（アプリがいつも渡す形）で n ＋ 1 通りに訳し、人の訳に近いものを正にする。plain: それを手本に、原文だけを見ても同じ訳が出るように教える（ヒントの言葉を覚えさせる）
+HELPED = {'src': 1000, 'n': 4, 'temp': 0.6, 'top_p': 0.95, 'seed': 1, 'by': 'both', 'gap': 0.1, 'most': 4000, 'told': True, 'plain': True}
 PHASES = ('p1', 'p2', 'cpo', 'ann')
 PAIRS = 16  # CPO の 1 歩で見る組の数（GPU の実効バッチと同じ）
 HOLD_LANES = 4  # 「変えたくない文」を 1 歩に流す量（列の数）
@@ -619,8 +623,9 @@ def resolve(run: dict) -> dict:
         rid, best = t[0][1:] if t else (None, {})
         best = {k: x for k, x in best.items() if k != 'mix'}
         x = {**best, **v, **{p: ({**(best.get(p) or {}), **v[p]} if v.get(p) is not None else None) for p in PHASES if p in v}}
-        if (v.get('cpo') or {}).get('rank') is not None:
-            x['cpo']['rank'] = {**((best.get('cpo') or {}).get('rank') or {}), **v['cpo']['rank']}
+        for k in ('rank', 'helped'):
+            if (v.get('cpo') or {}).get(k) is not None:
+                x['cpo'][k] = {**((best.get('cpo') or {}).get(k) or {}), **v['cpo'][k]}
         if x.get('init') == '@best':
             x.update(init=f"{rid}/{best['name']}" if rid else 'adapter_production_current', scale=v.get('scale', 1.0))
         out.append(x)
@@ -1035,12 +1040,45 @@ class Session:
         log(f"[rank] 数字の対 {len(rows)} 組（いまの訳が数字を言葉で書いていた文 {fixed}）方向 {dict(collections.Counter(r['src_lang'] + '>' + r['tgt_lang'] for r in rows))}")
         return rows
 
+    def helped(self, lora: dict, form: str, how: dict) -> list:
+        """アプリの道（言い換え ＋ ヒント）で訳したものを手本にする対（HELPED を見よ）。"""
+        by, t, n = {}, time.time(), int(how['n'])
+        for r in read_jsonl(os.path.join(WORK, HINTED)):
+            by.setdefault((r['src_lang'], r['tgt_lang']), []).append(r)
+        rows = [r for _, v in sorted(by.items()) for r in sorted(v, key=lambda r: hashlib.md5((f"help{how['seed']}" + r['source']).encode('utf-8')).hexdigest())[:int(how['src'])]]
+        told = [{'src_lang': r['src_lang'], 'tgt_lang': r['tgt_lang'], 'source': r['read'], 'glossary': r['glossary'], 'target': r['target'] or 'です。', 'told': True} for r in rows]  # 自作の文は、ていねいの印を付ける
+        ps = [self.enc.prefix(r, 'app', False) for r in told]
+        f = lambda r: form if form != 'mix' else ('app', 'train')[int(hashlib.md5(r['source'].encode('utf-8')).hexdigest()[:8], 16) % 2]
+        own = self.translate_all(lora, [self.enc.prefix({**w, 'source': r['source']}, f(r), True) for r, w in zip(rows, told)])
+        ys = [self.translate_all(lora, ps)]
+        many = self.translate_all(lora, ps * n, (float(how['temp']), float(how['top_p']), int(how['seed'])))
+        ys += [many[k * len(ps):(k + 1) * len(ps)] for k in range(n)]
+        sb, any_ok = self.P._import_sacrebleu(), self.run.get('rank_any')
+        uniq = [(i, y) for i, r in enumerate(rows) if r['target'] for y in dict.fromkeys([z[i] for z in ys] + [own[i]]) if y]
+        near = {(i, y): (y, sb.sentence_chrf(y, [rows[i]['target']], word_order=2).score, m, not any_ok and self.broken(told[i], y))
+                for (i, y), m in zip(uniq, self.judge([(rows[i]['source'], y, rows[i]['target']) for i, y in uniq]))}
+        kinds = {'told': [], 'plain': []}
+        for i, (r, w) in enumerate(zip(rows, told)):
+            hy, one = [near[i, y] for y in dict.fromkeys(z[i] for z in ys) if (i, y) in near], {k: w[k] for k in ('src_lang', 'tgt_lang')}
+            if hy:
+                p = best_pair(hy, how['by'], float(how['gap']))
+                if p:
+                    kinds['told'].append((-p[3], i, {**one, 'source': r['read'], 'glossary': r['glossary'], 'told': True, 'chosen': p[0], 'rejected': p[1], 'domain': 'helped_told'}))
+                q = best_pair([near[i, own[i]]] + hy, how['by'], float(how['gap'])) if (i, own[i]) in near else None
+                if q and q[2] == 'いまの訳':
+                    kinds['plain'].append((-q[3], i, {**one, 'source': r['source'], 'chosen': q[0], 'rejected': q[1], 'domain': 'helped_plain'}))
+            elif not r['target'] and ys[0][i] and own[i] and ys[0][i] != own[i] and (any_ok or not self.broken(w, ys[0][i])):  # 自作の文: アプリの道の訳を、そのまま手本にする
+                kinds['plain'].append((sb.sentence_chrf(own[i], [ys[0][i]], word_order=2).score / 100 - 1, i, {**one, 'source': r['source'], 'chosen': ys[0][i], 'rejected': own[i], 'domain': 'helped_plain'}))
+        out = [x[2] for k in ('told', 'plain') if how[k] for x in sorted(kinds[k], key=lambda x: x[:2])[:int(how['most'])]]
+        log(f"[helped] {len(rows)} 文 → 対 {dict(collections.Counter(x['domain'] for x in out))} 方向 {dict(collections.Counter(x['src_lang'] + '>' + x['tgt_lang'] for x in out))} | {time.time() - t:.0f} 秒")
+        return out
+
     def pair_ids(self, rows: list, form: str, ep: int) -> list:
-        """[(組, (正しい訳の文, 誤った訳の文)), ...]。長すぎる組は外す。"""
+        """[(組, (正しい訳の文, 誤った訳の文)), ...]。長すぎる組は外す。told の組は、いつもアプリの形で、ヒントを付けて見せる。"""
         out = []
         for r in rows:
             f = form if form != 'mix' else ('app', 'train')[(int(hashlib.md5(r['source'].encode('utf-8')).hexdigest()[:8], 16) + ep) % 2]
-            p = self.enc.ids(self.enc.prefix({**r, 'target': r['chosen']}, f, True), True)
+            p = self.enc.ids(self.enc.prefix({**r, 'target': r['chosen']}, 'app' if r.get('told') else f, not r.get('told')), True)
             two = [(p + self.enc.ids(r[k].strip() + '<|plamo:tag|>', False), len(p)) for k in ('chosen', 'rejected')]
             if max(len(x) for x, _ in two) <= LENGTH:
                 out.append((r, two))
@@ -1076,6 +1114,9 @@ class Session:
                 if h['rank'] is not None:
                     how = {**RANK, **h['rank'], **({'src': self.run['rank_src']} if self.run.get('rank_src') else {}), **({'gap': -1} if self.run.get('rank_any') else {})}
                     rs = rs + self.ranked(once((me, v['form'], *(how[k] for k in ('src', 'n', 'temp', 'top_p', 'seed', 'numbers'))), lambda: self.drawn(l, v['form'], how)), how)
+                if h['helped'] is not None:
+                    how = {**HELPED, **h['helped'], **({'src': self.run['rank_src']} if self.run.get('rank_src') else {}), **({'gap': -1} if self.run.get('rank_any') else {})}
+                    rs = rs + once((me, v['form'], 'helped', *how.values()), lambda: self.helped(l, v['form'], how))
             rows.append(rs[::max(1, len(rs) // self.run['pairs_max'])] if self.run.get('pairs_max') else rs)  # 手元の試験では対を減らす
         seed = int(cc['seed'])
         hold = []
@@ -1276,7 +1317,7 @@ def unlearned(rows: list, gaps, h: dict, seed: int) -> list:
 def limits(h: dict, cc: dict) -> tuple:
     """強化学習の採否の決まりのうち (検証損失の悪化の上限, 対の正解率の下限)。自分の訳を並べた対は「いまの訳」が誤なので、正解率は低くて当たり前で、
     人の訳での損失も上がりやすい → 下限は置かず、上限もゆるめる（訳の良し悪しは、すぐあとの採点で見る）。"""
-    if h['rank'] is not None or h.get('hold'):
+    if h['rank'] is not None or h.get('helped') is not None or h.get('hold'):
         return float({**RANK, **(h['rank'] or {})}['val_up']), 0.0
     return float(cc['max_val_loss_increase']), float(cc['min_pref_acc'])
 

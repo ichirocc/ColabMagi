@@ -536,6 +536,37 @@ def test_digit_pairs_take_the_mistakes_of_today_first():
     assert len(s.digit_pairs(drawn, 1)) == 1 and len(s.ranked(drawn, {**T.RANK, 'gap': 9, 'digits': 9})) == 2 and s.ranked(drawn, {**T.RANK, 'gap': 9}) == []
 
 
+def test_the_app_path_teaches_the_plain_sentence(tmp_path, monkeypatch):
+    """アプリの言い換えとヒントで良くなった訳は、ヒントを付けた形と、話したままの文の両方の手本になる。"""
+    import reboot_v2_pipeline as P
+    monkeypatch.setattr(T, 'WORK', str(tmp_path))
+    rows = [{'src_lang': 'vi', 'tgt_lang': 'ja', 'source': 'Phụ em với', 'read': 'Giúp em với', 'glossary': [['Giúp em', '私を手伝って']], 'target': '私を手伝ってください。'},
+            {'src_lang': 'vi', 'tgt_lang': 'ja', 'source': 'Bác há miệng ra ạ', 'read': 'Bác hãy há miệng ra ạ', 'glossary': [], 'target': ''},
+            {'src_lang': 'vi', 'tgt_lang': 'ja', 'source': 'Xin chào', 'read': 'Xin chào.', 'glossary': [], 'target': ''}]
+    (tmp_path / T.HINTED).write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in rows), encoding='utf-8')
+    asked = []
+
+    def answer(lora, ps, draw=None):
+        asked.append((draw is not None, ps))
+        return ['こんにちは。' if 'Xin chào' in p else '口を開けてください。' if 'hãy há' in p else '口を開けています。' if 'há miệng' in p else '妹さんと。' if 'Phụ em' in p else
+                ('手伝ってください。' if draw is None else '私を手伝ってください。') for p in ps]
+    s = T.Session.__new__(T.Session)
+    s.P, s.cfg, s.run, s.enc, s.translate_all = P, {}, {}, T.Encoder(P, None, []), answer
+    s.judge = lambda trios: [{'私を手伝ってください。': 0.0, '手伝ってください。': 2.0}.get(y, 9.0) for _, y, _ in trios]
+    got = s.helped({}, 'app', {**T.HELPED, 'n': 2})
+    assert [(r['domain'], r['source'], r['chosen'], r['rejected']) for r in got] == [
+        ('helped_told', 'Giúp em với', '私を手伝ってください。', '手伝ってください。'),
+        ('helped_plain', 'Phụ em với', '私を手伝ってください。', '妹さんと。'),
+        ('helped_plain', 'Bác há miệng ra ạ', '口を開けてください。', '口を開けています。')]
+    assert got[0]['told'] and got[0]['glossary'] and 'told' not in got[1]
+    assert [d for d, _ in asked] == [False, False, True] and not any('glossary' in p for p in asked[0][1]) and 'Giúp em<|plamo:item|>私を手伝って' in ''.join(asked[1][1])
+    assert all('form<|plamo:val|>polite' in p for _, ps in asked for p in ps)
+    assert [r['domain'] for r in s.helped({}, 'app', {**T.HELPED, 'n': 2, 'told': False})] == ['helped_plain'] * 2
+    s.enc = types.SimpleNamespace(prefix=lambda r, f, drop: f'{f}|{drop}|{r["source"]}', ids=lambda t, special: [t])
+    monkeypatch.setattr(T, 'LENGTH', 9)
+    assert [two[0][0][0] for _, two in s.pair_ids(got, 'train', 0)] == ['app|False|Giúp em với', 'train|True|Phụ em với', 'train|True|Bác há miệng ra ạ']
+
+
 def test_sentences_with_numbers_can_be_drawn_first():
     s = T.Session.__new__(T.Session)
     mk = lambda i, d: {'src_lang': 'ja', 'tgt_lang': 'vi', 'source': f'これは試しに書いた文です{chr(0x3042 + i)}' + ('、2人' if d else ''), 'target': 'câu thử nghiệm', 'domain': 'human_x' if i % 2 else 'care_x'}

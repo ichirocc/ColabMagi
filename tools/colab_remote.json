@@ -1,5 +1,5 @@
 {
- "n": 5,
+ "n": 6,
  "action": "usage",
  "stages": "cpo,loop,gate",
  "machines": [

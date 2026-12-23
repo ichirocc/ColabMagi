@@ -5,7 +5,7 @@
 順番は、ネパール語の第 2 版（`for_app_ne_v2/`）が先で、ベトナム語が後。リポジトリの一番上で:
 
     git am for_app_ne_v2/0*.patch                                                    # ネパール語の第 2 版
-    git am for_app_vi/0001-*.patch for_app_vi/after_ne_v2/0002-*.patch               # ベトナム語
+    git am for_app_vi/0001-*.patch for_app_vi/after_ne_v2/0002-*.patch for_app_vi/0003-*.patch   # ベトナム語
 
 ベトナム語だけを先に入れるときは `git am for_app_vi/0*.patch`。`after_ne_v2/` の 2 つ目は中身が同じで、ぶつかる 2 か所（モデルの取り場所の表と、真ん中のマイクで聞く順番）を、
 両方が残るように合わせてある。main（ea963a5 = magi.441）に直し 6 つを重ねた上に、どちらの順でも当たる（12-24 05:23。設定・モデルの取り場所・部分の切り方の試験と、実行部とのつなぎの組み立ても通る）。
@@ -26,6 +26,11 @@ PR 147〜151 が入った main（c4de0eed = magi.446）でも、12-24 06:52 に�
 - 「言った長さより文が多すぎる」として消す決まり（magi.298）は、Parakeet と同じく、部分の長さに収まる文なら残す（magi.426）。ベトナム語は字が多いので、1 秒 20 字まで（本物の声 1,017 本で、いちばん多いもので 18.3 字）。
 - モデルの画面に 1 行、設定が 2 つ:「ベトナム語を新しいモデルで聞く」（`vietAsr`）と「ベトナム語との聞き分けに新しいモデルを使う」（`vietAsrFirstDual`。日本語を先に聞く設定 `parakeetFirstDual` がオンのときだけ働く）。どちらも初めはオンで、ダウンロードするまでは何も変わらない。
 - 取り場所は公開元（Hugging Face の [zzasdf/viet_iter3_pseudo_label](https://huggingface.co/zzasdf/viet_iter3_pseudo_label)、Apache-2.0、版と SHA-256 を固定）。4 つで 70 MB。こちらから配り直すものは無い。
+
+## 3 つ目: 効かない設定を灰色にする（12-24 07:30 に追加。アプリ側の机上検証の指摘）
+
+`vietAsrFirstDual` は、`vietAsr` と `parakeetFirstDual` の両方がオンのときだけ効く。画面では `parakeetFirstDual` だけを見ていたので、`vietAsr` を切っても使えるように見えた。2 つのどちらかがオフなら灰色にする。
+ネパール語の `parakeetNeFirstDual`（`parakeetNe` と `parakeetFirstDual`）も同じに直した。灰色にする一覧（`SettingsFragment.DEPENDENCIES`）と画面のファイルが食い違わないことを、設定の試験で確かめる。1 つ目と 2 つ目をもう当てた所にも当たる。
 
 書く文の形: 句読点なし、数は言葉（`ba mươi tám độ hai`）、文の初めだけ大文字。人の名前も小文字になる。数はアプリの `ViNormalizer` が翻訳の前に数字にする。句読点と名前の扱いは、翻訳の担当に約 500 文を渡して確かめる（モデルを替える前の決まり）。
 

@@ -46,7 +46,7 @@ jobs:
           git clone -q --filter=blob:none --no-checkout https://github.com/ichirocc/MagiTranslator app && cd app
           git sparse-checkout set --no-cone '/*' '!/models/personal/' && git checkout -q main && git log --oneline -1 | cut -c1-60
           P=../asr/app_patches; VI=$P/for_app_vi
-          if [ ${{ matrix.first }} = ne_v2 ]; then set -- $P/for_app_ne_v2/0*.patch $VI/0001*.patch $VI/after_ne_v2/0002*.patch; else set -- $VI/0*.patch; fi
+          if [ ${{ matrix.first }} = ne_v2 ]; then set -- $P/for_app_ne_v2/0*.patch $VI/0001*.patch $VI/after_ne_v2/0002*.patch $VI/0003*.patch; else set -- $VI/0*.patch; fi
           git -c user.name=t -c user.email=t@t am -q "$@" && git log --oneline origin/main..HEAD | cut -c1-80
           T=app/src/test/java/nie/translator/rtranslator; M=app/src/main/java/nie/translator/rtranslator
           for t in settings/FlagDefaultsTest settings/SettingsScreensTest downloader/ModelSourcesTest; do

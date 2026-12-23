@@ -567,6 +567,33 @@ def test_the_app_path_teaches_the_plain_sentence(tmp_path, monkeypatch):
     assert [two[0][0][0] for _, two in s.pair_ids(got, 'train', 0)] == ['app|False|Giúp em với', 'train|True|Phụ em với', 'train|True|Bác há miệng ra ạ']
 
 
+def test_a_reversed_answer_is_never_the_good_one():
+    """「忘れませんでした」が「忘れました」になった訳は、人の訳に字面が近くても手本にしない。"""
+    import reboot_v2_pipeline as P
+    for tl, human, y, bad in (('ja', '薬を忘れませんでした。', '薬を忘れました。', True), ('ja', '薬を飲まなければなりません。', '薬を飲む必要があります。', False), ('ja', '寒くないですか？', '寒いですか？', False),
+                              ('ja', 'すみません、少しお待ちください。', '少し待ってください。', False), ('ne', 'मैले औषधि बिर्सिनँ।', 'मैले औषधि बिर्सेँ।', True), ('ne', 'झ्याल नखोल्नुहोस्।', 'झ्याल खोल्नु हुँदैन।', False),
+                              ('ne', 'नयाँ नर्स नेपालबाट आउनुभयो।', 'ट्रेनबाट आउनुभयो।', False), ('vi', 'Bác không được uống nước.', 'Bác uống nước đi ạ.', True), ('vi', 'Bác có đau không ạ?', 'Bác đau hả?', False)):
+        assert T.turned(tl, human, y) == bad, (human, y)
+    s = T.Session.__new__(T.Session)
+    s.P, s.cfg, s.run = P, {}, {}
+    r = {'src_lang': 'vi', 'tgt_lang': 'ja', 'source': 'Tôi không quên thuốc.', 'target': '薬を忘れませんでした。'}
+    said = [s.scored(P._import_sacrebleu(), r, r['target'], y, 1.0) for y in ('薬を忘れました。', '私はお薬のことを忘れていません。')]
+    assert [x[3] for x in said] == [True, False] and T.best_pair(said, 'both', 0.1)[:3] == ('私はお薬のことを忘れていません。', '薬を忘れました。', 'いまの訳')
+
+
+def test_own_sentences_can_be_kept_too(tmp_path, monkeypatch):
+    monkeypatch.setattr(T, 'WORK', str(tmp_path))
+    row = lambda x, y: {'src_lang': 'vi', 'tgt_lang': 'ja', 'source': x, 'target': y}
+    (tmp_path / T.KEPT).write_text('\n'.join(json.dumps(row(*z), ensure_ascii=False) for z in (('hột gà', '卵'), ('đi tiêu ra máu', '血便'))), encoding='utf-8')
+    s = T.Session.__new__(T.Session)
+    s.rows = {'p1': [row(f'Câu người dịch số {i}', f'人の訳 {i}') for i in range(9)], 'p2': []}
+    s.enc = types.SimpleNamespace(row=lambda r, form, x: r['source'])
+    s.M = types.SimpleNamespace(pack=lambda enc, length, lanes, rnd: enc)
+    assert len(s.held_still(4, 'mix', frozenset())) == 4
+    got = s.held_still(4, 'mix', frozenset({'hột gà'}), True)
+    assert len(got) == 5 and got[-1] == 'đi tiêu ra máu'
+
+
 def test_sentences_with_numbers_can_be_drawn_first():
     s = T.Session.__new__(T.Session)
     mk = lambda i, d: {'src_lang': 'ja', 'tgt_lang': 'vi', 'source': f'これは試しに書いた文です{chr(0x3042 + i)}' + ('、2人' if d else ''), 'target': 'câu thử nghiệm', 'domain': 'human_x' if i % 2 else 'care_x'}

@@ -39,6 +39,7 @@ TMP = os.environ.get('TPU_TMP', '/tmp/tpu')
 WORK, BUILD, BIG, HF = (os.path.join(TMP, d) for d in ('work', 'build', 'build_big', 'hf'))
 ALT_BACK = 'pivot_human_alt_vi_ja.jsonl'  # ALT（日→越の人の訳）を逆向きにしたもの
 MINED = 'distill_cpo_mined.jsonl'  # 本番が実際にまちがえた文の対（正 = 人の訳、誤 = 本番の訳。保管場所だけに置く）
+KEPT = 'own_kept_rows.jsonl'  # 学習のあとも訳を変えたくない自作の文と、その訳（hold と一緒に使う。保管場所だけに置く）
 HINTED = 'app_path_rows.jsonl'  # アプリが言い換えたりヒントを付けたりする文（helped の材料。保管場所だけに置く）
 MODEL, REV = 'pfnet/plamo-3-translate-0.8b', '81cf269eda669a128657aae7337fe6518eda772a'
 GGUF_REV = '7de4409f'
@@ -54,10 +55,11 @@ DEFAULT = {'init': 'new', 'scale': 1.0, 'form': 'mix', 'general': 'human', 'ctx'
 # usual = パイプラインと同じ対（候補集・合成・いまの誤訳）を使う。mined = 本番が実際にまちがえた文の対（MINED）も使う。rank = 自分の訳を並べて作る対も使う（RANK の値を上書きする辞書。None なら使わない）
 # hard = 正しい訳と誤った訳の差（1 語あたりの対数確率）がこの値より小さい対、つまりまだ見分けられていない対だけを学ばせる（毎回選び直す。残りは easy の割合だけ混ぜる）。
 # hold = 対と一緒に「変えたくない文」（学習用の人の訳から hold_rows 文）を流し、その文での語の確率を学習前の重みに近いままにする力の強さ（KL）。0 なら使わない。
+#   kept = 自作の文（KEPT: 珍しい言葉・曜日・順番・否定の文）も「変えたくない文」に足す。人の訳だけでは、教えていない珍しい言葉（血便・卵など）や「忘れなかった」の訳がくずれた（12-24）
 #   苦手な型だけを hard で学ばせて hold で残りを守るのが、12-23 に手元で本番の訳をいちばん良くした学ばせ方（一般文 +1.5・現場の型も本番より上）
 #   もう見分けられる対まで何周も学ばせると、正しい訳そのものの丸暗記が進んで、一般文と介護文の訳が悪くなる（12-22 の候補: 学習の前より、開発用の 3 セットとも意味の近さが悪化）
 OPTIONAL = {'cpo': {'passes': 2, 'epochs': 2, 'lr': 6e-6, 'ratio': 1.0, 'warm': 0.1, 'wd': 0.01, 'drop': 0.05, 'neft': 0.0, 'clip': 1.0, 'beta': 1.5, 'nll': 1.0,
-                    'usual': True, 'mined': False, 'rank': None, 'helped': None, 'hard': None, 'easy': 0.1, 'hold': 0.0, 'hold_rows': 2000},
+                    'usual': True, 'mined': False, 'rank': None, 'helped': None, 'hard': None, 'easy': 0.1, 'hold': 0.0, 'hold_rows': 2000, 'kept': False},
             'ann': {'epochs': 1, 'lr': 1.5e-5, 'ratio': 1.0, 'warm': 0.1, 'wd': 0.02, 'drop': 0.05, 'neft': 0.0, 'clip': 0.5, 'forgot': 1500}}
 # 自分の訳を並べて作る対: 方向ごとに src 文を、1 文 n 通りずつ抽選で訳し、人の訳に近いものを正・遠いものを誤にする。by = 近さの測り方（both / chrf / mx）。
 # 誤が「いまの訳」の対はすべて使い（合わせて most 組まで）、「遠い訳」の対はその far 倍まで足す。val_up = 検証損失の悪化の上限（limits を見よ）。
@@ -974,9 +976,15 @@ class Session:
         out = [(r, []) for r in rows]
         for (i, y), m in zip(uniq, mx):
             r = rows[i]
-            bad = not self.run.get('rank_any') and self.broken(r, y)  # rank_any = 手元の試験で、小さなモデルのでたらめな訳からも対を作る
-            out[i][1].append((y, sb.sentence_chrf(y, [r['target']], word_order=2).score, m, bad))
+            out[i][1].append(self.scored(sb, r, r['target'], y, m))
         return out
+
+    def scored(self, sb, r: dict, human: str, y: str, m: float) -> tuple:
+        """best_pair に渡す (訳, chrF++, 採点モデルの点, 決まりに反するか)。人の訳と向き（する・しない）が反対の訳は、30 点低くみて、正にもしない。"""
+        if self.run.get('rank_any'):  # 手元の試験で、小さなモデルのでたらめな訳からも対を作る
+            return y, sb.sentence_chrf(y, [human], word_order=2).score, m, False
+        t = turned(r['tgt_lang'], human, y)
+        return y, sb.sentence_chrf(y, [human], word_order=2).score - 30 * t, m, t or self.broken(r, y)
 
     def broken(self, r: dict, y: str) -> bool:
         """訳が決まりに反するか: くり返し・別の文字・数字落ち・禁止の反転。"""
@@ -1055,8 +1063,7 @@ class Session:
         ys += [many[k * len(ps):(k + 1) * len(ps)] for k in range(n)]
         sb, any_ok = self.P._import_sacrebleu(), self.run.get('rank_any')
         uniq = [(i, y) for i, r in enumerate(rows) if r['target'] for y in dict.fromkeys([z[i] for z in ys] + [own[i]]) if y]
-        near = {(i, y): (y, sb.sentence_chrf(y, [rows[i]['target']], word_order=2).score, m, not any_ok and self.broken(told[i], y))
-                for (i, y), m in zip(uniq, self.judge([(rows[i]['source'], y, rows[i]['target']) for i, y in uniq]))}
+        near = {(i, y): self.scored(sb, told[i], rows[i]['target'], y, m) for (i, y), m in zip(uniq, self.judge([(rows[i]['source'], y, rows[i]['target']) for i, y in uniq]))}
         kinds = {'told': [], 'plain': []}
         for i, (r, w) in enumerate(zip(rows, told)):
             hy, one = [near[i, y] for y in dict.fromkeys(z[i] for z in ys) if (i, y) in near], {k: w[k] for k in ('src_lang', 'tgt_lang')}
@@ -1088,10 +1095,10 @@ class Session:
         enc = [x for _, two in self.pair_ids(rows, form, ep) for x in two]
         return self.M.pack(enc, LENGTH, LANES, random.Random(seed) if seed is not None else None, group=2, max_groups=PAIRS)
 
-    def held_still(self, n: int, form: str, avoid: set) -> list:
-        """「変えたくない文」の束。学習用の人の訳から、一般文・会話・介護を取り混ぜて n 文（対に使う文は除く）。"""
+    def held_still(self, n: int, form: str, avoid: set, own: bool = False) -> list:
+        """「変えたくない文」の束。学習用の人の訳から、一般文・会話・介護を取り混ぜて n 文（対に使う文は除く）。own = 自作の文（KEPT）も全部足す。"""
         rows = [r for r in {(r['src_lang'], r['tgt_lang'], r['source']): r for ph in ('p1', 'p2') for r in self.rows[ph]}.values() if r['source'] not in avoid and 8 <= len(r['source']) <= 150]
-        rows = random.Random(5).sample(rows, min(n, len(rows)))
+        rows = random.Random(5).sample(rows, min(n, len(rows))) + ([r for r in read_jsonl(os.path.join(WORK, KEPT)) if r['source'] not in avoid] if own else [])
         enc = [self.enc.row(r, form if form != 'mix' else ('app', 'train')[i % 2], None) for i, r in enumerate(rows)]
         return self.M.pack([x for x in enc if x], LENGTH, HOLD_LANES, random.Random(6))
 
@@ -1139,7 +1146,8 @@ class Session:
         first, still = list(loras), [[] for _ in self.pad]  # first = 「変えたくない文」の手本（この段の始めの重み）
         if any(v['cpo'] and v['cpo'].get('hold') for v in self.pad):
             used, size = frozenset(r['source'] for rs in rows for r in rs), lambda v: int((v['cpo'] or {}).get('hold_rows') or OPTIONAL['cpo']['hold_rows'])
-            still = [once(('hold', v['form'], size(v), used), lambda: self.held_still(size(v), v['form'], used)) for v in self.pad]
+            own = lambda v: bool((v['cpo'] or {}).get('kept'))
+            still = [once(('hold', v['form'], size(v), own(v), used), lambda: self.held_still(size(v), v['form'], used, own(v))) for v in self.pad]
             log(f"[cpo] 変えたくない文 {self.row_of([sum(len(b['rows']) for b in s) for s in still], '.0f')}")
         for k in range(max(v['cpo']['passes'] for v in self.pad if v['cpo'])):
             learn = [unlearned(r, g, v['cpo'], seed + k) if a and k < v['cpo']['passes'] else [] for a, r, g, v in zip(alive, train, now[3], self.pad)]
@@ -1277,6 +1285,23 @@ def best_pair(hyps: list, by: str, gap: float) -> tuple | None:
         if near(top) - near(h) >= gap:
             return top[0], h[0], kind, near(top) - near(h)
     return None
+
+
+# 否定の文かどうか。たずねる形（〜ませんか、… không?）と、否定でない決まり文句（〜なければならない、〜かもしれません）は数えない
+_NOT_REALLY = re.compile('(?:なければ|なきゃ|なくちゃ|なくては|ないと)(?:な[らり]|いけ|だめ|ダメ)(?:な[いか]っ?た?|ません|)|かもしれ(?:ません|ない)|すみません|しか(?:ない|ありません)|間違い(?:ない|ありません)')
+_NE_ALL = r'\u0900-\u0963\u0966-\u097F\u200c\u200d'
+NEGATIVE = {
+    'ja': re.compile('ません(?!か|でしょうか)|ない(?!か|で[すし]ょうか|ですか)|なかっ|なく(?!な[りっれ])|ずに|ず、|ねえ(?=[。よ！]|$)|不要|禁止|いけな|だめ|ダメ|駄目|やめ|無理'),
+    'ne': re.compile(rf'(?<![{_NE_ALL}])(?:न(?:गर(?!पालिका)|जा|खा|पि|बस|उठ|सुत|हि|छो|छु|खोल|राख|लगा|दौड|दे|दि|भन|भए|भु|आ|चल|रो|डरा|हेर|लि|लैजा|पर|मिल|बोल|सोध|थिच|तान|काट|हाल|फाल|समा|छाड|सक|पा|हु|हो|बिर्स|बुझ|मान|गई|गए'
+                     rf'|फर्क|घट|बढ|दुख|टेक|मर|सम्झ|सुन|उ|ढ|फुका|निस्क|चाह|रहे|फ|ओ|बना)[{_NE_ALL}]*|[{_NE_ALL}]*(?:दिनँ|्दिन|ँदिन|उँदिन|दैन|दैनन्|दैनौँ|दैनौं|छैन|छैनँ|छैनन्|छैनौँ|छैनौं|िनँ|इनँ|िनन्|इनन्'
+                     rf'|[ािआइ]एन|एनन्|एनौँ|एनौं|(?<![यट])(?<!ट्र)ेन|ेनन्|हुन्न|ान्न|होइन|हैन)|होइनन्|नाइँ|नाईं|नहीं|बिना|मनाही|निषेध)(?![{_NE_ALL}])'),
+    'vi': re.compile(r'(?<!\w)(?:không(?! gian| khí| quân| thành vấn đề)|chưa|đừng|chẳng|chả|khỏi(?= (?:cần|phải|lo))|cấm|hông|hổng)(?!\w)(?!\s*(?:(?:ạ|vậy|hả|nhỉ|thế|bác|bà|ông|anh|chị|em|cô|chú|cậu|bạn|con|cháu|ta)\s*){0,2}\?)', re.I)}
+
+
+def turned(tl: str, human: str, y: str) -> bool:
+    """訳 y の向き（する・しない）が、人の訳と反対か。「忘れませんでした」→「忘れました」のような訳を、手本にしないため。"""
+    no = lambda t: bool(NEGATIVE[tl].search(_NOT_REALLY.sub('', t)))
+    return no(human) != no(y)
 
 
 # 数字を言葉で書いた形。原文の数字は、訳でも数字で書く（アプリが数字を見くらべて確かめるため）。ne の 6 は छ（「ある」と同じ字）なので入れない

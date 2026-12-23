@@ -72,7 +72,7 @@ jobs:
     timeout-minutes: 90
     strategy:
       fail-fast: false
-      max-parallel: 8      # GitHub の 20 台は翻訳の側と分け合う。音声は、ほかの測定と合わせて 10 台まで
+      max-parallel: 4      # GitHub の 20 台は翻訳の側と分け合う。音声は、ほかの測定と合わせて 10 台まで
       matrix:
         shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     steps:

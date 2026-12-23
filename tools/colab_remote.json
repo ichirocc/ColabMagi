@@ -1,12 +1,15 @@
 {
- "n": 8,
+ "n": 9,
  "action": "start",
  "stages": "lab",
  "machines": [
-  "--gpu L4"
+  "--tpu v5e1",
+  "--gpu L4",
+  "--gpu A100"
  ],
+ "wait_min": 60,
  "max_hours": 5,
  "max_units": 14,
  "key": "MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAqbmU6fUzdqeQbRTzPlj3k_MPo68Ur-kzxOwNsB5zdwmzAfvydOmA1kMuIoeouQaYkh4jMRXnclGU-odRyWETMXZmgUHdT4THo7Og4W83oIO6Ptc9AOF9thKrQArXMdSVIiIEV4QqAXHExAHFuCd8rtAqbiYWOMokJWY7xbxg9HJo0z90FtrZER03BLYbFUYeXJd-a8RX74gAliBIQ_STfmPsnyKcrPphtDgwbxqP5f-TidgijVHkZGZigji5DVRLsrvihwaLaUFR47ste-RfIHydaTlCV27q1YzQ4HTlYD-MVXse6ZEvbLXsORhZR7ohMeeiYW1lIjbQBobGJjeuZaBWtCsQYFCgUcFC-0MRxSR-KTAnLhopVajNxsVNUsMR4EHJcF8hNFt5vytlexbd7I9keFAWdc_Pb0_7NKmyzdEW-5jJwuBctKm6KkHwLsGKaJug-1HewjTsl_Z0OgUsoXrSFwSd5US9KGluxyxRl3iOAjoizpqXtFred9gsPkMxAgMBAAE",
- "note": "利用者の許可（notebooks/colab_permit.ipynb）が入ってから使う。action: usage=許可が使えるか確かめる（Colab は動かさない） / start=学習を始めて終わるまで見守る（stages を asr にすると音声の学習だけ） / stop=返す。key=暗号化した記録を受け取る公開鍵。n を変えて push すると動く"
+ "note": "利用者の許可（notebooks/colab_permit.ipynb）が入ってから使う。action: usage=許可が使えるか確かめる（Colab は動かさない） / start=学習を始めて終わるまで見守る（stages を asr にすると音声の学習だけ） / stop=返す。key=暗号化した記録を受け取る公開鍵。machines=試す機械（上から順）。wait_min=どれも空いていないとき、この分だけ待って試し直す。n を変えて push すると動く"
 }

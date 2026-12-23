@@ -68,6 +68,9 @@ HOLD_LANES = 4  # 「変えたくない文」を 1 歩に流す量（列の数�
 VIEWS = (('train', 'bf16'), ('app', 'q4'))  # 採点のしかた: 判定と同じ形、スマホと同じ形（アプリの書き方 ＋ 4 ビットの重み）
 # 総合点での重み。問題が少なくて点がぶれやすいセットは軽くする。care（val）は学習データに似た文が多いので、新しく書いた介護の文（care_new）を重くみる
 WEIGHT = {'general': 0.25, 'app': 0.25, 'field': 0.15, 'care': 0.1, 'care_new': 0.25}
+# 強化学習の対の「正しい訳」（answers）と文字 3 つ組がこの割合以上重なる問題は、採点に使わない。似た文を学んだ条件だけが得をするため
+# （12-23 の n3: 現場の型の問題が +17.9 に見えたが、似た文のない 48 問では本番と同じだった）
+NEAR = 0.3
 
 
 def digest(path: str) -> str:
@@ -658,6 +661,7 @@ class Session:
         self.rows['big'] = [r for r in self.rows['big'] if not {norm(r['source']), norm(r['target'])} & seen]
         if run.get('dev_max'):  # 手元の試験では問題を減らす
             self.dev = self.dev[::max(1, len(self.dev) // run['dev_max'])]
+        self.clean = unlike(self.dev, self.answers())
         self.max_new = int(run.get('max_new', 256))
         self.c = Chips()
         self.M = self.c.M
@@ -668,7 +672,7 @@ class Session:
         if any(v['base'] == 'q4' for v in self.all) or any(b == 'q4' for _, b in VIEWS):
             self.host['q4'] = self.M.load_base_gguf(os.path.join(HF, 'q4km.gguf'), jnp.bfloat16)
         self.base = {k: self.c.put([b] * self.c.n) for k, b in self.host.items()}
-        log(f'{self.c.n} 台 | 開発用の問題', dict(collections.Counter(x['set'] for x in self.dev)), '| 学習', {k: len(v) for k, v in self.rows.items()})
+        log(f'{self.c.n} 台 | 開発用の問題', dict(collections.Counter(x['set'] for x in self.dev)), '| 採点に使う', dict(collections.Counter(self.dev[i]['set'] for i in self.clean)), '| 学習', {k: len(v) for k, v in self.rows.items()})
 
     def use(self, vs: list) -> None:
         """いま動かす条件。台が余るときは 1 つ目と同じものを計算させ、使わない。"""
@@ -682,9 +686,8 @@ class Session:
         return [self.enc.ids(P._build_pfml3_prefix({'src_lang': x['sl'], 'tgt_lang': x['tl'], 'source': ps(x['sl'], x['src']), 'glossary': x.get('glossary')}), True) for x in self.dev]
 
     def score(self, names: list, loras: list, scales: list, tag: str) -> dict:
-        """names[台] の重みで開発用の問題を訳し、本番との差（chrF++、方向の平均）と、数字落ち・禁止の反転の数を出す。"""
-        sb, res, preds = self.P._import_sacrebleu(), {}, {}
-        inv = self.cfg.get('audit_inversion_rules', [])
+        """names[台] の重みで開発用の問題を訳して点をつける。訳は preds_<tag>.json に残す。"""
+        preds = {}
         lora, scale = self.c.put(loras), self.c.put([self.np.float32(s) for s in scales])
         for form, bname in VIEWS:
             t = time.time()
@@ -693,31 +696,58 @@ class Session:
             for d, n in enumerate(names):
                 if n is None:
                     continue
-                pr = [text_of(self.tok, g) for g in gen[d]]
-                row = self.LS.table_row(sb, self.dev, pr)
-                fatal = sum(bool(self.P._faithfulness_issue(x['sl'], x['tl'], x['src'], y, inv)) for x, y in zip(self.dev, pr))
-                near = lambda y, z: sb.sentence_chrf(y, [z], word_order=2).score
-                right = sum(near(y, x['ref']) > near(y, x['bad']) for x, y in zip(self.dev, pr) if x.get('bad'))  # 誤った訳より正しい訳に近い
-                res.setdefault(n, {})[form] = {'table': row, 'mean': {s: round(sum(v.values()) / len(v), 3) for s, v in row.items()}, 'fatal': fatal, 'right': right}
-                preds.setdefault(n, {})[form] = pr
+                preds.setdefault(n, {})[form] = [text_of(self.tok, g) for g in gen[d]]
             log(f'採点 {tag} {form}/{bname} {time.time() - t:.0f} 秒')
         with open(os.path.join(self.dir, f'preds_{tag}.json'), 'w', encoding='utf-8') as f:
             json.dump(preds, f, ensure_ascii=False)
+        return self.grade(preds)
+
+    def grade(self, preds: dict) -> dict:
+        """{名前: {見方: 訳}} → 文字の近さ（chrF++、方向の平均）・意味の近さ・現場の型の正しい側に近い数（どれも clean の問題だけ）と、数字落ち・禁止の反転の数（全部の問題）。"""
+        sb, res, inv = self.P._import_sacrebleu(), {}, self.cfg.get('audit_inversion_rules', [])
+        near = lambda y, z: sb.sentence_chrf(y, [z], word_order=2).score
+        dev = [self.dev[i] for i in self.clean]
+        for n, r in preds.items():
+            for form, pr in r.items():
+                ys = [pr[i] for i in self.clean]
+                row = self.LS.table_row(sb, dev, ys)
+                res.setdefault(n, {})[form] = {
+                    'table': row, 'mean': {s: round(sum(v.values()) / len(v), 3) for s, v in row.items()},
+                    'fatal': sum(bool(self.P._faithfulness_issue(x['sl'], x['tl'], x['src'], y, inv)) for x, y in zip(self.dev, pr)),
+                    'right': sum(near(y, x['ref']) > near(y, x['bad']) for x, y in zip(dev, ys) if x.get('bad'))}  # 誤った訳より正しい訳に近い
         self.meaning(res, preds)
         return res
+
+    def regrade(self) -> None:
+        """採点に使う問題が変わったあと、終わった run の点を、残してある訳から付け直す（重みは作り直さない）。"""
+        for path in sorted(glob.glob(os.path.join(OUT, '*', 'result.json'))):
+            with open(path, encoding='utf-8') as f:
+                x = json.load(f)
+            if x.get('graded') == len(self.clean):
+                continue
+            log('点を付け直します', x['run']['id'])
+            ref, got = self.reference(), {ph: {} for ph in x['result']}  # 段の順番は変えない（順位は最後の段の点で決まる）
+            for ph in got:
+                for p in glob.glob(os.path.join(os.path.dirname(path), f'preds_{ph}.json')) + glob.glob(os.path.join(os.path.dirname(path), f'preds_{ph}_*.json')):
+                    with open(p, encoding='utf-8') as f:
+                        got[ph].update(self.show(self.grade(json.load(f)), ref['production']))
+            x.update(result=got, ref=ref, graded=len(self.clean))
+            with open(path, 'w', encoding='utf-8') as f:
+                json.dump(x, f, ensure_ascii=False, indent=1)
 
     def meaning(self, res: dict, preds: dict) -> None:
         """意味の近さ（採点モデル。0 = 誤りなし 〜 25）を、セットごとに方向の平均で足す。動かなければ、文字の近さだけで続ける。"""
         try:
-            keys = list(dict.fromkeys((i, y) for r in preds.values() for pr in r.values() for i, y in enumerate(pr)))
+            keys = list(dict.fromkeys((i, pr[i]) for r in preds.values() for pr in r.values() for i in self.clean))
             got = dict(zip(keys, self.judge([(self.dev[i]['src'], y, self.dev[i]['ref']) for i, y in keys])))
         except Exception as e:  # noqa: BLE001
             return log(f'⚠️ 意味の近さは測れませんでした: {type(e).__name__}: {str(e)[:200]}')
         for n, r in preds.items():
             for form, pr in r.items():
                 by = {}
-                for i, (x, y) in enumerate(zip(self.dev, pr)):
-                    by.setdefault(x['set'], {}).setdefault((x['sl'], x['tl']), []).append(got[(i, y)])
+                for i in self.clean:
+                    x = self.dev[i]
+                    by.setdefault(x['set'], {}).setdefault((x['sl'], x['tl']), []).append(got[(i, pr[i])])
                 res[n][form]['mx'] = {s: round(sum(sum(v) / len(v) for v in ds.values()) / len(ds), 4) for s, ds in by.items()}
 
     def show(self, res: dict, ref: dict) -> dict:
@@ -1097,7 +1127,7 @@ class Session:
 
     def reference(self) -> dict:
         """物差し: 本番・元のモデル・本番を弱めたもの・前回の Phase 1（GPU で学習したもの）の点。1 回だけ測る。"""
-        path, c = os.path.join(TMP, f'ref_{len(self.dev)}.json'), self.c  # 問題の数を減らした試しの点を、本番の比べに使わない
+        path, c = os.path.join(TMP, f'ref_{len(self.dev)}_{len(self.clean)}.json'), self.c  # 問題の数が違うときの点を、本番の比べに使わない
         if not os.path.exists(path):
             prod, old = (self.M.lora_load(p) if os.path.exists(p) else None for p in (os.path.join(WORK, d, 'adapter_model.safetensors') for d in ('adapter_production_current', 'adapter_reboot_v2_phase1')))
             cand = [('production', prod, 2.0), ('元のモデル', prod, 0.0), ('本番x0.8', prod, 1.6)] + ([('GPUのPhase1', old, 2.0)] if old else [])
@@ -1113,7 +1143,7 @@ class Session:
         for v, l in zip(self.vs, loras):
             self.M.lora_save(l, os.path.join(self.dir, v['name']), os.path.join(WORK, 'adapter_production_current', 'adapter_config.json'))
         with open(os.path.join(self.dir, 'result.json'), 'w', encoding='utf-8') as f:
-            json.dump({'run': self.run, 'result': res, 'ref': ref}, f, ensure_ascii=False, indent=1)
+            json.dump({'run': self.run, 'result': res, 'ref': ref, 'graded': len(self.clean)}, f, ensure_ascii=False, indent=1)
 
     def go(self) -> None:
         ref, res = self.reference(), {}
@@ -1184,6 +1214,33 @@ def norm(t: str) -> str:
     return re.sub(r'\s+', ' ', unicodedata.normalize('NFKC', t or '')).strip()
 
 
+def unlike(dev: list, rows: list, least: float = NEAR, few: int = 8) -> list:
+    """採点に使う問題の番号: rows（学習の行）のどの文とも、文字 3 つ組の重なり（Jaccard）が least より小さい問題（原文と訳のどちらの側でも見る）。
+    残りが few 問より少ない方向は、点がぶれるので使わない。1 問も残らなければ全部を使う。"""
+    def grams(t):
+        t = re.sub(r'[\W_]+', '', norm(t)).lower()
+        return {t[i:i + 3] for i in range(max(1, len(t) - 2))}
+    size, have = [], {}
+    for r in rows:
+        for lang, t in ((r['src_lang'], r['source']), (r['tgt_lang'], r['target'])):
+            g = grams(t)
+            for x in g:
+                have.setdefault((lang, x), []).append(len(size))
+            size.append(len(g))
+    out = []
+    for i, d in enumerate(dev):
+        for lang, t in ((d['sl'], d['src']), (d['tl'], d['ref'])):
+            g = grams(t)
+            both = collections.Counter(k for x in g for k in have.get((lang, x), ()))
+            if any(n >= least * (len(g) + size[k] - n) for k, n in both.items()):
+                break
+        else:
+            out.append(i)
+    kind = lambda i: (dev[i]['set'], dev[i]['sl'], dev[i]['tl'])
+    left = collections.Counter(map(kind, out))
+    return [i for i in out if left[kind(i)] >= few] or list(range(len(dev)))
+
+
 def forgotten(rows: list, gap, cap: int, least: float) -> list:
     """損失の差 gap が least 以上の行を、差の大きい順に cap 行まで。方向が偏らないよう 1 行ずつ取る（パイプラインの _forgotten_rows と同じ選び方）。"""
     by = {}
@@ -1202,7 +1259,8 @@ def main(argv: list) -> int:
     run.update(json.loads(os.environ.get('TPU_TEST') or '{}'))  # 手元の試験で小さくするとき
     LANES, LENGTH = int(run.get('lanes', LANES)), int(run.get('length', LENGTH))
     prepare()
-    Session(resolve(run)).go()
+    s = Session(resolve(run))
+    s.regrade() if run.get('regrade') else s.go()
     return 0
 
 

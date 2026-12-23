@@ -243,6 +243,41 @@ def test_answers_of_the_pairs_become_rows_without_the_questions_kept_for_scoring
     assert s.answers() == [{'src_lang': 'ja', 'tgt_lang': 'ne', 'source': '一', 'target': '一正', 'domain': 'answer_day'}]
 
 
+def test_questions_like_the_learned_answers_are_not_scored():
+    row = lambda a, b, s, t: {'src_lang': a, 'tgt_lang': b, 'source': s, 'target': t}
+    q = lambda a, b, s, t: {'set': 'field', 'sl': a, 'tl': b, 'src': s, 'ref': t}
+    dev = [q('ja', 'ne', '朝の薬は8時に3錠飲ませてください。', 'क'), q('ne', 'ja', 'ख', '朝の薬は、7時に3錠飲ませてください'), q('ja', 'ne', '窓を開けて空気を入れ替えます。', 'ग'), q('ja', 'vi', '廊下を走らないでください。', 'a')]
+    rows = [row('ja', 'ne', '朝の薬は7時に3錠飲ませてください。', 'घङचछज')]
+    assert T.unlike(dev, rows, few=1) == [2, 3]            # 数だけ違う文と、逆向きの対の文を外す
+    assert T.unlike(dev + [dev[2]], rows, few=2) == [2, 4]  # 1 問しか残らない方向は使わない
+    assert T.unlike(dev[:2], rows, few=1) == [0, 1]         # 1 問も残らなければ全部
+
+
+def test_scores_of_finished_runs_are_given_again(tmp_path, monkeypatch):
+    """採点に使う問題が変わったら、残してある訳から点を付け直す。段の順番（最後の段で順位が決まる）は変えない。"""
+    monkeypatch.setattr(T, 'OUT', str(tmp_path))
+    s = T.Session.__new__(T.Session)
+    s.dev = [{'set': 'app', 'sl': 'ja', 'tl': 'vi', 'src': str(i), 'ref': f'câu trả lời {i}'} for i in range(4)]
+    s.clean, s.cfg, s.LS = [2, 3], {}, __import__('lora_strength')
+    s.P = types.SimpleNamespace(_import_sacrebleu=lambda: pytest.importorskip('sacrebleu'), _faithfulness_issue=lambda *a: None)
+    s.judge = lambda trios: [0.0 if y == r else 5.0 for _, y, r in trios]
+    good, bad = [x['ref'] for x in s.dev], ['sai', 'sai', 'sai', 'sai']
+    s.reference = lambda: s.grade({'production': {f: good[:3] + ['sai'] for f, _ in T.VIEWS}})
+    same = lambda y: {f: y for f, _ in T.VIEWS}
+    for rid, stages in (('a', {'p1': {'x': bad}, 'cpo': {'x': bad[:2] + good[2:]}}), ('b', {'mix': {'y': good[:2] + bad[2:], 'z': good}})):
+        (tmp_path / rid).mkdir()
+        for ph, names in stages.items():
+            for i, (n, y) in enumerate(names.items()):
+                (tmp_path / rid / f"preds_{ph}{f'_{i}' if i else ''}.json").write_text(json.dumps({n: same(y)}))
+        (tmp_path / rid / 'result.json').write_text(json.dumps({'run': {'id': rid, 'variants': [{'name': n} for n in list(stages.values())[-1]]}, 'ref': {},
+                                                                'result': {ph: {n: {'score': 9.0} for n in names} for ph, names in stages.items()}}))
+    s.regrade()
+    got = T.ranking(['a', 'b'])
+    assert [(r, v['name']) for _, r, v in got] == [('a', 'x'), ('b', 'z'), ('b', 'y')] and got[0][0] == got[1][0] > 0 > got[2][0]
+    x = json.loads((tmp_path / 'a' / 'result.json').read_text())
+    assert list(x['result']) == ['p1', 'cpo'] and x['graded'] == 2
+
+
 def test_saving_memory_does_not_change_the_training():
     """途中の値を残さず計算し直す作り（TPU の 16GB に収めるため）でも、損失と勾配は同じ（ドロップアウトとノイズも同じ乱数）。"""
     base, lora, ropes = model()

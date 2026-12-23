@@ -8,7 +8,8 @@ on:
         description: 起動せず、前回のお試しの結果だけ回収する
         type: boolean
         default: false
-  push:  # 既定ブランチ以外では workflow_dispatch だけだと登録されないため。このファイルか tpu_probe.py を変えた push で動く
+  push:  # 既定ブランチ以外では workflow_dispatch だけだと登録されないため。作業ブランチで tpu_probe.py を変えた push で動く（main に入れただけでは動かない）
+    branches: ['claude/**']
     paths: ['runner/tpu_probe.py']
 concurrency: magi-tpu
 permissions:

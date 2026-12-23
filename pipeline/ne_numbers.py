@@ -1,6 +1,6 @@
 """ネパール語の数詞 -> アラビア数字（アプリと同じ前処理の写し）。
 
-正本は MagiTranslator app/src/main/java/nie/translator/rtranslator/jane/NeNumberNormalizer.java（main 74ecab3, 2026-12-23）。
+正本は MagiTranslator app/src/main/java/nie/translator/rtranslator/jane/NeNumberNormalizer.java（main a042b1c, 2026-12-23）。
 アプリは ne->ja 翻訳の入口（forNeJa）で原文に必ず通す。学習と判定でも同じものを通し、アプリでモデルが見る文にそろえる。
 Java の走査をそのまま写している（音声認識の評価用の asr/ne_numbers.py と同じ中身）。表や規則を変えたら写し直す
 （tests/test_app_preprocess_gate.py がアプリのテストと同じ例で確かめる）。
@@ -279,6 +279,64 @@ def _phrase(tok, joined, k, pressure):
     return None
 
 
+EVERY = {'दिनमा', 'हप्तामा', 'महिनामा', 'घण्टामा', 'घन्टामा', 'घंटामा'}
+NOT_EVERY = {'हरेक', 'प्रत्येक', 'हर', 'गत', 'पछिल्लो', 'बितेको', 'यी', 'यो', 'यति', 'त्यो', 'जम्मा'}
+YOU_ENDING = {'को', 'का', 'की', 'लाई', 'ले', 'सँग', 'संग', 'सँगै', 'संगै', 'बाट', 'मा', 'हरू', 'हरु', 'हरूको', 'हरुको', 'हरूलाई', 'हरुलाई', 'हरूले', 'हरुले'}
+FIRST_PERSON = {'म', 'हामी', 'मैले', 'हामीले', 'मलाई', 'हामीलाई', 'मेरो', 'हाम्रो'}   # हुन्छ हजुर म आउँछु: 呼びかけで、「あなた」ではない
+MEDICINE = {'औषधि', 'औषधी', 'दबाइ', 'दबाई', 'ओखती', 'गोली'}
+
+
+def _usual(s, spans, tok, joined, repl, run_end):
+    """モデルが読みちがえる、回数・間隔・敬語の「あなた」・朝と晩の言い方を、正しく読める言い方にする（数字にしたあとで見る）。"""
+    w = len(tok)
+
+    def put(k, text, end=None):
+        repl[k], run_end[k] = text, k if end is None else end
+    for k in range(1, w):  # 3 चोटि（3 回）は 35 分・コップなどと読まれる。3 पटक は正しく読む
+        if repl[k] is None and joined[k] and tok[k].startswith('चोटि') and (_number(tok[k - 1]) is not None or tok[k - 1] == 'कति'):
+            put(k, 'पटक' + tok[k][len('चोटि'):])
+    for k in range(w - 3):  # दुई दिनमा एक पटक（2 日に 1 回）は 1 日 2 回と読まれる。前に हरेक があると正しく読む
+        v = _number(tok[k]) if repl[k] is None or run_end[k] == k else None
+        if v is None or not 2 <= v <= 60 or not (joined[k + 1] and joined[k + 2] and joined[k + 3]):
+            continue
+        if tok[k + 1] not in EVERY or tok[k + 2] not in ('एक', '1') or not tok[k + 3].startswith(('पटक', 'चोटि')):
+            continue
+        if k > 0 and joined[k] and (tok[k - 1] in NOT_EVERY or _number(tok[k - 1]) is not None):
+            continue
+        if k + 4 < w and joined[k + 4] and tok[k + 4] in ('मात्र', 'पनि'):  # 3 日に 1 回だけ、1 回も
+            continue
+        put(k, 'हरेक ' + (tok[k] if repl[k] is None else repl[k]))
+    for k in range(w - 2):  # दुई-दुई घण्टामा（2 時間おき）は 2 時間 2 分と読まれる。हरेक があると正しく読む
+        v = _number(tok[k])
+        if v is None or v != _number(tok[k + 1]) or not 0 < v <= 60:
+            continue
+        if s[spans[k][1]:spans[k + 1][0]].strip() not in ('', '-', '–') or not joined[k + 2] or tok[k + 2] not in EVERY | {'मिनेटमा', 'मिनटमा'}:
+            continue
+        every = k > 0 and joined[k] and tok[k - 1] == 'हरेक'
+        if not every and k > 0 and (_number(tok[k - 1]) is not None or (joined[k] and tok[k - 1] in NOT_EVERY)):
+            continue
+        put(k, ('' if every else 'हरेक ') + (tok[k] if repl[k] is None else repl[k]), k + 1)
+    for k in range(1, w - 3):  # औषधि खाएको 2 घण्टा भयो（薬から 2 時間）は 2 時間飲んでいると読まれる。खाएपछि は正しく読む
+        if (tok[k] == 'खाएको' and tok[k - 1] in MEDICINE and joined[k] and joined[k + 1] and joined[k + 2] and joined[k + 3] and _number(tok[k + 1]) is not None
+                and tok[k + 2] in HOURS + ('मिनेट', 'मिनट') and tok[k + 3].startswith('भ')):
+            put(k, 'खाएपछि')
+    k = 0
+    while k < w:
+        if repl[k] is not None:
+            k = run_end[k] + 1
+            continue
+        t, nxt = tok[k], tok[k + 1] if k + 1 < w and joined[k + 1] else None
+        # 敬語の「あなた」（हजुर）は おととい・義理の母 などと読まれる。तपाईं は正しく読む。返事や呼びかけ（हुन्छ हजुर।）はそのまま
+        if t.startswith('हजुर') and (t[4:] in YOU_ENDING or (len(t) == 4 and nxt is not None and nxt not in FIRST_PERSON)):
+            put(k, 'तपाईं' + t[4:])
+        # बिहान बेलुका（朝と晩）は晩が落ちる。र（と）があると両方読む
+        elif nxt is not None and ((t == 'बिहान' and (nxt.startswith('बेलुका') or nxt == 'साँझ')) or (t == 'साँझ' and nxt == 'बिहान')):
+            put(k, 'बिहान र बेलुका' + (nxt[len('बेलुका'):] if nxt.startswith('बेलुका') else ''), k + 1)
+        elif nxt is not None and t in ('दिउँसो', 'दिउसो') and nxt.startswith('बेलुका'):  # 朝・昼・晩
+            put(k, 'दिउँसो र ' + nxt, k + 1)
+        k = run_end[k] + 1 if repl[k] is not None else k + 1
+
+
 def _whole(v):
     s = v.normalize()
     return format(s, 'f') if s == s.to_integral_value() else None
@@ -431,6 +489,7 @@ def _normalize(text):
             continue
         repl[k], run_end[k] = str(NUM[tok[k]]), k
         k += 1
+    _usual(s, spans, tok, joined, repl, run_end)
     out, pos, k = [], 0, 0
     while k < w:
         if repl[k] is None:

@@ -42,6 +42,7 @@ CLI_TIMEOUT_S = 240  # 札の読み書きで kaggle コマンドが固まって�
 BUSY_WAIT_S = 300  # Kaggle が混雑（429 など）で断る間、状態を読み直し続ける時間
 BUSY_POLL_S = 30
 BUSY_TRIES = 6
+REASK_S = 10
 
 _WRITE = threading.Lock()  # 定期の延長と終了時の書き込みが重ならないように
 _BUSY = re.compile(r'\b(?:429|50[0234])\b|too many requests|timed? ?out|connection|秒で終わりません', re.I)
@@ -137,13 +138,17 @@ def _wait_ready(max_s: int = 120, busy_s: int = BUSY_WAIT_S) -> bool:
     """直前に書いた版の処理が終わるのを待つ。データセットが無いときは False。
     混雑で断られている間は busy_s まで待ってやり直し、それでも読めなければ LockUnreadable
     （False を返すと「札なし＝空き」と読まれ、Colab の使用中に保管場所を書き換えてしまう。2026-12-23 に 429 で発生）。"""
-    t0 = time.time()
+    t0, refused = time.time(), False
     while True:
         try:
             st = _k('datasets', 'status', _ds()).lower()
         except RuntimeError as e:
             if not _is_busy(e):
-                return False
+                if refused:
+                    return False
+                refused = True  # 在るのに 1 回だけ断られることがある（2026-12-23 の Colab）。もう一度聞いてから「無い」とする
+                time.sleep(REASK_S)
+                continue
             if time.time() - t0 > busy_s:
                 raise LockUnreadable(f'Kaggle が混み合っています: {str(e)[:160]}') from None
             time.sleep(BUSY_POLL_S)
@@ -217,12 +222,13 @@ def write(lock: dict, log_path: str | None = None) -> bool:
                 exists = _wait_ready()  # 直前の版が処理中だと新しい版を受け付けないことがある
             except LockUnreadable:
                 exists = True  # 混雑で状態が読めないだけ。作り直さず、新しい版として書いてみる
+            new_version = ('datasets', 'version', '-p', d, '-m', ('colab 使用中' if lock.get('held') else 'colab 終了'), '-q')
             try:
                 if not exists:
                     raise RuntimeError('データセットがまだありません')
                 for i in range(BUSY_TRIES):
                     try:
-                        _k('datasets', 'version', '-p', d, '-m', ('colab 使用中' if lock.get('held') else 'colab 終了'), '-q')
+                        _k(*new_version)
                         return True
                     except RuntimeError as e:
                         if not _is_busy(e) or i == BUSY_TRIES - 1:
@@ -233,7 +239,12 @@ def write(lock: dict, log_path: str | None = None) -> bool:
                     print(f'⚠️ Kaggle が混み合っていて、札を書けませんでした（学習は続けます）: {str(e1)[:200]}')
                     return False
                 try:
-                    _k('datasets', 'create', '-p', d, '-q')
+                    try:
+                        _k('datasets', 'create', '-p', d, '-q')
+                    except RuntimeError as e2:
+                        if 'already in use' not in str(e2):
+                            raise
+                        _k(*new_version)  # 作れないのは、もう在るから。新しい版として書く
                     return True
                 except RuntimeError as e2:
                     print(f'⚠️ 札を書けませんでした（学習は続けます）: {str(e1)[:200]} / {str(e2)[:200]}')

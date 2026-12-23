@@ -99,6 +99,15 @@ def test_write_waits_out_a_busy_kaggle_and_never_recreates(monkeypatch):
     assert L.write(L.make('upload-1', 'upload')) is True
     assert called == ['status', 'status', 'version', 'version', 'version'] and len(slept) == 3
     called, _ = _cli(monkeypatch, {'status': [RuntimeError('404 Not Found')], 'create': ['ok']})
-    assert L.write(L.make('upload-1', 'upload')) is True and called == ['status', 'create']
+    assert L.write(L.make('upload-1', 'upload')) is True and called == ['status', 'status', 'create']
     called, _ = _cli(monkeypatch, {'status': ['ready'], 'version': [RuntimeError(BUSY)]})
     assert L.write(L.make('upload-1', 'upload')) is False and 'create' not in called and called.count('version') == L.BUSY_TRIES
+
+
+def test_one_refusal_does_not_mean_the_dataset_is_missing(monkeypatch):
+    """在るデータセットの状態を読めないことがあっても、新しい版として書く（2026-12-23 の Colab で、札を 1 回書けなかった）。"""
+    missing, exists = RuntimeError('404 Client Error: Not Found'), RuntimeError('The requested slug "magi-colab-lock" is already in use by a dataset.')
+    called, _ = _cli(monkeypatch, {'status': [missing, 'ready'], 'version': ['ok']})
+    assert L.write(L.make('colab-1', 'cpo')) is True and called == ['status', 'status', 'version']
+    called, _ = _cli(monkeypatch, {'status': [missing], 'create': [exists], 'version': ['ok']})
+    assert L.write(L.make('colab-1', 'cpo')) is True and called == ['status', 'status', 'create', 'version']

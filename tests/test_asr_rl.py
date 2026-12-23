@@ -108,6 +108,23 @@ def test_reward_push_is_bounded_and_in_proportion():
     assert done == (0.0, [0.0, 0.0])
 
 
+def test_reward_anchor_weighs_empty_answers_like_the_first_stage(monkeypatch):
+    """正解の手本: 正解が空の音と文が同じ損失なら、同じ重み（1 段目の「合計 ÷ トークン数の合計」と同じ）。"""
+    import types
+    import pytest
+    torch = pytest.importorskip('torch')
+    from asr import grpo
+    nll = torch.tensor([[5., 5., 5.], [5., 5., 5.]], requires_grad=True)       # 2 件 × 候補 3 つ（どちらも全員正解）
+    monkeypatch.setattr(grpo, 'nll_per_sample', lambda model, enc, enc_len, Y, yl: nll.view(-1))
+    model = types.SimpleNamespace(forward=lambda input_signal, input_signal_length: (input_signal[:, None], input_signal_length))
+    tok = types.SimpleNamespace(text_to_ids=lambda t: list(range(1, len(t.split()) + 1)))
+    ref = ' '.join(['क'] * 29)
+    loss, st = grpo.grpo_loss(model, (torch.zeros(2, 4), torch.tensor([4, 4])), [[ref] * 3, [''] * 3], [ref, ''], tok, {})
+    loss.backward()
+    assert st['pg'] == 0 and st['groups_flat'] == 1 and round(float(loss.detach()), 4) == round(10 / 31, 4)
+    assert torch.allclose(nll.grad, torch.tensor([[0., 0., 1 / 31]] * 2))
+
+
 def test_resumed_download(monkeypatch):
     """配布元が途中で切る・止まっている・続きからの読み出しに対応していない、が混ざっても、元と同じ中身を読み切る。"""
     import http.server

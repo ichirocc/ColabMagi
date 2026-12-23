@@ -124,6 +124,13 @@ def form(s: str) -> str:
     return ne_numbers.comparable(textnorm.normalize(s))
 
 
+def said(s: str) -> str:
+    """数を 1 つだけ言った録音の比べる形。100 は सय だけ、0 は सुन्ने と言う人が多い。"""
+    same = {'सय': '100', 'एकसय': '100', **dict.fromkeys(('शून्य', 'शुन्य', 'सुन्य', 'सुन्ने', 'सून्य', 'जिरो', '0'), '0')}
+    s = form(s).replace(' ', '')
+    return same.get(s, s)
+
+
 def distance(a, b) -> int:
     p = list(range(len(b) + 1))
     for i, x in enumerate(a, 1):
@@ -178,13 +185,11 @@ def report(ev: str, files: list[str]):
         print(f'  {n}: そのまま書けた {100 * sum(w in textnorm.normalize(r[k]) for w, r in eng) / max(1, len(eng)):.1f}%、'
               f'3 字に 1 字までの違いを許すと {100 * sum(near(w, r) <= max(1, len(w) // 3) for w, r in eng) / max(1, len(eng)):.1f}%')
     num = [r for r in rows if r['kind'] == 'number']
-    said = {'सय': '100', 'एकसय': '100', **dict.fromkeys(('शून्य', 'शुन्य', 'सुन्य', 'सुन्ने', 'सून्य', 'जिरो', '0'), '0')}      # 100 は सय だけ、0 は सुन्ने と言う人が多い
-    val = lambda s: said.get(form(s).replace(' ', ''), form(s).replace(' ', ''))  # noqa: E731
     print(f'== 本物の声の数（0〜100、{len(num)} 本）')
     for k, n in MINE.items():
         by = collections.defaultdict(list)
         for r in num:
-            by[r['who']].append(val(r[k]) == val(r['ref']))
+            by[r['who']].append(said(r[k]) == said(r['ref']))
         print(f"{n}: 正しい {100 * np.mean([x for v in by.values() for x in v]):.1f}%  人ごと {' '.join(f'{100 * np.mean(v):.0f}' for _, v in sorted(by.items()))}  空 {sum(not r[k].strip() for r in num)}")
 
 

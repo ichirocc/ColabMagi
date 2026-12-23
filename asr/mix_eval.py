@@ -1,16 +1,22 @@
 """学習前の重みと学習した重みを混ぜたモデルを、無料の CPU の機械で測る（学習はしない）。
 
   python -m asr.mix_eval data D R                        # 評価に要る音だけを取り込む
-  python -m asr.mix_eval run --a before_s3a --b model --x 0.8 --data D --rl R --out x.json
+  python -m asr.mix_eval run --a before_s3a --b model --x 0.8 --less "0 1 2 3" --data D --rl R --real ev --out x.json
   python -m asr.mix_eval report x*.json
 
 学び直したモデルは、学習に使った音に強くなるかわりに、ほかの音に少し弱くなることがある（12-23 の 3a では、FLEURS dev の誤りが 8.1% → 7.2% と下がったあと、
 学習を続けるほど 7.5% まで戻った）。学習前 + x ×（学習後 − 学習前）と混ぜると、両方の良い所が残ることが多い（WiSE-FT, Wortsman ほか 2022）。
 
 a と b は、保管場所の adopted/ にある重みの名前（before_s3a = 3a の前 = 学習前、before_s3b = 3b の前 = 3a のもの、model = いま採用中）。
-割合 x は「探す側」の音だけで選ぶ。選び方は、測る前に次のとおり決めた（pick）:
-  いま採用中（x = 1）と比べて、介護の用語・短い言葉が 1 点より多く落ちず、無音・環境音・日本語の声に書いた割合が 1 点より多く増えないものの中で、
-  FLEURS dev の誤りがいちばん少ないもの。ただし、x = 1 との差の 95% の幅がすべて 0 より下のときだけ。そうでなければ x = 1 のまま。
+less は、何も書かない（blank）の点数から引く数。採用したモデルは、雑音や日本語の声に何も書かないように学習したせいで、本物のふだんの会話でも、はっきりした声の
+5 本に 1 本に何も書かなかった（12-23 の asr/ne_real.py。学習前のモデルは 40 本に 1 本）。割合を混ぜることと、この数を引くことは、どちらも学習なしで試せる。
+本物の声（asr/ne_real.py の読み上げ・会話・数）も、同じ機械で一緒に測る。
+
+x と less は「探す側」の音だけで選ぶ。選び方は、測る前に次のとおり決めた（pick）:
+  いま採用中（x = 1、less = 0）と比べて、介護の用語・短い言葉・本物の声の数の正答が 1 点より多く落ちず、無音・環境音に書いた割合が 1 点より多く増えず、
+  FLEURS dev の誤りが増えず、日本語の声に書いた割合が 10% 以下のものの中で、本物の会話の語の誤りがいちばん少ないもの。
+  日本語の声を 10% まで許すのは、アプリでこのモデルが日本語の声を聞くのは、日本語のモデルの点数が低い 0〜5% の区間だけだから（最後は asr/lang_app.py で確かめる）。
+  そのうえで「確かめる側」の会話で、x = 1、less = 0 との差の 95% の幅がすべて 0 より下のときだけ使う。
 記録に出すのは数字だけ（文は出さない）。
 """
 from __future__ import annotations
@@ -30,6 +36,8 @@ from asr import textnorm  # noqa: E402
 from asr.ne_numbers import comparable  # noqa: E402
 
 SETS = ['eval_explore', 'eval_care2', 'eval_short', 'eval_silence', 'eval_noise', 'eval_foreign']
+REAL = ['read', 'talk', 'number']           # asr/ne_real.py の本物の声
+NOW = (1.0, 0.0)                            # いま採用中のモデル（x, less）
 
 
 def mix(a: dict, b: dict, x: float) -> dict:
@@ -89,40 +97,73 @@ def fetch_weights(names: list[str], work: str) -> dict:
     return {n: f'{work}/{n}.ckpt' for n in names}
 
 
-def measure(recog, data: str, rl: str, limit: int = 0) -> list[dict]:
-    from asr import asr_model as am, eval_asr as ev
+def hear(recog, arrays: list, tag: str) -> list[list[str]]:
+    """less の数ごとの、文の一覧。"""
+    t, out = time.time(), None
+    for s in range(0, len(arrays), 256):
+        got = recog(arrays[s:s + 256])
+        out = got if out is None else [a + b for a, b in zip(out, got)]
+    print(tag, len(arrays), '本', f'{time.time() - t:.0f} 秒', flush=True)
+    return [[textnorm.normalize(h) for h in hs] for hs in out]
+
+
+def measure(recog, data: str, rl: str, limit: int = 0) -> list[list[dict]]:
+    """less の数ごとに、1 本ごとの数字。"""
+    from asr import asr_model as am
     rows = []
     for name, ents in entries(data, rl).items():
         if limit:
             ents = ents[::max(1, len(ents) // limit)][:limit]
-        t, audio = time.time(), am.ShardAudio(ents, f'{data}/shards', None, train=False)
-        hyps, _ = ev.recognize(recog, [audio.audio(i) for i in range(len(ents))], tag=name)
-        for i, (e, h) in enumerate(zip(ents, hyps)):
-            want, got = comparable(e['text']), comparable(h)
-            d, n = textnorm.cer_counts(want, got)
-            hits = [y for _, y in textnorm.term_hits_v2(e['text'], h)] if name == 'eval_care2' else []
-            rows.append({'set': name, 'i': i, 'd': d, 'n': n, 'wrote': int(bool(h)), 'exact': int(got == want), 'terms': [sum(hits), len(hits)]})
-        print(name, len(ents), '本', f'{time.time() - t:.0f} 秒', flush=True)
+        audio = am.ShardAudio(ents, f'{data}/shards', None, train=False)
+        for q, hyps in enumerate(hear(recog, [audio.audio(i) for i in range(len(ents))], name)):
+            if q == len(rows):
+                rows.append([])
+            for i, (e, h) in enumerate(zip(ents, hyps)):
+                want, got = comparable(e['text']), comparable(h)
+                d, n = textnorm.cer_counts(want, got)
+                hits = [y for _, y in textnorm.term_hits_v2(e['text'], h)] if name == 'eval_care2' else []
+                rows[q].append({'set': name, 'i': i, 'd': d, 'n': n, 'wrote': int(bool(h)), 'exact': int(got == want), 'terms': [sum(hits), len(hits)]})
     return rows
 
 
-def table(rows: list[dict]) -> dict:
-    by = {s: [r for r in rows if r['set'] == s] for s in SETS}
+def measure_real(recog, ev: str, limit: int = 0) -> list[list[dict]]:
+    """本物の声。d と n は語で数える。探す側と確かめる側は、会話は録音で、数は話す人で、読み上げは 1 本おきに分ける。"""
+    from asr import ne_real as nr
+    from asr.ne_input import SR, room
+    every, rows = list(enumerate(json.load(open(ev + '/list.json', encoding='utf-8')))), []
+    for kind in REAL:
+        rs = [(i, r) for i, r in every if r['kind'] == kind and r['dur'] < 27][:limit or None]
+        xs = [np.concatenate([room(np.fromfile(f"{ev}/{r['file']}", '<i2').astype(np.float32) / 32768, i), np.zeros(SR // 2, np.float32)]) for i, r in rs]
+        parts = sorted({r['rec'] for _, r in rs}) if kind == 'talk' else []
+        for q, hyps in enumerate(hear(recog, xs, kind)):
+            if q == len(rows):
+                rows.append([])
+            for (i, r), h in zip(rs, hyps):
+                a, b = nr.form(r['ref']).split(), nr.form(h).split()
+                half = parts.index(r['rec']) if kind == 'talk' else r['who'] if kind == 'number' else i
+                rows[q].append({'set': kind, 'i': i, 'd': nr.distance(a, b), 'n': len(a), 'wrote': int(bool(h)), 'exact': int(nr.said(h) == nr.said(r['ref'])),
+                                'terms': [0, 0], 'side': ('explore', 'confirm')[half % 2]})
+    return rows
+
+
+def table(rows: list[dict], side: str = 'explore') -> dict:
+    """side は本物の声だけに効く（ほかは、もともと探す側だけを測る）。"""
+    by = {s: [r for r in rows if r['set'] == s and r.get('side', side) == side] for s in SETS + REAL}
     care = by['eval_care2']
 
     def rate(name: str, k: str) -> float:
         return 100 * sum(r[k] for r in by[name]) / max(1, len(by[name]))
 
-    def cer(name: str) -> float:
+    def wrong(name: str) -> float:
         return 100 * sum(r['d'] for r in by[name]) / max(1, sum(r['n'] for r in by[name]))
-    return {'dev': cer('eval_explore'), 'care': cer('eval_care2'), 'terms': 100 * sum(r['terms'][0] for r in care) / max(1, sum(r['terms'][1] for r in care)),
+    return {'dev': wrong('eval_explore'), 'care': wrong('eval_care2'), 'terms': 100 * sum(r['terms'][0] for r in care) / max(1, sum(r['terms'][1] for r in care)),
             'short': rate('eval_short', 'exact'), 'silence': rate('eval_silence', 'wrote'), 'noise': rate('eval_noise', 'wrote'),
-            'foreign': rate('eval_foreign', 'wrote')}
+            'foreign': rate('eval_foreign', 'wrote'), 'read': wrong('read'), 'talk': wrong('talk'), 'lost': 100 - rate('talk', 'wrote'), 'number': rate('number', 'exact')}
 
 
-def diff(rows: list[dict], ref: list[dict]) -> tuple[float, float, float]:
-    """同じ音どうしの、FLEURS dev の誤りの差（点）と 95% の幅。"""
-    a, b = ([r for r in rs if r['set'] == 'eval_explore'] for rs in (rows, ref))
+def diff(rows: list[dict], ref: list[dict], name: str = 'eval_explore', side: str = 'explore') -> tuple[float, float, float]:
+    """同じ音どうしの、誤りの差（点）と 95% の幅。"""
+    a, b = ([r for r in rs if r['set'] == name and r.get('side', side) == side] for rs in (rows, ref))
     if [(r['i'], r['n']) for r in a] != [(r['i'], r['n']) for r in b]:
         raise ValueError('比べる音が揃っていません')
     v = np.array([[x['d'] - y['d'], x['n']] for x, y in zip(a, b)], float)
@@ -131,15 +172,16 @@ def diff(rows: list[dict], ref: list[dict]) -> tuple[float, float, float]:
     return float(100 * v[:, 0].sum() / v[:, 1].sum()), float(lo), float(hi)
 
 
-def pick(res: dict) -> float:
-    """res = {x: 1 本ごとの数字}。使う割合を返す（決め方は上の説明）。"""
-    one, ok = table(res[1.0]), []
-    for x, rows in res.items():
+def pick(res: dict) -> tuple[float, float]:
+    """res = {(x, less): 1 本ごとの数字}。使う (x, less) を返す（決め方は上の説明）。"""
+    now, ok = table(res[NOW]), []
+    for k, rows in res.items():
         t = table(rows)
-        if x != 1.0 and all(t[k] >= one[k] - 1 for k in ('terms', 'short')) and all(t[k] <= one[k] + 1 for k in ('silence', 'noise', 'foreign')) \
-                and diff(rows, res[1.0])[2] < 0:
-            ok.append((t['dev'], x))
-    return min(ok)[1] if ok else 1.0
+        if k != NOW and all(t[n] >= now[n] - 1 for n in ('terms', 'short', 'number')) and all(t[n] <= now[n] + 1 for n in ('silence', 'noise')) \
+                and t['dev'] <= now['dev'] and t['foreign'] <= 10:
+            ok.append((t['talk'], k))
+    best = min(ok)[1] if ok else NOW
+    return best if best != NOW and diff(res[best], res[NOW], 'talk', 'confirm')[2] < 0 else NOW
 
 
 def main() -> None:
@@ -147,8 +189,9 @@ def main() -> None:
     sub = ap.add_subparsers(dest='cmd', required=True)
     p = sub.add_parser('data'); p.add_argument('data'); p.add_argument('rl')
     p = sub.add_parser('run')
-    for k in ('--a', '--b', '--x', '--data', '--rl', '--out'):
+    for k in ('--a', '--b', '--x', '--data', '--rl', '--real', '--out'):
         p.add_argument(k, required=True)
+    p.add_argument('--less', default='0')
     p.add_argument('--work', default='/tmp/mix')
     p.add_argument('--limit', type=int, default=0)
     p = sub.add_parser('report'); p.add_argument('files', nargs='+')
@@ -165,18 +208,24 @@ def main() -> None:
         model = am.build_model(a.work + '/base.nemo', f'{a.data}/tokenizer')
         am.apply_freeze(model, ka.FULL_LAYERS)
         am.load_trainable(model, mix(wa, wb, float(a.x)))
-        rows = measure(lambda xs: am.transcribe(model, xs, device='cpu'), a.data, a.rl, a.limit)
-        json.dump({'x': float(a.x), 'a': a.a, 'b': a.b, 'rows': rows}, open(a.out, 'w'))
+        less = [float(z) for z in a.less.split()]
+        recog = lambda xs: am.transcribe(model, xs, batch_sec=60, device='cpu', less=less)  # noqa: E731  # 長い声を 240 秒分まとめると、メモリ 16GB で落ちる
+        both = zip(less, measure(recog, a.data, a.rl, a.limit), measure_real(recog, a.real, a.limit))
+        json.dump([{'x': float(a.x), 'less': z, 'a': a.a, 'b': a.b, 'rows': m + r} for z, m, r in both], open(a.out, 'w'))
         return
-    got = [json.load(open(p)) for p in a.files]
-    res = {g['x']: g['rows'] for g in sorted(got, key=lambda g: g['x'])}
-    print(f'{got[0]["a"]} → {got[0]["b"]}。どれも「探す側」の音')
-    for x, rows in res.items():
-        t, d = table(rows), diff(rows, res[1.0]) if 1.0 in res else (0, 0, 0)
-        print(f'x {x:4.2f}: FLEURS dev の誤り {t["dev"]:.2f}%（x=1 との差 {d[0]:+.2f} 点、95% の幅 {d[1]:+.2f}〜{d[2]:+.2f}） 介護の文の誤り {t["care"]:.2f}% 用語 {t["terms"]:.1f}% '
-              f'短い言葉 {t["short"]:.1f}% 書いた: 無音 {t["silence"]:.1f}% 環境音 {t["noise"]:.1f}% 日本語 {t["foreign"]:.1f}%')
-    if 1.0 in res:
-        print(f'使う割合: x = {pick(res):.2f}')
+    got = [g for p in a.files for g in json.load(open(p))]
+    res = {(g['x'], g['less']): g['rows'] for g in sorted(got, key=lambda g: (g['x'], g['less']))}
+    print(f'{got[0]["a"]} → {got[0]["b"]}。どれも「探す側」の音。会話と読み上げは語の誤り、dev と介護の文は文字の誤り')
+    for (x, z), rows in res.items():
+        t = table(rows)
+        print(f'x {x:4.2f} less {z:3.1f}: 会話 {t["talk"]:.1f}%（空 {t["lost"]:.1f}%） 読み上げ {t["read"]:.1f}% 数 {t["number"]:.1f}% ｜ dev {t["dev"]:.2f}% 介護の文 {t["care"]:.2f}% '
+              f'用語 {t["terms"]:.1f}% 短い言葉 {t["short"]:.1f}% ｜ 書いた: 無音 {t["silence"]:.1f}% 環境音 {t["noise"]:.1f}% 日本語 {t["foreign"]:.1f}%')
+    if NOW in res:
+        k = pick(res)
+        print(f'使うもの: x = {k[0]:.2f}、less = {k[1]:.1f}')
+        for name in ('talk', 'read') if k != NOW else ():
+            print(f'確かめる側の{name}: いま {table(res[NOW], "confirm")[name]:.1f}% → {table(res[k], "confirm")[name]:.1f}%'
+                  '（差 %+.1f 点、95%% の幅 %+.1f〜%+.1f）' % diff(res[k], res[NOW], name, 'confirm'))
 
 
 if __name__ == '__main__':

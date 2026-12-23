@@ -443,15 +443,26 @@ class DurationBatchSampler(torch.utils.data.Sampler):
 # ------------------------------------------------------------------ 推論
 
 @torch.no_grad()
+def lower_blank(model, less: float) -> None:
+    """何も書かない（blank）の点数を less だけ下げる。最後の層の定数を変えるだけなので、書き出したファイルにもそのまま残り、アプリの変更は要らない。
+    durations の無い RNN-T だけ（TDT は最後の出力が blank ではない）。"""
+    if getattr(model.joint, 'num_extra_outputs', 0):
+        raise ValueError('TDT のモデルには使えません')
+    with torch.no_grad():
+        model.joint.joint_net[-1].bias[-1] -= less
+
+
 def transcribe(model, arrays: list[np.ndarray], batch_sec: float = 240.0, device: str | None = None,
-               with_ctc: bool = False):
+               with_ctc: bool = False, less: list[float] | None = None):
     """TDT（RNNT 側）の貪欲デコード。長さ順に並べて batch_sec 分ずつ流す。
-    with_ctc=True なら (TDT の結果, CTC 側の結果) を返す（アプリは CTC 側も照合に使う。誤り分析用）。"""
+    with_ctc=True なら (TDT の結果, CTC 側の結果) を返す（アプリは CTC 側も照合に使う。誤り分析用）。
+    less=[0, 1, 2] なら、blank の点数をそれだけ下げて読んだ結果を、その数ごとに返す（重い encoder は 1 回だけ）。"""
     device = device or ('cuda' if torch.cuda.is_available() else 'cpu')
     model.eval()
     order = sorted(range(len(arrays)), key=lambda i: len(arrays[i]))
     out = [''] * len(arrays)
     out_ctc = [''] * len(arrays)
+    outs = [[''] * len(arrays) for _ in less or ()]
 
     def texts(hyps):
         if isinstance(hyps, tuple):
@@ -473,9 +484,19 @@ def transcribe(model, arrays: list[np.ndarray], batch_sec: float = 240.0, device
             X[n, :len(x)] = x
         with torch.autocast(device_type='cuda', dtype=torch.float16, enabled=(device == 'cuda')):
             enc, enc_len = model.forward(input_signal=X.to(device), input_signal_length=xl.to(device))
-        hyps = model.decoding.rnnt_decoder_predictions_tensor(encoder_output=enc.float(), encoded_lengths=enc_len,
-                                                               return_hypotheses=False)
-        for n, h in zip(ids, texts(hyps)):
+        def decode():
+            return texts(model.decoding.rnnt_decoder_predictions_tensor(encoder_output=enc.float(), encoded_lengths=enc_len, return_hypotheses=False))
+        for z, o in zip(less or (), outs):
+            lower_blank(model, z)
+            try:
+                for n, h in zip(ids, decode()):
+                    o[n] = h
+            finally:
+                lower_blank(model, -z)
+        if less:
+            i = j
+            continue
+        for n, h in zip(ids, decode()):
             out[n] = h
         if with_ctc:
             lp = model.ctc_decoder(encoder_output=enc.float())
@@ -483,4 +504,4 @@ def transcribe(model, arrays: list[np.ndarray], batch_sec: float = 240.0, device
             for n, h in zip(ids, texts(ch)):
                 out_ctc[n] = h
         i = j
-    return (out, out_ctc) if with_ctc else out
+    return outs if less else (out, out_ctc) if with_ctc else out

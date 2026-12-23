@@ -1,6 +1,7 @@
 # 学習前の重みと学習した重みを混ぜたモデルを、無料の CPU の機械で、割合ごとに同時に測る（asr/mix_eval.py の説明）。学習はしない。
 # 重みとデータは Kaggle の非公開の場所から読むだけ。記録と成果物に出すのは、1 本ごとの誤りの数だけ（文も重みも出さない）。
-# 起動: asr/MIX（1 行目 = 混ぜる 2 つの名前、2 行目 = 割合を 6 個まで）を書き換えて push
+# 本物の声（読み上げ・会話・数）は、asr-ne-real.yml が作ったキャッシュを使う（公開の録音。配らない）。
+# 起動: asr/MIX（1 行目 = 混ぜる 2 つの名前、2 行目 = 割合を 6 個まで、3 行目 = 何も書かない点数から引く数）を書き換えて push
 name: 音声の重みを混ぜて測る（CPU）
 on:
   push:
@@ -28,17 +29,22 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - uses: actions/cache/restore@v4
+        with:
+          path: ev
+          key: ne-real-v1
+          fail-on-cache-miss: true
       - name: 測る
         env:
           KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
           KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
         run: |
-          read -r A B < asr/MIX; X=$(sed -n 2p asr/MIX | cut -d' ' -f${{ matrix.n }})
+          read -r A B < asr/MIX; X=$(sed -n 2p asr/MIX | cut -d' ' -f${{ matrix.n }}); L=$(sed -n 3p asr/MIX)
           [ -n "$X" ] || { echo '割合が無いので終わります'; exit 0; }
-          echo "$A → $B の割合 $X"; df -h / | cat
-          pip install -q kaggle six --extra-index-url https://download.pytorch.org/whl/cpu torch==2.9.1+cpu torchaudio==2.9.1+cpu "nemo_toolkit[asr]==3.0.0" soundfile scipy
+          echo "$A → $B の割合 $X、引く数 $L"; df -h / | cat
+          pip install -q kaggle six --extra-index-url https://download.pytorch.org/whl/cpu torch==2.9.1+cpu torchaudio==2.9.1+cpu "nemo_toolkit[asr]==3.0.0" soundfile scipy pyarrow
           python3 -m asr.mix_eval data /tmp/in/data /tmp/in/rl
-          python3 -m asr.mix_eval run --a "$A" --b "$B" --x "$X" --data /tmp/in/data --rl /tmp/in/rl --out "x${{ matrix.n }}.json" > log.txt 2>&1 || { tail -c 3000 log.txt | tr -cd ' -~\n'; exit 1; }
+          python3 -m asr.mix_eval run --a "$A" --b "$B" --x "$X" --less "$L" --data /tmp/in/data --rl /tmp/in/rl --real ev --out "x${{ matrix.n }}.json" > log.txt 2>&1 || { tail -c 3000 log.txt | tr -cd ' -~\n'; exit 1; }
           grep ' 本 ' log.txt; df -h / | cat
       - uses: actions/upload-artifact@v4
         with:

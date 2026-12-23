@@ -241,15 +241,39 @@ def test_mix_weights_and_pick():
     with pytest.raises(ValueError):
         mx.mix(a, {**b, 'x': a['w']}, 0.5)
 
-    def rows(dev, terms=90, short=50, noise=0):
-        out = [{'set': 'eval_explore', 'i': i, 'd': dev + i % 3, 'n': 100, 'wrote': 1, 'exact': 0, 'terms': [0, 0]} for i in range(60)]
-        out += [{'set': 'eval_care2', 'i': i, 'd': 1, 'n': 20, 'wrote': 1, 'exact': 0, 'terms': [int(i < terms), 1]} for i in range(100)]
-        out += [{'set': 'eval_short', 'i': i, 'd': 1, 'n': 5, 'wrote': 1, 'exact': int(i < short), 'terms': [0, 0]} for i in range(100)]
-        for s, k in (('eval_silence', 0), ('eval_noise', noise), ('eval_foreign', 0)):
-            out += [{'set': s, 'i': i, 'd': 0, 'n': 0, 'wrote': int(i < k), 'exact': 0, 'terms': [0, 0]} for i in range(100)]
-        return out
-    one = rows(8)
-    assert mx.table(one)['dev'] == 9 and mx.table(one)['terms'] == 90 and mx.diff(rows(7), one)[0] == -1
-    assert mx.pick({0.5: rows(6), 0.8: rows(7), 1.0: one}) == 0.5
-    assert mx.pick({0.5: rows(6, terms=80), 0.8: rows(7), 1.0: one}) == 0.8   # 用語が 10 点落ちる割合は選ばない
-    assert mx.pick({0.5: rows(6, noise=5), 0.8: rows(8), 1.0: one}) == 1.0    # 環境音に書く / 差が無い → 今のまま
+    def rows(talk, dev=8, terms=90, short=50, noise=0, foreign=0, sure=True):
+        zero = {'wrote': 1, 'exact': 0, 'terms': [0, 0]}
+        out = [{**zero, 'set': 'eval_explore', 'i': i, 'd': dev, 'n': 100} for i in range(60)]
+        out += [{**zero, 'set': 'eval_care2', 'i': i, 'd': 1, 'n': 20, 'terms': [int(i < terms), 1]} for i in range(100)]
+        out += [{**zero, 'set': 'eval_short', 'i': i, 'd': 1, 'n': 5, 'exact': int(i < short)} for i in range(100)]
+        for s, k in (('eval_silence', 0), ('eval_noise', noise), ('eval_foreign', foreign)):
+            out += [{**zero, 'set': s, 'i': i, 'd': 0, 'n': 0, 'wrote': int(i < k)} for i in range(100)]
+        out += [{**zero, 'set': 'talk', 'i': i, 'd': talk + (i % 3 if i % 2 == 0 or sure else 40 * (i % 4 - 2)), 'n': 100, 'side': ('explore', 'confirm')[i % 2]} for i in range(60)]
+        return out + [{**zero, 'set': 'number', 'i': i, 'd': 0, 'n': 1, 'exact': 1, 'side': 'explore'} for i in range(10)]
+    now = rows(40)
+    assert mx.table(now)['talk'] == 41 and mx.table(now)['terms'] == 90 and mx.diff(rows(30), now, 'talk')[0] == -10
+    half, most = (0.5, 0.0), (0.8, 2.0)
+    assert mx.pick({mx.NOW: now, half: rows(30), most: rows(35)}) == half
+    assert mx.pick({mx.NOW: now, half: rows(30, terms=80), most: rows(35)}) == most        # 用語が 10 点落ちるものは選ばない
+    assert mx.pick({mx.NOW: now, half: rows(30, foreign=11), most: rows(35, foreign=10)}) == most   # 日本語の声に書いてよいのは 10% まで
+    assert mx.pick({mx.NOW: now, half: rows(30, noise=5), most: rows(35, dev=9)}) == mx.NOW         # 環境音に書く / 読み上げの誤りが増える → いまのまま
+    assert mx.pick({mx.NOW: now, half: rows(40, sure=False)}) == mx.NOW                    # 確かめる側で差がはっきりしない → いまのまま
+
+
+def test_lower_score_for_writing_nothing():
+    """blank の点数だけを下げて、読み終えたら元に戻す。TDT のモデル（最後の出力が blank ではない）には使わない。"""
+    torch = pytest.importorskip('torch')
+    from types import SimpleNamespace
+    from asr import asr_model as am
+    last = torch.nn.Linear(2, 3)
+    with torch.no_grad():
+        last.weight.zero_(); last.bias.copy_(torch.tensor([1.0, 0.0, 2.5]))
+    model = SimpleNamespace(eval=lambda: None, forward=lambda input_signal, input_signal_length: (torch.zeros(len(input_signal), 1, 2), input_signal_length),
+                            joint=SimpleNamespace(joint_net=[last], num_extra_outputs=0),
+                            decoding=SimpleNamespace(rnnt_decoder_predictions_tensor=lambda encoder_output, encoded_lengths, return_hypotheses:
+                                                     ['ab '[int(last(e).argmax())].strip() for e in encoder_output[:, 0]]))
+    assert am.transcribe(model, [[0.0] * 9, [0.0] * 5], device='cpu', less=[0, 1, 2]) == [['', ''], ['', ''], ['a', 'a']]
+    assert last.bias.tolist() == [1.0, 0.0, 2.5]
+    model.joint.num_extra_outputs = 5
+    with pytest.raises(ValueError):
+        am.lower_blank(model, 1.0)

@@ -26,6 +26,8 @@ sys.path.insert(0, HERE)
 import colab_lock  # noqa: E402
 
 CONTENT = '/content'
+SAVED, ASR_SAVED = 'magi_saved', 'asr_saved'   # 翻訳・音声の結果を保管場所へ保存し終えた印（音声の印は asr/colab_asr.py が置く）
+RELEASE = 'magi_release'                 # この Colab に用がなくなった印。ノートブックはこれを見て GPU を返す
 URL = 'https://github.com/ichirocc/ColabMagi.git'
 RAM_DISK = '/dev/shm/magi_fast_cache'   # 翻訳の作業場所（RAM 上）。残すと音声の学習データの先読みに使えるメモリが減る
 NEED_GB = 60                             # 音声の学習に要るディスクの空き
@@ -106,6 +108,24 @@ def swap(argv: list) -> None:
     """プロセス番号はそのままで、新しいコードの colab_run.py に入れ替わる（ノートブックは番号で動作中かを見ている）。"""
     sys.stdout.flush()
     os.execv(sys.executable, [sys.executable, '-u', os.path.join(HERE, 'colab_run.py'), *argv])
+
+
+def mark(name: str) -> None:
+    open(f'{CONTENT}/{name}', 'w').close()
+
+
+def clear_marks() -> None:
+    for x in (SAVED, RELEASE):
+        if os.path.exists(f'{CONTENT}/{x}'):
+            os.remove(f'{CONTENT}/{x}')
+
+
+def release(rc: int) -> None:
+    """翻訳と、続けて動かした音声の両方を保存し終えたら、GPU を返してよい印を置く（つないだままだと、何もしていなくてもユニットが減り続ける）。
+    保存できなかったものがあれば置かない: 途中経過がこの Colab にだけ残っているかもしれない。"""
+    have = set(os.listdir(CONTENT)) if os.path.isdir(CONTENT) else set()
+    if rc == 0 and SAVED in have and (ASR_SAVED in have or 'asr_runner.pid' not in have):
+        mark(RELEASE)
 
 
 def hand_over(rc: int, argv: list) -> None:
@@ -222,6 +242,7 @@ def wait_go(poll_s: float = 120, sleep=time.sleep, now=time.time) -> dict:
 def after(rc: int, argv: list) -> int:
     cfg = wait_go()
     if not cfg:
+        release(rc)
         return rc
     print(f'\n➡️ 翻訳は{"終わりました" if rc == 0 else f"途中で止まりました（終了コード {rc}。音声のあとにやり直します）"}。'
           f'続けて同じ Colab で音声の学習を始めます（最長 {cfg.get("max_hours", 6)} 時間）。画面はこのまま開いておいてください', flush=True)
@@ -235,6 +256,7 @@ def after(rc: int, argv: list) -> int:
         undo_pip()
         refresh()
         swap(argv)
+    release(rc)
     return rc
 
 

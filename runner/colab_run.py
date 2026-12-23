@@ -250,7 +250,7 @@ def main() -> int:
     if n_gpu >= 2:
         env['MAGI_DDP_DEVICES'] = ','.join(str(i) for i in range(n_gpu))
     print(f'GPU: {n_gpu} 枚 / ステージ: {stages} / 新しいラウンドを始めるのは開始から {a.max_hours} 時間まで', flush=True)
-    rc, hop = 0, 0
+    rc, hop, failed = 0, 0, False
     requested, queue, done_all = ','.join(stages), list(stages), []
     try:
         store.pull(work)
@@ -282,6 +282,7 @@ def main() -> int:
             print('RESULT', json.dumps(dict(res, returncode=rc, where='colab'), ensure_ascii=False), flush=True)
             if rc != 0 or st not in (res.get('done') or []):
                 print(f'❌ {st} が終わりませんでした（終了コード {rc}）。もう一度このセルを実行すると、このステージからやり直します')
+                failed = True
                 break
             done_all.append(st)
             state['done'] = list(done_all)
@@ -306,6 +307,8 @@ def main() -> int:
             if not queue:
                 write_mark(work, {'requested': requested, 'rest': [], 'holder': holder, 'ts': int(time.time())})
             store.push(work, f"colab {','.join(done_all) or '-'}: 実行ログ")
+            if not failed:
+                colab_next.mark(colab_next.SAVED)
         except Exception as e:  # noqa: BLE001
             print(f'⚠️ ログの保存を省略: {type(e).__name__}: {str(e)[:200]}')
     except BaseException as e:  # 止めた（■）・例外で終わるときも、理由をログの写しに残す
@@ -327,7 +330,9 @@ def main() -> int:
 if __name__ == '__main__':
     if sys.argv[1:2] == ['--after']:   # 翻訳が終わったあとの続き（colab_next.py）
         raise SystemExit(colab_next.after(int(sys.argv[2]), sys.argv[3:]))
+    colab_next.clear_marks()
     colab_next.save_pip()
     _rc = main()
     colab_next.hand_over(_rc, sys.argv[1:])
+    colab_next.release(_rc)
     raise SystemExit(_rc)

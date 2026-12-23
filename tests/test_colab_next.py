@@ -1,4 +1,5 @@
 """翻訳のあとに、同じ Colab で音声の学習を続ける仕組み（runner/colab_next.py）。"""
+import json
 import os
 import signal
 import subprocess
@@ -147,6 +148,31 @@ def test_failed_translation_is_tried_again_after_speech(tmp_path):
     out = p.communicate(timeout=60)[0]
     assert out.index('音声おわり') < out.index('🔁 翻訳を') < out.index('GPU がありません')   # 新しいコードの colab_run.py に入れ替わった
     assert p.returncode == 2
+
+
+def test_gpu_is_released_only_when_everything_is_saved(tmp_path, monkeypatch):
+    monkeypatch.setattr(N, 'CONTENT', str(tmp_path))
+    done = lambda: (tmp_path / N.RELEASE).exists()
+    N.release(0)
+    assert not done()                        # 翻訳の保存が済んでいない
+    N.mark(N.SAVED)
+    N.release(1)
+    assert not done()                        # 翻訳が途中で止まった
+    N.release(0)
+    assert done()                            # 翻訳だけの回
+    N.clear_marks()
+    assert not done() and not (tmp_path / N.SAVED).exists()
+    N.mark(N.SAVED)
+    (tmp_path / 'asr_runner.pid').write_text('1')
+    N.release(0)
+    assert not done()                        # 続けた音声が保存できていない
+    N.mark(N.ASR_SAVED)
+    N.release(0)
+    assert done()
+    nb = json.load(open(os.path.join(os.path.dirname(RUNNER), 'notebooks/magi_colab_run.ipynb'), encoding='utf-8'))
+    cell = ''.join(nb['cells'][1]['source'])
+    compile(cell, 'cell', 'exec')
+    assert f"os.path.exists('/content/{N.RELEASE}')" in cell and cell.index('flush_and_unmount') < cell.index('runtime.unassign()')
 
 
 def test_stop_button_reaches_speech_and_waits_for_its_clean_up(tmp_path):

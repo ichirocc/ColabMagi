@@ -48,6 +48,9 @@ jobs:
           $ENC -d -in "$f" | tar -xz -C /tmp/colab_remote
       - id: run
         run: python tr/tools/colab_remote.py ${{ github.job == 'first' && 'first' || github.job == 'back' && 'stop' || 'watch' }}
+      - name: 始めなかったときは、いまつながっている Colab の種類を書き留める（暗号化した記録にだけ残す）
+        if: ${{ steps.run.outputs.state == 'none' }}
+        run: GOOGLE_APPLICATION_CREDENTIALS=/tmp/colab_remote/adc.json colab --auth=adc --config /tmp/colab_remote/now.json sessions > /tmp/colab_remote/connected.txt 2>&1 || true
       - name: 記録を、公開鍵で暗号化して渡す
         if: always()
         run: |

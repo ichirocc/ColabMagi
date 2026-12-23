@@ -6,6 +6,7 @@
 画面・ログ・公開の場所に出すのは件数だけ。今のアプリのモデルのほかに、作りの違う 3 つのモデルで同じ録音を文字にし、食い違う所を誤りの候補にする。
 「用語の直し」の列は、音の近さで介護の用語を直す方法（asr/sound_repair.py）が、この録音で何を直すか。基準はゆるめにして、確率の差と音の違いも書く。
 「アプリの判定」の列は、今のモデルの文をアプリがどう扱うか（app_rule）。モデルが雑音に字を書いても、アプリが捨てていれば害はない。
+「ネパール語のモデル」の列は、新しいネパール語のモデル（parakeet-ne-v1）が書いた文と確かさ。日本語の声に何も書かなければ、アプリで先に聞かせてよい。
 --sheet を付けると、アプリの採点の道具（MagiTranslator の tools/asr_eval）で使える表も書く。途中で切れたら、同じ指示をもう一度出せば残りだけを調べる。
 """
 from __future__ import annotations
@@ -28,10 +29,11 @@ def find(src):
 
 
 HEAD = ['録音', '秒', '声dB', '差dB', '言語']
+LAST = ['アプリの判定', 'ネパール語のモデル']      # あとから足した列。前の版の結果には、これだけを足す
 
 
 def columns(models):
-    return HEAD + models + ['whisper', '用語の直し', 'アプリの判定']
+    return HEAD + models + ['whisper', '用語の直し'] + LAST
 
 
 def app_rule(text, score):
@@ -64,15 +66,15 @@ class Reazon:
 
 def before(path, models):
     """前に途中まで調べた結果 → (使うモデル, {録音の名前: 行})。結果があれば、モデルはその列に合わせる（同じ録音を調べ直さない）。
-    アプリの判定の列が無い前の版のファイルなら、その列を空で足す。"""
+    終わりの列（LAST）が無い前の版のファイルなら、その列を空で足す。"""
     try:
         lines = [x.split('\t') for x in open(path, encoding='utf-8').read().split('\n') if x]
         had = lines[0][len(HEAD):lines[0].index('whisper')]
     except (OSError, IndexError, ValueError):
         return models, {}
-    if lines[0] not in (columns(had), columns(had)[:-1]):
+    if lines[0] not in [columns(had)[:len(columns(had)) - n] for n in range(len(LAST) + 1)]:
         return models, {}
-    return had, {x[0]: (x + [''])[:len(columns(had))] for x in lines[1:]}
+    return had, {x[0]: (x + [''] * len(LAST))[:len(columns(had))] for x in lines[1:]}
 
 
 def draft(now, others):
@@ -105,6 +107,14 @@ def sheet(rows, models, path):
     return n
 
 
+def wrote(rows):
+    """ネパール語のモデルが字を書いた録音の数。画面に出してよいのは数だけ。"""
+    n = lambda xs: '%d 本のうち %d 本' % (len(xs), sum(x[-1] not in ('', '空') for x in xs))
+    ja = [x[4].startswith('ja') for x in rows]
+    return 'ネパール語の新しいモデルが字を書いた録音: 日本語に聞こえる %s、そのほかの %s' % (
+        n([x for x, j in zip(rows, ja) if j]), n([x for x, j in zip(rows, ja) if not j]))
+
+
 def level(x):
     """声の大きさ（dBFS）と、声と背景の差（dB）のおおよそ。"""
     n = len(x) // 480
@@ -130,6 +140,7 @@ def main():
     print('録音', len(files), '本（前に調べた', len(old), '本）', flush=True)
     files = [p for p in files if not old.get(os.path.basename(p), [''])[-1]]
     if not files:
+        print(wrote(list(old.values())), flush=True)
         return
     os.makedirs(os.path.join(a.work, 'wav'), exist_ok=True)
     random.Random(0).shuffle(files)      # 時間切れで途中までになっても、偏らないように
@@ -142,7 +153,7 @@ def main():
             if len(x) >= 0.3 * SR:
                 rows.append({'name': os.path.basename(p), 'wav': os.path.abspath(w), 'sec': len(x) / SR, 'level': level(x)})
     print('読めた録音', len(rows), '本', '%.0f 分' % (sum(r['sec'] for r in rows) / 60), flush=True)
-    new = any(r['name'] not in old for r in rows)       # 無ければ、アプリの判定の列だけを足す（ほかのモデルは要らない）
+    new = any(r['name'] not in old for r in rows)       # 無ければ、終わりの列だけを足す（ほかのモデルは要らない）
     if new:
         from faster_whisper import WhisperModel
         wm = WhisperModel(a.whisper, device='cpu', compute_type='int8', cpu_threads=os.cpu_count() or 4)
@@ -154,6 +165,7 @@ def main():
 
     app = dict(fs).get('parakeet')
     sound = app and SoundTerms(app.vocab)
+    nepali = jc.Parakeet('app_model_ne', jc.NE_MODEL)
 
     def save(done):
         os.makedirs(os.path.dirname(out_abs), exist_ok=True)
@@ -161,6 +173,7 @@ def main():
         with open(out_abs + '.part', 'w', encoding='utf-8') as f:
             f.write('\n'.join('\t'.join(x) for x in [columns(models)] + lines) + '\n')
         os.replace(out_abs + '.part', out_abs)
+        print(wrote(lines), flush=True)
         if a.sheet:
             print('日本語の録音:', sheet(lines, models, a.sheet), flush=True)
 
@@ -173,9 +186,10 @@ def main():
         try:
             pieces, h = app.pieces(r['wav']) if app else ([], None)
             now = clean(''.join(app.vocab[i] for i, _ in pieces).replace('▁', ' ')) if app else ''
-            rule = app_rule(now, app.score) if app else '-'
+            ne = clean(nepali(r['wav']))
+            last = [app_rule(now, app.score) if app else '-', '%s(%.2f)' % (ne, nepali.score) if ne else '空']
             if r['name'] in old:
-                done.append(old[r['name']][:-1] + [rule])
+                done.append(old[r['name']][:-len(LAST)] + last)
                 continue
             r['text'] = [now if m == 'parakeet' else clean(f(r['wav'])) for m, f in fs]
             x = sf.read(r['wav'], dtype='float32')[0]      # 配列で渡す（ファイル名だと、PyAV の版の違いで開けないことがある）
@@ -185,7 +199,7 @@ def main():
             if info.language != 'ja':        # 日本語として聞くとどうなるかも見る
                 seg, _ = wm.transcribe(x, beam_size=5, condition_on_previous_text=False, language='ja')
             r['text'].append(clean(''.join(s.text for s in seg)))
-            r['text'] += [' '.join('%s→%s(%.1f,%.2f)' % f for f in sound.repair(app.ctc(h), pieces, theta=-20)[1]) if pieces else '', rule]
+            r['text'] += [' '.join('%s→%s(%.1f,%.2f)' % f for f in sound.repair(app.ctc(h), pieces, theta=-20)[1]) if pieces else ''] + last
         except Exception as e:  # noqa: BLE001  1 本の失敗で全部を止めない
             print('読めない録音を飛ばします:', type(e).__name__, flush=True)
             continue

@@ -1,11 +1,14 @@
-# 仕上げの段 3a の小さな試し学習を、無料の CPU の機械で、学習率 3 通りで同時にする（asr/pilot_cpu.py の説明）。
-# データは Kaggle の非公開の出力から読むだけ。記録に出すのは数字だけ（文は出さない）。モデルは残さない。
-# 起動: asr/PILOT を書き換えて push（仕上げの学習用データ magi-asr-ne-rl ができてから）
+# 仕上げの段の小さな試し学習を、無料の CPU の機械で、やり方ごとに同時にする（asr/pilot_cpu.py の説明）。
+# いまの問い: 報酬つきの学習（3b）の計算式を直したら、ふだんの文の誤りを増やさずに、介護の言葉や「何も書かない」が良くなるか。
+#   新しい式 = いまの asr/grpo.py（期待報酬） / 前の式 = 12-23 の本番で崩れたもの（41156e8）。学習率・データ・量・出発点は同じ
+#   （12-23 朝の、3a の学習率 3 通りの試しは、この前の版。実行 51152903869）
+# データと重みは Kaggle の非公開の場所から読むだけ。記録に出すのは数字だけ（文は出さない）。モデルは残さない。
+# 起動: asr/PILOT（1 行目 = 出発点にする重みの名前。model = いま採用中、before_s3b = 3b の前）を書き換えて push
 name: 音声の小さな試し学習（CPU）
 on:
   push:
     branches: ['claude/project-thread-eqbu74']
-    paths: ['asr/PILOT', '.github/workflows/asr-pilot.yml']
+    paths: ['asr/PILOT']
   workflow_dispatch:
 
 permissions:
@@ -22,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        rate: ['5e-5 2e-4', '1e-4 5e-4', '2e-4 1e-3']   # エンコーダ 出力側。1 つ目 = 予定の値、3 つ目 = 公開の例（1e-4 と 1e-3）より強め
+        way: [new, old]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -46,9 +49,12 @@ jobs:
           python3 -c "import json; c = json.load(open('/tmp/in/rl/rl_report.json')); print(c['finished'], c['counts'])"
       - name: 試し学習
         env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
           ASR_BASE: indic
           ASR_LABEL_FIX: /tmp/label_fix.json
         run: |
           python3 asr/label_fix.py --out /tmp/label_fix.json | tail -3 | cut -c1-200   # 保存済みの正解の直し表（本番の学習と同じ）
-          set -- ${{ matrix.rate }}
-          python3 -u asr/pilot_cpu.py --lr-enc $1 --lr-head $2 --data /tmp/in/data --rl /tmp/in/rl --extra /tmp/in/extra
+          if [ ${{ matrix.way }} = old ]; then git fetch -q --depth 1 origin 41156e8995dbed43ba02fdc70efcf1cd50be6607 && git checkout -q FETCH_HEAD -- asr/grpo.py; fi
+          echo "== ${{ matrix.way }}"; grep -c 'def regret' asr/grpo.py || true
+          python3 -u asr/pilot_cpu.py --stage s3b --weights "$(head -1 asr/PILOT)" --lr-enc 5e-6 --lr-head 5e-5 --more '--val-limit 0' --data /tmp/in/data --rl /tmp/in/rl --extra /tmp/in/extra

@@ -1,6 +1,7 @@
-"""仕上げの段 3a（全 17 層）の小さな試し学習を、無料の CPU の機械でする。GPU を使う前に、どれだけ伸びるか・壊れないかを数字で見る。
+"""仕上げの段（全 17 層。3a = 追加学習、3b = 報酬つきの学習）の小さな試し学習を、無料の CPU の機械でする。GPU を使う前に、どれだけ伸びるか・壊れないかを数字で見る。
 
-  ASR_BASE=indic python asr/pilot_cpu.py --lr-enc 5e-5 --lr-head 2e-4 --data D --rl R --extra E
+  ASR_BASE=indic python asr/pilot_cpu.py --lr-enc 5e-5 --lr-head 2e-4 --data D --rl R --extra E                       # 3a を、学習前のモデルから
+  ASR_BASE=indic python asr/pilot_cpu.py --stage s3b --weights model --lr-enc 5e-6 --lr-head 5e-5 --data D --rl R …   # 3b を、いま採用中のモデルから
 
 本番と同じプログラム（train_asr.py / eval_asr.py）、同じ混ぜ方で、量だけを 1 割ほどに減らす（--limit = 介護の文の件数）。学習率は、この短い学習の中で
 上がって下がりきる。学習前と学習後を、同じ音で測って比べる。出すのは数字だけ（文は出さない）。モデルは残さない。
@@ -43,6 +44,8 @@ def table(a: dict, b: dict) -> list[str]:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
+    ap.add_argument('--stage', default='s3a', choices=[n for n, _ in ka.S3_ARGS])
+    ap.add_argument('--weights', default='', help='出発点にする、保管場所の adopted/ の重み（model = いま採用中、before_s3b = 3b の前）。空 = 学習前のモデル')
     ap.add_argument('--lr-enc', required=True)
     ap.add_argument('--lr-head', required=True)
     ap.add_argument('--data', required=True)
@@ -66,16 +69,20 @@ def main() -> None:
             raise SystemExit(f'{prog} が失敗しました rc={rc}')
         print(f'[{(time.time() - t0) / 60:.0f} 分] {prog} 終わり', flush=True)
     measure = ('--rl-data', a.rl, '--sets', SETS, '--limit', a.eval_limit)
-    run('eval_asr.py', '--model', 'base:', '--save', start, '--out', f'{a.work}/before.json', *measure)
-    s3a = dict(ka.S3_ARGS)['s3a']
-    args = ka.with_args(s3a, {'--lr-enc': a.lr_enc, '--lr-head': a.lr_head, '--epochs': '1', '--batch-sec': a.batch_sec, '--limit': a.limit,
+    if a.weights:
+        from asr import mix_eval
+        os.replace(mix_eval.fetch_weights([a.weights], a.work)[a.weights], start)
+        run('eval_asr.py', '--model', f'nemo:{start}', '--out', f'{a.work}/before.json', *measure)
+    else:
+        run('eval_asr.py', '--model', 'base:', '--save', start, '--out', f'{a.work}/before.json', *measure)
+    args = ka.with_args(dict(ka.S3_ARGS)[a.stage], {'--lr-enc': a.lr_enc, '--lr-head': a.lr_head, '--epochs': '1', '--batch-sec': a.batch_sec, '--limit': a.limit,
                               '--val-every': '300', '--val-limit': '120', '--save-every': '100000', '--workers': '1'})
     run('train_asr.py', '--ckpt-dir', f'{a.work}/ck', '--rl-data', a.rl, '--extra-data', a.extra, '--init-from', start, *args, *a.more.split())
     lines = open(f'{a.work}/log.txt', encoding='utf-8', errors='replace').read().split('\n')
-    print('\n'.join(x[:200] for x in lines if any(k in x for k in ('🔎', '📈', '学習データ:', '🛑', '✅'))))
+    print('\n'.join(x[:200] for x in lines if any(k in x for k in ('🔎', '📈', '🎯', '学習データ:', '🛑', '⏹️', '✅'))))
     run('eval_asr.py', '--model', f'nemo:{a.work}/ck/best.ckpt', '--out', f'{a.work}/after.json', '--prev', f'{a.work}/before.json', *measure)
     x, y = (json.load(open(f'{a.work}/{n}.json')) for n in ('before', 'after'))
-    print(f'RESULT 学習率 {a.lr_enc} / {a.lr_head}')
+    print(f'RESULT {a.stage}（出発点 {a.weights or "学習前"}）学習率 {a.lr_enc} / {a.lr_head}')
     print('\n'.join(table(x, y)))
     print('RESULT 判定:', json.dumps(y.get('decision'), ensure_ascii=False))
 

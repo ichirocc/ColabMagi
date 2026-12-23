@@ -1,6 +1,6 @@
 # 学習前の重みと学習した重みを混ぜたモデルを、無料の CPU の機械で、割合ごとに同時に測る（asr/mix_eval.py の説明）。学習はしない。
 # 重みとデータは Kaggle の非公開の場所から読むだけ。記録と成果物に出すのは、1 本ごとの誤りの数だけ（文も重みも出さない）。
-# 本物の声（読み上げ・会話・数）は、asr-ne-real.yml が作ったキャッシュを使う（公開の録音。配らない）。
+# 本物の声（読み上げ・会話・数）は、公開の録音（.github/actions/ne-voices）。
 # 起動: asr/MIX を書き換えて push。1 行が 1 台分（混ぜる 2 つの名前、割合、何も書かない点数から引く数をいくつか）で、6 行まで。
 # 1 行目 = いまアプリに入っているモデル、2 行目 = 学習なしで直した候補、3 行目から = 選ぶもの。
 name: 音声の重みを混ぜて測る（CPU）
@@ -18,7 +18,15 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  voices:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/ne-voices
+
   run:
+    needs: voices
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
@@ -30,11 +38,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - uses: actions/cache/restore@v4
-        with:
-          path: ev
-          key: ne-real-v1
-          fail-on-cache-miss: true
+      - uses: ./.github/actions/ne-voices
       - name: 測る
         env:
           KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}

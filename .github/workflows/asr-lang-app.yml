@@ -32,6 +32,13 @@ jobs:
       - if: steps.c.outputs.cache-hit != 'true'
         run: pip install -q numpy soundfile && python3 -u -m asr.ja_compare prep --out ev && du -sh ev
 
+  voices_ne:   # 公開の本物のネパール語の声（ふだんの会話と、1 つだけ言った数）
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/ne-voices
+
   model:       # まだ公開していない候補を測るときは、スマホ用のファイルを作る（公開したものなら、何もしない）
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -60,7 +67,7 @@ jobs:
           compression-level: 0
 
   run:
-    needs: [voices, model]
+    needs: [voices, voices_ne, model]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     strategy:
@@ -79,11 +86,7 @@ jobs:
           key: ja-ev-v1
           fail-on-cache-miss: true
       - run: mv ev ev_ja      # 2 つのキャッシュは、どちらも ev という名前で入っている
-      - uses: actions/cache/restore@v4      # 公開の本物の声（ふだんの会話と、1 つだけ言った数。asr-ne-real.yml が作ったもの）
-        with:
-          path: ev
-          key: ne-real-v1
-          fail-on-cache-miss: true
+      - uses: ./.github/actions/ne-voices
       - if: needs.model.outputs.made
         uses: actions/download-artifact@v4
         with:

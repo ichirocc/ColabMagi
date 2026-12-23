@@ -1,0 +1,16 @@
+# 公開の本物のネパール語の声（読み上げ・ふだんの会話・数。asr/ne_real.py）を、ev に用意する。checkout と setup-python の後に使う。
+# GitHub のキャッシュは全部で 10GB までで、翻訳の側の大きなファイルに押し出されて消えることがある（12-23 に消えた）。無ければ、公開元から作り直す。
+# 音はキャッシュで次のジョブへ渡すだけで、配らない。試験の音の作り方を変えたら、key の番号を上げる。
+name: 公開の本物のネパール語の声を用意する
+description: asr/ne_real.py の試験の音を ev に置く（キャッシュに無ければ作り直す）
+runs:
+  using: composite
+  steps:
+    - id: c
+      uses: actions/cache@v4
+      with:
+        path: ev
+        key: ne-real-v1
+    - if: steps.c.outputs.cache-hit != 'true'
+      shell: bash
+      run: pip install -q numpy scipy soundfile pyarrow && python3 -u -m asr.ne_real prep --out ev && du -sh ev

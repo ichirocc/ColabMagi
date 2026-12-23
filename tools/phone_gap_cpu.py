@@ -243,7 +243,7 @@ def mx(argv: list) -> int:
     import jax_metricx as X
     import numpy as np
     work, path, folder = argv[:3]
-    # pair = 人の訳の付いた文を集めるとき: 自分の訳ではなく、原文と人の訳が合っているかを、正解なしの形で採点する
+    # pair = 英語と人の訳の対を集めるとき（訳は英語 → 日本語）: 人の訳と日本語（mx）、英語と人の訳（mx2）が合っているかを、正解なしの形で採点する
     items = {x['id']: x for x in load_items(work, _sizes(argv[3:])[0]) if x['row'].get('ref') or x['row'].get('pair')}
     with open(path, encoding='utf-8') as f:
         rows = [json.loads(ln) for ln in f]
@@ -259,11 +259,13 @@ def mx(argv: list) -> int:
     p, f = jax.tree.map(jnp.asarray, X.load(weights, jnp.bfloat16 if fast else jnp.float32)), jax.jit(X.score)
     def words(x, y):
         z = x['row'].get('pair')
-        return tok.sp.encode(X.text_qe(x['src'], z))[:X.BUCKETS[-1]] if z else tok(x['src'], y, x['row']['ref'])
-    for part, ids, n in X.batches([words(items[r['id']], r['pred']) for r in ask], 16):
+        return tok.sp.encode(X.text_qe(z, y))[:X.BUCKETS[-1]] if z else tok(x['src'], y, x['row']['ref'])
+    todo = [(r, 'mx', words(items[r['id']], r['pred'])) for r in ask]
+    todo += [(r, 'mx2', tok.sp.encode(X.text_qe(items[r['id']]['src'], z))[:X.BUCKETS[-1]]) for r in ask if (z := items[r['id']]['row'].get('pair'))]
+    for part, ids, n in X.batches([w for _, _, w in todo], 16):
         s = np.asarray(f(p, ids, n))
         for j, i in enumerate(part):
-            ask[i]['mx'] = round(float(s[j]), 4)
+            todo[i][0][todo[i][1]] = round(float(s[j]), 4)
     with open(path, 'w', encoding='utf-8') as f:
         f.writelines(json.dumps(r, ensure_ascii=False) + '\n' for r in rows)
     print(f'✅ 意味の近さ {len(ask)} 問 {time.time() - t0:.0f} 秒')

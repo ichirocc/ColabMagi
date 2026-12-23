@@ -19,6 +19,6 @@
     "words": 0,
     "ask": 0
   },
-  "run": "survey-a2e1",
+  "run": "survey-nohint",
   "metricx": true
 }

@@ -1,17 +1,18 @@
-# アプリに渡す変更（asr/app_patches/for_app_ne = ネパール語の新しい音声モデル）を当てて、試験と画面側の組み立てが通るか、公開したモデルをアプリと同じ所から取れるかを確かめる。
+# アプリに渡す変更（asr/app_patches/for_app_ne_first = 日本語とネパール語の聞き分けでも、ネパール語の新しいモデルが先に聞く）を当てて、
+# 試験と画面側の組み立てが通るか、公開したモデルをアプリと同じ所から取れるかを確かめる。1 つ目の変更（for_app_ne）は magi.434 に入った。
 # アプリのリポジトリは読むだけ。
 name: アプリに渡す変更（ネパール語の新しいモデル）を当てて確かめる
 on:
   push:
     branches: ['claude/project-thread-eqbu74']
-    paths: ['asr/app_patches/for_app_ne/*.patch', '.github/workflows/asr-app-ne.yml']
+    paths: ['asr/app_patches/for_app_ne_first/*.patch', '.github/workflows/asr-app-ne.yml']
   workflow_dispatch:
 
 permissions:
   contents: read
 
 env:
-  BASE: 'a042b1c3004ffec4ad9a096a445432d3907027c9'   # 変更を当てる版（magi.433 + PR 144）。引用符を外すと、53e1578 のような版は数と読まれる
+  BASE: '291d24cb43b05936b7ecf3ae791a5a4da05e09c0'   # 変更を当てる版（magi.434）。引用符を外すと、53e1578 のような版は数と読まれる
 
 jobs:
   check:
@@ -38,7 +39,7 @@ jobs:
           (yes | sdkmanager --licenses > /dev/null; sdkmanager "platforms;android-36" "build-tools;36.0.0" > /dev/null) &
           git clone -q --filter=blob:none --no-checkout https://github.com/ichirocc/MagiTranslator app && cd app
           git sparse-checkout set --no-cone '/*' '!/models/personal/' && git checkout -q $BASE && git log --oneline -1 | cut -c1-60
-          git -c user.name=t -c user.email=t@t am -q ../asr/app_patches/for_app_ne/0*.patch
+          git -c user.name=t -c user.email=t@t am -q ../asr/app_patches/for_app_ne_first/0*.patch
           T=app/src/test/java/nie/translator/rtranslator; M=app/src/main/java/nie/translator/rtranslator
           for t in settings/FlagDefaultsTest settings/SettingsScreensTest downloader/ModelSourcesTest; do
             c=nie.translator.rtranslator.${t/\//.}; mkdir -p t/$c

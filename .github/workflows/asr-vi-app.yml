@@ -1,12 +1,11 @@
 # アプリに渡す変更（asr/app_patches/for_app_vi = ベトナム語の音声を VietASR で文字にする）を当てて、
-#   画面側（screen）: アプリの設定とモデルの試験、組み立て、アプリに書いた場所からモデルが取れるか
-#   実行部（run）   : 試験が通るか、元のプログラムと同じ文になるか、時間とメモリ、声の無い音に書かないか（スマホと同じ種類の ARM の CPU で測る）
-# を確かめる。アプリのリポジトリは読むだけ。音はどれも公開のもので、評価にだけ使い、成果物には入れない。
+# 実行部の試験が通るか、元のプログラムと同じ文になるか、時間とメモリ、声の無い音に書かないかを、スマホと同じ種類の ARM の CPU で測る。
+# 画面側の組み立ては asr-vi-screen.yml。アプリのリポジトリは読むだけ。音はどれも公開のもので、評価にだけ使い、成果物には入れない。
 name: ベトナム語の新しいモデルをアプリの中で測る（ARM の CPU）
 on:
   push:
     branches: ['claude/project-thread-eqbu74']
-    paths: ['asr/app_patches/for_app_vi/*.patch', 'asr/vi_app.py', '.github/workflows/asr-vi-app.yml']
+    paths: ['asr/app_patches/for_app_vi/0001*.patch', 'asr/vi_app.py', '.github/workflows/asr-vi-app.yml']
   workflow_dispatch:
 
 permissions:
@@ -17,72 +16,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  screen:
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '21'
-      - uses: android-actions/setup-android@v3
-        with:
-          packages: 'platform-tools'
-      - uses: actions/cache@v4   # Gradle の部品。毎回取り直すと、Maven Central に「多すぎる」（429）と断られることがある（12-23）
-        with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: gradle-app-main
-          restore-keys: gradle-app-
-      - name: 当てて、設定とモデルの試験
-        run: |
-          (yes | sdkmanager --licenses > /dev/null; sdkmanager "platforms;android-36" "build-tools;36.0.0" > /dev/null) &
-          git clone -q --filter=blob:none --no-checkout https://github.com/ichirocc/MagiTranslator app && cd app
-          git sparse-checkout set --no-cone '/*' '!/models/personal/' && git checkout -q main && git log --oneline -1 | cut -c1-60
-          git -c user.name=t -c user.email=t@t am -q ../asr/app_patches/for_app_vi/0*.patch
-          T=app/src/test/java/nie/translator/rtranslator; M=app/src/main/java/nie/translator/rtranslator
-          for t in settings/FlagDefaultsTest settings/SettingsScreensTest downloader/ModelSourcesTest; do
-            c=nie.translator.rtranslator.${t/\//.}; mkdir -p t/$c
-            javac -encoding UTF-8 -d t/$c $T/$t.java $([ $t = downloader/ModelSourcesTest ] && echo $M/downloader/ModelSources.java) && java -cp t/$c $c | tail -1
-          done
-          (cd rtranslator-native && cargo check -q --features jni 2>&1 | grep -E "^error" -A9 && exit 1 || echo '実行部とのつなぎも組み立てられる')
-          wait
-        shell: bash
-      - name: 画面側の組み立て
-        run: |
-          cd app && chmod +x gradlew
-          for wait in 60 120 240 0; do
-            if ./gradlew -q :app:compileReleaseJavaWithJavac -x cargoBuildRust > build.log 2>&1; then break; fi
-            grep -vE "^(Note|warning)" build.log | tail -40
-            grep -q '429' build.log && [ $wait -gt 0 ] || exit 1   # 混んでいるときだけ、待ってやり直す
-            sleep $wait
-          done
-          ls app/build/intermediates/javac/release/*/classes/nie/translator/rtranslator/voice_translation/neural_networks/voice/VietAsr.class
-        shell: bash
-      - name: モデルを、アプリに書いた場所から取る
-        run: |
-          mkdir m && cat > m/Get.java <<'EOF'
-          import nie.translator.rtranslator.downloader.ModelSources;
-          import java.io.*;
-          import java.net.URI;
-          import java.nio.file.*;
-          public class Get {
-              public static void main(String[] a) throws Exception {
-                  for (String f : a) {
-                      try (InputStream in = URI.create(ModelSources.downloadUrl(f)).toURL().openStream()) { Files.copy(in, Paths.get(f)); }
-                      if (!ModelSources.verify(new File(f), f)) throw new IOException(f + ": 中身が違います");
-                      System.out.println(f + " " + Files.size(Paths.get(f)) / 1024 + " KB、中身はアプリに書いた値と同じ");
-                  }
-              }
-          }
-          EOF
-          javac -d m app/app/src/main/java/nie/translator/rtranslator/downloader/ModelSources.java m/Get.java
-          grep -o 'vietAsrFile("[^)]*)' app/app/src/main/java/nie/translator/rtranslator/Global.java
-          java -cp m Get $(grep -oE 'vietAsrFile\("[^"]+' app/app/src/main/java/nie/translator/rtranslator/Global.java | cut -d'"' -f2)
-        shell: bash
-
   run:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 50

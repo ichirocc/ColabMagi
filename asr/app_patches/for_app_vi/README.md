@@ -23,4 +23,4 @@
 
 ## 確かめ方
 
-`.github/workflows/asr-vi-app.yml`（画面側の試験と組み立て、取り場所、ARM の CPU での文・時間・メモリ、声の無い音）。中身は `asr/vi_app.py`。ほかのモデルとの比べは `asr/vi_compare.py`、2 つの言葉の聞き分けは `asr/lang_vi.py`（`.github/workflows/asr-lang-vi.yml`）。
+`.github/workflows/asr-vi-screen.yml`（画面側の試験と組み立て、取り場所）と、`.github/workflows/asr-vi-app.yml`（ARM の CPU での文・時間・メモリ、声の無い音。中身は `asr/vi_app.py`）。ほかのモデルとの比べは `asr/vi_compare.py`、2 つの言葉の聞き分けは `asr/lang_vi.py`（`.github/workflows/asr-lang-vi.yml`）。

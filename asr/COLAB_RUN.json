@@ -1,6 +1,6 @@
 {
- "n": 2,
- "action": "usage",
+ "n": 3,
+ "action": "start",
  "machines": [
   "--gpu L4"
  ],

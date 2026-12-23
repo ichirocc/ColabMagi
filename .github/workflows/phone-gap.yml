@@ -11,7 +11,7 @@
 name: スマホの形での精度を測る（CPU）
 on:
   push:
-    branches: ['claude/**']
+    branches: ['claude/project-thread-uqmpqm']   # ほかの枝が main を取り込んだときに、勝手に始まらないように
     paths: ['tools/phone_gap_run.json']
 concurrency:
   group: phone-gap-${{ github.sha }}

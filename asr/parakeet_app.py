@@ -1,7 +1,7 @@
 """学習したネパール語の Parakeet（スマホ用の int8）を、アプリの実行部のまま、今の Whisper（asr/whisper_app.py）と同じ音で測り、対で比べる。
 
   python -m asr.parakeet_app fetch --out model --work w              Kaggle の非公開の保管場所から、採用中のスマホ用のファイルを model に取り出す。
-         まだ採用したモデルが無ければ、途中のいちばん良い保存とトークナイザを w に置く（asr/export_onnx.py でスマホ用に直す）
+         スマホ用のファイルがまだ無ければ、採用中のモデル（それも無ければ途中のいちばん良い保存）とトークナイザを w に置く（asr/export_onnx.py で直す）
   python -m asr.parakeet_app seal model model.bin ／ open model.bin model   別の機械へ渡すための暗号化と、その逆（鍵は Kaggle の秘密から作る）
   python -m asr.whisper_app prep --shard 0/8 --out d [--rl 場所]      試験の音（Whisper のときと同じもの）
   python -m asr.parakeet_app run --data d --bin 実行ファイル --model model --out d/raw.tsv
@@ -39,13 +39,16 @@ APP_FILES = ['encoder.int8.onnx', 'decoder.int8.onnx', 'joint.int8.onnx', 'vocab
 def fetch(out: str, work: str):
     from asr import kaggle_asr as ka
     pack, meta = ka.fetch_store('store'), {}
+    if not pack:
+        raise SystemExit(f'保管場所 {ka.STORE_SLUG} がまだありません')
     for d in (out, work + '/tokenizer'):
         os.makedirs(d, exist_ok=True)
     with tarfile.open(pack) as t:
         for m in t:
             p = os.path.normpath(m.name).split('/')
-            to = (f'{out}/{p[2]}' if p[:2] == ['adopted', 'Parakeet_ne'] and len(p) == 3 else f'{work}/best.ckpt' if p == ['state', 'best.ckpt']
-                  else f'{work}/tokenizer/{p[1]}' if p[0] == 'tokenizer' and len(p) == 2 else '')
+            to = (f'{out}/{p[2]}' if p[:2] == ['adopted', 'Parakeet_ne'] and len(p) == 3
+                  else f'{work}/{p[0]}.ckpt' if p in (['adopted', 'model.ckpt'], ['state', 'best.ckpt'])
+                  else f'{work}/tokenizer/{p[-1]}' if p[:-1] in (['tokenizer'], ['adopted', 'tokenizer']) else '')
             if m.isfile() and to:
                 with open(to, 'wb') as f:
                     shutil.copyfileobj(t.extractfile(m), f, 1 << 24)
@@ -57,7 +60,16 @@ def fetch(out: str, work: str):
     for k, v in meta.get('eval.json', {}).items():
         if k.startswith('eval_') and isinstance(v, dict):
             print('学習側の判定のときの数字', k, {a: b for a, b in v.items() if isinstance(b, (int, float))})
-    print('採用中のモデルを使います' if os.path.exists(out + '/encoder.int8.onnx') else 'まだ採用したモデルが無いので、途中のいちばん良い保存を使います')
+    if os.path.exists(out + '/encoder.int8.onnx'):
+        print('採用中のモデルを使います')
+        return
+    for name, what in (('adopted', '採用中のモデル（スマホ用のファイルがまだ無いので、ここで作ります）'),
+                       ('state', '途中のいちばん良い保存（まだ採用したモデルがありません）')):
+        if os.path.exists(f'{work}/{name}.ckpt'):
+            os.replace(f'{work}/{name}.ckpt', work + '/best.ckpt')
+            print(what + 'を使います')
+            return
+    raise SystemExit('保管場所に、測れるモデルがありません')
 
 
 def _key() -> bytes:
@@ -120,7 +132,7 @@ def score(data: str, raw: str, out: str, ctc: bool = False):
 def compare(new: list[dict], old: list[dict]) -> bool:
     """同じ音どうしで比べる。(新しい方, 今の Whisper) の組だけを使う。"""
     a, b = ({(r['set'], r['id'], r['side']): r for r in rs} for rs in (new, old))
-    both = [(a[k], b[k]) for k in sorted(a.keys() & b.keys())]
+    both, lost = [(a[k], b[k]) for k in sorted(a.keys() & b.keys())], len(b.keys() - a.keys())
     pick = lambda s, side=None: [(x, y) for x, y in both if x['set'] == s and side in (None, x['side'])]  # noqa: E731
     rng, ok = np.random.default_rng(0), {}
     fl = pick('fleurs')
@@ -150,7 +162,9 @@ def compare(new: list[dict], old: list[dict]) -> bool:
     missing = [k for k, rs in (('2（介護の用語と短い言葉）', care and short), ('3（本物の環境音）', pick('noise', 'confirm'))) if not rs]
     if missing:
         print('まだ測っていない線:', '、'.join(missing))
-    return all(ok.values()) and not missing
+    if lost:  # 測る機械が 1 台止まったときなど。残った音だけで決めない
+        print(f'❌ Whisper で測った音のうち {lost} 本が、新しいモデルの結果にありません（この比較では決めない）')
+    return all(ok.values()) and not missing and not lost
 
 
 def cut_line(rs: list[dict], lose: float = 0.005):

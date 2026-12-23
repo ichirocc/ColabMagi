@@ -43,7 +43,8 @@ jobs:
               (python3 asr/indic.py --out base.nemo && python3 asr/export_onnx.py --base base.nemo --out model --source 'ai4bharat/indicconformer_stt_ne_hybrid_rnnt_large (MIT)') > export.log 2>&1 || { tail -c 3000 export.log; exit 1; }
             else
               python3 asr/kaggle_asr.py base base.nemo
-              python3 asr/export_onnx.py --base base.nemo --tok w/tokenizer --ckpt w/best.ckpt --out model > export.log 2>&1 || { tail -c 3000 export.log; exit 1; }
+              SRC=$(python3 -c 'from asr import kaggle_asr as k; print(k.BASE_SOURCES[k.base_name()])')
+              python3 asr/export_onnx.py --base base.nemo --tok w/tokenizer --ckpt w/best.ckpt --out model --source "$SRC fine-tuned for Nepali (parakeet_ne)" > export.log 2>&1 || { tail -c 3000 export.log; exit 1; }
             fi
           fi
           ls -l model; python3 -m asr.parakeet_app seal model model.bin

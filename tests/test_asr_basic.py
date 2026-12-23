@@ -395,3 +395,45 @@ def test_app_zip(tmp_path, capsys):
         assert b'MIT License' in z.read('Parakeet_ne/LICENSE.txt')
         assert z.read('Parakeet_ne/joint.int8.onnx') == bytes([2]) * 1002
     assert 'SHA-256' in capsys.readouterr().out
+
+
+def test_app_model_from_the_store(tmp_path, monkeypatch, capsys):
+    """保管場所にスマホ用のファイルが無いときは、採用中のモデル、それも無ければ途中の最良を使う。何も無ければ、黙って進まない。"""
+    for x in ('numpy', 'scipy', 'soundfile'):
+        pytest.importorskip(x)
+    import tarfile
+    from asr import kaggle_asr as ka, parakeet_app as pa
+
+    def go(name, *files):
+        src = tmp_path / name / 'src'
+        for f in files:
+            (src / f).parent.mkdir(parents=True, exist_ok=True)
+            (src / f).write_text(f)
+        with tarfile.open(tmp_path / name / 'p.pack', 'w') as t:
+            t.add(src, arcname='.')
+        monkeypatch.setattr(ka, 'fetch_store', lambda dst, min_gen=None: str(tmp_path / name / 'p.pack'))
+        pa.fetch(str(tmp_path / name / 'model'), str(tmp_path / name / 'w'))
+        return tmp_path / name
+    ck, tok, onnx = ('adopted/model.ckpt', 'state/best.ckpt'), 'adopted/tokenizer/tokenizer.model', 'adopted/Parakeet_ne/encoder.int8.onnx'
+    d = go('a', *ck, tok, onnx)
+    assert (d / 'model' / 'encoder.int8.onnx').exists() and not (d / 'w' / 'best.ckpt').exists()
+    d = go('b', *ck, tok)
+    assert (d / 'w' / 'best.ckpt').read_text() == ck[0] and (d / 'w' / 'tokenizer' / 'tokenizer.model').exists()
+    d = go('c', ck[1], 'tokenizer/tokenizer.model')
+    assert (d / 'w' / 'best.ckpt').read_text() == ck[1] and (d / 'w' / 'tokenizer' / 'tokenizer.model').exists()
+    with pytest.raises(SystemExit):
+        go('d', 'STORE_ID')
+
+
+def test_app_compare_needs_every_clip(capsys):
+    """測る機械が 1 台止まって音が欠けたら、残りの音だけで「すべて満たす」と言わない。"""
+    for x in ('numpy', 'scipy', 'soundfile'):
+        pytest.importorskip(x)
+    from asr import parakeet_app as pa
+    row = lambda s, i, side, bad: {'set': s, 'id': f'{s}{i}', 'side': side, 'dur': 10, 'da': 4 * bad, 'na': 20, 'terms': [1 - bad, 1], 'exact': 1 - bad,  # noqa: E731
+                                   'chars': bad if s in ('silence', 'noise') else 9, 'ms': [900 + 900 * bad]}
+    make = lambda bad: [row(s, i, side, bad) for s, side in (('fleurs', ''), ('care', 'confirm'), ('short', 'confirm'), ('silence', ''), ('noise', 'confirm'))  # noqa: E731
+                        for i in range(40)]
+    new, old = make(0), make(1)
+    assert pa.compare(new, old) is True and pa.compare(old, old) is False
+    assert pa.compare([r for r in new if r['id'] != 'fleurs7'], old) is False and '1 本' in capsys.readouterr().out

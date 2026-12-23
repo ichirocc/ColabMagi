@@ -146,15 +146,15 @@ def report(files: list[str], out: str):
             print(f'  {lo}〜{hi if hi < 1e8 else ""} 秒 {len(rs)} 本: {cer(rs):.2f}%')
     print('何も書かなかった FLEURS', sum(not r['chars'] for r in fl), '本、上限まで書いた', sum(r['hit'] for r in fl), '本')
     print(f"無音・雑音だけの音に何か書いた: {sum(r['chars'] > 0 for r in sil)} / {len(sil)}（{100 * sum(r['chars'] > 0 for r in sil) / max(1, len(sil)):.1f}%）")
-    # 採否と同じく、確認側の数字で比べる（探索側は対策を考えるときに中身を見てよい側）
+    # 採否と同じく、確認側の数字で比べる（探索側は対策を考えるときに中身を見てよい側）。誤り率は、アプリで見える形で数える
     for side, name in (('confirm', '確認側'), ('explore', '探索側')):
         care, short, noise, foreign = ([r for r in rows if r['set'] == x and r['side'] == side] for x in ('care', 'short', 'noise', 'foreign'))
         if care:
             t = np.array([r['terms'] for r in care], float)
             q = t[rng.integers(0, len(t), (2000, len(t)))].sum(1)
             print(f'{name}: 介護の用語が正しい {100 * t[:, 0].sum() / t[:, 1].sum():.1f}%（{t[:, 1].sum():.0f} 語、95% の幅 '
-                  f'{np.percentile(100 * q[:, 0] / q[:, 1], 2.5):.1f}〜{np.percentile(100 * q[:, 0] / q[:, 1], 97.5):.1f}）、介護の文の誤り率 {cer(care):.1f}%（{len(care)} 本）')
-            print(f'{name}: 短い言葉をそのまま書けた {100 * sum(r["exact"] for r in short) / len(short):.1f}%（{len(short)} 本）、誤り率 {cer(short):.1f}%')
+                  f'{np.percentile(100 * q[:, 0] / q[:, 1], 2.5):.1f}〜{np.percentile(100 * q[:, 0] / q[:, 1], 97.5):.1f}）、介護の文の誤り率 {cer(care, "da", "na"):.1f}%（{len(care)} 本）')
+            print(f'{name}: 短い言葉をそのまま書けた {100 * sum(r["exact"] for r in short) / len(short):.1f}%（{len(short)} 本）、誤り率 {cer(short, "da", "na"):.1f}%')
             print(f'{name}: 本物の環境音だけに何か書いた', f'{100 * sum(r["chars"] > 0 for r in noise) / len(noise):.1f}%（{len(noise)} 本）' if noise else '測れません（試験の音が 0 本）')
             if foreign:      # 2 言語で聞くとき、日本語の声をネパール語の文にしないか（置き換えの線には入れていない）
                 print(f'{name}: 日本語の声に何か書いた {100 * sum(r["chars"] > 0 for r in foreign) / len(foreign):.1f}%（{len(foreign)} 本）')

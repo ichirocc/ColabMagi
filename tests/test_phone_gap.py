@@ -123,6 +123,29 @@ def test_word_sets_count_the_key_word(tmp_path):
     assert len(items) == 4 and out['a']['hits'] == 4 and out['b']['hits'] == 0 and out['a']['by_dir']['ja->ne'] == '1/1'
 
 
+def test_back_translation_finds_unknown_words(tmp_path, monkeypatch):
+    """draw の行に back があれば、訳を元の言語へもう一度訳した文も書き出す（用語のヒントは付けない）。"""
+    import shutil
+    shutil.copy(os.path.join(HERE, '..', 'pipeline', 'reboot_v2_rules.json'), tmp_path)
+    rows = [{'src_lang': 'ja', 'tgt_lang': 'ne', 'source': '蛙です。', 'gloss': [['蛙', 'भ्यागुतो']], 'back': True}, {'src_lang': 'ja', 'tgt_lang': 'vi', 'source': '雨です。'}]
+    with open(tmp_path / 'draw_sources.jsonl', 'w', encoding='utf-8') as f:
+        f.writelines(json.dumps(r, ensure_ascii=False) + '\n' for r in rows)
+    asked = []
+
+    class Fake:
+        def __init__(self, *a, **k):
+            pass
+
+        def translate(self, prompts, max_new, log=None, draw=0):
+            asked.append(prompts)
+            return [f'訳{len(asked)}-{i}' for i in range(len(prompts))]
+    monkeypatch.setattr(Q, 'Llama', Fake)
+    out = tmp_path / 'out.jsonl'
+    assert Q.gen([str(tmp_path), 'm.gguf', 'none', 'app', str(out), *(f'{k}=0' for k in Q.SETS if k != 'draw'), 'draw=9']) == 0
+    assert [json.loads(x) for x in open(out, encoding='utf-8')] == [{'id': 'draw:0', 'pred': '訳1-0', 'back': '訳2-0'}, {'id': 'draw:1', 'pred': '訳1-1'}]
+    assert asked[0][0] == P._app_prompt('ja', 'ne', '蛙です。', [['蛙', 'भ्यागुतो']]) and asked[1] == [P._app_prompt('ne', 'ja', '訳1-0', [])]
+
+
 def test_many_translations_of_training_sentences(tmp_path):
     """draw = 学習用の文を何通りも訳す。貪欲と抽選の選び方は TPU の学習（RANK）と同じで、文は保管場所から届く。"""
     import shutil

@@ -5,6 +5,7 @@
 name: ASR の Stage 3 用データ作り（Kaggle CPU）
 on:
   push:
+    branches: ['claude/project-thread-eqbu74']      # main に入れたときに、勝手に始まらないように
     paths: ['asr/RLDATA']
   workflow_dispatch:
     inputs:

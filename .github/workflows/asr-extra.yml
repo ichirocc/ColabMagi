@@ -4,6 +4,7 @@
 name: 長い録音を切り分けて学習に足す（Kaggle CPU）
 on:
   push:
+    branches: ['claude/project-thread-eqbu74']      # main に入れたときに、勝手に始まらないように
     paths: ['asr/EXTRA']
   workflow_dispatch:
 concurrency: magi-asr-extra

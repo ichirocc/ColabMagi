@@ -10,6 +10,7 @@
 name: ASR の誤りの書き出し（Kaggle CPU・暗号化して受け渡し）
 on:
   push:
+    branches: ['claude/project-thread-eqbu74']      # main に入れたときに、勝手に始まらないように
     paths: ['asr/MINE']
   workflow_dispatch:
     inputs:

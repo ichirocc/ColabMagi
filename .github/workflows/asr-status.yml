@@ -3,6 +3,7 @@
 name: ASR の状態確認（Kaggle）
 on:
   push:
+    branches: ['claude/project-thread-eqbu74']      # main に入れたときに、勝手に始まらないように
     paths: ['asr/STATUS']
   workflow_dispatch:
 env:

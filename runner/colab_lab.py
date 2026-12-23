@@ -5,7 +5,7 @@
 計画は tools/colab_lab.json（書き方は tools/tpu_train.json と同じ。1 台なので、条件は 1 つずつ順に動く）。動いている間に足した計画も拾う。
 材料は保管場所から取り、本番には触れない。run が終わるたびに、次の 2 つを保管場所に足す（書く間だけ、取り込みと同じ短い札を立てる）:
   lab_report.tar.gz                   点の表・開発用の問題の訳・実行の記録
-  adapter_try_lab_<順位>.safetensors   総合点が高い重み（計画の keep 個）。GitHub の CPU で判定にかけられる形
+  adapter_try_lab_<順位>.safetensors   総合点が高い重み（計画の keep 個）。GitHub の CPU で判定にかけられる形。計画に tag があれば lab の代わりに使う（前の回の候補を上書きしない）
 """
 from __future__ import annotations
 
@@ -33,7 +33,8 @@ def gather(dst: str) -> list:
     """保管場所に足すものを dst に作る。戻り値 = [(ファイル名, 総合点, run の id, 条件の名前), ...]（点の高い順）。"""
     import tpu_train as T
     runs = sorted(os.path.basename(os.path.dirname(p)) for p in glob.glob(f'{OUT}/*/result.json'))
-    top = [(f'adapter_try_lab_{i}.safetensors', score, rid, v['name']) for i, (score, rid, v) in enumerate(T.ranking(runs)[:T.read_plan().get('keep', 3)], 1)]
+    plan = T.read_plan()
+    top = [(f"adapter_try_{plan.get('tag', 'lab')}_{i}.safetensors", score, rid, v['name']) for i, (score, rid, v) in enumerate(T.ranking(runs)[:plan.get('keep', 3)], 1)]
     for fn, _, rid, name in top:
         shutil.copy2(f'{OUT}/{rid}/{name}/adapter_model.safetensors', f'{dst}/{fn}')
     with open(f'{OUT}/rank.json', 'w', encoding='utf-8') as f:

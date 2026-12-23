@@ -35,3 +35,13 @@ def test_keeps_the_best_weights_by_the_last_stage_of_each_condition(tmp_path, mo
     with tarfile.open(dst / L.REPORT) as t:
         assert {'log_r1.txt', 'rank.json', 'r1/result.json', 'r2/result.json'} <= set(t.getnames())
     assert all(store._match(f, store.KEEP_PATTERNS) for f in os.listdir(dst))   # 保管場所に入る名前だけ
+    monkeypatch.setattr(T, 'read_plan', lambda: {'keep': 1, 'tag': 'hint'})
+    assert [f for f, *_ in L.gather(str(dst))] == ['adapter_try_hint_1.safetensors'] and (dst / 'adapter_try_lab_1.safetensors').exists()   # 前の回の候補は残る
+
+
+def test_a_run_can_start_from_a_candidate_in_the_store(monkeypatch):
+    monkeypatch.setattr(T, 'WORK', '/w')
+    monkeypatch.setattr(T, 'OUT', '/o')
+    assert T.adapter_path('try:lab_6') == '/w/adapter_try_lab_6.safetensors'
+    assert T.adapter_path('adapter_production_current') == '/w/adapter_production_current/adapter_model.safetensors'
+    assert T.adapter_path('k5/digits') == '/o/k5/digits/adapter_model.safetensors'

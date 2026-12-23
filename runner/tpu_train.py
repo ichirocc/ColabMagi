@@ -1202,8 +1202,7 @@ class Session:
     def start_lora(self, v: dict) -> dict:
         if v['init'] == 'new':
             return self.M.lora_init(v['seed'])
-        x = self.M.lora_load(os.path.join(WORK if v['init'] == 'adapter_production_current' else OUT, v['init'], 'adapter_model.safetensors'))
-        return self.M.lora_mix([(x, v['scale'])])[0]
+        return self.M.lora_mix([(self.M.lora_load(adapter_path(v['init'])), v['scale'])])[0]
 
     def reference(self) -> dict:
         """物差し: 本番・元のモデル・本番を弱めたもの・前回の Phase 1（GPU で学習したもの）の点。1 回だけ測る。"""
@@ -1255,6 +1254,13 @@ class Session:
         if v is not self.pad[-1] or len(self.vs) == self.c.n:
             log(f"[mix] {v['name']}: 残った割合 {kept:.4f}")
         return l
+
+
+def adapter_path(init: str) -> str:
+    """続きから学ばせる重みの場所: adapter_production_current（本番）・<run>/<条件>（この機械での学習）・try:<名前>（保管場所の候補）。"""
+    if init.startswith('try:'):
+        return os.path.join(WORK, f'adapter_try_{init[4:]}.safetensors')
+    return os.path.join(WORK if init == 'adapter_production_current' else OUT, init, 'adapter_model.safetensors')
 
 
 def best_pair(hyps: list, by: str, gap: float) -> tuple | None:

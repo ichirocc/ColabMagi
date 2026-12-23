@@ -16,6 +16,7 @@ import glob
 import json
 import math
 import os
+import re
 import sys
 import time
 
@@ -70,13 +71,14 @@ def build_entries(data: str, silence_frac: float, tts_frac: float, seed: int, li
 
 
 def build_entries_rl(data: str, rl_data: str, seed: int, replay_frac: float = 0.5, neg_frac: float = 0.15,
-                     silence_frac: float = 0.05, limit: int | None = None, extra: str = '', fleurs_rep: int = 1):
+                     silence_frac: float = 0.05, limit: int | None = None, extra: str = '', fleurs_rep: int = 1, count: str = ''):
     """Stage 3（仕上げ）の混ぜ方。新しい文（rl_pos: 介護の文と用語の合成音声）だけで学習すると、実音声の精度が落ちる
     （分野への寄りすぎ）。そこで Stage 1 の実音声を replay_frac ぶん混ぜ続ける（合成は実音声の 1 倍以下 ＝ 上限 4 倍の内側）。
       rl_pos  全部
       rl_neg  「何も書かないのが正しい」音（日本語・雑音）。全体の neg_frac まで
       real    Stage 1 の実音声（全体の replay_frac）。自然な声の文（FLEURS）は全部を fleurs_rep 回、残りの枠を短い読み上げから無作為に
-      silence その場で作る環境音（全体の silence_frac）"""
+      silence その場で作る環境音（全体の silence_frac）
+    count: 数を言う声（num_data.py の出力）。あれば、その全部と同じ本数の介護の文を rl_pos の代わりにし、短い読み上げからは数字のある録音を先に全部入れる"""
     rng = np.random.default_rng(seed)
     root = f'{rl_data}/shards'
     pos = am.read_manifest(f'{rl_data}/manifests/rl_pos.jsonl', root=root)
@@ -86,8 +88,15 @@ def build_entries_rl(data: str, rl_data: str, seed: int, replay_frac: float = 0.
     short = [e for e in real if e.get('src') != 'fleurs_train']
     if not pos:
         raise SystemExit(f'Stage 3 のデータがありません: {rl_data}/manifests/rl_pos.jsonl')
+    num = []
+    if count:
+        said = am.read_manifest(f'{count}/manifests/train_count.jsonl', root=f'{count}/shards')
+        pos = said + [pos[i] for i in rng.permutation(len(pos))[:len(said)]]
+        num = [e for e in short if re.search('[०-९]', e['text'])]
+        short = [e for e in short if not re.search('[०-९]', e['text'])]
     if limit and limit < len(pos):  # 試し用: 自然な声の文も同じ割合で減らす（混ざり方を変えない）
         natural = [natural[i] for i in rng.permutation(len(natural))[:len(natural) * limit // len(pos)]]
+        num = num[:len(num) * limit // len(pos)]
         pos = [pos[i] for i in rng.permutation(len(pos))[:limit]]
     rest = max(1e-6, 1 - replay_frac - neg_frac - silence_frac)
     total = len(pos) / rest
@@ -95,10 +104,12 @@ def build_entries_rl(data: str, rl_data: str, seed: int, replay_frac: float = 0.
     if len(neg) > n_neg:
         neg = [neg[i] for i in rng.permutation(len(neg))[:n_neg]]
     natural = [natural[i] for i in rng.permutation(len(natural))[:n_real]]
-    real = natural + [short[i] for i in rng.permutation(len(short))[:n_real - len(natural)]]
+    real = (natural + num)[:n_real]
+    real += [short[i] for i in rng.permutation(len(short))[:n_real - len(real)]]
     sil = [{'silence': int(s), 'dur': float(d), 'text': '', 'src': 'silence'}
            for s, d in zip(rng.integers(0, 2**31 - 1, n_sil), rng.uniform(0.6, 8.0, n_sil))]
-    return pos + neg + real + sil, {'rl_pos': len(pos), 'rl_neg': len(neg), 'real_replay': len(real), 'fleurs': len(natural), 'silence': n_sil}
+    return pos + neg + real + sil, {'rl_pos': len(pos), 'rl_neg': len(neg), 'real_replay': len(real), 'fleurs': len(natural), 'silence': n_sil,
+                                    **({'count_voice': sum(e.get('src') == 'tts_count' for e in pos), 'count_real': len(num)} if count else {})}
 
 
 def probe_batch_sec(model, enc_top, head, tok_vocab: int, candidates, vram_frac: float, reserve: int = 0) -> float:
@@ -193,6 +204,7 @@ def main():
     ap.add_argument('--extra-data', default='', help='long_clips.py の出力（長い録音を切り分けた学習データ）。無ければ空')
     ap.add_argument('--fleurs-rep', type=int, default=1, help='FLEURS（自然な声の文）を 1 周に何回聞かせるか')
     ap.add_argument('--rl-data', default='', help='Stage 3: rl_data.py の出力。指定すると混ぜ方が Stage 3 用になる')
+    ap.add_argument('--count-data', default='', help='数を言う声（num_data.py の出力）。--rl-data と一緒に使う')
     ap.add_argument('--rl-replay-frac', type=float, default=0.5, help='Stage 3: 実音声（Stage 1 のデータ）を混ぜ続ける割合')
     ap.add_argument('--rl-neg-frac', type=float, default=0.15, help='Stage 3: 何も書かないのが正しい音の割合')
     ap.add_argument('--grpo', action='store_true', help='Stage 3b: 報酬つきの学習（仕様書 §4.3。asr/grpo.py）。--rl-data と一緒に使う')
@@ -348,7 +360,7 @@ def main():
 
     if a.rl_data:
         entries, mix = build_entries_rl(a.data, a.rl_data, a.seed, a.rl_replay_frac, a.rl_neg_frac, limit=a.limit or None,
-                                        extra=a.extra_data, fleurs_rep=a.fleurs_rep)
+                                        extra=a.extra_data, fleurs_rep=a.fleurs_rep, count=a.count_data)
     else:
         entries, mix = build_entries(a.data, a.silence_frac, a.tts_frac, a.seed, a.limit or None,
                                      drop_voices=set(a.drop_voice.split(',')) - {''}, extra=a.extra_data, fleurs_rep=a.fleurs_rep)
@@ -358,9 +370,10 @@ def main():
         entries = [e for e in entries if not am.unknown_chars(tok, e.get('text') or '')]
         mix['unknown_chars_dropped'] = n0 - len(entries)
     log('学習データ:', mix, f'合計 {sum(e["dur"] for e in entries) / 3600:.1f} 時間')
-    val = am.read_manifest(f'{a.data}/manifests/eval_explore.jsonl')
-    if a.val_limit:
-        val = val[:a.val_limit]
+    val = am.read_manifest(f'{a.data}/manifests/eval_explore.jsonl')[:a.val_limit or None]
+    if a.count_data:  # 数の学習では、数の文（探索側）も一緒に測って、いちばん良い所を選ぶ
+        val += [e for e in am.read_manifest(f'{a.count_data}/manifests/eval_count.jsonl', root=f'{a.count_data}/shards')
+                if e['side'] == 'explore'][:a.val_limit or None]
     shard_root = f'{a.data}/shards'
 
     world = a.devices if cuda else 1

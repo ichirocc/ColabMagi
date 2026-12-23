@@ -80,7 +80,7 @@ class Kaggle:
             return 0, 'complete'
         if a[:2] == ('kernels', 'output'):
             os.makedirs(p, exist_ok=True)
-            open(f'{p}/{"rl" if name.endswith("rl") else "prep"}_report.json', 'w').write('{}')
+            open(f'{p}/{"rl" if name.endswith("rl") else "extra" if name.endswith("extra") else "prep"}_report.json', 'w').write('{}')
             return 0, ''
         if a[1] == 'list':
             return 0, '\n'.join(f'u/{d},x' for d in os.listdir(self.box))

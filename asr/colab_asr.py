@@ -633,7 +633,7 @@ def run(max_hours: float, sha: str, use_drive: bool = True, after: str = '') -> 
         # 4) 学習データ（Kaggle のデータ準備ノートブックの出力）を Colab のディスクへ。最後まで届いた印（FETCHED）が無ければ続きから取る
         #    （prep_report.json は音声より先に届くので、それだけでは揃ったと言えない）
         for slug, what, must in ((ka.DATA_SLUG, '学習データ（約 10GB）', 'prep_report.json'),
-                                 (ka.EXTRA_SLUG, '長い録音を切り分けたデータ（約 0.5GB）', 'extra_report.json'),
+                                 (ka.EXTRA_SLUG, '長い録音を切り分けたデータと、数を言う声（約 1GB）', 'extra_report.json'),
                                  (ka.RL_SLUG, 'Stage 3 用データ（約 2GB）', 'rl_report.json')):
             d, tq = f'{KIN}/{slug}', time.time()
             if os.path.exists(f'{d}/{FETCHED}'):
@@ -645,7 +645,7 @@ def run(max_hours: float, sha: str, use_drive: bool = True, after: str = '') -> 
                 open(f'{d}/{FETCHED}', 'w').close()
                 rep = json.load(open(f'{d}/{must}'))  # どの版で学んだかを、記録に残す（作り直しの前か後か）
                 log(f'📥 取り込み完了（{time.time() - tq:.0f} 秒・作成 {rep.get("finished", "?")} UTC）', json.dumps(rep.get('counts') or {}, ensure_ascii=False)[:300])
-            elif slug == ka.DATA_SLUG or (ka.NATIVE and slug == ka.RL_SLUG):  # もとからネパール語のモデルは、Stage 3 から始める
+            elif slug == ka.DATA_SLUG or ka.NATIVE:  # もとからネパール語のモデルは、Stage 3 から始める（どのデータも要る）
                 raise RuntimeError(f'{what}を取り込めませんでした: {why}')
             else:  # Stage 3 用データが無ければ Stage 1 の判定までで終わり、切り分けたデータが無ければ今までのデータだけで学ぶ
                 log(f'ℹ️ {what}は取り込めませんでした（無しで進めます）:', why[-200:])

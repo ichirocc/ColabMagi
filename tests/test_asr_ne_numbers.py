@@ -16,3 +16,42 @@ def test_never_throws():
     s = 'एक सय ' * 600
     assert ne_numbers.normalize(s) == s
     assert ne_numbers.normalize('सत्तरी ' * 20000).startswith('70 70 ')
+
+
+def test_label_form_comes_back_in_the_app():
+    """学習の正解文の数の書き方（1 つの言葉に 1 つの数字）は、アプリの数の直しで元の数に戻る。"""
+    from asr import label_fix, textnorm as tn
+    for v in [*range(0, 2300), *range(2300, 1_000_000, 997)]:
+        for raw in (str(v), f'{v:,}', *([f'{v}.5'] if v < 1000 else [])):   # 1000 以上の小数は、アプリがつなげない（介護では出ない）
+            assert ne_numbers.normalize(tn.label(raw)) == raw.replace(',', ''), raw
+    assert tn.label('सन् 1990 मा 6,500') == 'सन् १९ सय ९० मा ६ हजार ५ सय' and tn.label('अगस्ट २०११मा') == 'अगस्ट २ हजार ११ मा'
+    assert tn.label('9:30 बजे') == '९ ३० बजे' and tn.label('००७') == '००७' and tn.label('१९४५१९५०') == '१९४५१९५०'   # 読み方が決まらないものは変えない
+    assert tn.label('गर्‍यो, छ।') == tn.normalize('गर्‍यो, छ।')
+    fix = label_fix.from_texts(['जम्मा 6,500 जना', 'तापक्रम 37.5 छ', 'सबै ठिक छ'])
+    assert fix == {'जम्मा ६ ५०० जना': 'जम्मा ६ हजार ५ सय जना', 'तापक्रम ३७ ५ छ': 'तापक्रम ३७ दशमलव ५ छ'}
+    assert tn.repair('२५० ग्राम') == '२ सय ५० ग्राम' == tn.repair(tn.repair('२५० ग्राम'))                              # 表に無くても、規則で直る
+
+
+def test_comparable_ignores_only_how_numbers_are_written():
+    for a, b in (('सन् १९९० मा', 'सन् १९ सय ९० मा'), ('दुई पटक', '२ पटक'), ('२०११मा', '२ हजार ११ मा'), ('दश वटा', '१० वटा')):
+        assert ne_numbers.comparable(a) == ne_numbers.comparable(b)
+    for a, b in (('२ सय १', '२००१'), ('३५ डिग्री', '३५ दशमलव ४ डिग्री'), ('दुई पटक', '३ पटक')):
+        assert ne_numbers.comparable(a) != ne_numbers.comparable(b)
+
+
+def test_number_sentences_for_training():
+    """数を言わせる台本: 声に言わせる文と正解の数が同じで、評価の文は入らず、1〜99 のどの数の言葉も十分に出る。"""
+    import collections
+
+    import pytest
+    pytest.importorskip('numpy')
+    from asr import ne_count, num_data, textnorm as tn
+    rows = num_data.texts()
+    plain = {w: str(v) for v, ws in num_data.WAYS.items() for w in ws}
+    seen = collections.Counter(plain[w] for _, say, _ in rows for w in say.split() if w in plain)
+    assert len(rows) > 3500 and min(seen[str(v)] for v in range(100)) >= 15
+    assert not {tn.normalize(t) for _, t in ne_count.say()} & {tn.normalize(say) for _, say, _ in rows}
+    for _, say, label in rows:
+        digits = ' '.join({'एक': 'एक'}.get(w) or tn.normalize(plain.get(w, w)) if w != 'छ' else w for w in say.split())
+        a, b = ne_count.numbers(digits), ne_count.numbers(label)
+        assert a == b or 'छ' in say.split(), (say, label, a, b)

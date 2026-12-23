@@ -65,7 +65,7 @@ def edit(src: str) -> str:
     swap('layers < FULL and best > 0.20', 'layers < FULL')
     swap("'--out', cand_eval, '--prev', prev_eval]", "'--out', cand_eval, '--prev', prev_eval, '--limit', '48']")
     swap("'--prev-out', prev3]", "'--prev-out', prev3, '--limit', '48']")
-    swap("f'{ADOPTED}/model.ckpt'] + extra + more\n", f"f'{{ADOPTED}}/model.ckpt'] + extra + more + {SHORT3!r}\n")
+    swap("f'{ADOPTED}/model.ckpt'] + extra + count_args + more\n", f"f'{{ADOPTED}}/model.ckpt'] + extra + count_args + more + {SHORT3!r}\n")
     i = src.rindex('sys.exit(0)')
     return src[:i] + "shutil.rmtree(f'{OUT}/store', ignore_errors=True)\n" + src[i:]
 
@@ -91,7 +91,7 @@ def show(out: str) -> int:
     done = {'GPU で損失と最適化が動く': '✅ GPU の試運転' in text, '12 層に増やす': '🔧 学習する層を 6 -> 12' in text,
             '保存して止めて、続きから': bool(re.search(r'⏯️ 再開: epoch', text)) and '📐 重みの平均を使います（続きから' in text,
             '全 24 層に増やす': '🔧 学習する層を 12 -> 24' in text, '合否判定': bool(res.get('decision')),
-            '仕上げの学習 1': isinstance((res.get('stage3') or {}).get('s3a'), dict), '仕上げの学習 2': isinstance((res.get('stage3') or {}).get('s3b'), dict)}
+            **{f'仕上げの学習 {n}': isinstance((res.get('stage3') or {}).get(n), dict) for n, _ in ka.S3_ARGS}}
     print('かかった時間', res.get('elapsed_h', '?'), '時間 / エラー', str(res.get('error', 'なし'))[:300])
     for k, v in done.items():
         print('✅' if v else '❌', k)

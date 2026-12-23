@@ -27,6 +27,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from asr import textnorm  # noqa: E402
+from asr.ne_numbers import comparable  # noqa: E402
 
 SETS = ['eval_explore', 'eval_care2', 'eval_short', 'eval_silence', 'eval_noise', 'eval_foreign']
 
@@ -97,9 +98,10 @@ def measure(recog, data: str, rl: str, limit: int = 0) -> list[dict]:
         t, audio = time.time(), am.ShardAudio(ents, f'{data}/shards', None, train=False)
         hyps, _ = ev.recognize(recog, [audio.audio(i) for i in range(len(ents))], tag=name)
         for i, (e, h) in enumerate(zip(ents, hyps)):
-            d, n = textnorm.cer_counts(e['text'], h)
+            want, got = comparable(e['text']), comparable(h)
+            d, n = textnorm.cer_counts(want, got)
             hits = [y for _, y in textnorm.term_hits_v2(e['text'], h)] if name == 'eval_care2' else []
-            rows.append({'set': name, 'i': i, 'd': d, 'n': n, 'wrote': int(bool(h)), 'exact': int(h == e['text']), 'terms': [sum(hits), len(hits)]})
+            rows.append({'set': name, 'i': i, 'd': d, 'n': n, 'wrote': int(bool(h)), 'exact': int(got == want), 'terms': [sum(hits), len(hits)]})
         print(name, len(ents), '本', f'{time.time() - t:.0f} 秒', flush=True)
     return rows
 

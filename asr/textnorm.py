@@ -8,6 +8,7 @@ import re
 import unicodedata
 
 _DEV_DIGITS = str.maketrans('0123456789', '०१२३४५६७८९')
+_ASCII_DIGITS = str.maketrans('०१२३४५६७८९', '0123456789')
 # 句読点・記号は読み上げないので空白にする（। ॥ も）
 _DROP = re.compile(r'[\u0964\u0965\u00a0"“”‘’\'`´,.;:!?¡¿()\[\]{}<>«»…\-–—_/\\|*#@&%^~+=]')
 # ZWJ/ZWNJ（字形を指定するだけの見えない文字）は表記ゆれの元なので「詰めて」消す。12-21 までは空白に置き換えていたため、
@@ -29,6 +30,43 @@ def normalize(text: str) -> str:
     return _RA_YA.sub('र्', _SPACE.sub(' ', t).strip())
 
 
+_SCALES = ((10_000_000, 'करोड'), (100_000, 'लाख'), (1000, 'हजार'), (100, 'सय'))
+_DIGIT_EDGE = re.compile('(?<=[0-9०-९])(?=[\u0904-\u0963])|(?<=[\u0904-\u0963])(?=[0-9०-९])')
+_NUMBER = re.compile(r'(?<![\d.,:/])(\d{1,3}(?:,\d{2,3})+|\d+)(?:\.(\d{1,2}))?(?![\d,.:/]*\d)')
+
+
+def spoken_numbers(text: str) -> str:
+    """学習の正解文の数を、声で言うとおりの並びにする: 6,500 → 6 हजार 5 सय、120 → 1 सय 20、1990 → 19 सय 90、37.5 → 37 दशमलव 5。
+    1 つの言葉に 1 つの数字だけが対応するので、0 の数をまちがえたり、小数点が消えたりしない（12-23 に見つけた誤り: 6,500 が「6 500」、37.5 が
+    「37 5」という正解で学習していて、公開したモデルは 40,000 を 4000、35.4 を 35、201 を 2001 と書いた）。アプリの数の直し（NeNumberNormalizer）が
+    「1 सय 20」を 120 に、「37 दशमलव 5」を 37.5 に戻す。
+    1100〜1999 は、桁区切りが無ければ年の読み方（सत्र सय पचपन्न）。FLEURS の録音 60 本で、ほかの読み方は無かった。
+    変えないもの: 時刻や比（9:30、3/2）、0 で始まる数、8 桁以上（年が 2 つ続いたもの）。"""
+    def say(m):
+        whole, dec, out = m[1].replace(',', ''), m[2], []
+        if len(whole) > 7 or whole[0] == '0' and len(whole) > 1:
+            return m[0]
+        n = int(whole)
+        for size, name in _SCALES[3:] if 1100 <= n < 2000 and ',' not in m[1] else _SCALES:
+            if n >= size:
+                out += [str(n // size), name]
+                n %= size
+        if n or not out:
+            out.append(str(n))
+        return ' '.join(out + (['दशमलव', dec] if dec else []))
+    return _NUMBER.sub(say, unicodedata.normalize('NFC', text or '').translate(_ASCII_DIGITS))
+
+
+def apart(text: str) -> str:
+    """数字と、すぐ前後の字を離す（2011मा → 2011 मा、ए330 → ए 330）。"""
+    return _DIGIT_EDGE.sub(' ', text or '')
+
+
+def label(raw: str) -> str:
+    """原文から、学習の正解文を作る。数字に付いた語尾は離す（2011मा → २ हजार ११ मा）。付いたままだと、アプリが 2011 につなげられない。"""
+    return normalize(spoken_numbers(apart(raw)))
+
+
 def normalize_v1(text: str) -> str:
     """12-21 までの正規化（ZWJ/ZWNJ を空白にしていた）。保存済みラベルの直し表を作るためだけに残す。"""
     t = unicodedata.normalize('NFC', text or '')
@@ -43,7 +81,7 @@ _LABEL_FIX: dict | None = None
 def repair(text: str) -> str:
     """古い正規化で保存したラベル（データ準備の出力）を、今の正規化に合わせて直す。
     1) 直し表（label_fix.py が公開の原文から作る「古いラベル → 正しいラベル」。環境変数 ASR_LABEL_FIX の json）があれば引く
-    2) 無くても、いちばん多い割れ方「र् य」（गर्‍यो・पर्‍यो・पुर्‍याउन など）は規則で戻す
+    2) 無くても、いちばん多い割れ方「र् य」（गर्‍यो・पर्‍यो・पुर्‍याउन など）と、数の書き方（label）は規則で直す
        （本当に「र्」で終わる語の次に「य」で始まる語が来る例は OpenSLR54・FLEURS・アプリの言い回し集に 0 件）"""
     global _LABEL_FIX
     if _LABEL_FIX is None:
@@ -57,7 +95,7 @@ def repair(text: str) -> str:
     if not text:
         return text
     t = _LABEL_FIX.get(text)
-    return t if t is not None else _RA_YA.sub('र्', text)
+    return t if t is not None else label(text)
 
 
 def is_speakable_nepali(text: str) -> bool:

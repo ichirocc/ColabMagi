@@ -9,6 +9,8 @@
 """
 from decimal import Decimal
 
+from asr.textnorm import apart
+
 WORDS = [
     ('एघार', 11),
     ('बाह्र', 12),
@@ -144,6 +146,13 @@ for _w, _v in SMALL:
 SCALE_WORDS = ('करोड', 'लाख', 'हजार', 'सय')
 SCALE_VALUES = (10000000, 100000, 1000, 100)
 HUNDRED, LIMIT = Decimal(100), Decimal('1e15')
+
+
+def comparable(text: str) -> str:
+    """評価で比べる形（正解と認識結果の両方に当てる）: アプリの数の直しのあと、1〜10 は言葉にそろえ（2 = दुई）、数字に付いた語尾は離す
+    （11मा = 11 मा）。どちらで書いてもアプリでは同じ意味なので、誤りに数えない。"""
+    one = {str(v): w for w, v in reversed(SMALL)} | {'दश': 'दस'}
+    return ' '.join(one.get(w, w) for w in normalize(apart(text)).split())
 
 
 def normalize(text):

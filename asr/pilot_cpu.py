@@ -32,7 +32,7 @@ def rate(row: dict, key: str) -> float | None:
 
 def table(a: dict, b: dict) -> list[str]:
     out = []
-    for name, key, what in (('eval_confirm', 'cer_app', '自然な声の文（FLEURS test）の文字の誤り'), ('eval_care2', 'cer', '介護の文の文字の誤り'),
+    for name, key, what in (('eval_confirm', 'cer', '自然な声の文（FLEURS test）の文字の誤り'), ('eval_care2', 'cer', '介護の文の文字の誤り'),
                             ('eval_care2', 'term_recall', '介護の言葉が正しい割合'), ('eval_short', 'exact', '短い言葉が完全に正しい割合'),
                             ('eval_silence', 'hallucination_rate', '無音に書いた割合'), ('eval_noise', 'hallucination_rate', '本物の雑音に書いた割合'),
                             ('eval_foreign', 'hallucination_rate', '日本語の声に書いた割合')):
@@ -44,7 +44,7 @@ def table(a: dict, b: dict) -> list[str]:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument('--stage', default='s3a', choices=[n for n, _ in ka.S3_ARGS])
+    ap.add_argument('--stage', default='s3a', choices=[n for n, _ in ka.S3_ALL])
     ap.add_argument('--weights', default='', help='出発点にする、保管場所の adopted/ の重み（model = いま採用中、before_s3b = 3b の前）。空 = 学習前のモデル')
     ap.add_argument('--lr-enc', required=True)
     ap.add_argument('--lr-head', required=True)
@@ -75,7 +75,7 @@ def main() -> None:
         run('eval_asr.py', '--model', f'nemo:{start}', '--out', f'{a.work}/before.json', *measure)
     else:
         run('eval_asr.py', '--model', 'base:', '--save', start, '--out', f'{a.work}/before.json', *measure)
-    args = ka.with_args(dict(ka.S3_ARGS)[a.stage], {'--lr-enc': a.lr_enc, '--lr-head': a.lr_head, '--epochs': '1', '--batch-sec': a.batch_sec, '--limit': a.limit,
+    args = ka.with_args(dict(ka.S3_ALL)[a.stage], {'--lr-enc': a.lr_enc, '--lr-head': a.lr_head, '--epochs': '1', '--batch-sec': a.batch_sec, '--limit': a.limit,
                               '--val-every': '300', '--val-limit': '120', '--save-every': '100000', '--workers': '1'})
     run('train_asr.py', '--ckpt-dir', f'{a.work}/ck', '--rl-data', a.rl, '--extra-data', a.extra, '--init-from', start, *args, *a.more.split())
     lines = open(f'{a.work}/log.txt', encoding='utf-8', errors='replace').read().split('\n')

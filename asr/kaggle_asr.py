@@ -97,7 +97,7 @@ DATA_SLUG = 'magi-asr-ne-data'
 GPU_SLUG = 'magi-asr-ne-gpu'
 CPU_SLUG = 'magi-asr-ne-cpu'  # 誤りの書き出し（CPU。GPU 枠を使わない）
 RL_SLUG = 'magi-asr-ne-rl'    # Stage 3（仕上げ・強化学習）用のデータ作り（CPU）。データ準備（magi-asr-ne-data）とは別の出力
-EXTRA_SLUG = 'magi-asr-ne-extra'  # 12 秒を超えて使っていなかった録音を切り分けた学習データ（CPU。long_clips.py）
+EXTRA_SLUG = 'magi-asr-ne-extra'  # 12 秒を超えて使っていなかった録音を切り分けた学習データ（CPU。long_clips.py）と、数を言う声（num_data.py）
 STORE_SLUG = 'magi-asr-store-indic' if NATIVE else 'magi-asr-store'
 TRANSLATION_STORE = 'magi-store'  # 読み取り専用（介護文のネパール語側を TTS 原稿にする）
 INDIC_NE = 'https://huggingface.co/OpenVoiceOS-Model-Exports/ai4bharat-indicconformer-ne-onnx/resolve/main'
@@ -227,7 +227,7 @@ GPU_ENTRY = COMMON + r'''
 BUDGET_H = __BUDGET_H__
 EXPECT_STORE = __EXPECT_STORE__     # True: 保管場所に前回の続きがあるはず（無ければ最初からやり直さずに止める）
 NATIVE = __NATIVE__                 # 元モデルが、もとからネパール語のモデルか（進め方の違いは kaggle_asr.py の NATIVE の説明）
-FULL, FULL_ARGS, S3_ARGS = __FULL__  # 全部の層の数 / 全部の層を学ぶ段の設定 / 仕上げの 2 つの段の設定
+FULL, FULL_ARGS, S3_ARGS = __FULL__  # 全部の層の数 / 全部の層を学ぶ段の設定 / これから学ぶ仕上げの段の設定
 STORE_OUT = f'{OUT}/store'          # → Actions が magi-asr-store の新バージョンにする
 STATE = f'{STORE_OUT}/state'        # 再開用（last.ckpt / best.ckpt / train_state.json）
 ADOPTED = f'{STORE_OUT}/adopted'    # 採用モデル（学習済み部分＋評価結果）
@@ -474,6 +474,10 @@ try:
             ex[0] = shutil.copytree(ex[0], '/tmp/asr_extra', dirs_exist_ok=True)
         extra = ['--extra-data', ex[0]]
         targs_s1 += extra
+    count = f'{ex[0]}/count' if ex and os.path.exists(f'{ex[0]}/count/count_report.json') else ''  # 数を言う声と、数の評価セット
+    if not count and any(name == 's3n' for name, _ in S3_ARGS):
+        raise RuntimeError('数の学習データ（magi-asr-ne-extra の count）がありません')
+    count_args = ['--count-data', count] if count else []
     if os.path.exists(f'{STATE}/LAYERS'):
         targs_s1 = layer_args(targs_s1, int(open(f'{STATE}/LAYERS').read().strip()))
     status = train_loop(STATE, targs_s1, deadline)
@@ -505,6 +509,8 @@ try:
     if rl and os.path.exists(f'{ADOPTED}/model.ckpt') and os.path.exists(f'{STATE}/DONE'):
         rl = rl[0]
         rl_id = json.load(open(f'{rl}/rl_report.json')).get('finished', '') + '|' + data_id
+        if count:
+            rl_id += '|' + json.load(open(f'{count}/count_report.json'))['finished']
         if shutil.disk_usage('/tmp').free > 12e9:
             shutil.copytree(rl, '/tmp/asr_rl', dirs_exist_ok=True)
             rl = '/tmp/asr_rl'
@@ -528,7 +534,7 @@ try:
                 break
             dl3 = T_START + (BUDGET_H - 0.75) * 3600  # 判定（2 モデル × 評価セット全部）に約 45 分残す
             targs = ['--vram-frac', '0.80', '--val-every', '400', '--save-every', '200', '--workers', '-1',
-                     '--rl-data', rl, '--init-from', f'{ADOPTED}/model.ckpt'] + extra + more
+                     '--rl-data', rl, '--init-from', f'{ADOPTED}/model.ckpt'] + extra + count_args + more
             st3 = train_loop(S3, calmer(targs, S3), dl3)
             print(f'Stage 3 {name}: 学習 {st3}', flush=True)
             res['stage3'][name] = st3
@@ -540,7 +546,7 @@ try:
             cand3, prev3 = f'{STORE_OUT}/eval_{name}.json', f'{STORE_OUT}/eval_{name}_prev.json'
             rc, why = supervise([sys.executable, '-u', f'{W}/code/asr/eval_asr.py', '--data', data, '--base', base, '--rl-data', rl,
                                  '--model', f'nemo:{S3}/best.ckpt', '--out', cand3,
-                                 '--prev-model', f'nemo:{ADOPTED}/model.ckpt', '--prev-out', prev3],
+                                 '--prev-model', f'nemo:{ADOPTED}/model.ckpt', '--prev-out', prev3] + count_args,
                                 wall_ts=T_START + BUDGET_H * 3600, env=env)
             if rc != 0 or not os.path.exists(cand3):
                 print(f'⚠️ Stage 3 {name}: 判定が終わりませんでした rc={rc} {why}（次回やり直す）', flush=True)
@@ -738,15 +744,19 @@ EXTRA_ENTRY = COMMON + r'''
 try:
     os.makedirs(W, exist_ok=True)
     clone()
-    sh([sys.executable, '-m', 'pip', 'install', '-q', 'soundfile', 'scipy', 'onnx-asr', 'onnxruntime'])
+    sh([sys.executable, '-m', 'pip', 'install', '-q', 'soundfile', 'scipy', 'onnx-asr', 'onnxruntime', 'piper-tts>=1.7'])
     d = '/tmp/indic_ne'
     os.makedirs(d, exist_ok=True)
     for f in ('config.json', 'vocab.txt', 'model.int8.onnx'):
         sh(['curl', '-sSL', '--fail', '-o', f'{d}/{f}', f'__INDIC__/{f}'])
+    said = subprocess.Popen([sys.executable, '-u', f'{W}/code/asr/num_data.py', '--out', OUT])  # 数を言う声（切り分けと並べて作る）
     rc, why = supervise([sys.executable, '-u', f'{W}/code/asr/long_clips.py', '--out', OUT, '--model', d], wall_ts=T_START + 6 * 3600)
     if rc != 0:
         raise RuntimeError(f'切り分けが失敗 rc={rc} {why}')
     res['extra'] = json.load(open(f'{OUT}/extra_report.json'))
+    if said.wait(timeout=4 * 3600) != 0:
+        raise RuntimeError('数を言う声を作れませんでした')
+    res['count'] = json.load(open(f'{OUT}/count/count_report.json'))
     res['ok'] = True
 except BaseException as e:
     print('❌', repr(e), flush=True)
@@ -779,7 +789,14 @@ if NATIVE:
     # 学び直した設定（エンコーダ 1e-4・出力側 1e-3）の半分以下。自然な声の文（FLEURS）は 1 周に 3 回聞かせる
     S3_ARGS = (('s3a', ['--train-layers', '17', '--epochs', '4', '--lr-head', '2e-4', '--lr-enc', '5e-5', '--llrd', '0.9', '--warmup', '500',
                         '--fleurs-rep', '3', '--max-batch-sec', '480']),
-               ('s3b', ['--train-layers', '17', '--epochs', '1', '--lr-head', '5e-5', '--lr-enc', '5e-6', '--warmup', '100', '--grpo']))
+               ('s3b', ['--train-layers', '17', '--epochs', '1', '--lr-head', '5e-5', '--lr-enc', '5e-6', '--warmup', '100', '--grpo']),
+               # 数の学習（12-23）: 3a の採用モデルから、数を言う声と、数字のある録音を増やして短く学ぶ。FLEURS は 1 回ずつ（3a は同じ文を
+               # 繰り返して覚えてしまい、1.3 周を過ぎると自然な声の誤りが増えた）
+               ('s3n', ['--train-layers', '17', '--epochs', '2', '--lr-head', '1e-4', '--lr-enc', '3e-5', '--llrd', '0.9', '--warmup', '200',
+                        '--max-batch-sec', '360']))
+S3_ALL = S3_ARGS
+if NATIVE:  # 動かすのは、まだの段だけ（3a は採用、3b は不採用で済み）。済んだ段を残すと、データを作り直したときに、それも最初から学び直してしまう
+    S3_ARGS = tuple(x for x in S3_ALL if x[0] == 's3n')
 
 
 def _user() -> str:
@@ -946,7 +963,7 @@ def fetch_output(slug: str, dst: str, must: str, split: bool = True) -> str:
     split=False: 分けずに取る（Actions の機械は 1 本でも速い。何台も同時に動くので、Kaggle への問い合わせを増やさない）。
     戻り値: '' = 取れた / 取れなかった理由"""
     from concurrent.futures import ThreadPoolExecutor
-    for d in ('shards', 'manifests'):  # 同時に作ろうとすると kaggle コマンドが失敗することがある
+    for d in ('shards', 'manifests', 'count/shards', 'count/manifests'):  # 同時に作ろうとすると kaggle コマンドが失敗することがある
         os.makedirs(f'{dst}/{d}', exist_ok=True)
     with ThreadPoolExecutor(len(SPLIT)) as ex:
         got = list(ex.map(lambda p: _kaggle('kernels', 'output', f'{_user()}/{slug}', '-p', dst, '--page-size', '200', '--file-pattern', p, tries=2),

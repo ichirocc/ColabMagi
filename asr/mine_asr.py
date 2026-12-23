@@ -28,6 +28,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from asr import asr_model as am, eval_asr as ev, textnorm  # noqa: E402
+from asr.ne_numbers import comparable  # noqa: E402
 
 log = ev.log
 PRIVATE_SETS = {'eval_confirm'}  # 発話ごとの中身をデータ作りに渡さないセット
@@ -177,11 +178,11 @@ def main():
         hyps, ctc = ev.recognize(recog, arrays, tag='train_sample')
         rows = []
         for k, (e, h) in enumerate(zip(ents, hyps)):
-            d, n = textnorm.cer_counts(e['text'], h)
+            d, n = textnorm.cer_counts(comparable(e['text']), comparable(h))
             row = {'uid': uid(e), 'src': e.get('src'), 'dur': e.get('dur'), 'ref': e['text'], 'hyp': h, 'd': d, 'n': n}
             if ctc is not None:
                 row['hyp_ctc'] = ctc[k]
-                row['d_ctc'] = textnorm.cer_counts(e['text'], ctc[k])[0]
+                row['d_ctc'] = textnorm.cer_counts(comparable(e['text']), comparable(ctc[k]))[0]
             for key in ('voice', 'spk', 'style', 'short', 'sid'):
                 if key in e:
                     row[key] = e[key]
@@ -195,7 +196,7 @@ def main():
                 h2, _ = ev.recognize(rec2, arrays, tag='train_sample(second)')
                 for row, h in zip(rows, h2):
                     row['hyp2'] = h
-                    row['d2'] = textnorm.cer_counts(row['ref'], h)[0]
+                    row['d2'] = textnorm.cer_counts(comparable(row['ref']), comparable(h))[0]
                 summary['train_sample']['second'] = a.second.split(':')[0]
                 summary['train_sample']['cer2'] = sum(r['d2'] for r in rows) / max(1, sum(r['n'] for r in rows))
                 summary['train_sample']['sec2'] = round(time.time() - t, 1)

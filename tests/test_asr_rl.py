@@ -165,3 +165,40 @@ def test_resumed_download(monkeypatch):
             rl_data.Resumed([base + '/down'], len(data), tries=3).read(10)
     finally:
         srv.shutdown()
+
+
+def test_count_round_mix_and_gate(tmp_path):
+    """数の学習: 数を言う声は全部、介護の文は同じ本数、数字のある録音は先に全部。合否は、数が良くなれば採用、本物の声の数が悪くなれば不採用。"""
+    import collections
+    import json
+
+    import pytest
+    for x in ('numpy', 'soundfile', 'torch', 'scipy'):
+        pytest.importorskip(x)
+    from asr import eval_asr as ev, train_asr as ta
+
+    def put(root, name, rows):
+        (tmp_path / root / 'manifests').mkdir(parents=True, exist_ok=True)
+        (tmp_path / root / 'manifests' / name).write_text('\n'.join(json.dumps(
+            {'shard': 's', 'off': 0, 'len': 1, 'dur': 2.0, 'text': t.format(i), 'src': src}) for src, t, n in rows for i in range(n)))
+    put('base', 'train_real.jsonl', [('openslr54', 'कति {}', 50), ('openslr54', 'घर', 900), ('fleurs_train', 'नदी', 20)])
+    put('rl', 'rl_pos.jsonl', [('care', 'हात', 300)])
+    put('rl', 'rl_neg.jsonl', [('ja', '', 500)])
+    put('count', 'train_count.jsonl', [('tts_count', 'पल्स {}', 60)])
+    got, mix = ta.build_entries_rl(str(tmp_path / 'base'), str(tmp_path / 'rl'), 1, count=str(tmp_path / 'count'))
+    n = collections.Counter(e['src'] for e in got)
+    assert n == {'tts_count': 60, 'care': 60, 'ja': 60, 'fleurs_train': 20, 'openslr54': 180, 'silence': 20}
+    assert sum(e['text'].startswith('कति') for e in got) == 50 and mix['count_voice'] == 60 and mix['count_real'] == 50
+
+    ents = [{'text': 'ज्वरो ३७ दशमलव ५ छ', 'side': 'confirm'}, {'text': 'पल्स १ सय १० छ', 'side': 'confirm'}] * 20
+    real = [{'text': 'सन् १९ सय ९० मा', 'side': 'confirm'}] * 40
+
+    def res(count, plain):
+        return {'eval_confirm': ev.score_set('eval_confirm', real, plain), 'eval_silence': {'hallucination_rate': 0.0},
+                'eval_count': ev.score_set('eval_count', ents, count)}
+    old = res(['ज्वरो ३७ छ', 'पल्स ११० छ'] * 20, ['सन् १९९० मा'] * 40)                                     # 書き方が違うだけの年は、誤りに数えない
+    assert old['eval_confirm']['cer'] == 0 and old['eval_count']['by_side']['confirm']['numbers'] == 0.5
+    new = res([e['text'] for e in ents], [e['text'] for e in real])
+    assert ev.decide(new, old)['adopt'] and not ev.decide(old, old)['adopt'] and not ev.decide(old, new)['adopt']
+    bad = res([e['text'] for e in ents], [e['text'] for e in real[:38]] + ['सन् १९ सय ९१ मा'] * 2)
+    assert '数（本物の声）' in ev.decide(bad, old)['reason'].split('悪化: ')[1]

@@ -140,7 +140,7 @@ def main():
     with open(tsv, encoding='utf-8') as f:
         for p in (line.rstrip('\n').split('\t') for line in f):
             if len(p) >= 3:
-                info[p[1]] = (textnorm.normalize(p[2]), p[0])
+                info[p[1]] = (textnorm.label(p[2]), p[0])
     sw, rows, t0 = pd.ShardWriter(a.out), [], time.time()
     n = dict(long=0, trimmed=0, cut=0, no_safe_cut=0, too_long=0, bad_part=0)
     src_s = 0.0

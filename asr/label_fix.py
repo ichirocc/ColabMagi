@@ -4,7 +4,8 @@
 「गर् यो」と 2 語に割れた形で manifests に保存されている（OpenSLR54 の 942 文・FLEURS の 147 文）。データ準備をやり直すと
 学習途中のチェックポイントが使えなくなるので、公開されている原文（OpenSLR54 の utt_spk_text.tsv と FLEURS の tsv。どちらも
 小さい）から「古いラベル → 正しいラベル」の表を作り、読み込み時に直す（textnorm.repair が環境変数 ASR_LABEL_FIX の json を引く）。
-表が作れなくても、いちばん多い「र् य」の割れは textnorm の規則だけで直る。
+桁区切りと小数点を空白にしていた数（6,500 → 「6 500」、37.5 → 「37 5」）も、原文を見ないと戻せないので、この表で直す（12-23）。
+表が作れなくても、いちばん多い「र् य」の割れと、残りの数の書き方は textnorm の規則だけで直る。
 
   python label_fix.py --out /tmp/label_fix.json [--tmp /tmp/label_fix]
 """
@@ -32,9 +33,10 @@ def from_texts(raws) -> dict:
     """原文の並びから {古いラベル: 正しいラベル}（違うものだけ）。"""
     m = {}
     for raw in raws:
-        old, new = textnorm.normalize_v1(raw), textnorm.normalize(raw)
-        if old and old != new:
-            m[old] = new
+        new = textnorm.label(raw)
+        for old in (textnorm.normalize_v1(raw), textnorm.normalize(raw)):   # 保存した時期で、古い形は 2 通りある
+            if old and old != new:
+                m[old] = new
     return m
 
 

@@ -1,4 +1,6 @@
 """ベトナム語の比べ方（asr/vi_text.py）: 書き方の違いは誤りにせず、語・字の記号・声調の誤りを分けて数える。"""
+import random
+
 from asr import vi_text as V
 
 
@@ -19,3 +21,18 @@ def test_errors_by_kind():
 def test_wrong_number_is_seen():
     assert V.numbers('huyết áp 135 trên 80') != V.numbers('huyết áp 153 trên 80')
     assert V.numbers('năm nay tôi không đi') == []                                            # 年・いいえは数ではない
+
+
+def test_sounds_leave_out_those_the_voice_rule_was_fitted_on():
+    """物音の選び方: 規則の重みを決めるのに使った音と、人の声が入る種類の街の音は入らない。毎回同じ音になる。"""
+    from asr import vi_app
+    rows = [{'source': 'ESC-50', 'file': f'noise/esc50/1-{i}-A-3.flac'} for i in range(300)]
+    rows += [{'source': 'UrbanSound8K', 'file': f'noise/urbansound8k/{i}-{i % 10}-0-0.flac'} for i in range(1500)]
+    rows += [{'source': 'WHAM! noise', 'file': f'noise/wham/{i}.flac'} for i in range(500)]
+    got = vi_app.choose(rows)
+    assert got == vi_app.choose(rows) and len(got) == len(set(got))
+    street = [f for f in got if 'urban' in f]
+    assert len(street) == 400 and not [f for f in street if f.split('-')[1] in ('2', '9')]
+    g = random.Random(3)
+    used = set(g.sample([r['file'] for r in rows if r['source'] == 'UrbanSound8K'], 300)) | set(g.sample([r['file'] for r in rows if 'WHAM' in r['source']], 150))
+    assert not used & set(got) and 100 < sum('esc50' in f for f in got) < 200

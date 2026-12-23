@@ -1,0 +1,75 @@
+# アプリに渡す変更（asr/app_patches/for_app_vi = ベトナム語の音声認識 VietASR をアプリの実行部で動かす）を当てて、試験が通るか、元のプログラムと同じ文になるか、
+# 時間とメモリ、声の無い音に書かないかを、スマホと同じ種類の ARM の CPU で測る。アプリのリポジトリは読むだけ。音はどれも公開のもので、評価にだけ使い、成果物には入れない。
+name: ベトナム語の新しいモデルをアプリの中で測る（ARM の CPU）
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']
+    paths: ['asr/app_patches/for_app_vi/*.patch', 'asr/vi_app.py', '.github/workflows/asr-vi-app.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: asr-vi-app
+  cancel-in-progress: true
+
+jobs:
+  run:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    env:
+      RTRANSLATOR_THREADS: 4
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: 準備
+        run: |
+          pip install -q numpy scipy soundfile pyarrow sherpa-onnx
+          git clone -q --depth 1 https://github.com/ichirocc/MagiTranslator app && git -C app log --oneline -1
+          git -C app -c user.name=t -c user.email=t@t am -q ../asr/app_patches/for_app_vi/0*.patch
+          cp asr/app_whisper/whisper_ne_clips.rs app/rtranslator-native/examples/
+          (cd app/rtranslator-native && (cargo build -q --release --example whisper_ne_clips --example zipformer_check 2>&1 | grep -E "^error" -A9 || true)) &
+          mkdir model vi
+          for f in encoder decoder cache_initializer initializer; do
+            curl -sSfL --retry 4 -o model/Whisper_$f.onnx https://github.com/ichirocc/MagiTranslator/releases/download/models-v1/Whisper_$f.onnx &
+          done
+          curl -sSfL --retry 4 -o tokenizer.json https://huggingface.co/openai/whisper-small/resolve/main/tokenizer.json &
+          Z=https://huggingface.co/zzasdf/viet_iter3_pseudo_label/resolve/main
+          for f in encoder decoder joiner; do curl -sSfL --retry 4 -o vi/$f.int8.onnx $Z/exp/$f-epoch-12-avg-8.int8.onnx & done
+          curl -sSfL --retry 4 -o vi/tokens.txt $Z/data/Vietnam_bpe_2000_new/tokens.txt &
+          (python3 -m asr.vi_compare prep --shard ${{ matrix.shard }}/8 --out d || touch failed) &
+          (python3 -m asr.vi_app sounds --shard ${{ matrix.shard }}/4 --out s || touch failed) &
+          wait
+          [ ! -f failed ] && [ -s d/list.txt ] && [ -s s/list.txt ]
+      - name: 足した計算の試験
+        if: matrix.shard == 0
+        run: cd app/rtranslator-native && cargo test -q --release --lib -- zipformer conv2d 2>&1 | tail -4
+      - name: アプリの実行部で聞く
+        run: |
+          B=app/rtranslator-native/target/release/examples
+          for d in d s; do /usr/bin/time -f "%M KB まで使用、%e 秒" $B/zipformer_check vi $d/list.txt $d/app.tsv; done
+          $B/whisper_ne_clips model model/Whisper_initializer.onnx 50278 s/list.txt s/whisper.tsv | tail -4
+      - name: 元のプログラムと比べる
+        run: python3 -m asr.vi_app check --speech d --sounds s --tokenizer tokenizer.json --out r${{ matrix.shard }}.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r${{ matrix.shard }}
+          path: r${{ matrix.shard }}.json
+
+  report:
+    needs: run
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          path: parts
+      - run: pip install -q numpy && python3 -m asr.vi_app report parts/r*.json

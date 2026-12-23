@@ -1,0 +1,673 @@
+From da251866b6a1ad1b3745768bd856521fd3e618ea Mon Sep 17 00:00:00 2001
+From: ColabMagi <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 11:41:52 +0000
+Subject: [PATCH] Vietnamese speech by a Zipformer transducer (VietASR): the
+ recogniser in the native runtime
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+zipformer.rs reads the file set sherpa-onnx uses (encoder, decoder, joiner, tokens.txt): Kaldi's log-mel features, the
+encoder and greedy decoding. The interpreter gets the operations that encoder needs: Exp, Atan, Sign, ReduceSum,
+GatherElements, 2-D Conv on floats, and Clip and ReduceMax on whole numbers.
+
+This model writes one lone word, mostly "ừ" (yes), for a door, a fan or an alarm. Such a lone word is dropped when the
+sound has no voice in it (voice()); Output.sound keeps it for the log.
+
+examples/zipformer_check.rs hears a list of clips. Nothing in the app calls this yet.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../examples/zipformer_check.rs               |  24 ++
+ rtranslator-native/src/lib.rs                 |   1 +
+ rtranslator-native/src/onnx/ops.rs            | 173 +++++++++++--
+ rtranslator-native/src/onnx/ops2.rs           | 107 ++++++++
+ rtranslator-native/src/zipformer.rs           | 238 ++++++++++++++++++
+ 5 files changed, 528 insertions(+), 15 deletions(-)
+ create mode 100644 rtranslator-native/examples/zipformer_check.rs
+ create mode 100644 rtranslator-native/src/zipformer.rs
+
+diff --git a/rtranslator-native/examples/zipformer_check.rs b/rtranslator-native/examples/zipformer_check.rs
+new file mode 100644
+index 0000000..82982dc
+--- /dev/null
++++ b/rtranslator-native/examples/zipformer_check.rs
+@@ -0,0 +1,24 @@
++//! Recognises clips with a Zipformer transducer in the app's runtime.
++//! zipformer_check MODEL_DIR LIST.txt [OUT.tsv]   LIST = one raw 16 kHz float32 file per line; OUT = file, text, score, ms, the lone word dropped as a sound
++use rtranslator_native::zipformer::Zipformer;
++use std::io::Write;
++
++fn main() {
++    let a: Vec<String> = std::env::args().collect();
++    let t = std::time::Instant::now();
++    let z = Zipformer::load(&a[1]).unwrap();
++    eprintln!("loaded in {} ms", t.elapsed().as_millis());
++    let mut out: Box<dyn Write> = match a.get(3) { Some(p) => Box::new(std::io::BufWriter::new(std::fs::File::create(p).unwrap())), None => Box::new(std::io::stdout()) };
++    let (mut n, mut sec, mut ms) = (0, 0.0, [0u64; 3]);
++    for f in std::fs::read_to_string(&a[2]).unwrap().lines().filter(|l| !l.is_empty()) {
++        let pcm: Vec<f32> = std::fs::read(f).unwrap().chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
++        let o = z.transcribe(&pcm).unwrap();
++        writeln!(out, "{f}\t{}\t{:.4}\t{}\t{}", o.text, o.log_prob, o.feat_ms + o.enc_ms + o.dec_ms, o.sound.unwrap_or_default()).unwrap();
++        n += 1;
++        sec += pcm.len() as f64 / 16000.0;
++        for (s, v) in ms.iter_mut().zip([o.feat_ms, o.enc_ms, o.dec_ms]) { *s += v; }
++    }
++    out.flush().unwrap();
++    eprintln!("{n} clips, {sec:.0} s of audio; features {} ms, encoder {} ms, decoding {} ms", ms[0], ms[1], ms[2]);
++    for (op, t) in rtranslator_native::onnx::profile_report().iter().take(12) { eprintln!("  {op:<24} {t:8.3}s"); }
++}
+diff --git a/rtranslator-native/src/lib.rs b/rtranslator-native/src/lib.rs
+index f8c07df..36aa10e 100644
+--- a/rtranslator-native/src/lib.rs
++++ b/rtranslator-native/src/lib.rs
+@@ -34,5 +34,6 @@ pub mod whisper_decode;
+ pub mod whisper_native;
+ pub mod parakeet;
+ pub mod sound_repair;
++pub mod zipformer;
+ pub mod nnapi;
+ pub mod log;
+diff --git a/rtranslator-native/src/onnx/ops.rs b/rtranslator-native/src/onnx/ops.rs
+index b500d58..be25ec2 100644
+--- a/rtranslator-native/src/onnx/ops.rs
++++ b/rtranslator-native/src/onnx/ops.rs
+@@ -441,6 +441,11 @@ fn cast(node: &Node, ins: &[Option<&Tensor>]) -> R {
+ 
+ fn clip(ins: &[Option<&Tensor>]) -> R {
+     let a = get(ins, 0)?;
++    if let Data::I64(x) = &a.data {
++        let edge = |i: usize, none: i64| opt(ins, i).map(|t| t.to_i64_vec().map(|v| v[0])).transpose().map(|v| v.unwrap_or(none));
++        let (lo, hi) = (edge(1, i64::MIN)?, edge(2, i64::MAX)?);
++        return Ok(vec![Tensor::i64(a.shape.clone(), x.iter().map(|&v| v.max(lo).min(hi)).collect())]);
++    }
+     let lo = opt(ins, 1).map(|t| t.as_f32().map(|v| v[0])).transpose()?.unwrap_or(f32::MIN);
+     let hi = opt(ins, 2).map(|t| t.as_f32().map(|v| v[0])).transpose()?.unwrap_or(f32::MAX);
+     unary_f32(&[Some(a)], |x| if x < lo { lo } else if x > hi { hi } else { x })
+@@ -520,7 +525,8 @@ fn squeeze(ins: &[Option<&Tensor>]) -> R {
+ /// K-block rules of `matmul`, one fma chain when M/g == 1), then the bias is added (MlasActivation).
+ fn conv(node: &Node, ins: &[Option<&Tensor>]) -> R {
+     let (x, w) = (get(ins, 0)?, get(ins, 1)?);
+-    if x.shape.len() != 3 || w.shape.len() != 3 { return Err("Conv: only 1-D convolutions are supported".into()); }
++    if x.shape.len() == 4 && w.shape.len() == 4 { return conv2d(node, x, w, opt(ins, 2)); }
++    if x.shape.len() != 3 || w.shape.len() != 3 { return Err("Conv: only 1-D and 2-D convolutions are supported".into()); }
+     let (nb, c, l) = (x.shape[0], x.shape[1], x.shape[2]);
+     let (m, cg, kk) = (w.shape[0], w.shape[1], w.shape[2]);
+     let g = node.attr_i("group", 1) as usize;
+@@ -563,6 +569,75 @@ fn conv(node: &Node, ins: &[Option<&Tensor>]) -> R {
+     Ok(vec![Tensor::f32(vec![nb, m, lo], out)])
+ }
+ 
++/// 2-D float convolution (the first layers of the Zipformer encoder). A block of output rows at a time is laid out as
++/// columns and multiplied (small enough for the cache, and a long clip needs no big copy of its input); a depthwise
++/// kernel is added up directly.
++fn conv2d(node: &Node, x: &Tensor, w: &Tensor, bias: Option<&Tensor>) -> R {
++    const ROWS: usize = 64;
++    let (nb, c, h, l) = (x.shape[0], x.shape[1], x.shape[2], x.shape[3]);
++    let (m, cg, kh, kw) = (w.shape[0], w.shape[1], w.shape[2], w.shape[3]);
++    let g = node.attr_i("group", 1) as usize;
++    let pair = |k: &str| node.attr_ints(k).map_or((1, 1), |v| (v[0] as usize, v[1] as usize));
++    let ((sh, sw), (dh, dw)) = (pair("strides"), pair("dilations"));
++    let p: [usize; 4] = node.attr_ints("pads").map_or([0; 4], |v| [v[0] as usize, v[1] as usize, v[2] as usize, v[3] as usize]);
++    if !matches!(node.attr_s("auto_pad"), None | Some(b"NOTSET")) { return Err("Conv: auto_pad not supported".into()); }
++    if cg * g != c || m % g != 0 { return Err("Conv: channel / group mismatch".into()); }
++    if h + p[0] + p[2] < dh * (kh - 1) + 1 || l + p[1] + p[3] < dw * (kw - 1) + 1 { return Err("Conv: the input is shorter than the kernel".into()); }
++    let ho = (h + p[0] + p[2] - dh * (kh - 1) - 1) / sh + 1;
++    let lo = (l + p[1] + p[3] - dw * (kw - 1) - 1) / sw + 1;
++    let (xv, wv) = (x.as_f32()?, w.as_f32()?);
++    let bias = match bias { Some(b) => Some(b.as_f32()?), None => None };
++    // dst[y][j] = f(dst[y][j], the input at row y * sh + ki * dh - pad, column j * sw + kj * dw - pad) where that place exists
++    let walk = |plane: &[f32], y: usize, ki: usize, kj: usize, dst: &mut [f32], f: &dyn Fn(&mut f32, f32)| {
++        let Some(r) = (y * sh + ki * dh).checked_sub(p[0]).filter(|&r| r < h) else { return };
++        let row = &plane[r * l..(r + 1) * l];
++        let from = p[1].saturating_sub(kj * dw).div_ceil(sw);
++        let to = (l + p[1]).saturating_sub(kj * dw).div_ceil(sw).min(lo);
++        if sw == 1 {
++            if from < to { for (d, &v) in dst[from..to].iter_mut().zip(&row[from + kj * dw - p[1]..]) { f(d, v); } }
++        } else {
++            for j in from..to { f(&mut dst[j], row[j * sw + kj * dw - p[1]]); }
++        }
++    };
++    let mut out = vec![0f32; nb * m * ho * lo];
++    if cg == 1 && m == g {
++        super::par::for_rows(&mut out, ho * lo, |i, o| {
++            let (ci, plane) = (i % m, &xv[i * h * l..(i + 1) * h * l]);
++            o.fill(bias.map_or(0.0, |b| b[ci]));
++            for ki in 0..kh {
++                for kj in 0..kw {
++                    let q = wv[(ci * kh + ki) * kw + kj];
++                    for (y, dst) in o.chunks_exact_mut(lo).enumerate() { walk(plane, y, ki, kj, dst, &|d, v| *d += q * v); }
++                }
++            }
++        });
++        return Ok(vec![Tensor::f32(vec![nb, m, ho, lo], out)]);
++    }
++    let (mg, kdim) = (m / g, cg * kh * kw);
++    for gi in 0..g {
++        let wt = Tensor::f32(vec![mg, kdim], wv[gi * mg * kdim..(gi + 1) * mg * kdim].to_vec());
++        for n in 0..nb {
++            for y0 in (0..ho).step_by(ROWS) {
++                let rows = ROWS.min(ho - y0);
++                let mut col = vec![0f32; kdim * rows * lo];
++                super::par::for_rows(&mut col, rows * lo, |k, o| {
++                    let (ci, ki, kj) = (k / (kh * kw), k / kw % kh, k % kw);
++                    let plane = &xv[(n * c + gi * cg + ci) * h * l..(n * c + gi * cg + ci + 1) * h * l];
++                    for (y, dst) in o.chunks_exact_mut(lo).enumerate() { walk(plane, y0 + y, ki, kj, dst, &|d, v| *d = v); }
++                });
++                let y = matmul(&[Some(&wt), Some(&Tensor::f32(vec![kdim, rows * lo], col))], false, false, 1.0, false)?;
++                for (mi, r) in y[0].as_f32()?.chunks_exact(rows * lo).enumerate() {
++                    let oc = gi * mg + mi;
++                    let at = ((n * m + oc) * ho + y0) * lo;
++                    let b = bias.map_or(0.0, |b| b[oc]);
++                    for (o, &v) in out[at..at + rows * lo].iter_mut().zip(r) { *o = v + b; }
++                }
++            }
++        }
++    }
++    Ok(vec![Tensor::f32(vec![nb, m, ho, lo], out)])
++}
++
+ /// magi.313: out[o] = x[src(o)] for the output in row-major order, src stepping by `pst` per output dim; chunks of the
+ /// output on the resident pool, each starting its walk from its own first position
+ pub(crate) fn permute<T: Copy + Send + Sync>(x: &[T], shape: &[usize], pst: &[usize]) -> Vec<T> {
+@@ -914,7 +989,6 @@ fn pad(node: &Node, ins: &[Option<&Tensor>]) -> R {
+ 
+ fn reduce_max(node: &Node, ins: &[Option<&Tensor>]) -> R {
+     let a = get(ins, 0)?;
+-    let x = a.as_f32()?;
+     let rank = a.shape.len();
+     let keep = node.attr_i("keepdims", 1) != 0;
+     let axes: Vec<usize> = match node.attr_ints("axes").map(|v| v.to_vec()).or_else(|| opt(ins, 1).and_then(|t| t.to_i64_vec().ok())) {
+@@ -923,23 +997,26 @@ fn reduce_max(node: &Node, ins: &[Option<&Tensor>]) -> R {
+     };
+     let oshape_keep: Vec<usize> = (0..rank).map(|d| if axes.contains(&d) { 1 } else { a.shape[d] }).collect();
+     let n: usize = oshape_keep.iter().product();
+-    let mut out = vec![f32::NEG_INFINITY; n];
+     let ist = strides(&a.shape);
+     let ost = strides(&oshape_keep);
+-    for (i, &v) in x.iter().enumerate() {
+-        let mut o = 0;
+-        for d in 0..rank {
+-            let c = (i / ist[d]) % a.shape[d];
+-            if !axes.contains(&d) {
+-                o += c * ost[d];
++    let place = |i: usize| (0..rank).filter(|d| !axes.contains(d)).map(|d| (i / ist[d]) % a.shape[d] * ost[d]).sum::<usize>();
++    macro_rules! go {
++        ($x:expr, $low:expr) => {{
++            let mut out = vec![$low; n];
++            for (i, &v) in $x.iter().enumerate() {
++                let o = &mut out[place(i)];
++                if v > *o || v != v { *o = v; } // v != v: NaN
+             }
+-        }
+-        if v > out[o] || v.is_nan() {
+-            out[o] = v;
+-        }
++            out
++        }};
+     }
++    let data = match &a.data {
++        Data::F32(x) => Data::F32(go!(x, f32::NEG_INFINITY)),
++        Data::I64(x) => Data::I64(go!(x, i64::MIN)),
++        _ => return Err(format!("ReduceMax: expected float or int64, got {}", a.type_name())),
++    };
+     let shape = if keep { oshape_keep } else { (0..rank).filter(|d| !axes.contains(d)).map(|d| a.shape[d]).collect() };
+-    Ok(vec![Tensor::f32(shape, out)])
++    Ok(vec![Tensor { shape, data }])
+ }
+ 
+ // ---------------------------------------------------------------- NN ops
+@@ -1629,10 +1706,76 @@ fn eigen_log(ins: &[Option<&Tensor>]) -> R {
+     let a = get(ins, 0)?;
+     let x = a.as_f32()?;
+     let body = x.len() / 4 * 4;
+-    let out: Vec<f32> = x.iter().enumerate().map(|(i, &v)| if i < body { eigen_plog(v) } else { v.ln() }).collect();
++    let mut out = vec![0f32; x.len()];
++    let len = 4096;
++    super::par::chunks(&mut out, len, if x.len() < 2 * len { 1 } else { super::par::threads() }, |ci, chunk| {
++        for (i, o) in chunk.iter_mut().enumerate() {
++            let i = ci * len + i;
++            *o = if i < body { eigen_plog(x[i]) } else { x[i].ln() };
++        }
++    });
+     Ok(vec![Tensor::f32(a.shape.clone(), out)])
+ }
+ 
++#[cfg(test)]
++mod conv2d_tests {
++    use super::super::model::{Attr, Node};
++    use super::*;
++
++    fn node(op: &str, attrs: &[(&str, Attr)]) -> Node {
++        Node { name: op.into(), op_type: op.into(), domain: String::new(), inputs: vec![], outputs: vec![],
++               attrs: attrs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(), const_inputs: vec![] }
++    }
++
++    fn values(n: usize, seed: usize) -> Vec<f32> { (0..n).map(|i| ((i * 37 + seed * 11) % 23) as f32 / 8.0 - 1.25).collect() }
++
++    /// every (groups, stride, padding, dilation) against the definition; more rows than one block (64)
++    #[test]
++    fn conv2d_is_the_definition() {
++        let (nb, h, l) = (2, 70, 9);
++        for (g, c, m, k) in [(1, 3, 4, [3, 3]), (2, 4, 6, [2, 3]), (5, 5, 5, [3, 5]), (4, 4, 8, [3, 1]), (1, 4, 2, [1, 1])] {
++            for (s, p, d) in [([1, 1], [0, 0, 0, 0], [1, 1]), ([2, 2], [1, 0, 2, 1], [1, 1]), ([1, 2], [0, 1, 0, 1], [2, 1]), ([3, 1], [3, 3, 3, 3], [1, 2])] {
++                let x = Tensor::f32(vec![nb, c, h, l], values(nb * c * h * l, 1));
++                let w = Tensor::f32(vec![m, c / g, k[0], k[1]], values(m * c / g * k[0] * k[1], 2));
++                let b = Tensor::f32(vec![m], values(m, 3));
++                let ints = |v: &[i64]| Attr::Ints(v.to_vec());
++                let n = node("Conv", &[("group", Attr::Int(g as i64)), ("strides", ints(&s)), ("pads", ints(&p)), ("dilations", ints(&d))]);
++                let y = conv(&n, &[Some(&x), Some(&w), Some(&b)]).unwrap().remove(0);
++                let size = |n: usize, i: usize| (n + p[i] as usize + p[i + 2] as usize - d[i] as usize * (k[i] - 1) - 1) / s[i] as usize + 1;
++                let (ho, lo) = (size(h, 0), size(l, 1));
++                assert_eq!(y.shape, vec![nb, m, ho, lo]);
++                let (xv, wv, yv) = (x.as_f32().unwrap(), w.as_f32().unwrap(), y.as_f32().unwrap());
++                for (at, &got) in yv.iter().enumerate() {
++                    let (j, i, o, n) = (at % lo, at / lo % ho, at / (lo * ho) % m, at / (lo * ho * m));
++                    let mut want = b.as_f32().unwrap()[o];
++                    for q in 0..c / g {
++                        for ki in 0..k[0] {
++                            for kj in 0..k[1] {
++                                let (r, t) = ((i * s[0] as usize + ki * d[0] as usize) as i64 - p[0], (j * s[1] as usize + kj * d[1] as usize) as i64 - p[1]);
++                                if r < 0 || t < 0 || r >= h as i64 || t >= l as i64 { continue; }
++                                let ci = o / (m / g) * (c / g) + q;
++                                want += wv[((o * (c / g) + q) * k[0] + ki) * k[1] + kj] * xv[((n * c + ci) * h + r as usize) * l + t as usize];
++                            }
++                        }
++                    }
++                    assert!((got - want).abs() < 1e-3, "group {g} stride {s:?} pads {p:?} dilation {d:?}: {got} != {want} at {at}");
++                }
++            }
++        }
++        let x = Tensor::f32(vec![1, 1, 2, 9], values(18, 1));
++        assert!(conv(&node("Conv", &[]), &[Some(&x), Some(&Tensor::f32(vec![1, 1, 3, 3], values(9, 2)))]).is_err()); // shorter than the kernel
++    }
++
++    #[test]
++    fn whole_numbers_in_clip_and_reduce_max() {
++        let x = Tensor::i64(vec![2, 2], vec![-1, 5, 3, 900]);
++        assert_eq!(clip(&[Some(&x), Some(&Tensor::i64(vec![], vec![0]))]).unwrap()[0], Tensor::i64(vec![2, 2], vec![0, 5, 3, 900]));
++        assert_eq!(clip(&[Some(&x), None, Some(&Tensor::i64(vec![], vec![4]))]).unwrap()[0], Tensor::i64(vec![2, 2], vec![-1, 4, 3, 4]));
++        assert_eq!(reduce_max(&node("ReduceMax", &[("keepdims", Attr::Int(0))]), &[Some(&x)]).unwrap()[0], Tensor::i64(vec![], vec![900]));
++        assert_eq!(reduce_max(&node("ReduceMax", &[("axes", Attr::Ints(vec![0]))]), &[Some(&x)]).unwrap()[0], Tensor::i64(vec![1, 2], vec![3, 900]));
++    }
++}
++
+ #[cfg(test)]
+ mod matmul_tests {
+     use super::*;
+diff --git a/rtranslator-native/src/onnx/ops2.rs b/rtranslator-native/src/onnx/ops2.rs
+index 460cdc3..6a45174 100644
+--- a/rtranslator-native/src/onnx/ops2.rs
++++ b/rtranslator-native/src/onnx/ops2.rs
+@@ -261,6 +261,70 @@ fn scatter_nd(ins: &[Option<&Tensor>]) -> R {
+     Ok(vec![out])
+ }
+ 
++/// Sum over the given axes (opset 13: the axes are the second input; older: an attribute), one axis after the other.
++fn reduce_sum(node: &Node, ins: &[Option<&Tensor>]) -> R {
++    fn add<T: Copy + Default + std::ops::AddAssign>(x: &[T], shape: &[usize], ax: usize) -> Vec<T> {
++        let (pre, n, post): (usize, usize, usize) = (shape[..ax].iter().product(), shape[ax], shape[ax + 1..].iter().product());
++        let mut out = vec![T::default(); pre * post];
++        if post == 0 { return out; }
++        for (p, o) in out.chunks_exact_mut(post).enumerate() {
++            for row in x[p * n * post..(p + 1) * n * post].chunks_exact(post) {
++                for (v, &w) in o.iter_mut().zip(row) { *v += w; }
++            }
++        }
++        out
++    }
++    let a = get(ins, 0)?;
++    let r = a.shape.len();
++    let axes: Vec<i64> = match ins.get(1).copied().flatten() {
++        Some(t) => t.to_i64_vec()?,
++        None => node.attr_ints("axes").map(|v| v.to_vec()).unwrap_or_default(),
++    };
++    if axes.is_empty() && node.attr_i("noop_with_empty_axes", 0) != 0 { return Ok(vec![a.clone()]); }
++    let mut axes: Vec<usize> = if axes.is_empty() { (0..r).collect() } else { axes.iter().map(|&q| if q < 0 { (q + r as i64) as usize } else { q as usize }).collect() };
++    if axes.iter().any(|&q| q >= r) { return Err("ReduceSum: axis out of range".into()); }
++    axes.sort_unstable();
++    axes.dedup();
++    let mut t = a.clone();
++    for &ax in axes.iter().rev() {
++        t.data = match &t.data {
++            Data::F32(x) => Data::F32(add(x, &t.shape, ax)),
++            Data::I64(x) => Data::I64(add(x, &t.shape, ax)),
++            Data::I32(x) => Data::I32(add(x, &t.shape, ax)),
++            _ => return Err("ReduceSum: unsupported type".into()),
++        };
++        if node.attr_i("keepdims", 1) != 0 { t.shape[ax] = 1; } else { t.shape.remove(ax); }
++    }
++    Ok(vec![t])
++}
++
++/// out[i][j][k] = data[i][index[i][j][k]][k] (for axis 1): one index per written value.
++fn gather_elements(node: &Node, ins: &[Option<&Tensor>]) -> R {
++    let (a, idx) = (get(ins, 0)?, get(ins, 1)?);
++    let r = a.shape.len();
++    let ax = node.attr_i("axis", 0);
++    let ax = if ax < 0 { ax + r as i64 } else { ax } as usize;
++    if idx.shape.len() != r || ax >= r || (0..r).any(|d| d != ax && idx.shape[d] > a.shape[d]) {
++        return Err("GatherElements: shapes do not fit".into());
++    }
++    let (dim, ind) = (a.shape[ax], idx.to_i64_vec()?);
++    let st = super::tensor::strides(&a.shape);
++    let mut from = Vec::with_capacity(ind.len());
++    let mut at = vec![0usize; r]; // the place in `idx`
++    for &v in &ind {
++        let v = if v < 0 { v + dim as i64 } else { v };
++        if v < 0 || v as usize >= dim { return Err("GatherElements: index out of range".into()); }
++        from.push(at.iter().zip(&st).enumerate().map(|(d, (&i, &s))| if d == ax { v as usize * s } else { i * s }).sum::<usize>());
++        for d in (0..r).rev() {
++            at[d] += 1;
++            if at[d] < idx.shape[d] { break; }
++            at[d] = 0;
++        }
++    }
++    macro_rules! pick { ($($C:ident),*) => { match &a.data { $(Data::$C(x) => Data::$C(from.iter().map(|&i| x[i]).collect()),)* _ => return Err("GatherElements: unsupported type".into()) } } }
++    Ok(vec![Tensor { shape: idx.shape.clone(), data: pick!(F32, I64, I32, Bool) }])
++}
++
+ /// Eigen's vectorised sum of a contiguous float vector that starts `off`
+ /// floats after a 16-byte aligned address (onnxruntime buffers are aligned):
+ /// scalar head up to alignment, 2 packet accumulators, packet reduce
+@@ -532,6 +596,12 @@ pub fn run(node: &Node, ins: &[Option<&Tensor>]) -> Option<R> {
+         ("" | "ai.onnx", "Flatten") => flatten(node, ins),
+         ("" | "ai.onnx", "ScatterND") => scatter_nd(ins),
+         ("" | "ai.onnx", "ReduceMean") => reduce_mean(node, ins),
++        // the Zipformer encoder (icefall export)
++        ("" | "ai.onnx", "Exp") => get(ins, 0).and_then(|a| Ok(vec![Tensor::f32(a.shape.clone(), super::par::map(a.as_f32()?, f32::exp))])),
++        ("" | "ai.onnx", "Atan") => unary(ins, f32::atan),
++        ("" | "ai.onnx", "Sign") => unary(ins, |v| if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { v }),
++        ("" | "ai.onnx", "ReduceSum") => reduce_sum(node, ins),
++        ("" | "ai.onnx", "GatherElements") => gather_elements(node, ins),
+         ("" | "ai.onnx", "SimplifiedLayerNormalization") => simplified_layer_norm(node, ins),
+         ("com.microsoft", "SkipSimplifiedLayerNormalization") => skip_simplified_layer_norm(node, ins),
+         ("com.microsoft", "FastGelu") => fast_gelu(ins),
+@@ -544,3 +614,40 @@ pub fn run(node: &Node, ins: &[Option<&Tensor>]) -> Option<R> {
+     };
+     Some(r)
+ }
++
++#[cfg(test)]
++mod zipformer_tests {
++    use super::super::model::{Attr, Node};
++    use super::*;
++
++    fn go(op: &str, attrs: &[(&str, i64)], ins: &[&Tensor]) -> Tensor {
++        let n = Node { name: op.into(), op_type: op.into(), domain: String::new(), inputs: vec![], outputs: vec![],
++                       attrs: attrs.iter().map(|&(k, v)| (k.to_string(), Attr::Int(v))).collect(), const_inputs: vec![] };
++        run(&n, &ins.iter().map(|&t| Some(t)).collect::<Vec<_>>()).unwrap().unwrap().remove(0)
++    }
++
++    #[test]
++    fn reduce_sum() {
++        let x = Tensor::f32(vec![2, 3, 2], (0..12).map(|v| v as f32).collect());
++        let ax = |v: &[i64]| Tensor::i64(vec![v.len()], v.to_vec());
++        assert_eq!(go("ReduceSum", &[("keepdims", 0)], &[&x, &ax(&[1])]), Tensor::f32(vec![2, 2], vec![6., 9., 24., 27.]));
++        assert_eq!(go("ReduceSum", &[], &[&x, &ax(&[-1, 0])]), Tensor::f32(vec![1, 3, 1], vec![14., 22., 30.]));
++        assert_eq!(go("ReduceSum", &[("keepdims", 0)], &[&Tensor::i64(vec![3], vec![4, 5, -1])]), Tensor::i64(vec![], vec![8]));
++        assert_eq!(go("ReduceSum", &[("noop_with_empty_axes", 1)], &[&x, &ax(&[])]), x);
++    }
++
++    #[test]
++    fn gather_elements() {
++        let x = Tensor::f32(vec![2, 3, 2], (0..12).map(|v| v as f32).collect());
++        let at = Tensor::i64(vec![2, 2, 2], vec![0, 2, -1, 0, 1, 1, 2, 0]);
++        assert_eq!(go("GatherElements", &[("axis", 1)], &[&x, &at]), Tensor::f32(vec![2, 2, 2], vec![0., 5., 4., 1., 8., 9., 10., 7.]));
++        assert_eq!(go("GatherElements", &[("axis", -1)], &[&x, &Tensor::i64(vec![1, 1, 3], vec![1, 0, 1])]), Tensor::f32(vec![1, 1, 3], vec![1., 0., 1.]));
++    }
++
++    #[test]
++    fn sign() {
++        let y = go("Sign", &[], &[&Tensor::f32(vec![4], vec![-3.5, 0.0, 2.0, f32::NAN])]);
++        assert_eq!(&y.as_f32().unwrap()[..3], &[-1.0, 0.0, 1.0]);
++        assert!(y.as_f32().unwrap()[3].is_nan());
++    }
++}
+diff --git a/rtranslator-native/src/zipformer.rs b/rtranslator-native/src/zipformer.rs
+new file mode 100644
+index 0000000..5273d38
+--- /dev/null
++++ b/rtranslator-native/src/zipformer.rs
+@@ -0,0 +1,238 @@
++//! Zipformer transducer (icefall export, the file set sherpa-onnx reads: encoder, decoder, joiner, tokens.txt), used
++//! for Vietnamese speech. Kaldi's log-mel features, the encoder, and greedy decoding: at every encoder frame the
++//! joiner scores the tokens given the last two written ones; token 0 (blank) writes nothing.
++//! Same steps as sherpa-onnx's greedy search (examples/zipformer_check.rs compares the texts on real clips).
++
++use crate::onnx::tensor::{Data, Tensor};
++use crate::onnx::Session;
++use std::collections::HashMap;
++
++const SR: usize = 16000;
++const SHIFT: usize = 160; // 10 ms
++const WINDOW: usize = 400; // 25 ms
++const FFT: usize = 512;
++const BINS: usize = 80;
++const LOW: f64 = 20.0;
++const HIGH: f64 = 7600.0;
++const PREEMPH: f64 = 0.97;
++/// the encoder's first layers need 9 frames for one output frame
++const LEAST_FRAMES: usize = 9;
++const BLANK: usize = 0;
++const UNKNOWN: usize = 2;
++/// What the Vietnamese model writes for a door, a fan or an alarm: one of these words alone for 69% of 1,487 sounds
++/// without a voice ("ừ" = yes for 61%), with a score as high as for speech. Such a lone word counts only when the
++/// sound has a voice in it ([`voice`]); longer texts and other words are never touched.
++const SOUND_WORDS: [&str; 7] = ["ừ", "à", "đây", "từ", "tức", "ơ", "ờ"];
++
++pub struct Zipformer {
++    pub encoder: Session,
++    pub decoder: Session,
++    pub joiner: Session,
++    pub vocab: Vec<String>,
++    window: Vec<f64>,
++    /// per mel band: the first FFT bin and the weights from there
++    mel: Vec<(usize, Vec<f64>)>,
++}
++
++#[derive(Debug, Default, Clone)]
++pub struct Output {
++    pub text: String,
++    /// mean log probability of the written tokens (0 when nothing was written)
++    pub log_prob: f64,
++    pub tokens: usize,
++    /// the lone word that was dropped because the sound has no voice in it (`text` is empty then)
++    pub sound: Option<String>,
++    pub feat_ms: u64,
++    pub enc_ms: u64,
++    pub dec_ms: u64,
++}
++
++/// Kaldi's mel bands: triangles in mel over the bins below the Nyquist one.
++fn mel_bands() -> Vec<(usize, Vec<f64>)> {
++    let mel = |f: f64| 1127.0 * (1.0 + f / 700.0).ln();
++    let (lo, step) = (mel(LOW), (mel(HIGH) - mel(LOW)) / (BINS + 1) as f64);
++    (0..BINS).map(|b| {
++        let (left, center, right) = (lo + b as f64 * step, lo + (b + 1) as f64 * step, lo + (b + 2) as f64 * step);
++        let w: Vec<f64> = (0..FFT / 2).map(|i| {
++            let m = mel(i as f64 * SR as f64 / FFT as f64);
++            if m <= left || m >= right { 0.0 } else if m <= center { (m - left) / (center - left) } else { (right - m) / (right - center) }
++        }).collect();
++        let first = w.iter().position(|&v| v > 0.0).unwrap_or(0);
++        let last = w.iter().rposition(|&v| v > 0.0).unwrap_or(0);
++        (first, w[first..=last].to_vec())
++    }).collect()
++}
++
++/// Is there a spoken syllable in the sound? 0 and above = yes. Looks at the longest stretch of 32 ms frames that repeat
++/// with a voice's period (70 to 400 Hz; the peak rule of the app's Voicing.java) and weighs how clearly it repeats, how
++/// far it stands above the quiet parts, how close its pitch is to a speaking voice, whether it is one single line (a
++/// beep) and whether it goes on for more than 0.8 s (a hum). The weights were fitted on half of 730 real Vietnamese
++/// "ừ/ờ/à" (clean and with sounds around them) and 1,000 sounds without a voice, and checked on the other half: 97% of
++/// the clean fillers and 5% of the sounds pass.
++pub fn voice(pcm: &[f32]) -> f64 {
++    const FRAME: usize = 512;
++    const LAGS: std::ops::RangeInclusive<usize> = SR / 400..=SR / 70;
++    let last = *LAGS.end() + 1;
++    let hann: Vec<f64> = (0..FRAME).map(|i| 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / (FRAME - 1) as f64).cos()).collect();
++    let mut levels = Vec::new();
++    let (mut best, mut run): (Vec<[f64; 4]>, Vec<[f64; 4]>) = (Vec::new(), Vec::new()); // [clearness, period, level, share of the strongest line]
++    for x in (0..).map(|i| i * FRAME).take_while(|s| s + FRAME + last <= pcm.len()).map(|s| &pcm[s..s + FRAME + last]) {
++        let energy = |a: &[f32]| a.iter().map(|&v| v as f64 * v as f64).sum::<f64>();
++        let e0 = energy(&x[..FRAME]);
++        levels.push(10.0 * (e0 / FRAME as f64 + 1e-12).log10());
++        let mut peak = (0.0, 0);
++        if e0 >= 1e-8 {
++            let r: Vec<f64> = (0..=last).map(|lag| {
++                if lag == 0 { return 0.0; }
++                let y = &x[lag..lag + FRAME];
++                x.iter().zip(y).map(|(&a, &b)| a as f64 * b as f64).sum::<f64>() / (e0 * energy(y)).max(1e-60).sqrt()
++            }).collect();
++            let mut low = f64::MAX;
++            for lag in 1..last {
++                if LAGS.contains(&lag) && r[lag] >= r[lag - 1] && r[lag] >= r[lag + 1] && r[lag] - low >= 0.5 && r[lag] > peak.0 { peak = (r[lag], lag); }
++                low = low.min(r[lag]);
++            }
++        }
++        if peak.0 < 0.5 { run.clear(); continue; }
++        let (mut re, mut im): (Vec<f64>, Vec<f64>) = (x.iter().zip(&hann).map(|(&a, w)| a as f64 * w).collect(), vec![0.0; FRAME]);
++        crate::parakeet::fft(&mut re, &mut im);
++        let power: Vec<f64> = (0..=FRAME / 2).map(|i| re[i] * re[i] + im[i] * im[i]).collect();
++        let top = (3..power.len()).fold(2, |k, i| if power[i] > power[k] { i } else { k });
++        let line = power[top - 2..(top + 3).min(power.len())].iter().sum::<f64>() / power.iter().sum::<f64>();
++        if run.last().map_or(false, |f| (peak.1 as f64 / f[1] - 1.0).abs() >= 0.2) { run.clear(); }
++        run.push([peak.0, peak.1 as f64, *levels.last().unwrap(), line]);
++        if run.len() > best.len() { best = run.clone(); }
++    }
++    if best.is_empty() { return -99.0; }
++    levels.sort_by(f64::total_cmp);
++    let mean = |f: &dyn Fn(&[f64; 4]) -> f64| best.iter().map(f).sum::<f64>() / best.len() as f64;
++    let clear = best.iter().map(|f| f[0]).fold(0.0, f64::max);
++    let above = (mean(&|f| f[2]) - levels[(levels.len() - 1) / 10]).clamp(0.0, 20.0);
++    let pitch = (mean(&|f| SR as f64 / f[1]) / 150.0).log2().abs();
++    13.5 * clear + 0.05 * above - 2.4 * pitch - 5.7 * mean(&|f| f[3]) - if best.len() > 25 { 5.7 } else { 0.0 } - 8.2
++}
++
++impl Zipformer {
++    pub fn load(dir: &str) -> Result<Zipformer, String> {
++        let d = std::path::Path::new(dir);
++        let path = |f: &str| d.join(f).to_string_lossy().into_owned();
++        let tokens = std::fs::read_to_string(d.join("tokens.txt")).map_err(|e| format!("tokens.txt: {e}"))?;
++        let mut vocab = Vec::new();
++        for (i, line) in tokens.lines().enumerate() {
++            let (piece, id) = line.rsplit_once(' ').ok_or_else(|| format!("tokens.txt line {}: no number", i + 1))?;
++            if id.trim().parse() != Ok(i) { return Err(format!("tokens.txt line {}: number {id}", i + 1)); }
++            vocab.push(piece.to_string());
++        }
++        Ok(Zipformer {
++            encoder: Session::load_packed(&path("encoder.int8.onnx"), 1)?,
++            decoder: Session::load_with_level(&path("decoder.int8.onnx"), 1)?,
++            joiner: Session::load_with_level(&path("joiner.int8.onnx"), 1)?,
++            vocab,
++            window: (0..WINDOW).map(|i| (0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / (WINDOW - 1) as f64).cos()).powf(0.85)).collect(),
++            mel: mel_bands(),
++        })
++    }
++
++    /// log-mel features [frames][80] flat: one frame per 10 ms, the sound mirrored at both ends (Kaldi's snip_edges = false)
++    pub fn features(&self, pcm: &[f32]) -> (Vec<f32>, usize) {
++        let n = pcm.len();
++        let frames = (n + SHIFT / 2) / SHIFT;
++        let mut out = vec![0f32; frames * BINS];
++        crate::onnx::par::for_rows(&mut out, BINS, |f, row| {
++            let start = (f * SHIFT + SHIFT / 2) as isize - (WINDOW / 2) as isize;
++            let (mut re, mut im) = (vec![0f64; FFT], vec![0f64; FFT]);
++            for (k, r) in re[..WINDOW].iter_mut().enumerate() {
++                let mut i = start + k as isize;
++                while i < 0 || i >= n as isize { i = if i < 0 { -i - 1 } else { 2 * n as isize - 1 - i }; }
++                *r = pcm[i as usize] as f64;
++            }
++            let mean = re[..WINDOW].iter().sum::<f64>() / WINDOW as f64;
++            for r in re[..WINDOW].iter_mut() { *r -= mean; }
++            for k in (0..WINDOW).rev() { re[k] = (re[k] - PREEMPH * re[k.saturating_sub(1)]) * self.window[k]; }
++            crate::parakeet::fft(&mut re, &mut im);
++            for (v, (first, w)) in row.iter_mut().zip(&self.mel) {
++                let e: f64 = w.iter().enumerate().map(|(i, &q)| q * (re[first + i] * re[first + i] + im[first + i] * im[first + i])).sum();
++                *v = e.max(f32::EPSILON as f64).ln() as f32;
++            }
++        });
++        (out, frames)
++    }
++
++    /// the encoder output [frames][d] flat, and d
++    pub fn encode(&self, feats: Vec<f32>, frames: usize) -> Result<(Vec<f32>, usize), String> {
++        let inp = HashMap::from([("x".to_string(), Tensor::f32(vec![1, frames, BINS], feats)), ("x_lens".to_string(), Tensor::i64(vec![1], vec![frames as i64]))]);
++        let e = self.encoder.run_outputs(inp)?.remove("encoder_out").ok_or("encoder_out missing")?;
++        let d = *e.shape.last().ok_or("encoder_out has no shape")?;
++        match e.data { Data::F32(v) => Ok((v, d)), _ => Err("encoder_out is not float".into()) }
++    }
++
++    fn one(s: &Session, inp: HashMap<String, Tensor>) -> Result<Tensor, String> { s.run(inp)?.into_iter().next().ok_or_else(|| "no output".into()) }
++
++    pub fn transcribe(&self, pcm: &[f32]) -> Result<Output, String> {
++        let t0 = std::time::Instant::now();
++        let (feats, frames) = self.features(pcm);
++        if frames < LEAST_FRAMES { return Ok(Output::default()); }
++        let t1 = std::time::Instant::now();
++        let (enc, d) = self.encode(feats, frames)?;
++        let t2 = std::time::Instant::now();
++        let predict = |a: i64, b: i64| Self::one(&self.decoder, HashMap::from([("y".to_string(), Tensor::i64(vec![1, 2], vec![a, b]))]));
++        let mut last = [-1, BLANK as i64]; // nothing written yet (the decoder reads -1 as "no token")
++        let mut pred = predict(last[0], last[1])?;
++        let (mut text, mut sum, mut tokens) = (String::new(), 0f64, 0usize);
++        for frame in enc.chunks_exact(d) {
++            let y = Self::one(&self.joiner, HashMap::from([("encoder_out".to_string(), Tensor::f32(vec![1, d], frame.to_vec())), ("decoder_out".to_string(), pred.clone())]))?;
++            let y = y.as_f32()?;
++            let mut k = 0;
++            for i in 1..y.len() { if y[i] > y[k] { k = i; } }
++            if k == BLANK || k == UNKNOWN { continue; }
++            sum -= y.iter().map(|&v| ((v - y[k]) as f64).exp()).sum::<f64>().ln();
++            tokens += 1;
++            text.push_str(self.vocab.get(k).map_or("", |s| s));
++            last = [last[1], k as i64];
++            pred = predict(last[0], last[1])?;
++        }
++        let mut text = text.replace('\u{2581}', " ").trim().to_string();
++        let sound = (SOUND_WORDS.contains(&text.to_lowercase().as_str()) && voice(pcm) < 0.0).then(|| std::mem::take(&mut text));
++        let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_millis() as u64;
++        Ok(Output { text, sound, log_prob: if tokens == 0 { 0.0 } else { sum / tokens as f64 }, tokens,
++                    feat_ms: ms(t0, t1), enc_ms: ms(t1, t2), dec_ms: t2.elapsed().as_millis() as u64 })
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::f64::consts::PI;
++
++    /// half a second of `f` between quiet parts, with a trace of noise
++    fn clip(f: impl Fn(f64) -> f64) -> Vec<f32> {
++        let mut seed = 1u32;
++        (0..SR * 3 / 2).map(|i| {
++            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
++            let hiss = (seed >> 16) as f64 / 65536.0 - 0.5;
++            (0.002 * hiss + if (SR / 2..SR).contains(&i) { 0.1 * f(i as f64 / SR as f64) } else { 0.0 }) as f32
++        }).collect()
++    }
++
++    #[test]
++    fn a_vowel_is_a_voice_and_a_beep_is_not() {
++        // a vocal-fold tone with its overtones, falling from 170 to 130 Hz as in "ừ"
++        let vowel = clip(|t| (1..12).map(|k| (2.0 * PI * k as f64 * (210.0 * t - 40.0 * t * t)).sin() / k as f64).sum());
++        assert!(voice(&vowel) >= 0.0, "{}", voice(&vowel));
++        for (name, x) in [("beep", clip(|t| (2.0 * PI * 1000.0 * t).sin())), ("hiss", clip(|_| 0.0)), ("silence", vec![0.0; SR]), ("nothing", vec![]),
++                          ("hum", (0..SR * 3).map(|i| (0.1 * (2.0 * PI * 100.0 * i as f64 / SR as f64).sin()) as f32).collect())] {
++            assert!(voice(&x) < 0.0, "{name}: {}", voice(&x));
++        }
++    }
++
++    #[test]
++    fn mel_bands_cover_the_range_once() {
++        let m = mel_bands();
++        assert_eq!(m.len(), BINS);
++        // inside the range the falling side of one triangle and the rising side of the next add up to 1
++        let mut sum = vec![0.0; FFT / 2];
++        for (first, w) in &m { for (i, v) in w.iter().enumerate() { sum[first + i] += v; } }
++        let (lo, hi) = (m[1].0 + 1, m[BINS - 1].0);
++        assert!(sum[lo..hi].iter().all(|v| (v - 1.0).abs() < 1e-9), "{sum:?}");
++    }
++}
+-- 
+2.43.0
+

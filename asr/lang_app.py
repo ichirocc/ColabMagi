@@ -28,7 +28,7 @@ import numpy as np
 from asr import ne_numbers, textnorm, whisper_app
 
 SR = 16000
-NE_SETS = {'fleurs': '読み上げ（本物の声）', 'nefrag': '読み上げの 1〜4 秒の切れ端（本物の声）', 'care': '介護の文（合成の声）', 'short': '短い言葉（合成の声）'}
+NE_SETS = {'fleurs': '読み上げ（本物の声）', 'nefrag': '読み上げの 1〜4 秒の切れ端（本物の声）', 'neloud': '読み上げ + 人の声や生活音 5 dB（本物の声）', 'care': '介護の文（合成の声）', 'short': '短い言葉（合成の声）'}
 JA_SETS = {'ja_conv': '会話（本物の声）', 'ja_short': '2 秒以下の短い返事（本物の声）', 'ja_read': '読み上げ', 'foreign': '読み上げの切れ端と全文', 'ja_quiet': '小さい声の会話',
            'ja_home0': '会話 + 大きな生活音', 'ja_cafe0': '会話 + 大きな人の声'}
 NO_SETS = {'silence': '無音・作った雑音', 'noise': '本物の環境音', 'ja_noise': '本物の環境音・人の声のざわめき・音楽'}
@@ -36,10 +36,13 @@ SHARE = {'short': 3, 'care': 2, 'foreign': 2, 'silence': 4}       # 多い組は
 
 
 def prep(shard: str, out: str, rl: str, ev: str):
+    import random
     import soundfile as sf
+    from asr.ja_compare import fit, mix
     k, n = map(int, shard.split('/'))
     whisper_app.prep(shard, out, rl)
-    rng, rows = np.random.default_rng(100 + k), []
+    rng, pick, rows = np.random.default_rng(100 + k), random.Random(100 + k), []
+    loud = [f"{ev}/{e['wav']}" for e in map(json.loads, open(ev + '/list.jsonl', encoding='utf-8')) if e['set'] == 'noise' and '/noise_music' not in e['wav']]
     for r in json.load(open(out + '/list.json', encoding='utf-8')):
         if len(r['files']) > 1 or r.get('side') == 'explore' or zlib.crc32(r['id'].encode()) % SHARE.get(r['set'], 1):
             continue          # 29 秒を超える録音は、アプリでも 2 つに分かれる
@@ -51,6 +54,10 @@ def prep(shard: str, out: str, rl: str, ev: str):
             f = f"{out}/nefrag_{r['id']}.f32"
             cut.tofile(f)
             rows.append({'files': [f], 'id': r['id'], 'set': 'nefrag', 'ref': None, 'dur': round(len(cut) / SR, 3)})
+            if zlib.crc32(r['id'].encode()) % 2:
+                f = f"{out}/neloud_{r['id']}.f32"
+                mix(x, fit(sf.read(pick.choice(loud), dtype='float32')[0], len(x), pick), 5).astype('<f4').tofile(f)
+                rows.append({**r, 'files': [f], 'set': 'neloud'})
     kinds = {s[3:] for s in (*JA_SETS, *NO_SETS) if s.startswith('ja_')}
     for j, line in enumerate(x for x in open(ev + '/list.jsonl', encoding='utf-8') if json.loads(x)['set'] in kinds):
         if j % n == k:
@@ -139,8 +146,9 @@ class Rules:
         ok = ('CJK', 'HIRAGANA', 'KATAKANA', 'IDEOGRAPHIC', 'LATIN', 'FULLWIDTH LATIN', 'HALFWIDTH KATAKANA')
         return '' if any(not unicodedata.name(c, '').startswith(ok) for c in letters) else t
 
-    def language(self, sec: float, ja: tuple, ne: tuple) -> str:
-        """内蔵の Whisper の 2 行（文, 点数, 無音らしさ）から: 'ja'、'ne'（ネパール語のモデルが聞き直す）、''（何も使わない）。"""
+    def language(self, sec: float, ja: tuple, ne: tuple) -> tuple[str, str]:
+        """内蔵の Whisper の 2 行（文, 点数, 無音らしさ）から: 'ja'、'ne'（ネパール語のモデルが聞き直す）、''（何も使わない）。
+        2 つ目は、ネパール語ではないと先に分かっているとき（ネパール語の行を捨てる）の答え。"""
         (t1, s1, n1), (t2, s2, n2) = ja, ne
         q1, q2 = n1 > 0.6 and s1 < -1.0, n2 > 0.6 and s2 < -1.0
         t1, t2 = '' if q1 else self.row_ja(t1, s1), '' if q2 else t2
@@ -148,14 +156,15 @@ class Rules:
             t2 = ''
         wins = s2 > s1
         if sec <= 2.5 and s1 < -1.2 and s2 < -1.2:
-            return ''
+            return '', ''
+        alone = 'ja' if t1 else ''
         if wins and s2 < -1.2:
             wins, t2 = False, ''
         if wins and t1 and (s2 - s1 < (0.4 if any(w in t1 for w in self.care) else 0.1)):
             wins, t2 = False, ''
         if wins and not (q1 and q2):
-            return 'ne'
-        return 'ja' if t1 and (not t2 or s1 >= s2) else 'ne_base' if t2 else ''
+            return 'ne', alone
+        return 'ja' if t1 and (not t2 or s1 >= s2) else 'ne_base' if t2 else '', alone
 
 
 def voiced(x: np.ndarray) -> float:
@@ -180,7 +189,8 @@ def score(data: str, raw: str, tokenizer: str, app: str, out: str):
         res.append({'set': r['set'], 'id': r['id'], 'dur': r['dur'], 'voiced': voiced(np.fromfile(r['files'][0], '<f4')),
                     'ja_sure': bool(t) and s >= -0.3 and rules.japanese(t) and not rules.noise(t, s), 'ja_chars': len(t), 'ja_score': s,
                     'ne_chars': len(hyp), 'ne_score': float(x[5]), 'd': d, 'n': n, 'exact': int(bool(r['ref']) and hyp == r['ref']),
-                    'whisper': rules.language(r['dur'], *rows), 'w_ja': round(rows[0][1], 3), 'w_ne': round(rows[1][1], 3), 'w_text': [int(bool(a[0])) for a in rows],
+                    **dict(zip(('whisper', 'whisper_ja'), rules.language(r['dur'], *rows))),
+                    'rows': [[int(bool(a[0])), round(a[1], 3), round(a[2], 3)] for a in rows],
                     'ms': [int(x[3]), int(x[6]), int(x[7])]})
     json.dump(res, open(out, 'w'))
 
@@ -202,9 +212,10 @@ def decide(r: dict, rule: str, line: float = -9.0) -> tuple[str, int]:
     if 'J' in first and not r['ja_chars'] and r['voiced'] <= 0.84:    # PhraseSplit.emptyShortInDual（声が約 0.12 秒 × 7 回以下）
         return '', ms
     ms += w
-    if r['whisper'] == 'ne':
+    lang = r['whisper_ja'] if 'N' in first and not r['ne_chars'] else r['whisper']     # 先に聞いて何も書かなければ、ネパール語ではない
+    if lang == 'ne':
         return 'ne' if r['ne_chars'] else '', ms + (0 if 'N' in first else ne)
-    return r['whisper'], ms + (ja if r['whisper'] == 'ja' and 'J' not in first else 0)
+    return lang, ms + (ja if lang == 'ja' and 'J' not in first else 0)
 
 
 RULES = {'W': '今のアプリ（初めの設定。Whisper が決める）', 'J+W': '今のアプリ（日本語を先に聞く設定）',

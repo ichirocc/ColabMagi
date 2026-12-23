@@ -1,10 +1,11 @@
 """ネパール語の数詞 -> アラビア数字（アプリと同じ前処理の写し）。
 
-正本は MagiTranslator app/src/main/java/nie/translator/rtranslator/jane/NeNumberNormalizer.java（main a042b1c, 2026-12-23）。
+正本は MagiTranslator app/src/main/java/nie/translator/rtranslator/jane/NeNumberNormalizer.java（main ea963a5, 2026-12-24）。
 アプリは ne->ja 翻訳の入口（forNeJa）で原文に必ず通す。学習と判定でも同じものを通し、アプリでモデルが見る文にそろえる。
 Java の走査をそのまま写している（音声認識の評価用の asr/ne_numbers.py と同じ中身）。表や規則を変えたら写し直す
 （tests/test_app_preprocess_gate.py がアプリのテストと同じ例で確かめる）。
 """
+import re
 from decimal import Decimal
 
 WORDS = [
@@ -234,10 +235,45 @@ def _at(tok, joined, k):
     return tok[k] if 0 < k < len(tok) and joined[k] else ''
 
 
+# केही सय 18、करिब सय 18 は「118」ではない
+MANY = {'केही', 'कयौं', 'कैयौं', 'कैयन', 'थुप्रै', 'हरेक', 'प्रति', 'प्रत्येक', 'करिब', 'झन्डै'}
+# 2 हजार 11मा、2 हजार 5 सयको: 位の語のある数の最後に付いた語尾。数を読む間だけ、細い空白で離しておく
+_L = '\u0900-\u0963\u0970-\u097F'
+_S = '[ \t\n\x0b\f\r]+'
+ENDING_ON = re.compile(f'(?:सय|हजार|लाख|करोड){_S}[0-9]{{1,3}}(?=[{_L}])'
+                       f'|(?:हजार|लाख|करोड){_S}[0-9{_L}]+{_S}(?:सय|हजार|लाख)(?=(?:को|का|की|ले|लाई|मा|बाट|देखि|सम्म|भन्दा|भित्र|वटा|जना|जति)(?![{_L}]))')
+HAIR = '\u200A'
+
+
+def _counted(tok, joined, k):
+    """位の語 k の前に、数か केही・करिब がある。"""
+    before = tok[k - 1] if k > 0 and joined[k] else ''
+    return _number(before) is not None or _half(before) is not None or _quarters(before) != 0 or _scale(before) > 0 or before in MANY
+
+
+def _lone_hundred(tok, joined, k):
+    """सय 18 -> 118（音声認識は「एक」を言わないまま書く）。(値, 最後の語の番号)、ちがうものは (-1, -1)（सय 2 सय は 100 か 200）。"""
+    n = _at(tok, joined, k + 1)
+    if k >= len(tok) or tok[k] != 'सय' or not (_all_digits(n) and len(n) <= 2) or _scale(_at(tok, joined, k + 2)) > 0 or _counted(tok, joined, k):
+        return -1, -1
+    return 100 + int(n), k + 1
+
+
+def _lone_thousand(tok, joined, k):
+    """हजार 5 सय -> 1500（「एक」を言わない形。そのままだと 500 と読まれる）。"""
+    if tok[k] != 'हजार' or _counted(tok, joined, k):
+        return -1, -1
+    rest, z = _small(tok, joined, k + 1)
+    return (-1, -1) if rest < 100 or _scale(_at(tok, joined, z + 1)) > 0 else (1000 + rest, z)
+
+
 def _small(tok, joined, k):
     """語 k から始まる 3 けたまでの整数（एक सय चालीस = 140）と、その最後の語の番号。無ければ (-1, -1)。"""
     if k >= len(tok) or (k > 0 and not joined[k]):
         return -1, -1
+    lone = _lone_hundred(tok, joined, k)
+    if lone[0] > 0:
+        return lone
     end = [-1]
     known = _number(tok[k])
     r = None if known is None and _attached_number(tok[k]) is None else _big(tok, joined, k, None, end)
@@ -405,7 +441,7 @@ def _big(tok, joined, at, first, last):
 
 
 def _normalize(text):
-    s = _digits(text)
+    s = ENDING_ON.sub(lambda m: m[0] + HAIR, _digits(text))
     n = len(s)
     spans = []
     i = 0
@@ -473,6 +509,11 @@ def _normalize(text):
                 repl[k], run_end[k] = r, last[0]
             k = max(num_at, last[0]) + 1
             continue
+        lone = max(_lone_hundred(tok, joined, k), _lone_thousand(tok, joined, k))
+        if lone[0] > 0:
+            repl[k], run_end[k] = str(lone[0]), lone[1]
+            k = lone[1] + 1
+            continue
         if _number(tok[k]) is None and _attached_number(tok[k]) is None:
             k += 1
             continue
@@ -500,4 +541,4 @@ def _normalize(text):
         pos = spans[run_end[k]][1]
         k = run_end[k] + 1
     out.append(s[pos:])
-    return ''.join(out)
+    return ''.join(out).replace(HAIR, '')

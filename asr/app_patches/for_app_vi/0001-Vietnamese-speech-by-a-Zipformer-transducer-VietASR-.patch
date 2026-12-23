@@ -1,8 +1,8 @@
 From da251866b6a1ad1b3745768bd856521fd3e618ea Mon Sep 17 00:00:00 2001
 From: ColabMagi <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 11:41:52 +0000
-Subject: [PATCH] Vietnamese speech by a Zipformer transducer (VietASR): the
- recogniser in the native runtime
+Subject: [PATCH 1/2] Vietnamese speech by a Zipformer transducer (VietASR):
+ the recogniser in the native runtime
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit

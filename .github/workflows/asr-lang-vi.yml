@@ -1,0 +1,93 @@
+# 真ん中のマイク（日本語とベトナム語を聞き分ける使い方）で、VietASR をどこで聞かせるとよいかを、アプリの実行部のまま、スマホと同じ種類の ARM の CPU で測る。
+# 中身は asr/lang_vi.py。記録に出すのは数字だけ。試験の音（一部は配り直せない公開の音声）と、文字にした結果は、機械の外へ出さない。
+name: 日本語とベトナム語の聞き分けを測る（ARM の CPU）
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']
+    paths: ['asr/lang_vi.py', 'asr/app_vi/**', '.github/workflows/asr-lang-vi.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: asr-lang-vi
+  cancel-in-progress: true
+
+jobs:
+  voices:      # 日本語の評価の音声（asr-ja-compare.yml と同じもの。公開の会話と雑音で、非商用の条件つき。次のジョブへ渡すだけで、配らない）
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - id: c
+        uses: actions/cache@v4
+        with:
+          path: ev
+          key: ja-ev-v1
+      - if: steps.c.outputs.cache-hit != 'true'
+        run: pip install -q numpy soundfile && python3 -u -m asr.ja_compare prep --out ev && du -sh ev
+
+  run:
+    needs: voices
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 85
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/cache/restore@v4
+        with:
+          path: ev
+          key: ja-ev-v1
+          fail-on-cache-miss: true
+      - name: 準備
+        run: |
+          pip install -q numpy scipy soundfile pyarrow
+          git clone -q --depth 1 https://github.com/ichirocc/MagiTranslator app && git -C app log --oneline -1
+          (cd app && git -c user.name=t -c user.email=t@t am -q ../asr/app_patches/for_app_vi/0*.patch)
+          cp asr/app_vi/lang_vi_clips.rs app/rtranslator-native/examples/
+          (cd app/rtranslator-native && cargo build -q --release --example lang_vi_clips 2>&1 | grep -E "^error" -A9 || true) &
+          M=https://github.com/ichirocc/MagiTranslator/releases/download/models-v1
+          Z=https://huggingface.co/zzasdf/viet_iter3_pseudo_label/resolve/main
+          get() { curl -sSfL --retry 5 --retry-all-errors -o "$1" "$2" || touch failed; }
+          mkdir w vi
+          for f in initializer encoder decoder cache_initializer_batch; do get w/Whisper_$f.onnx $M/Whisper_$f.onnx & done
+          get tokenizer.json https://huggingface.co/openai/whisper-small/resolve/main/tokenizer.json &
+          for f in encoder decoder joiner; do get vi/$f.int8.onnx $Z/exp/$f-epoch-12-avg-8.int8.onnx & done
+          get vi/tokens.txt $Z/data/Vietnam_bpe_2000_new/tokens.txt &
+          (get ja.zip $M/Parakeet_ja_v4.zip; unzip -q ja.zip -d ja; rm ja.zip) &
+          (python3 -m asr.lang_vi prep --shard ${{ matrix.shard }}/36 --out d --ev ev || touch failed) &
+          wait
+          [ ! -f failed ] && [ -s d/list.txt ]
+      - name: 動かす
+        run: |
+          export RTRANSLATOR_THREADS=4
+          time timeout 60m app/rtranslator-native/target/release/examples/lang_vi_clips w "$(dirname "$(find ja -name config.json)")" vi d/list.txt d/raw.tsv || echo '時間切れ（測れた分だけで数える）'
+          python3 -m asr.lang_vi score --data d --raw d/raw.tsv --tokenizer tokenizer.json --app app --out s${{ matrix.shard }}.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: s${{ matrix.shard }}
+          path: s${{ matrix.shard }}.json
+
+  report:
+    needs: run
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: s*
+          merge-multiple: true
+          path: parts
+      - run: pip install -q numpy scipy soundfile && python3 -m asr.lang_vi report parts/s*.json --out lang_vi.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lang_vi
+          path: lang_vi.json

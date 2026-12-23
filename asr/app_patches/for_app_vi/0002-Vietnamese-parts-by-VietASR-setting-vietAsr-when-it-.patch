@@ -1,0 +1,570 @@
+From 2c55795dfaec9a1165ab23d11a7754d135f4222c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 12:03:07 +0000
+Subject: [PATCH 2/2] Vietnamese parts by VietASR (setting vietAsr), when it is
+ downloaded
+
+- VietAsr: the four files of the publisher (Hugging Face, pinned revision and SHA-256) in files/VietASR/, loaded by the
+  native library (jni_zipformer.rs) at the first Vietnamese part and released like the other speech models
+- a Vietnamese part is recognised by it instead of the built-in Whisper; in a two-language part Whisper decides the
+  language as before and VietASR's text takes the place of the Vietnamese row it chose
+- one row in the model screen, one switch (on by default, acts only once the model is downloaded)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01RWR1fsRXEzEM3KutrkroTV
+---
+ NOTICE.txt                                    |   5 +
+ .../nie/translator/rtranslator/Global.java    |  18 ++-
+ .../rtranslator/downloader/ModelSources.java  |  10 ++
+ .../rtranslator/settings/FlagDefaults.java    |   2 +-
+ .../settings/ModelManagerFragment.java        |   3 +
+ .../neural_networks/voice/Recognizer.java     |  94 +++++++++++++++-
+ .../neural_networks/voice/VietAsr.java        | 104 ++++++++++++++++++
+ .../res/layout/fragment_models_manager.xml    |  18 +++
+ app/src/main/res/values-ja/strings.xml        |   4 +
+ app/src/main/res/values/strings.xml           |   4 +
+ app/src/main/res/xml/preferences_advanced.xml |   6 +
+ .../examples/zipformer_check.rs               |   2 +-
+ rtranslator-native/src/jni_zipformer.rs       |  42 +++++++
+ rtranslator-native/src/lib.rs                 |   2 +
+ rtranslator-native/src/zipformer.rs           |   8 +-
+ 15 files changed, 314 insertions(+), 8 deletions(-)
+ create mode 100644 app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/VietAsr.java
+ create mode 100644 rtranslator-native/src/jni_zipformer.rs
+
+diff --git a/NOTICE.txt b/NOTICE.txt
+index 9b017cb..e5e12d3 100644
+--- a/NOTICE.txt
++++ b/NOTICE.txt
+@@ -24,6 +24,11 @@ The optional Nepali speech recognition model (Parakeet_ne) is the Nepali part of
+ further for MagiTranslator on FLEURS (CC BY 4.0), OpenSLR 54 and 43 (CC BY-SA 4.0), the noise part of MUSAN (CC BY 4.0) and
+ synthetic speech. The license and the sources are in the model file (Parakeet_ne/LICENSE.txt).
+ 
++VietASR
++The optional Vietnamese speech recognition model (VietASR) is zzasdf/viet_iter3_pseudo_label
++(https://huggingface.co/zzasdf/viet_iter3_pseudo_label), a Zipformer transducer licensed under the Apache License 2.0. It is
++not part of this repository or of the app package: the app downloads the publisher's files unchanged.
++
+ KANJIDIC2
+ The readings of the kanji used to put care terms right by their sound (rtranslator-native/data/kanji_yomi.tsv) are
+ taken from KANJIDIC2 (https://www.edrdg.org/wiki/index.php/KANJIDIC_Project), the property of the Electronic
+diff --git a/app/src/main/java/nie/translator/rtranslator/Global.java b/app/src/main/java/nie/translator/rtranslator/Global.java
+index 58ade43..b189000 100644
+--- a/app/src/main/java/nie/translator/rtranslator/Global.java
++++ b/app/src/main/java/nie/translator/rtranslator/Global.java
+@@ -185,7 +185,7 @@ public class Global extends Application {
+             android.content.SharedPreferences sp = androidx.preference.PreferenceManager.getDefaultSharedPreferences(this);
+             nie.translator.rtranslator.settings.AdoptedFlags.apply(sp);   //magi.182: A/B-adopted flags always on, retired ones held
+             StringBuilder c = new StringBuilder("config");
+-            for (String k : new String[]{"cpuSplitLanes", "cpuAdaptiveShare", "cpuThreadBudget", "countingFix", "numberRepair", "jaBelowZero", "jaPhrases", "fixedTerms", "neRequests", "viWords", "ctcDigitFill", "plamoBusyNoExamples", "plamoOneExample", "parakeetValidLength", "ctcOneCharTail", "capPartJoin", "voiceQueueDropStale", "geluNeon", "npuEncoder", "npuStage1", "micNoiseSuppressor", "micVoiceRecognition", "micBeamform", "markRecognition", "parakeetJa", "parakeetNameBoost", "asrContextTerms", "parakeetTailPad", "parakeetParallel", "parakeetFirstDual", "dualGuard", "latencyGuards", "speculateAsr", "speculateStabilityLog", "parakeetNative", "parakeetShadowJa", "parakeetNe", "parakeetNeFirstDual", "earlySourceBubble", "instantRow", "instantRowText", "plamoViDraft", "whisperReducedRam", "walkieTalkieAutoTTS", "isMicAutomatic",
++            for (String k : new String[]{"cpuSplitLanes", "cpuAdaptiveShare", "cpuThreadBudget", "countingFix", "numberRepair", "jaBelowZero", "jaPhrases", "fixedTerms", "neRequests", "viWords", "ctcDigitFill", "plamoBusyNoExamples", "plamoOneExample", "parakeetValidLength", "ctcOneCharTail", "capPartJoin", "voiceQueueDropStale", "geluNeon", "npuEncoder", "npuStage1", "micNoiseSuppressor", "micVoiceRecognition", "micBeamform", "markRecognition", "parakeetJa", "parakeetNameBoost", "asrContextTerms", "parakeetTailPad", "parakeetParallel", "parakeetFirstDual", "dualGuard", "latencyGuards", "speculateAsr", "speculateStabilityLog", "parakeetNative", "parakeetShadowJa", "parakeetNe", "parakeetNeFirstDual", "vietAsr", "earlySourceBubble", "instantRow", "instantRowText", "plamoViDraft", "whisperReducedRam", "walkieTalkieAutoTTS", "isMicAutomatic",
+                     "saveRecognitionAudio", "sceneLog", "sceneControl", "gateDenoised", "plamoShortHistory", "plamoTightJaCap", "plamoBusyLastTurn", "jaTransferContext", "parakeetSoundTerms", "parakeetCtcCheck", "asrCompareTail", "asrTopicTerms", "logConversationText", "geminiJaAsr", "androidJaAsr", "asrCompareJa", "abCompareAsr", "abCompareTranslation", "abCompareMic", "dualCutInput", "geminiViAsr", "nanoJaNe", "nanoJaVi", "jaFixDraft"}) {
+                 Object v = sp.getAll().get(k);
+                 c.append(' ').append(k).append('=').append(v == null ? "default" : v);
+@@ -592,6 +592,22 @@ public class Global extends Application {
+         });
+     }
+ 
++    /** Vietnamese speech recognition by VietASR (Apache-2.0): four files of its publisher in files/VietASR/, which
++     *  Recognizer uses for Vietnamese (setting vietAsr) */
++    public DownloadGroupInfo getVietAsrDownloadInfo(){
++        String dir = getFilesDir().getAbsolutePath() + "/VietASR/";
++        return new DownloadGroupInfo(new DownloadInfo[]{
++                vietAsrFile("VietASR_encoder.int8.onnx", dir, 69215),
++                vietAsrFile("VietASR_decoder.int8.onnx", dir, 1278),
++                vietAsrFile("VietASR_joiner.int8.onnx", dir, 1009),
++                vietAsrFile("VietASR_tokens.txt", dir, 25)
++        });
++    }
++
++    private static DownloadInfo vietAsrFile(String name, String dir, long kb){
++        return new DownloadInfo(name, nie.translator.rtranslator.downloader.ModelSources.directUrl(name), dir, kb, name.endsWith(".onnx"), false);
++    }
++
+     /** PLaMo 3 Translate (GGUF), downloaded from the publisher (never mirrored, see ModelSources.directUrl). */
+     public DownloadGroupInfo getPlamoDownloadInfo(nie.translator.rtranslator.plamo.PlamoModels.Variant variant){
+         return new DownloadGroupInfo(new DownloadInfo[]{
+diff --git a/app/src/main/java/nie/translator/rtranslator/downloader/ModelSources.java b/app/src/main/java/nie/translator/rtranslator/downloader/ModelSources.java
+index ea831f1..6f80d4f 100644
+--- a/app/src/main/java/nie/translator/rtranslator/downloader/ModelSources.java
++++ b/app/src/main/java/nie/translator/rtranslator/downloader/ModelSources.java
+@@ -82,6 +82,16 @@ public final class ModelSources {
+         m.put("Parakeet_ne_v1.zip", new String[]{
+                 "https://github.com/ichirocc/ColabMagi/releases/download/parakeet-ne-v1/Parakeet_ne_v1.zip",
+                 "66650a6e8fc15df7d203032879a91eac3b156472f1a5f1346783422f7f9eec5d"});
++        //Vietnamese speech (VietASR, Apache-2.0): the publisher's files, one for the encoder, the decoder, the joiner and the tokens
++        String vi = "https://huggingface.co/zzasdf/viet_iter3_pseudo_label/resolve/e827965a37aab92a4455566fac49c0e80a23afef/";
++        m.put("VietASR_encoder.int8.onnx", new String[]{vi + "exp/encoder-epoch-12-avg-8.int8.onnx",
++                "b3abdef7a660fea7faf5e076b3c7613b0fc98406707103784d018189bb522124"});
++        m.put("VietASR_decoder.int8.onnx", new String[]{vi + "exp/decoder-epoch-12-avg-8.int8.onnx",
++                "0cf67da076d09c78b47c39de5fee80cb6608593db8eaf1b6ca9fd0d818220677"});
++        m.put("VietASR_joiner.int8.onnx", new String[]{vi + "exp/joiner-epoch-12-avg-8.int8.onnx",
++                "38ec49e1c18e4feb0cad4de13e25c83a866cf56f4a66f22e8ff579d591a69a46"});
++        m.put("VietASR_tokens.txt", new String[]{vi + "data/Vietnam_bpe_2000_new/tokens.txt",
++                "f536d03c2e95ebd2930cf0abec88e823bd17d3c1933da7ae6a82db3b80605e15"});
+         DIRECT = Collections.unmodifiableMap(m);
+     }
+ 
+diff --git a/app/src/main/java/nie/translator/rtranslator/settings/FlagDefaults.java b/app/src/main/java/nie/translator/rtranslator/settings/FlagDefaults.java
+index d4417d7..7031357 100644
+--- a/app/src/main/java/nie/translator/rtranslator/settings/FlagDefaults.java
++++ b/app/src/main/java/nie/translator/rtranslator/settings/FlagDefaults.java
+@@ -42,7 +42,7 @@ public final class FlagDefaults {
+             "jaBelowZero", "plamoBusyNoExamples", "voiceQueueDropStale", "ctcDigitFill",
+             "plamoOneExample", "parakeetValidLength", "ctcOneCharTail", "capPartJoin",   //magi.428
+             "jaPhrases", "fixedTerms",   //magi.432: merged on by default (PR #141); the button sets them back to on
+-            "parakeetNe", "parakeetNeFirstDual",
++            "parakeetNe", "parakeetNeFirstDual", "vietAsr",
+             "neRequests", "viWords",   //magi.435: always-on rewrites given a switch, on by default
+     };
+ 
+diff --git a/app/src/main/java/nie/translator/rtranslator/settings/ModelManagerFragment.java b/app/src/main/java/nie/translator/rtranslator/settings/ModelManagerFragment.java
+index 137b6e2..7b5c724 100644
+--- a/app/src/main/java/nie/translator/rtranslator/settings/ModelManagerFragment.java
++++ b/app/src/main/java/nie/translator/rtranslator/settings/ModelManagerFragment.java
+@@ -76,6 +76,7 @@ public class ModelManagerFragment extends Fragment {
+     private ResourceManagerView whisperNeManagerView;
+     private ResourceManagerView parakeetJaManagerView;   //magi.240
+     private ResourceManagerView parakeetNeManagerView;
++    private ResourceManagerView vietAsrManagerView;
+     private Button applyButton;
+     private SegmentProgressBar barRam;
+     private SwitchCompat switchMozillaForVoiceModes;
+@@ -110,6 +111,7 @@ public class ModelManagerFragment extends Fragment {
+         whisperNeManagerView = view.findViewById(R.id.resourceWhisperNe);
+         parakeetJaManagerView = view.findViewById(R.id.resourceParakeetJa);
+         parakeetNeManagerView = view.findViewById(R.id.resourceParakeetNe);
++        vietAsrManagerView = view.findViewById(R.id.resourceVietAsr);
+         applyButton = view.findViewById(R.id.buttonApply);
+         barRam = view.findViewById(R.id.barRam);
+         switchMozillaForVoiceModes = view.findViewById(R.id.switchMozillaForVoiceModes);
+@@ -152,6 +154,7 @@ public class ModelManagerFragment extends Fragment {
+         resourceManagers.put("whisperNeManager", new ResourceManager(activity, global.getWhisperNeDownloadInfo(), whisperNeManagerView, downloadManager));
+         resourceManagers.put("parakeetJaManager", new ResourceManager(activity, global.getParakeetJaDownloadInfo(), parakeetJaManagerView, downloadManager));
+         resourceManagers.put("parakeetNeManager", new ResourceManager(activity, global.getParakeetNeDownloadInfo(), parakeetNeManagerView, downloadManager));
++        resourceManagers.put("vietAsrManager", new ResourceManager(activity, global.getVietAsrDownloadInfo(), vietAsrManagerView, downloadManager));
+ 
+         // initialize GUI based on shared preferences
+         restoreGuiPreferenceState();
+diff --git a/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/Recognizer.java b/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/Recognizer.java
+index 3f471ce..bba6e4e 100644
+--- a/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/Recognizer.java
++++ b/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/Recognizer.java
+@@ -775,6 +775,17 @@ public class Recognizer extends NeuralNetworkApi {
+                 closeParakeetNe(off ? "setting off" : "unused for " + PARAKEET_IDLE_MS / 60000 + " min");
+             }
+         }
++        if (vietAsr != null) {   //as the Nepali model
++            boolean off = !VietAsr.enabled(global);
++            boolean viPart = data != null && ("vi".equals(bareLanguage(data.languageCode))
++                    || (data.languageCode2 != null && "vi".equals(bareLanguage(data.languageCode2))));
++            if (off || (!viPart && SystemClock.elapsedRealtime() - vietAsrUsedAt > PARAKEET_IDLE_MS)) {
++                closeVietAsr(off ? "setting off" : "unused for " + PARAKEET_IDLE_MS / 60000 + " min");
++            }
++        }
++        //a Vietnamese part by VietASR, when it is downloaded and on; Whisper is then not run
++        if (data != null && data.languageCode2 == null && !data.reportAsMulti && "vi".equals(bareLanguage(data.languageCode))
++                && VietAsr.enabled(global) && ensureVietAsr() && recognizeVietnamese(data)) data = null;
+         //a Nepali part (also one the built-in Whisper judged Nepali: reportAsMulti) by the Nepali Parakeet-form model,
+         //when it is downloaded and on; the Nepali Whisper below is then neither loaded nor run
+         if (data != null && data.neDual && ParakeetNe.enabled(global) && ensureParakeetNe() && recognizeNepali(data)) data = null;
+@@ -1540,6 +1551,8 @@ public class Recognizer extends NeuralNetworkApi {
+                                         if (kept) android.util.Log.i("asr_compare", "two languages: Japanese kept, the other row not used");
+                                     }
+                                 }
++                                if ("vi".equals(bareLanguage(data.languageCode))) t1 = vietnameseRow(data, t1, s1, t2, s2);
++                                else if ("vi".equals(bareLanguage(data.languageCode2))) t2 = vietnameseRow(data, t2, s2, t1, s1);
+                                 notifyMultiResult(t1, data.languageCode, s1, t2, data.languageCode2, s2);
+                             }
+                             }
+@@ -2256,6 +2269,83 @@ public class Recognizer extends NeuralNetworkApi {
+         return r;
+     }
+ 
++    // ===== Vietnamese by VietASR (VietAsr) =====
++    @Nullable
++    private VietAsr vietAsr;
++    private long vietAsrRetryAt = 0;   //after a failed load: not tried again before then
++    private long vietAsrUsedAt = 0;
++
++    /** loads it (on the recognizer thread); false when it cannot be used (the built-in Whisper then recognises) */
++    private boolean ensureVietAsr() {
++        if (vietAsr != null) return true;
++        if (SystemClock.elapsedRealtime() < vietAsrRetryAt) return false;
++        if (!nie.translator.rtranslator.tools.MemoryGuard.hasRoomFor(global,
++                nie.translator.rtranslator.tools.MemoryGuard.sizeOf(VietAsr.dir(global)))) {
++            android.util.Log.w(VietAsr.TAG, "not enough free memory: Whisper used");
++            return false;   //tried again at the next part
++        }
++        vietAsr = VietAsr.load(global);
++        vietAsrUsedAt = SystemClock.elapsedRealtime();
++        if (vietAsr == null) vietAsrRetryAt = vietAsrUsedAt + 5 * 60_000L;
++        return vietAsr != null;
++    }
++
++    private void closeVietAsr(String why) {
++        if (vietAsr == null) return;
++        vietAsr.close();
++        vietAsr = null;   //loaded again by the next Vietnamese part
++        android.util.Log.i(VietAsr.TAG, why + ": released");
++    }
++
++    /** recognises a Vietnamese part and reports it; false on an error (Whisper then). Nothing written is an answer too:
++     *  Whisper wrote something made up for 78 of 200 sounds without a voice (ColabMagi asr/vi_compare.py) */
++    private boolean recognizeVietnamese(DataContainer data) {
++        VietAsr.Result r = hearVietnamese(data);
++        if (r == null) return false;
++        dumpAudio(data);
++        //stopped meanwhile: still answered, with nothing
++        String text = r.text.isEmpty() || data.gen != generation.get() || madeUpAnyEngine("vietasr", r.text, data.data) ? UNDEFINED_TEXT : r.text;
++        answerEngine = "vietasr";
++        notifyResult(text, data.languageCode, r.score, true);
++        return true;
++    }
++
++    /**
++     * The Vietnamese row of a two-language part: when Whisper's scores give the part to it, VietASR's text of the same
++     * audio takes its place (the score, which decides the language, stays Whisper's). Otherwise, or when the model is not
++     * there or fails, the row stays as it is.
++     */
++    private String vietnameseRow(DataContainer data, String text, double score, String otherText, double otherScore) {
++        if (nothing(text) || (!nothing(otherText) && otherScore >= score) || data.gen != generation.get()
++                || !VietAsr.enabled(global) || !ensureVietAsr()) return text;
++        VietAsr.Result r = hearVietnamese(data);
++        if (r == null) return text;
++        answerEngine = "whisper+vietasr";
++        return r.text.isEmpty() ? UNDEFINED_TEXT : r.text;
++    }
++
++    /** what VietASR writes for the part, null on an error */
++    @Nullable
++    private VietAsr.Result hearVietnamese(DataContainer data) {
++        long t0 = SystemClock.elapsedRealtime();
++        vietAsrUsedAt = t0;
++        boolean budget = nie.translator.rtranslator.tools.CpuSplit.budget();
++        if (budget) nie.translator.rtranslator.tools.CpuSplit.recognitionStarts(nie.translator.rtranslator.plamo.PlamoEngine.generating);
++        VietAsr.Result r;
++        try {
++            r = vietAsr.transcribe(data.data);
++        } finally {
++            if (budget) nie.translator.rtranslator.tools.CpuSplit.recognitionEnds();
++        }
++        if (r == null) return null;
++        long ms = SystemClock.elapsedRealtime() - t0, audioMs = data.data.length * 1000L / Recorder.SAMPLE_RATE_CANDIDATES[0];
++        android.util.Log.i("result", "result: " + nie.translator.rtranslator.tools.PrivacyLog.text(r.text.isEmpty() ? UNDEFINED_TEXT : r.text));
++        android.util.Log.i("score", "score: " + r.score);
++        android.util.Log.i("metrics", "asr engine=vietasr lang=vi audio_ms=" + audioMs + " ms=" + ms + " rtf="
++                + (audioMs == 0 ? 0 : Math.round(ms * 100.0 / audioMs) / 100.0) + " enc_ms=" + r.encMs + " dec_ms=" + r.decMs + " tokens=" + r.tokens);
++        return r;
++    }
++
+     private boolean ensureNeModel() {
+         if (neDecoderSession != null) return true;
+         if (neModelTried && neModelRetryAt > 0 && System.currentTimeMillis() >= neModelRetryAt) { neModelTried = false; neModelRetryAt = 0; }
+@@ -2512,6 +2602,7 @@ public class Recognizer extends NeuralNetworkApi {
+                     neEncoderSession = neCacheInitSession = neDecoderSession = null;
+                     if (parakeet != null) { parakeet.close(); parakeet = null; }   //magi.240
+                     if (parakeetNe != null) { parakeetNe.close(); parakeetNe = null; }
++                    if (vietAsr != null) { vietAsr.close(); vietAsr = null; }
+                 }
+             });
+         } catch (java.util.concurrent.RejectedExecutionException alreadyDestroyed) {
+@@ -3361,7 +3452,7 @@ public class Recognizer extends NeuralNetworkApi {
+      * utterance in progress) and this returns at once: true when the Nepali model is loaded and a release was queued.
+      */
+     public boolean releaseIdleNeModel() {
+-        if ((neDecoderSession == null && parakeet == null && parakeetNe == null) || enqueueExecutor.isShutdown()) return false;   //racy read, only to skip an obviously useless request
++        if ((neDecoderSession == null && parakeet == null && parakeetNe == null && vietAsr == null) || enqueueExecutor.isShutdown()) return false;   //racy read, only to skip an obviously useless request
+         return enqueue(this::releaseIdleNeModelNow);   //false when destroy() shut the queue down meanwhile
+     }
+ 
+@@ -3375,6 +3466,7 @@ public class Recognizer extends NeuralNetworkApi {
+                 android.util.Log.i("parakeet_ja", "released on memory pressure");
+             }
+             closeParakeetNe("memory pressure");
++            closeVietAsr("memory pressure");
+             if (neDecoderSession == null) return;
+             //magi.212: each closed on its own (one null or failing left the others open, and all were dropped)
+             for (OrtSession sess : new OrtSession[]{neEncoderSession, neCacheInitSession, neDecoderSession}) {
+diff --git a/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/VietAsr.java b/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/VietAsr.java
+new file mode 100644
+index 0000000..21e9654
+--- /dev/null
++++ b/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/VietAsr.java
+@@ -0,0 +1,104 @@
++package nie.translator.rtranslator.voice_translation.neural_networks.voice;
++
++import android.content.Context;
++import android.util.Log;
++
++import androidx.annotation.Nullable;
++
++import java.io.File;
++import java.util.Locale;
++
++/**
++ * Vietnamese speech recognition by VietASR (zzasdf/viet_iter3_pseudo_label on Hugging Face, Apache-2.0): a Zipformer
++ * transducer of 68 million weights, run by the native code (rtranslator-native src/zipformer.rs) from files/VietASR/.
++ * Word errors on 849 read, 1,145 medical and 633 dialect clips: 8 / 14 / 10%, the built-in Whisper 21 / 39 / 27%
++ * (ColabMagi asr/vi_compare.py).
++ *
++ * Used for Vietnamese parts in place of the built-in Whisper once it is downloaded and the setting is on. In a
++ * two-language part Whisper still decides the language, and a part it gives to Vietnamese gets this model's text: the
++ * model writes Vietnamese for Japanese speech too, so it cannot decide alone. Off, not downloaded or not loadable:
++ * Whisper as before.
++ *
++ * It writes capitals only, no punctuation, and numbers as words: {@link #written} makes small letters of them, and the
++ * numbers become digits before the translation as those Whisper writes as words do (ViNormalizer).
++ */
++final class VietAsr {
++    static final String TAG = "viet_asr";
++    /** setting (on by default): Vietnamese parts are recognised by this model once it is downloaded */
++    static final String KEY = "vietAsr";
++    static final String DIR = "VietASR";
++    /** what the names of its files start with (ModelSources knows files by name, whatever folder they are in) */
++    static final String PREFIX = "VietASR_";
++    static final String[] FILES = {"encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"};
++
++    static final class Result {
++        final String text;
++        /** average log probability of the written tokens (like Whisper's score: 0 sure, negative less so); 0 when empty */
++        final double score;
++        final long featMs, encMs, decMs;
++        final int tokens;
++
++        Result(String text, double score, long featMs, long encMs, long decMs, int tokens) {
++            this.text = text; this.score = score; this.featMs = featMs; this.encMs = encMs; this.decMs = decMs; this.tokens = tokens;
++        }
++    }
++
++    private volatile long handle;
++
++    private VietAsr(long handle) {
++        this.handle = handle;
++    }
++
++    static File dir(Context c) {
++        return new File(c.getFilesDir(), DIR);
++    }
++
++    /** whether the model is downloaded (each file comes to its name only when it is complete and checked) */
++    static boolean installed(File d) {
++        for (String f : FILES) if (!new File(d, PREFIX + f).isFile()) return false;
++        return true;
++    }
++
++    static boolean enabled(Context c) {
++        return androidx.preference.PreferenceManager.getDefaultSharedPreferences(c).getBoolean(KEY, true) && installed(dir(c));
++    }
++
++    /** null when it cannot be loaded (logged) */
++    @Nullable
++    static VietAsr load(Context c) {
++        long t0 = System.currentTimeMillis(), h = 0;
++        try {
++            if (nie.translator.rtranslator.tools.NativeLibs.isRust()) h = nativeLoad(dir(c).getPath(), PREFIX);
++        } catch (UnsatisfiedLinkError e) {
++            Log.w(TAG, "not in the native library");
++        }
++        if (h == 0) { Log.w(TAG, "not loaded"); return null; }
++        Log.i(TAG, "loaded in " + (System.currentTimeMillis() - t0) + " ms");
++        return new VietAsr(h);
++    }
++
++    /** recognises 16 kHz mono audio; null on an error (logged) */
++    @Nullable
++    Result transcribe(float[] pcm) {
++        double[] st = new double[6];
++        String text = nativeTranscribe(handle, pcm, st);
++        if (text == null) { Log.w(TAG, "native decoding failed"); return null; }
++        if (st[5] > 0) Log.i(TAG, "one word on a sound without a voice: dropped");
++        return new Result(written(text), st[0], (long) st[1], (long) st[2], (long) st[3], (int) st[4]);
++    }
++
++    /** the model's capitals as a sentence: small letters, the first one a capital */
++    static String written(String s) {
++        String t = s.trim().toLowerCase(Locale.ROOT);
++        return t.isEmpty() ? "" : t.substring(0, 1).toUpperCase(Locale.ROOT) + t.substring(1);
++    }
++
++    void close() {
++        nativeFree(handle);
++        handle = 0;
++    }
++
++    private static native long nativeLoad(String dir, String prefix);
++    private static native String nativeTranscribe(long handle, float[] pcm, double[] stats);
++    private static native void nativeFree(long handle);
++}
+diff --git a/app/src/main/res/layout/fragment_models_manager.xml b/app/src/main/res/layout/fragment_models_manager.xml
+index 9a69553..5f02e0c 100644
+--- a/app/src/main/res/layout/fragment_models_manager.xml
++++ b/app/src/main/res/layout/fragment_models_manager.xml
+@@ -367,6 +367,24 @@
+                     app:modelTitle="@string/title_parakeet_ne"
+                     android:layout_weight="2"/>
+             </LinearLayout>
++            <LinearLayout
++                android:layout_width="match_parent"
++                android:layout_height="wrap_content"
++                android:orientation="horizontal"
++                android:screenReaderFocusable="true"
++                android:focusable="false">
++                <nie.translator.rtranslator.tools.gui.ResourceManagerView
++                    android:id="@+id/resourceVietAsr"
++                    android:layout_width="0dp"
++                    android:layout_height="wrap_content"
++                    android:layout_marginStart="16dp"
++                    android:layout_marginEnd="16dp"
++                    android:focusable="false"
++                    app:modelDescription="@string/description_viet_asr"
++                    app:modelSize="70"
++                    app:modelTitle="@string/title_viet_asr"
++                    android:layout_weight="2"/>
++            </LinearLayout>
+             <LinearLayout
+                 android:layout_width="match_parent"
+                 android:layout_height="wrap_content"
+diff --git a/app/src/main/res/values-ja/strings.xml b/app/src/main/res/values-ja/strings.xml
+index 51cc729..a7f4fc8 100644
+--- a/app/src/main/res/values-ja/strings.xml
++++ b/app/src/main/res/values-ja/strings.xml
+@@ -243,6 +243,10 @@
+     <string name="preference_description_parakeet_ne">ダウンロードしてあるときに使います。切ると、これまでのモデル（Whisper）で聞きます</string>
+     <string name="preference_title_parakeet_ne_first_dual">ネパール語との聞き分けに新しいモデルを使う</string>
+     <string name="preference_description_parakeet_ne_first_dual">日本語とネパール語で聞くとき、日本語とはっきり分からない声は、ネパール語の新しいモデルが先に聞きます。文字が出ればネパール語、出なければ日本語です。切ると、これまでどおりWhisperが決めます</string>
++    <string name="title_viet_asr">ベトナム語の音声認識</string>
++    <string name="description_viet_asr">ベトナム語専用の公開モデルVietASR（zzasdf/viet_iter3_pseudo_label、Apache-2.0）。同じ試験の語の誤りは、読み上げ7.6%・医療の話し言葉13.8%・方言10.0%（内蔵のWhisperは21.2%・38.5%・27.2%）でした。句読点と大文字は書きません。ダウンロード後は、ベトナム語の認識に自動で使います（再起動は不要）。設定の「ベトナム語を新しいモデルで聞く」を切ると、内蔵のWhisperに戻ります。</string>
++    <string name="preference_title_viet_asr">ベトナム語を新しいモデルで聞く</string>
++    <string name="preference_description_viet_asr">ダウンロードしてあるときに使います。切ると、内蔵のモデル（Whisper）で聞きます</string>
+     <string name="title_whisper_ne">ネパール語の音声認識</string>
+     <string name="description_whisper_ne">ネパール語向けに学習したWhisper（devrahulbanjara/whisper-small-nepali、Apache-2.0）。内蔵モデルはネパール語をヒンディー語風の言葉で書き取りがちですが、これを入れると大きく改善します（試験の文字誤り率26.8%、前のネパール語モデルは33.0%）。ダウンロード後はネパール語の認識に自動で使います。</string>
+     <string name="plamo_license_title">PLaMoコミュニティライセンス</string>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 60b7140..961f337 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -280,6 +280,10 @@
+     <string name="preference_description_parakeet_ne">Used once it is downloaded. Off: the previous model (Whisper)</string>
+     <string name="preference_title_parakeet_ne_first_dual">Tell Nepali from Japanese with the new model</string>
+     <string name="preference_description_parakeet_ne_first_dual">With Japanese and Nepali, a voice that is not clearly Japanese is heard by the new Nepali model first: text means Nepali, no text means Japanese. Off: Whisper decides, as before</string>
++    <string name="title_viet_asr">Vietnamese speech recognition</string>
++    <string name="description_viet_asr">VietASR, a public model for Vietnamese only (zzasdf/viet_iter3_pseudo_label, Apache-2.0). In the same test it got 7.6% of the words wrong in read speech, 13.8% in medical talk and 10.0% in dialects (the built-in Whisper 21.2%, 38.5% and 27.2%). It writes no punctuation and no capitals. Used for Vietnamese automatically once downloaded (no restart needed). With the setting "Hear Vietnamese with the new model" off, the built-in Whisper is used again.</string>
++    <string name="preference_title_viet_asr">Hear Vietnamese with the new model</string>
++    <string name="preference_description_viet_asr">Used once it is downloaded. Off: the built-in model (Whisper)</string>
+     <string name="title_whisper_ne">Nepali speech recognition</string>
+     <string name="description_whisper_ne">Whisper fine-tuned for Nepali (devrahulbanjara/whisper-small-nepali, Apache-2.0). The built-in model often writes Nepali as Hindi-like words; this model fixes that (test character error rate 26.8%, versus 33.0% for the previous Nepali model). Used automatically for Nepali once downloaded.</string>
+     <string name="plamo_license_title">PLaMo Community License</string>
+diff --git a/app/src/main/res/xml/preferences_advanced.xml b/app/src/main/res/xml/preferences_advanced.xml
+index 77aa607..edf5b2c 100644
+--- a/app/src/main/res/xml/preferences_advanced.xml
++++ b/app/src/main/res/xml/preferences_advanced.xml
+@@ -176,6 +176,12 @@
+         android:title="@string/settings_section_vi"
+         android:layout="@layout/preference_category_magi"
+         app:iconSpaceReserved="false">
++        <androidx.preference.SwitchPreference
++            android:key="vietAsr"
++            android:defaultValue="true"
++            android:title="@string/preference_title_viet_asr"
++            android:summary="@string/preference_description_viet_asr"
++            app:iconSpaceReserved="false" />
+         <androidx.preference.SwitchPreference
+             android:key="geminiViAsr"
+             android:defaultValue="true"
+diff --git a/rtranslator-native/examples/zipformer_check.rs b/rtranslator-native/examples/zipformer_check.rs
+index 82982dc..33677c6 100644
+--- a/rtranslator-native/examples/zipformer_check.rs
++++ b/rtranslator-native/examples/zipformer_check.rs
+@@ -6,7 +6,7 @@ use std::io::Write;
+ fn main() {
+     let a: Vec<String> = std::env::args().collect();
+     let t = std::time::Instant::now();
+-    let z = Zipformer::load(&a[1]).unwrap();
++    let z = Zipformer::load(&a[1], "").unwrap();
+     eprintln!("loaded in {} ms", t.elapsed().as_millis());
+     let mut out: Box<dyn Write> = match a.get(3) { Some(p) => Box::new(std::io::BufWriter::new(std::fs::File::create(p).unwrap())), None => Box::new(std::io::stdout()) };
+     let (mut n, mut sec, mut ms) = (0, 0.0, [0u64; 3]);
+diff --git a/rtranslator-native/src/jni_zipformer.rs b/rtranslator-native/src/jni_zipformer.rs
+new file mode 100644
+index 0000000..27ba886
+--- /dev/null
++++ b/rtranslator-native/src/jni_zipformer.rs
+@@ -0,0 +1,42 @@
++//! JNI of the Vietnamese recogniser (src/zipformer.rs) for VietAsr: one call per part.
++
++use jni::objects::{JClass, JDoubleArray, JFloatArray, JString};
++use jni::sys::{jlong, jstring};
++use jni::JNIEnv;
++use std::panic::{catch_unwind, AssertUnwindSafe};
++
++use crate::zipformer::Zipformer;
++
++#[no_mangle]
++pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural_1networks_voice_VietAsr_nativeLoad(mut env: JNIEnv, _: JClass, dir: JString, prefix: JString) -> jlong {
++    let (Ok(d), Ok(p)) = (env.get_string(&dir).map(String::from), env.get_string(&prefix).map(String::from)) else { return 0 };
++    match catch_unwind(|| Zipformer::load(&d, &p)) {
++        Ok(Ok(z)) => crate::handles::insert_shared(z),
++        Ok(Err(e)) => { crate::log::info("viet_asr", &format!("native load: {e}")); 0 }
++        Err(_) => 0,
++    }
++}
++
++/// the text, or null on an error; stats: log prob, feature ms, encoder ms, decoding ms, tokens, 1 when a lone word was
++/// dropped because the sound has no voice in it
++#[no_mangle]
++pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural_1networks_voice_VietAsr_nativeTranscribe<'l>(env: JNIEnv<'l>, _: JClass, handle: jlong, pcm: JFloatArray<'l>, stats: JDoubleArray<'l>) -> jstring {
++    let Ok(z) = crate::handles::get_shared::<Zipformer>(handle) else { return std::ptr::null_mut() };
++    let mut a = vec![0f32; env.get_array_length(&pcm).unwrap_or(0) as usize];
++    if env.get_float_array_region(&pcm, 0, &mut a).is_err() { return std::ptr::null_mut(); }
++    match catch_unwind(AssertUnwindSafe(|| z.transcribe(&a))) {
++        Ok(Ok(o)) => {
++            let s = [o.log_prob, o.feat_ms as f64, o.enc_ms as f64, o.dec_ms as f64, o.tokens as f64, o.sound.is_some() as u8 as f64];
++            let m = (env.get_array_length(&stats).unwrap_or(0) as usize).min(s.len());
++            let _ = env.set_double_array_region(&stats, 0, &s[..m]);
++            env.new_string(o.text).map(|j| j.into_raw()).unwrap_or(std::ptr::null_mut())
++        }
++        Ok(Err(e)) => { crate::log::info("viet_asr", &format!("native transcribe: {e}")); std::ptr::null_mut() }
++        Err(_) => std::ptr::null_mut(),
++    }
++}
++
++#[no_mangle]
++pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural_1networks_voice_VietAsr_nativeFree(_: JNIEnv, _: JClass, handle: jlong) {
++    crate::handles::remove(handle);
++}
+diff --git a/rtranslator-native/src/lib.rs b/rtranslator-native/src/lib.rs
+index 36aa10e..9cb0668 100644
+--- a/rtranslator-native/src/lib.rs
++++ b/rtranslator-native/src/lib.rs
+@@ -25,6 +25,8 @@ pub mod jni_plamo;
+ pub mod jni_npu;
+ #[cfg(feature = "jni")]
+ pub mod jni_parakeet;
++#[cfg(feature = "jni")]
++pub mod jni_zipformer;
+ pub mod marian;
+ pub mod bergamot;
+ pub mod onnx;
+diff --git a/rtranslator-native/src/zipformer.rs b/rtranslator-native/src/zipformer.rs
+index 5273d38..e950698 100644
+--- a/rtranslator-native/src/zipformer.rs
++++ b/rtranslator-native/src/zipformer.rs
+@@ -113,10 +113,10 @@ pub fn voice(pcm: &[f32]) -> f64 {
+ }
+ 
+ impl Zipformer {
+-    pub fn load(dir: &str) -> Result<Zipformer, String> {
+-        let d = std::path::Path::new(dir);
+-        let path = |f: &str| d.join(f).to_string_lossy().into_owned();
+-        let tokens = std::fs::read_to_string(d.join("tokens.txt")).map_err(|e| format!("tokens.txt: {e}"))?;
++    /// `prefix`: what the names of the four files in `dir` start with (VietASR_encoder.int8.onnx: "VietASR_")
++    pub fn load(dir: &str, prefix: &str) -> Result<Zipformer, String> {
++        let path = |f: &str| std::path::Path::new(dir).join(format!("{prefix}{f}")).to_string_lossy().into_owned();
++        let tokens = std::fs::read_to_string(path("tokens.txt")).map_err(|e| format!("tokens.txt: {e}"))?;
+         let mut vocab = Vec::new();
+         for (i, line) in tokens.lines().enumerate() {
+             let (piece, id) = line.rsplit_once(' ').ok_or_else(|| format!("tokens.txt line {}: no number", i + 1))?;
+-- 
+2.43.0
+

@@ -80,3 +80,25 @@ def test_waits_for_new_material_and_stops_before_the_long_work(tmp_path, monkeyp
     with pytest.raises(FileNotFoundError, match=T.KEPT):   # 取り直せない所では、すぐに止まる
         T.fetch_wanted(run)
     assert len(calls) == 3
+
+
+def test_waits_until_a_file_has_its_new_content(tmp_path, monkeypatch):
+    run, calls, p = {'variants': [], 'sha': {T.HINTED: T.hashlib.sha256('新'.encode()).hexdigest()[:12]}}, [], tmp_path / 'work' / T.HINTED
+    monkeypatch.setattr(T, 'WORK', str(tmp_path / 'work'))
+    monkeypatch.setattr(T, 'TMP', str(tmp_path))
+    monkeypatch.setattr(T.time, 'sleep', lambda s: None)
+    monkeypatch.setenv('TPU_PACK', 'x')
+    (tmp_path / 'work').mkdir()
+
+    def prepare():
+        (tmp_path / 'prepared').write_text('0')
+        p.write_text('新' if len(calls) == 2 else '古')   # 2 回目に、新しい中身が届く
+    monkeypatch.setattr(T, 'renew', lambda: calls.append(1))
+    monkeypatch.setattr(T, 'prepare', prepare)
+    prepare()
+    T.fetch_wanted(run)
+    assert len(calls) == 2
+    p.write_text('古')
+    monkeypatch.delenv('TPU_PACK')
+    with pytest.raises(FileNotFoundError, match=T.HINTED):
+        T.fetch_wanted(run)

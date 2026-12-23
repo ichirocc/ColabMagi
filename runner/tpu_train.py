@@ -1291,10 +1291,20 @@ def wanted(run: dict) -> list:
     return sorted(out)
 
 
+def sha256(path: str) -> str:
+    if not os.path.exists(path):
+        return ''
+    with open(path, 'rb') as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
 def fetch_wanted(run: dict) -> None:
     """読むファイルがそろうまで、保管場所から取り直す。無ければ、時間のかかる訳の用意を始める前に止める。
-    [2026-12-24] 材料を保管場所に足した 3 分後に始めた回で、足す前の版が届いた。材料が無いことは 30 分訳したあとで初めて分かり、4.5 ユニットを失った。"""
-    missing = lambda: [f for f in wanted(run) if not os.path.exists(os.path.join(WORK, f))]
+    [2026-12-24] 材料を保管場所に足した 3 分後に始めた回で、足す前の版が届いた。材料が無いことは 30 分訳したあとで初めて分かり、4.5 ユニットを失った。
+    同じ名前で中身を入れ替えた材料は、run の "sha": {ファイル: SHA-256 の始め} で、新しい中身かどうかを見る。"""
+    def missing():
+        out = [f for f in wanted(run) if not os.path.exists(os.path.join(WORK, f))]
+        return out + [f for f, head in (run.get('sha') or {}).items() if f not in out and not sha256(os.path.join(WORK, f)).startswith(head)]
     for _ in range(FETCH_TRIES if os.environ.get('TPU_PACK') else 0):  # Kaggle の TPU では、始めに渡された版しか読めない
         if not missing():
             break

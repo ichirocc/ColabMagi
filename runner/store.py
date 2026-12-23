@@ -118,8 +118,18 @@ PROMOTION_PATTERNS = [
     'adapter_production_current/*',
 ]
 
+# 学習データ（build/）を作り直さなくてよい追加ファイル。Phase 3 が実行時に直接読む（Claude 作成の強化学習ペア）。
+# SOURCE_PATTERNS に無い名前は取り込み時に黙って捨てられるので、届けるファイルは必ずどちらかに載せる
+SIDE_PATTERNS = ['distill_cpo_claude.jsonl', 'distill_cpo_mined.jsonl', 'eval_benchmark_field_regression_weak.jsonl', 'pivot_human_*.jsonl',
+                 'human_phrases_*.jsonl', 'eval_benchmark_fresh_judge.jsonl', 'care_ref_anchor_*.json',  # 弱点評価と累積の比較相手は判定の参考だけ（prepare のやり直し不要）
+                 'draw_sources.jsonl',  # 自分の訳を何通りも作らせる学習用の文（tools/phone_gap_cpu.py の draw）
+                 'ask_words.jsonl',  # 弱点を探すために訳させる文（同じく ask）
+                 'app_path_rows.jsonl', 'own_kept_rows.jsonl',  # runner/tpu_train.py の helped の材料と、学習のあとも訳を変えたくない自作の文
+                 'adapter_try_*.safetensors']  # 手元で少しだけ学ばせた重み（GitHub で測る・判定にかけるための置き場。本番ではない。要らなくなったら空のファイルを送って上書きする）
+
 IGNORE_PATTERNS = ['OLD_DELETE_*', '*/OLD_DELETE_*', '*__pycache__*', '.cache/*', '_store/*']
-KEEP_PATTERNS = PULL_PATTERNS + PUSH_PATTERNS + ['reboot_v*_rules.json', 'pending_promotion/*', 'adapter_try_*.safetensors', 'draw_sources.jsonl', 'ask_words.jsonl', 'lab_report.tar.gz']
+# 保管場所に残すもの。届ける名前（SIDE_PATTERNS）がここに無いと、詰めるときに黙って捨てられる → 必ず全部入れる
+KEEP_PATTERNS = PULL_PATTERNS + PUSH_PATTERNS + SIDE_PATTERNS + ['reboot_v*_rules.json', 'pending_promotion/*', 'lab_report.tar.gz']
 
 
 def _match(rel: str, patterns) -> bool:
@@ -325,9 +335,9 @@ def _build_pack(work: str, prev_pack: str | None, out_pack: str, allow_promote: 
 
 
 def push(work: str, message: str, allow_promote: bool = False, pending: bool = False, drop_prefixes=(),
-         replace_prefixes=(), mirror_prefixes=(), timeout: float | None = None) -> None:
+         replace_prefixes=(), mirror_prefixes=(), timeout: float | None = None, must=()) -> None:
     """work → magi-store の新しいバージョン。timeout（秒）を渡すと、送信がそれ以上かかったら RuntimeError にする
-    （学習の途中保存用: 送信が固まっても学習を止めない）。"""
+    （学習の途中保存用: 送信が固まっても学習を止めない）。must: 必ず入っていなければならないファイル（無ければ送る前に止める）。"""
     import time
     import uuid
     side = _side(work)
@@ -338,8 +348,11 @@ def push(work: str, message: str, allow_promote: bool = False, pending: bool = F
     os.makedirs(os.path.join(work, 'magi_flags'), exist_ok=True)
     with open(os.path.join(work, GEN_FILE), 'w', encoding='utf-8') as f:
         json.dump(gen, f)
-    _build_pack(work, os.path.join(side, PACK), os.path.join(dist, PACK), allow_promote, pending, drop_prefixes,
-                replace_prefixes, mirror_prefixes)
+    packed = _build_pack(work, os.path.join(side, PACK), os.path.join(dist, PACK), allow_promote, pending, drop_prefixes,
+                         replace_prefixes, mirror_prefixes)
+    lost = sorted(set(must) - set(packed))
+    if lost:
+        raise RuntimeError(f'保管場所に入らないファイルがあります（KEEP_PATTERNS に無い名前）: {lost}')
     with open(os.path.join(dist, 'dataset-metadata.json'), 'w', encoding='utf-8') as f:
         json.dump({'title': SLUG, 'id': _dataset(), 'licenses': [{'name': 'other'}]}, f)
     try:  # 直前のバージョンが処理中だと新しいバージョンを受け付けないことがある → 準備完了を待ってから保存
@@ -399,14 +412,6 @@ SOURCE_PATTERNS = ['care_*.jsonl', 'eval_benchmark_care_ref_*.jsonl', 'eval_benc
                    '*.zip', 'adapter_production_current/*']
 # Drive の現行本番アダプター。ゲートの比較相手（Colab と同じ条件にする）。本番ファイル扱いだが Drive の写しなのでそのまま取り込む
 MIRROR_PREFIXES = ('adapter_production_current/',)
-# 学習データ（build/）を作り直さなくてよい追加ファイル。Phase 3 が実行時に直接読む（Claude 作成の強化学習ペア）。
-# SOURCE_PATTERNS に無い名前は取り込み時に黙って捨てられるので、届けるファイルは必ずどちらかに載せる
-SIDE_PATTERNS = ['distill_cpo_claude.jsonl', 'distill_cpo_mined.jsonl', 'eval_benchmark_field_regression_weak.jsonl', 'pivot_human_*.jsonl',
-                 'human_phrases_*.jsonl', 'eval_benchmark_fresh_judge.jsonl', 'care_ref_anchor_*.json',  # 弱点評価と累積の比較相手は判定の参考だけ（prepare のやり直し不要）
-                 'draw_sources.jsonl',  # 自分の訳を何通りも作らせる学習用の文（tools/phone_gap_cpu.py の draw）
-                 'ask_words.jsonl',  # 弱点を探すために訳させる文（同じく ask）
-                 'app_path_rows.jsonl', 'own_kept_rows.jsonl',  # runner/tpu_train.py の helped の材料と、学習のあとも訳を変えたくない自作の文
-                 'adapter_try_*.safetensors']  # 手元で少しだけ学ばせた重み（GitHub で測る・判定にかけるための置き場。本番ではない。要らなくなったら空のファイルを送って上書きする）
 
 
 def _sha(p: str) -> str:
@@ -448,12 +453,13 @@ def sync_from_folder(src: str, apply: bool = False, work: str = '/tmp/magi_sync/
     if all(_match(r, SIDE_PATTERNS) for v in diff.values() for r in v):
         # 追加ファイルだけ: 学習データも再開データもそのまま（prepare のやり直し不要）
         push(work, f'追加ファイルを取り込み（{n} ファイル）', drop_prefixes=tuple(diff['removed']),
-             mirror_prefixes=MIRROR_PREFIXES)
+             mirror_prefixes=MIRROR_PREFIXES, must=diff['changed'] + diff['added'])
         return diff
     for d in ('build', 'resume'):
         shutil.rmtree(os.path.join(work, d), ignore_errors=True)
     push(work, f'Drive の元データを取り込み（{n} ファイル）。prepare からやり直し',
-         drop_prefixes=tuple(diff['removed']) + ('build/', 'resume/'), mirror_prefixes=MIRROR_PREFIXES)
+         drop_prefixes=tuple(diff['removed']) + ('build/', 'resume/'), mirror_prefixes=MIRROR_PREFIXES,
+         must=diff['changed'] + diff['added'])
     return diff
 
 

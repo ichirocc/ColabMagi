@@ -1,5 +1,7 @@
 """追加ファイル（Claude 作成の強化学習ペア）が upload で黙って捨てられないこと、学習データを消さないこと。"""
-import os, sys
+import os, sys, tarfile
+
+import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from runner import store
 
@@ -29,6 +31,26 @@ def test_source_file_still_rebuilds(tmp_path, monkeypatch):
     d, calls, work = _run(tmp_path, monkeypatch, ['distill_cpo_claude.jsonl', 'care_a.jsonl'])
     assert d['changed'] == ['care_a.jsonl'] and not os.path.exists(work / 'build')
     assert 'build/' in calls[0][1]
+
+
+def test_every_deliverable_name_stays_in_the_store(tmp_path, monkeypatch):
+    """届けられる名前は、必ず保管場所に残る（学習の材料が「追加した」と表示されたのに、詰めるときに落ちていた）。"""
+    for p in store.SOURCE_PATTERNS + store.SIDE_PATTERNS:
+        assert store._match(p.replace('*', 'x'), store.KEEP_PATTERNS), p
+    work, sent = tmp_path / 'work', []
+    work.mkdir()
+    (work / 'app_path_rows.jsonl').write_text('{}')
+    monkeypatch.setenv('KAGGLE_USERNAME', 'me')
+    monkeypatch.setattr(store, 'wait_ready', lambda: None)
+    monkeypatch.setattr(store, '_kaggle', lambda *a, **k: sent.append(a))
+    store.push(str(work), 'm', must=['app_path_rows.jsonl'])
+    with tarfile.open(os.path.join(store._side(str(work)), store.PACK)) as t:
+        assert len(sent) == 1 and 'app_path_rows.jsonl' in t.getnames()
+    monkeypatch.setattr(store, 'KEEP_PATTERNS', ['care_*.jsonl'])                 # 残す名前に無ければ、送る前に止まる
+    os.remove(os.path.join(store._side(str(work)), store.PACK))
+    with pytest.raises(RuntimeError, match='app_path_rows.jsonl'):
+        store.push(str(work), 'm', must=['app_path_rows.jsonl'])
+    assert len(sent) == 1
 
 
 def test_asr_colab_lock_does_not_block_kaggle_but_blocks_translation_colab(monkeypatch, capsys):

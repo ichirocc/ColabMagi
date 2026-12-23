@@ -1,40 +1,41 @@
-From 6aad899df64b030d7248e8af06e570b308bc0d78 Mon Sep 17 00:00:00 2001
-From: Claude <noreply@anthropic.com>
-Date: Wed, 23 Dec 2026 06:36:31 +0000
-Subject: [PATCH] Nepali model first for Japanese+Nepali parts
- (parakeetNeFirstDual)
+From a554cf40de2370cba61df88a5a9229c5117702b6 Mon Sep 17 00:00:00 2001
+From: ColabMagi <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 07:10:47 +0000
+Subject: [PATCH] Nepali model hears Japanese+Nepali parts the Japanese one is
+ not sure of (parakeetNeFirstDual)
 
-A part heard in Japanese and Nepali went to the built-in Whisper, whose two rows decide the language; only a part it judged
-Nepali reached the Nepali model. That model (parakeetNe) is trained to write nothing for Japanese speech and noise, so
-what it writes tells the language: it now hears the part first (after Parakeet ja, when parakeetFirstDual found sure
-Japanese). Text: Nepali, Whisper is not run. Nothing: not Nepali, Whisper's Japanese row decides alone. Only for Japanese
-beside Nepali. Setting parakeetNeFirstDual off, model not downloaded, no memory or an error: Whisper decides as before.
+With "Japanese first" on (parakeetFirstDual), a part whose Japanese text scores below -0.16 is heard by the Nepali
+model before the built-in Whisper: text means Nepali, no text means not Nepali. When neither model writes anything the
+part ends there. Setting parakeetNeFirstDual, on by default, has no effect while parakeetFirstDual is off.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01RWR1fsRXEzEM3KutrkroTV
 ---
  .../nie/translator/rtranslator/Global.java    |  2 +-
  .../rtranslator/settings/FlagDefaults.java    |  2 +-
  .../settings/SettingsFragment.java            |  3 +-
- .../neural_networks/voice/ParakeetNe.java     | 10 ++-
- .../neural_networks/voice/Recognizer.java     | 62 ++++++++++++++++---
+ .../neural_networks/voice/ParakeetNe.java     | 15 +++-
+ .../neural_networks/voice/Recognizer.java     | 71 ++++++++++++++++---
  app/src/main/res/values-ja/strings.xml        |  2 +
  app/src/main/res/values/strings.xml           |  2 +
- app/src/main/res/xml/preferences_advanced.xml |  7 +++
- 8 files changed, 78 insertions(+), 12 deletions(-)
+ app/src/main/res/xml/preferences_advanced.xml |  7 ++
+ 8 files changed, 90 insertions(+), 14 deletions(-)
 
 diff --git a/app/src/main/java/nie/translator/rtranslator/Global.java b/app/src/main/java/nie/translator/rtranslator/Global.java
-index 5146844..6388a2f 100644
+index 1b238d7..72d9412 100644
 --- a/app/src/main/java/nie/translator/rtranslator/Global.java
 +++ b/app/src/main/java/nie/translator/rtranslator/Global.java
 @@ -186,7 +186,7 @@ public class Global extends Application {
              android.content.SharedPreferences sp = androidx.preference.PreferenceManager.getDefaultSharedPreferences(this);
              nie.translator.rtranslator.settings.AdoptedFlags.apply(sp);   //magi.182: A/B-adopted flags always on, retired ones held
              StringBuilder c = new StringBuilder("config");
--            for (String k : new String[]{"cpuSplitLanes", "cpuAdaptiveShare", "cpuThreadBudget", "countingFix", "numberRepair", "jaBelowZero", "jaPhrases", "fixedTerms", "ctcDigitFill", "plamoBusyNoExamples", "plamoOneExample", "parakeetValidLength", "ctcOneCharTail", "capPartJoin", "voiceQueueDropStale", "geluNeon", "npuEncoder", "npuStage1", "micNoiseSuppressor", "micVoiceRecognition", "micBeamform", "markRecognition", "parakeetJa", "parakeetNameBoost", "asrContextTerms", "parakeetTailPad", "parakeetParallel", "parakeetFirstDual", "dualGuard", "latencyGuards", "speculateAsr", "speculateStabilityLog", "parakeetNative", "parakeetShadowJa", "parakeetNe", "earlySourceBubble", "instantRow", "instantRowText", "plamoViDraft", "whisperReducedRam", "useTatoeba", "walkieTalkieAutoTTS", "isMicAutomatic",
-+            for (String k : new String[]{"cpuSplitLanes", "cpuAdaptiveShare", "cpuThreadBudget", "countingFix", "numberRepair", "jaBelowZero", "jaPhrases", "fixedTerms", "ctcDigitFill", "plamoBusyNoExamples", "plamoOneExample", "parakeetValidLength", "ctcOneCharTail", "capPartJoin", "voiceQueueDropStale", "geluNeon", "npuEncoder", "npuStage1", "micNoiseSuppressor", "micVoiceRecognition", "micBeamform", "markRecognition", "parakeetJa", "parakeetNameBoost", "asrContextTerms", "parakeetTailPad", "parakeetParallel", "parakeetFirstDual", "dualGuard", "latencyGuards", "speculateAsr", "speculateStabilityLog", "parakeetNative", "parakeetShadowJa", "parakeetNe", "parakeetNeFirstDual", "earlySourceBubble", "instantRow", "instantRowText", "plamoViDraft", "whisperReducedRam", "useTatoeba", "walkieTalkieAutoTTS", "isMicAutomatic",
+-            for (String k : new String[]{"cpuSplitLanes", "cpuAdaptiveShare", "cpuThreadBudget", "countingFix", "numberRepair", "jaBelowZero", "jaPhrases", "fixedTerms", "neRequests", "viWords", "ctcDigitFill", "plamoBusyNoExamples", "plamoOneExample", "parakeetValidLength", "ctcOneCharTail", "capPartJoin", "voiceQueueDropStale", "geluNeon", "npuEncoder", "npuStage1", "micNoiseSuppressor", "micVoiceRecognition", "micBeamform", "markRecognition", "parakeetJa", "parakeetNameBoost", "asrContextTerms", "parakeetTailPad", "parakeetParallel", "parakeetFirstDual", "dualGuard", "latencyGuards", "speculateAsr", "speculateStabilityLog", "parakeetNative", "parakeetShadowJa", "parakeetNe", "earlySourceBubble", "instantRow", "instantRowText", "plamoViDraft", "whisperReducedRam", "useTatoeba", "walkieTalkieAutoTTS", "isMicAutomatic",
++            for (String k : new String[]{"cpuSplitLanes", "cpuAdaptiveShare", "cpuThreadBudget", "countingFix", "numberRepair", "jaBelowZero", "jaPhrases", "fixedTerms", "neRequests", "viWords", "ctcDigitFill", "plamoBusyNoExamples", "plamoOneExample", "parakeetValidLength", "ctcOneCharTail", "capPartJoin", "voiceQueueDropStale", "geluNeon", "npuEncoder", "npuStage1", "micNoiseSuppressor", "micVoiceRecognition", "micBeamform", "markRecognition", "parakeetJa", "parakeetNameBoost", "asrContextTerms", "parakeetTailPad", "parakeetParallel", "parakeetFirstDual", "dualGuard", "latencyGuards", "speculateAsr", "speculateStabilityLog", "parakeetNative", "parakeetShadowJa", "parakeetNe", "parakeetNeFirstDual", "earlySourceBubble", "instantRow", "instantRowText", "plamoViDraft", "whisperReducedRam", "useTatoeba", "walkieTalkieAutoTTS", "isMicAutomatic",
                      "saveRecognitionAudio", "sceneLog", "sceneControl", "gateDenoised", "plamoShortHistory", "plamoTightJaCap", "plamoBusyLastTurn", "jaTransferContext", "parakeetSoundTerms", "parakeetCtcCheck", "asrCompareTail", "asrTopicTerms", "logConversationText", "geminiJaAsr", "androidJaAsr", "asrCompareJa", "abCompareAsr", "abCompareTranslation", "abCompareMic", "dualCutInput", "geminiViAsr", "nanoJaNe", "nanoJaVi", "jaFixDraft"}) {
                  Object v = sp.getAll().get(k);
                  c.append(' ').append(k).append('=').append(v == null ? "default" : v);
 diff --git a/app/src/main/java/nie/translator/rtranslator/settings/FlagDefaults.java b/app/src/main/java/nie/translator/rtranslator/settings/FlagDefaults.java
-index dae904c..497280c 100644
+index 1d331a8..d4417d7 100644
 --- a/app/src/main/java/nie/translator/rtranslator/settings/FlagDefaults.java
 +++ b/app/src/main/java/nie/translator/rtranslator/settings/FlagDefaults.java
 @@ -42,7 +42,7 @@ public final class FlagDefaults {
@@ -43,11 +44,11 @@ index dae904c..497280c 100644
              "jaPhrases", "fixedTerms",   //magi.432: merged on by default (PR #141); the button sets them back to on
 -            "parakeetNe",
 +            "parakeetNe", "parakeetNeFirstDual",
+             "neRequests", "viWords",   //magi.435: always-on rewrites given a switch, on by default
      };
  
-     /**
 diff --git a/app/src/main/java/nie/translator/rtranslator/settings/SettingsFragment.java b/app/src/main/java/nie/translator/rtranslator/settings/SettingsFragment.java
-index ff9b67e..29465e7 100644
+index ff9b67e..14de6c3 100644
 --- a/app/src/main/java/nie/translator/rtranslator/settings/SettingsFragment.java
 +++ b/app/src/main/java/nie/translator/rtranslator/settings/SettingsFragment.java
 @@ -504,7 +504,8 @@ public class SettingsFragment extends PreferenceFragmentCompat {
@@ -56,33 +57,38 @@ index ff9b67e..29465e7 100644
      //{dependent, parent}, parents first; both rows of a pair are in the same file
 -    static final String[][] DEPENDENCIES = {{"speculateAsr", "parakeetFirstDual"}, {"speculateStabilityLog", "speculateAsr"}, {"instantRowText", "instantRow"}};
 +    static final String[][] DEPENDENCIES = {{"speculateAsr", "parakeetFirstDual"}, {"speculateStabilityLog", "speculateAsr"}, {"instantRowText", "instantRow"},
-+            {"parakeetNeFirstDual", "parakeetNe"}};
++            {"parakeetNeFirstDual", "parakeetFirstDual"}};
  
      /** a dependent row is usable only while its parent switch is on and usable (as androidx's dependency does) */
      private void applyDependencies() {
 diff --git a/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/ParakeetNe.java b/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/ParakeetNe.java
-index 0842b89..870e2ca 100644
+index 0842b89..5a8db26 100644
 --- a/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/ParakeetNe.java
 +++ b/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/ParakeetNe.java
-@@ -15,13 +15,15 @@ import ai.onnxruntime.OrtEnvironment;
+@@ -15,13 +15,20 @@ import ai.onnxruntime.OrtEnvironment;
   * 40 ms frames: no duration outputs.
   *
   * Used for Nepali parts in place of the Nepali Whisper (files/Whisper_ne/) once it is downloaded and the setting is on.
 - * Off, not downloaded or not loadable: the Nepali Whisper as before. Which language a two-language part is in is still
 - * decided by the built-in Whisper.
 + * Off, not downloaded or not loadable: the Nepali Whisper as before. Which language a two-language part is in is decided by
-+ * the built-in Whisper, or for Japanese and Nepali by what this model writes (setting parakeetNeFirstDual).
++ * the built-in Whisper, or for Japanese and Nepali by the Japanese model and what this one writes (parakeetNeFirstDual).
   */
  final class ParakeetNe {
      static final String TAG = "parakeet_ne";
      /** setting (on by default): Nepali parts are recognised by this model once it is downloaded */
      static final String KEY = "parakeetNe";
-+    /** setting (on by default): it hears a Japanese and Nepali part before the built-in Whisper (Recognizer.nepaliFirstInDual) */
++    /** setting (on by default, works with the Japanese model first, parakeetFirstDual): it hears a Japanese and Nepali part
++     *  that is not clearly Japanese before the built-in Whisper (Recognizer.nepaliFirstInDual) */
 +    static final String KEY_FIRST_DUAL = "parakeetNeFirstDual";
++    /** a part whose Japanese text scores below this is heard by the Nepali model too: for Nepali speech the Japanese model
++     *  also writes Japanese, scored -0.30 to -0.16 for 5% of the read sentences and 10% of the care sentences; for Japanese
++     *  speech the score is below this in 0 to 5% of the parts, 19 to 41% with loud noise (ColabMagi asr/lang_app.py) */
++    static final double ASK_BELOW = -0.16;
      static final String DIR = "Parakeet_ne";
      static final String[] FILES = {"encoder.int8.onnx", "decoder.int8.onnx", "joint.int8.onnx", "vocab.txt", "mel_fb.bin",
              "window.bin", "config.json"};
-@@ -43,6 +45,10 @@ final class ParakeetNe {
+@@ -43,6 +50,10 @@ final class ParakeetNe {
          return androidx.preference.PreferenceManager.getDefaultSharedPreferences(c).getBoolean(KEY, true) && installed(dir(c));
      }
  
@@ -94,18 +100,10 @@ index 0842b89..870e2ca 100644
      static ParakeetJa load(Context c, OrtEnvironment env) {
          return ParakeetJa.loadNative(dir(c), TAG, env);
 diff --git a/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/Recognizer.java b/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/Recognizer.java
-index 92c8341..e24402d 100644
+index 2c218b3..7af2986 100644
 --- a/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/Recognizer.java
 +++ b/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/Recognizer.java
-@@ -775,6 +775,7 @@ public class Recognizer extends NeuralNetworkApi {
-                 closeParakeetNe(off ? "setting off" : "unused for " + PARAKEET_IDLE_MS / 60000 + " min");
-             }
-         }
-+        if (data != null && nepaliFirstInDual(data)) data = null;
-         //a Nepali part (also one the built-in Whisper judged Nepali: reportAsMulti) by the Nepali Parakeet-form model,
-         //when it is downloaded and on; the Nepali Whisper below is then neither loaded nor run
-         if (data != null && data.neDual && ParakeetNe.enabled(global) && ensureParakeetNe() && recognizeNepali(data)) data = null;
-@@ -1478,6 +1479,11 @@ public class Recognizer extends NeuralNetworkApi {
+@@ -1478,6 +1478,11 @@ public class Recognizer extends NeuralNetworkApi {
                                      if (neFirst) t1 = UNDEFINED_TEXT; else t2 = UNDEFINED_TEXT;
                                  }
                              }
@@ -117,15 +115,16 @@ index 92c8341..e24402d 100644
                              //magi.175: both rows were dropped as silence: nothing to recognise again (device log magi.172: seq 97, 99,
                              //101, 118... each cost 4-17 s in the Nepali model and the meaningless text went on to translation)
                              if (silent1 && silent2 && neWins) {
-@@ -2171,10 +2177,52 @@ public class Recognizer extends NeuralNetworkApi {
+@@ -2175,10 +2180,53 @@ public class Recognizer extends NeuralNetworkApi {
          android.util.Log.i(ParakeetNe.TAG, why + ": released");
      }
  
 +    /**
-+     * Setting parakeetNeFirstDual: the Nepali model hears a Japanese and Nepali part before the built-in Whisper compares its
-+     * two rows. It is trained to write nothing for Japanese speech and noise, so what it writes is Nepali speech and is the
-+     * result; when it writes nothing the part is not Nepali and Whisper's Japanese row decides alone (nepaliHeard). Only
-+     * beside Japanese: what it writes for speech in a third language is not known.
++     * Setting parakeetNeFirstDual: the Nepali model hears a Japanese and Nepali part the Japanese model is not sure of
++     * (ParakeetNe.ASK_BELOW), before the built-in Whisper compares its two rows. It is trained to write nothing for Japanese
++     * speech and noise, so what it writes is Nepali speech and is the result; when it writes nothing the part is not Nepali:
++     * the Japanese text is taken as before, or Whisper's Japanese row decides alone (nepaliHeard). Only beside Japanese: what
++     * it writes for speech in a third language is not known.
 +     * @return whether the part is answered
 +     */
 +    private boolean nepaliFirstInDual(DataContainer d) {
@@ -170,9 +169,9 @@ index 92c8341..e24402d 100644
          long t0 = SystemClock.elapsedRealtime();
          parakeetNeUsedAt = t0;
          ParakeetJa.setCtcCheck(false);   //one switch for both models; the check is made for Japanese
-@@ -2186,18 +2234,14 @@ public class Recognizer extends NeuralNetworkApi {
-         } finally {
-             if (budget) nie.translator.rtranslator.tools.CpuSplit.recognitionEnds();
+@@ -2192,18 +2240,14 @@ public class Recognizer extends NeuralNetworkApi {
+             //magi.435: the switch is static and shared; Japanese paths that do not set it again ran without the check after one Nepali part
+             ParakeetJa.setCtcCheck(ParakeetJa.ctcCheck(global));
          }
 -        if (r == null) return false;
 +        if (r == null) return null;
@@ -192,16 +191,28 @@ index 92c8341..e24402d 100644
      }
  
      private boolean ensureNeModel() {
-@@ -2908,6 +2952,8 @@ public class Recognizer extends NeuralNetworkApi {
+@@ -2914,11 +2958,18 @@ public class Recognizer extends NeuralNetworkApi {
                  + (audioMs == 0 ? 0 : Math.round(ms * 100.0 / audioMs) / 100.0) + " p_score=" + Math.round(r.score * 100) / 100.0
                  + " taken=" + sure);
          if (ahead != null) logHeardAheadStability(ahead, d, r, sure);   //magi.413
-+        //before the rule below: a short Nepali word is empty for the Japanese model too
-+        if (!sure && nepaliFirstInDual(d)) return true;
-         if (p.isEmpty() && PhraseSplit.emptyShortInDual(PhraseSplit.partSpeechReads(d.data))) {
+-        if (p.isEmpty() && PhraseSplit.emptyShortInDual(PhraseSplit.partSpeechReads(d.data))) {
++        //before the rules below: for Nepali the Japanese model writes nothing (a short word) or Japanese it is not very sure of
++        if ((!sure || r.score < ParakeetNe.ASK_BELOW) && nepaliFirstInDual(d)) return true;
++        //neither model wrote anything: nobody spoke, or too unclear for both. Whisper's two rows take the longest of all there and
++        //added little: Japanese for 0.2% of the Japanese parts (all beside loud voices), made-up text for 2% of the parts without
++        //speech (ColabMagi asr/lang_app.py). In compare mode Gemini's text is still weighed against Whisper's
++        boolean neither = d.nepaliHeard && compareData != d;
++        if (p.isEmpty() && (neither || PhraseSplit.emptyShortInDual(PhraseSplit.partSpeechReads(d.data)))) {
              if (d.gen != generation.get()) return false;
              //magi.399 (device 12-19 13:22:13, 13:23:50-58): Parakeet empty and only a few speech reads: Whisper (3.5 s
-@@ -3262,6 +3308,8 @@ public class Recognizer extends NeuralNetworkApi {
+             //each) gave only (音)/ん, or a Nepali row (रआज, translated 今日) on Japanese talk
+-            android.util.Log.i("parakeet_ja", "first (two languages): nothing written, short: Whisper not run");
++            android.util.Log.i("parakeet_ja", "first (two languages): nothing written" + (neither ? ", nor by the Nepali model" : ", short")
++                    + ": Whisper not run");
+             dualParakeet = null;
+             notifyMultiResult(UNDEFINED_TEXT, d.languageCode, 0, UNDEFINED_TEXT, d.languageCode2, 0);
+             return true;
+@@ -3268,6 +3319,8 @@ public class Recognizer extends NeuralNetworkApi {
          private boolean noPrompt = false;
          /** magi.397: Parakeet's result of this two-language part, heard first (parakeetFirstDual), reused for the row */
          private ParakeetJa.Result parakeetFirst = null;
@@ -211,20 +222,20 @@ index 92c8341..e24402d 100644
          private boolean parakeetEmpty = false;
          /** magi.233: the first (prompted) pass's text and score, when it is transcribed again without the prompt */
 diff --git a/app/src/main/res/values-ja/strings.xml b/app/src/main/res/values-ja/strings.xml
-index b9b1713..700eb80 100644
+index b702755..cd138e9 100644
 --- a/app/src/main/res/values-ja/strings.xml
 +++ b/app/src/main/res/values-ja/strings.xml
 @@ -243,6 +243,8 @@
      <string name="description_parakeet_ne">インドの研究グループAI4Bharatの公開モデル（IndicConformer-120M、MIT）を、介護の言葉と「雑音や日本語の声では何も書かない」ことに向けて学習したものです。同じ試験の文字誤り率は6.9%（上のWhisperは24.8%）で、声の無い音に文字を書いた割合は0%（64%）でした。ダウンロード後は、ネパール語の認識に自動で使います（再起動は不要）。設定の「ネパール語を新しいモデルで聞く」を切ると、上の「ネパール語の音声認識」に戻ります。</string>
      <string name="preference_title_parakeet_ne">ネパール語を新しいモデルで聞く</string>
      <string name="preference_description_parakeet_ne">ダウンロードしてあるときに使います。切ると、これまでのモデル（Whisper）で聞きます</string>
-+    <string name="preference_title_parakeet_ne_first_dual">日本語との聞き分けも新しいモデルで</string>
-+    <string name="preference_description_parakeet_ne_first_dual">日本語とネパール語で聞くとき、はっきり日本語と分からない声は、このモデルが先に聞きます。文字が出ればネパール語、出なければ日本語です。切ると、これまでどおりWhisperが決めます</string>
++    <string name="preference_title_parakeet_ne_first_dual">ネパール語との聞き分けに新しいモデルを使う</string>
++    <string name="preference_description_parakeet_ne_first_dual">日本語とネパール語で聞くとき、日本語とはっきり分からない声は、ネパール語の新しいモデルが先に聞きます。文字が出ればネパール語、出なければ日本語です。切ると、これまでどおりWhisperが決めます</string>
      <string name="title_whisper_ne">ネパール語の音声認識</string>
      <string name="description_whisper_ne">ネパール語向けに学習したWhisper（devrahulbanjara/whisper-small-nepali、Apache-2.0）。内蔵モデルはネパール語をヒンディー語風の言葉で書き取りがちですが、これを入れると大きく改善します（試験の文字誤り率26.8%、前のネパール語モデルは33.0%）。ダウンロード後はネパール語の認識に自動で使います。</string>
      <string name="plamo_license_title">PLaMoコミュニティライセンス</string>
 diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
-index df487f4..d5d5442 100644
+index ac22e95..b69a275 100644
 --- a/app/src/main/res/values/strings.xml
 +++ b/app/src/main/res/values/strings.xml
 @@ -281,6 +281,8 @@
@@ -232,27 +243,27 @@ index df487f4..d5d5442 100644
      <string name="preference_title_parakeet_ne">Hear Nepali with the new model</string>
      <string name="preference_description_parakeet_ne">Used once it is downloaded. Off: the previous model (Whisper)</string>
 +    <string name="preference_title_parakeet_ne_first_dual">Tell Nepali from Japanese with the new model</string>
-+    <string name="preference_description_parakeet_ne_first_dual">With Japanese and Nepali, a voice that is not clearly Japanese is heard by this model first: text means Nepali, no text means Japanese. Off: Whisper decides, as before</string>
++    <string name="preference_description_parakeet_ne_first_dual">With Japanese and Nepali, a voice that is not clearly Japanese is heard by the new Nepali model first: text means Nepali, no text means Japanese. Off: Whisper decides, as before</string>
      <string name="title_whisper_ne">Nepali speech recognition</string>
      <string name="description_whisper_ne">Whisper fine-tuned for Nepali (devrahulbanjara/whisper-small-nepali, Apache-2.0). The built-in model often writes Nepali as Hindi-like words; this model fixes that (test character error rate 26.8%, versus 33.0% for the previous Nepali model). Used automatically for Nepali once downloaded.</string>
      <string name="plamo_license_title">PLaMo Community License</string>
 diff --git a/app/src/main/res/xml/preferences_advanced.xml b/app/src/main/res/xml/preferences_advanced.xml
-index 7017449..1ab5299 100644
+index ceb54f6..77aa607 100644
 --- a/app/src/main/res/xml/preferences_advanced.xml
 +++ b/app/src/main/res/xml/preferences_advanced.xml
-@@ -193,6 +193,13 @@
-             android:title="@string/preference_title_parakeet_ne"
-             android:summary="@string/preference_description_parakeet_ne"
+@@ -44,6 +44,13 @@
+             android:title="@string/preference_title_parakeet_first_dual"
+             android:summary="@string/preference_description_parakeet_first_dual"
              app:iconSpaceReserved="false" />
 +        <androidx.preference.SwitchPreference
 +            android:key="parakeetNeFirstDual"
 +            android:defaultValue="true"
-+            android:dependency="parakeetNe"
++            android:dependency="parakeetFirstDual"
 +            android:title="@string/preference_title_parakeet_ne_first_dual"
 +            android:summary="@string/preference_description_parakeet_ne_first_dual"
 +            app:iconSpaceReserved="false" />
          <androidx.preference.SwitchPreference
-             android:key="nanoJaNe"
+             android:key="speculateAsr"
              android:defaultValue="false"
 -- 
 2.43.0

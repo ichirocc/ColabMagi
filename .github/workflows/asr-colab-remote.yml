@@ -1,0 +1,92 @@
+# ▶ を押さずに、Colab で音声の学習を動かす（Google 公式の google-colab-cli。利用者の「これからも任せる」2026-12-22 の範囲で、1 回ごとに上限を決めて使う）。
+# 始める・見守る・返す道具は、翻訳の側のもの（tools/colab_remote.py と runner/ の許可・札）を、決まったコミットから借りる。
+# ここで持つのは、条件（asr/COLAB_RUN.json）と、Colab の中で動くセル（asr/colab_cell.py）だけ。
+# 翻訳の Colab が動いている間は、共通の札を見て始めない。学習の結果は、非公開の保管場所にだけ残る
+name: Colab で音声の学習を動かす
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']
+    paths: ['asr/COLAB_RUN.json']
+concurrency: magi-asr-colab-remote
+permissions:
+  contents: read
+env:
+  KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+  KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+  ENC: openssl enc -aes-256-cbc -pbkdf2 -iter 300000 -pass env:KAGGLE_API_TOKEN
+jobs:
+  first:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    outputs:
+      state: ${{ steps.run.outputs.state }}
+    steps: &steps
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: 40d67293906bfe774e1ce3ef90dbf64ac767b268   # 翻訳の側の道具。12-23 に実際に動いた版
+          path: tr
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -q google-colab-cli==0.8.1 kaggle six cryptography
+      - name: 条件とセルを、音声のものに差し替える
+        run: |
+          cp asr/COLAB_RUN.json tr/tools/colab_remote.json
+          sed "s/^SHA = ''/SHA = '$GITHUB_SHA'/" asr/colab_cell.py > tr/tools/colab_cell.py
+          grep -q "^SHA = '$GITHUB_SHA'" tr/tools/colab_cell.py
+      - uses: actions/download-artifact@v4
+        if: ${{ github.job != 'first' }}
+        with:
+          pattern: link-*
+          path: /tmp/link
+      - name: 前の job の接続を引き継ぐ
+        if: ${{ github.job != 'first' }}
+        run: |
+          mkdir -p /tmp/colab_remote
+          f=$(ls -t /tmp/link/*/link.enc | head -1)
+          $ENC -d -in "$f" | tar -xz -C /tmp/colab_remote
+      - id: run
+        run: python tr/tools/colab_remote.py ${{ github.job == 'first' && 'first' || github.job == 'back' && 'stop' || 'watch' }}
+      - name: 記録を、公開鍵で暗号化して渡す
+        if: always()
+        run: |
+          python - <<'PY'
+          import glob, io, json, os, sys, tarfile
+          sys.path.insert(0, 'tr/tools')
+          from drop_decrypt import encrypt
+          from fetch_drop import key_to_pem
+          b = io.BytesIO()
+          with tarfile.open(fileobj=b, mode='w') as t:
+              for p in glob.glob('/tmp/colab_remote/*.txt') + glob.glob('/tmp/colab_remote/*.log'):
+                  t.add(p, os.path.basename(p))
+          open('/tmp/record.bin', 'wb').write(encrypt(b.getvalue(), key_to_pem(json.load(open('asr/COLAB_RUN.json'))['key'])))
+          PY
+          [ -d /tmp/colab_remote ] && tar -cz -C /tmp/colab_remote . | $ENC -salt -out /tmp/link.enc || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: record-${{ github.job }}
+          path: /tmp/record.bin
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && steps.run.outputs.state != 'none' }}
+        with:
+          name: link-${{ github.job }}
+          path: /tmp/link.enc
+          if-no-files-found: ignore
+          retention-days: 1
+  second:
+    needs: first
+    if: ${{ always() && needs.first.outputs.state == 'running' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    outputs:
+      state: ${{ steps.run.outputs.state }}
+    steps: *steps
+  back:
+    needs: [first, second]
+    if: ${{ always() && needs.first.outputs.state != 'none' && needs.first.outputs.state != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps: *steps

@@ -227,6 +227,7 @@ GPU_ENTRY = COMMON + r'''
 BUDGET_H = __BUDGET_H__
 EXPECT_STORE = __EXPECT_STORE__     # True: 保管場所に前回の続きがあるはず（無ければ最初からやり直さずに止める）
 NATIVE = __NATIVE__                 # 元モデルが、もとからネパール語のモデルか（進め方の違いは kaggle_asr.py の NATIVE の説明）
+GATE_H = 0.4 if NATIVE else 0.75    # 仕上げの段の判定（2 モデル × 評価セット全部）に残す時間。もとからネパール語のモデルは小さく、L4 で 3 分だった（12-23）
 FULL, FULL_ARGS, S3_ARGS = __FULL__  # 全部の層の数 / 全部の層を学ぶ段の設定 / これから学ぶ仕上げの段の設定
 STORE_OUT = f'{OUT}/store'          # → Actions が magi-asr-store の新バージョンにする
 STATE = f'{STORE_OUT}/state'        # 再開用（last.ckpt / best.ckpt / train_state.json）
@@ -529,10 +530,10 @@ try:
             if os.path.exists(f'{S3}/GATED'):
                 res['stage3'][name] = 'done'
                 continue
-            if time.time() > T_START + (BUDGET_H - 1.2) * 3600:
+            if time.time() > T_START + (BUDGET_H - GATE_H - 0.45) * 3600:
                 res['stage3'][name] = 'no_time'; status = 'paused'
                 break
-            dl3 = T_START + (BUDGET_H - 0.75) * 3600  # 判定（2 モデル × 評価セット全部）に約 45 分残す
+            dl3 = T_START + (BUDGET_H - GATE_H) * 3600
             targs = ['--vram-frac', '0.80', '--val-every', '400', '--save-every', '200', '--workers', '-1',
                      '--rl-data', rl, '--init-from', f'{ADOPTED}/model.ckpt'] + extra + count_args + more
             st3 = train_loop(S3, calmer(targs, S3), dl3)

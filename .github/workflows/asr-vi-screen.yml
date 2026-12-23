@@ -5,7 +5,7 @@ name: ベトナム語の新しいモデルの画面側を組み立てる
 on:
   push:
     branches: ['claude/project-thread-eqbu74']
-    paths: ['asr/app_patches/for_app_vi/*.patch', '.github/workflows/asr-vi-screen.yml']
+    paths: ['asr/app_patches/for_app_vi/*.patch', 'asr/app_patches/for_app_vi/after_ne_v2/*.patch', '.github/workflows/asr-vi-screen.yml']
   workflow_dispatch:
 
 permissions:
@@ -19,6 +19,10 @@ jobs:
   screen:
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        first: [none, ne_v2]      # ne_v2 = ネパール語の第 2 版の変更（for_app_ne_v2）が先に入った場合
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -40,7 +44,9 @@ jobs:
           (yes | sdkmanager --licenses > /dev/null; sdkmanager "platforms;android-36" "build-tools;36.0.0" > /dev/null) &
           git clone -q --filter=blob:none --no-checkout https://github.com/ichirocc/MagiTranslator app && cd app
           git sparse-checkout set --no-cone '/*' '!/models/personal/' && git checkout -q main && git log --oneline -1 | cut -c1-60
-          git -c user.name=t -c user.email=t@t am -q ../asr/app_patches/for_app_vi/0*.patch
+          P=../asr/app_patches; VI=$P/for_app_vi
+          if [ ${{ matrix.first }} = ne_v2 ]; then set -- $P/for_app_ne_v2/0*.patch $VI/0001*.patch $VI/after_ne_v2/0002*.patch; else set -- $VI/0*.patch; fi
+          git -c user.name=t -c user.email=t@t am -q "$@" && git log --oneline origin/main..HEAD | cut -c1-80
           T=app/src/test/java/nie/translator/rtranslator; M=app/src/main/java/nie/translator/rtranslator
           for t in settings/FlagDefaultsTest settings/SettingsScreensTest downloader/ModelSourcesTest; do
             c=nie.translator.rtranslator.${t/\//.}; mkdir -p t/$c

@@ -4,6 +4,7 @@
 # asr/app_parakeet/MODEL の 1 行目が indic なら、公開のネパール語モデル IndicConformer（asr/indic.py）を同じ形に直して測る。store なら保管場所のモデル。
 # 「mix A B 割合 引く数」なら、保管場所の 2 つの重みを混ぜ、「何も書かない」点数を下げたもの（asr/mix_eval.py で選んだ候補）。候補は、本物の声・数・
 # 訳の確かめにも使うので、Claude だけが開ける形（asr/handoff.py）でも 1 日だけ置く。
+# 同じ機械で、いまアプリに入っているモデルとも、公開の本物の声（読み上げ・会話・数。asr/ne_real.py）と、数の言い方（asr/ne_count.py）で比べる。
 # 起動: asr/app_parakeet/WHISPER_RUN（1 行目 = 比べる Whisper の実行の番号）か MODEL を書き換えて push
 name: 学習したネパール語のモデルをアプリの中で測る（ARM の CPU）
 on:
@@ -23,6 +24,7 @@ concurrency:
 env:
   KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
   KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+  EV: ne-real-v1        # 公開の本物の声（asr-ne-real.yml が作って、キャッシュに置いたもの）
 
 jobs:
   export:
@@ -85,9 +87,13 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: sealed
+      - uses: actions/cache/restore@v4
+        with:
+          path: ev
+          key: ${{ env.EV }}
       - name: 準備
         run: |
-          pip install -q numpy scipy soundfile kaggle six cryptography
+          pip install -q numpy scipy soundfile kaggle six cryptography onnxruntime pyarrow 'piper-tts>=1.7'
           python3 -m asr.parakeet_app open model.bin model && rm model.bin
           (ls /usr/lib/llvm-*/lib/clang/*/lib/linux/libclang_rt.scudo_standalone-aarch64.so || (sudo apt-get update -q; sudo apt-get install -y -q libclang-rt-18-dev)) > scudo.log 2>&1 &
           git clone -q --depth 1 https://github.com/ichirocc/MagiTranslator app && git -C app log --oneline -1
@@ -97,6 +103,8 @@ jobs:
           # 作り直しの間は、揃っている前の版。取れなければ失敗にする（12-23 は、4 台のうち 1 台が介護の音なしで測り、失敗に見えなかった）
           (python3 asr/kaggle_asr.py fetch-output magi-asr-ne-rl rl manifests/eval_noise.jsonl > rl.log 2>&1 || { tail -c 300 rl.log; touch failed; }; grep ℹ️ rl.log || true
            python3 -m asr.whisper_app prep --shard ${{ matrix.shard }}/4 --out d --rl rl || touch failed; rm -rf rl) &
+          (python3 -m asr.ne_count prep --shard ${{ matrix.shard }}/4 --out c || touch failed) &
+          ([ -f ev/list.json ] || python3 -m asr.ne_real prep --out ev; python3 -m asr.ne_real shard --ev ev --shard ${{ matrix.shard }}/4 --out r || touch failed) &
           wait
           [ ! -f failed ] && [ -s d/list.txt ]
       - name: 動かす
@@ -114,6 +122,17 @@ jobs:
         with:
           name: p${{ matrix.shard }}
           path: '[pc]${{ matrix.shard }}.json'
+      - name: いまアプリに入っているモデルと、本物の声と数の言い方で比べる（書いた文は暗号化して渡す）
+        run: |
+          mkdir texts
+          time python3 -m asr.ne_real hear --data r --new model --out texts/real${{ matrix.shard }}.json
+          time python3 -m asr.ne_count hear --data c --new model --out texts/count${{ matrix.shard }}.json
+          python3 -m asr.parakeet_app seal texts texts${{ matrix.shard }}.bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: texts${{ matrix.shard }}
+          path: texts${{ matrix.shard }}.bin
+          retention-days: 1
 
   report:
     needs: run
@@ -128,6 +147,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: for i in $(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" -q '.artifacts[] | select(.name=="sealed").id'); do gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$i"; done
       - uses: actions/checkout@v4
+      - uses: actions/cache/restore@v4
+        with:
+          path: ev
+          key: ${{ env.EV }}
       - uses: actions/download-artifact@v4
         with:
           pattern: p*
@@ -138,7 +161,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh run download "$(head -1 asr/app_parakeet/WHISPER_RUN)" -R "$GITHUB_REPOSITORY" -p 's*' -D old
-          pip install -q numpy scipy soundfile && python3 -m asr.whisper_app report old/s*/s*.json --out old/whisper_ne_app.json > /dev/null
+          pip install -q numpy scipy soundfile cryptography && python3 -m asr.whisper_app report old/s*/s*.json --out old/whisper_ne_app.json > /dev/null
           python3 -m asr.parakeet_app report parts/p*.json --whisper old/whisper_ne_app.json --out parakeet_ne_app.json
           echo; echo '######## 同じ音を、もう 1 つの出力（CTC ヘッド）で読んだとき ########'
           python3 -m asr.parakeet_app report parts/c*.json --whisper old/whisper_ne_app.json --out parakeet_ne_app_ctc.json
@@ -146,3 +169,19 @@ jobs:
         with:
           name: parakeet_ne_app
           path: parakeet_ne_app*.json
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: texts*
+          merge-multiple: true
+          path: sealed
+      - name: いまアプリに入っているモデルと比べる（本物の声、数の言い方）
+        run: |
+          for f in sealed/texts*.bin; do python3 -m asr.parakeet_app open "$f" texts; done
+          python3 -m asr.ne_real report --ev ev texts/real*.json
+          echo; python3 -m asr.ne_count report texts/count*.json
+          python3 asr/handoff.py pack texts texts_for_claude.bin --pub asr/HANDOFF_PUB.pem
+      - uses: actions/upload-artifact@v4
+        with:
+          name: texts_for_claude
+          path: texts_for_claude.bin
+          retention-days: 1

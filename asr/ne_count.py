@@ -7,6 +7,7 @@
 
   python -m asr.ne_count prep --shard 0/8 --out d
   python -m asr.ne_count hear --data d --raw d/raw.tsv --tokenizer tokenizer.json --out n0.json     raw.tsv = whisper_ne_clips の出力
+  python -m asr.ne_count hear --data d --new 候補のモデルの場所 --out n0.json      まだ公開していない候補を、いまアプリに入っているモデルと比べる（asr-parakeet-app.yml）
   python -m asr.ne_count report n*.json
 """
 from __future__ import annotations
@@ -27,7 +28,7 @@ for _w, _v in nn.SMALL + nn.WORDS:
     WORD.setdefault(_v, _w)
 VALUE = {w: str(v) for w, v in nn.SMALL + nn.WORDS} | {'सय': '100', 'हजार': '1000', 'लाख': '100000', 'शून्य': '0'}
 SMALL_UNIT = re.compile(r'^(एक|दुई|तीन|चार|पाँच|सात|आठ|नौ|दस|दश)(वटा|ओटा|जना|पटक|वर्ष|औँ|औं|दिन)')
-HOW = {'whisper': '前のモデル（Whisper）', 'ne': '新しいモデル', 'ctc': '新しいモデルのもう 1 つの出力（CTC）'}
+HOW = {'whisper': '前のモデル（Whisper）', 'ne': '新しいモデル', 'ctc': '新しいモデルのもう 1 つの出力（CTC）', 'new': '候補'}
 
 
 def words(n: int) -> str:
@@ -123,16 +124,21 @@ def prep(shard: str, out: str):
     print(len(rows), '本')
 
 
-def hear(data: str, raw: str, tokenizer: str, out: str):
+def hear(data: str, out: str, raw: str = '', tokenizer: str = '', new: str = ''):
     from asr.ja_compare import NE_MODEL, Parakeet
     from asr.whisper_app import Detokenizer, final_text
-    m, tok = Parakeet('ne_model', NE_MODEL), Detokenizer(tokenizer)
-    got = {x[0]: x for x in (line.rstrip('\n').split('\t') for line in open(raw, encoding='utf-8'))}
+    m, tok, cand = Parakeet('ne_model', NE_MODEL), Detokenizer(tokenizer) if raw else None, Parakeet(new) if new else None
+    got = {x[0]: x for x in (line.rstrip('\n').split('\t') for line in open(raw, encoding='utf-8'))} if raw else {}
     rows, blank = json.load(open(data + '/list.json', encoding='utf-8')), m.c['blank']
     for r in rows:
         f = r.pop('file')
-        e = m.encode(m.mel(np.concatenate([np.fromfile(f, '<f4'), np.zeros(SR // 2, np.float32)])))      # アプリと同じく、後ろに 0.5 秒足す
-        r['whisper'], r['ne'], r['score'] = final_text(tok, got[f]), m.text(i for i, _ in m.decode(e)), round(m.score, 3)
+        x = np.concatenate([np.fromfile(f, '<f4'), np.zeros(SR // 2, np.float32)])                      # アプリと同じく、後ろに 0.5 秒足す
+        if raw:
+            r['whisper'] = final_text(tok, got[f])
+        if cand:
+            r['new'] = cand.text(i for i, _ in cand.decode(cand.encode(cand.mel(x))))
+        e = m.encode(m.mel(x))
+        r['ne'], r['score'] = m.text(i for i, _ in m.decode(e)), round(m.score, 3)
         k = m.ctc(e[0].T).argmax(1)
         r['ctc'] = m.text(int(k[j]) for j in range(len(k)) if k[j] != blank and (not j or k[j] != k[j - 1]))
     json.dump(rows, open(out, 'w', encoding='utf-8'), ensure_ascii=False)
@@ -143,15 +149,16 @@ def report(files: list[str]):
     rows = [r for f in files for r in json.load(open(f, encoding='utf-8'))]
     print(len(rows), '本。数の並びがぜんぶ正しい割合（ちがう数になった / 数が消えた・言葉がくずれた）')
     ref = [numbers(r['ref']) for r in rows]
+    how = {h: n for h, n in HOW.items() if rows and all(h in r for r in rows)}
 
     def line(name, pick):
         t = [f'{name}（{len(pick)} 本）']
-        for h in HOW:
+        for h in how:
             g = [(numbers(rows[i][h]), ref[i]) for i in pick]
             bad = [x for x, y in g if x != y]
             t.append(f'{100 - 100 * len(bad) / max(1, len(g)):5.1f}%（{sum(map(bool, bad))} / {sum(not x for x in bad)}）')
         print(' | '.join(t))
-    print('種類 | ' + ' | '.join(HOW.values()))
+    print('種類 | ' + ' | '.join(how.values()))
     for kind in dict.fromkeys(r['kind'] for r in rows):
         line(kind, [i for i, r in enumerate(rows) if r['kind'] == kind])
     line('合成の声 全部', [i for i, r in enumerate(rows) if '本物' not in r['kind']])
@@ -163,14 +170,16 @@ def main():
     sub = ap.add_subparsers(dest='cmd', required=True)
     p = sub.add_parser('prep'); p.add_argument('--shard', default='0/1'); p.add_argument('--out', required=True)
     p = sub.add_parser('hear')
-    for x in ('--data', '--raw', '--tokenizer', '--out'):
+    for x in ('--data', '--out'):
         p.add_argument(x, required=True)
+    for x in ('--raw', '--tokenizer', '--new'):
+        p.add_argument(x, default='')
     p = sub.add_parser('report'); p.add_argument('files', nargs='+')
     a = ap.parse_args()
     if a.cmd == 'prep':
         prep(a.shard, a.out)
     elif a.cmd == 'hear':
-        hear(a.data, a.raw, a.tokenizer, a.out)
+        hear(a.data, a.out, a.raw, a.tokenizer, a.new)
     else:
         report(a.files)
 

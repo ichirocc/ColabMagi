@@ -1,12 +1,14 @@
 {
- "n": 3,
+ "n": 4,
  "action": "start",
  "machines": [
-  "--gpu L4"
+  "--gpu L4",
+  "--gpu T4 --high-mem",
+  "--gpu T4"
  ],
  "wait_min": 180,
- "max_hours": 1.9,
+ "max_hours": 3.2,
  "max_units": 4.6,
  "key": "MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAxFOPCAticlD8SWKId7c1-tF1Mot1pYoHAy_l10D5hDcryiBverqz4qb79J-JP46zcV2q1WZfrrAVEN4eae8aji4s5jBgG0QIhRqPvMo8nePbv1Fo9612SqEn5UGtAhO1EYo-byDh2GDEJ4xUAfc8hbj1xJShDn7aE6bA_T_iOQL35av08o5YIiZsl3ixWa1AaYA__IOiIGiiM4RC13zsL64zBf3G9iv2PDH4FOMUo_O1JcKOlWxJK0bwvOcDGp_HQYBfF8inn8nV-XCYCLpLgnIYQ23RNQQ71OrINtjgEr_2Hp6MFsQkUycpkHFEou6EfNFEN8hxJiSuMbqbVcULmUqC5mKTYTqEW8xCie9G8QVAfaqyTCIvY3CI2SVdqN2QeUzbtuGjsfzGFe4NchfkWrPycBC0VH-RCuiz-nsNY-o_4KUd8LhQJLGgOfr-qfqh5w8Yj8R6UtTtZT2cL7MscWBtiLftRhWEUTh-bckbulWAEsG6sFygGNq6vth6NGydRyMsue_ZTa1wQA6XjjzBT_X1a1t5TnE_QK9piLnzuZya7DiFhGJsgzQ_SNEi9S2dqSMtfqr-eZDJa8YDyQD6tJ_EvnKZIylKJ9d3SyYtXbnr4Ilrrq7CdGLSVaDv6nrqIpBrH1eEYHO1yFeZe3M9QN9E9GUxZVeM8HehshYXKzECAwEAAQ",
- "note": "Colab で音声の学習を動かす条件。書き換えて push すると動く（.github/workflows/asr-colab-remote.yml）。action: usage=許可が使えるか確かめる（Colab は動かさない） / start=学習を始めて、終わるまで見守る / stop=返す。max_units: 使ってよいユニット。取り決めは 1 回 5 まで。保存と片づけに 5 分ほどかかるので、少し手前で止める。wait_min: どの機械も空いていないとき、待つ長さ。key: 暗号化した記録を読む公開鍵"
+ "note": "Colab で音声の学習を動かす条件。書き換えて push すると動く（.github/workflows/asr-colab-remote.yml）。action: usage=許可が使えるか確かめる（Colab は動かさない） / start=学習を始めて、終わるまで見守る / stop=返す。machines: 上から順に、空いていたもので動かす（L4 は空いていないことが多い。T4 は 2 倍ほど遅いが、1 時間あたりのユニットは半分以下）。max_units: 使ってよいユニット。取り決めは 1 回 5 まで。保存と片づけに 5 分ほどかかるので、少し手前で止める。wait_min: どの機械も空いていないとき、待つ長さ。key: 暗号化した記録を読む公開鍵"
 }

@@ -18,7 +18,10 @@ less は、何も書かない（blank）の点数から引く数。採用した�
     誤りが増えず、日本語の声に書いた割合が 10% 以下のものの中で、会話の語の誤りがいちばん少ないもの → x 0.9、less 2。これが 2 つ目の「学習なしで直した候補」。
   2 回目（学び直したモデル）: 同じ条件（FLEURS dev は 0.3 点まで許す）を満たすものの中で、会話の語の誤りと、数の言い方の誤りの合計がいちばん少ないもの。
     そのうえで「確かめる側」で、学習なしの候補と比べて、会話か数の言い方のどちらかが確かに良くなり（差の 95% の幅がすべて良い側）、もう片方が確かに悪くはなって
-    いないときだけ使う。そうでなければ、学習なしの候補のまま。
+    いないときだけ使う。そうでなければ、学習なしの候補のまま。→ 学び直した重みのまま（x 1.0）、less 1 = 第 2 版。
+  3 回目（12-26 から。話し声の正解文を良くした s3v・s3w・s3x）: いまのモデルも、学習なしの候補の所も、第 2 版にする。条件は 2 回目と同じ。合計には、
+    うしろで人が話している中の読み上げ（behind。会話の録音の 4 人の声を、読み上げの声より 5 dB 小さく重ねたもの）の語の誤りを、半分の重みで足す。
+    「確かに良くなった」「確かに悪くはなっていない」も、会話・数の言い方・behind の 3 つで見る。
   日本語の声を 10% まで許すのは、アプリでこのモデルが日本語の声を聞くのは、日本語のモデルの点数が低い 0〜5% の区間だけだから（最後は asr/lang_app.py で確かめる）。
 x と less は「探す側」の音だけで選ぶ。記録に出すのは数字だけ（文は出さない）。
 """
@@ -41,6 +44,7 @@ from asr.ne_numbers import comparable  # noqa: E402
 SETS = ['eval_explore', 'eval_care2', 'eval_short', 'eval_silence', 'eval_noise', 'eval_foreign']
 SAY = 'eval_count'                          # 数の言い方（合成の声）
 REAL = ['read', 'talk', 'number']           # asr/ne_real.py の本物の声
+BEHIND, BEHIND_DB = 'behind', 5             # 読み上げの声のうしろで、会話の録音の 4 人が話しているもの
 
 
 def mix(a: dict, b: dict, x: float) -> dict:
@@ -145,14 +149,28 @@ def measure(recog, data: str, rl: str, say: str, limit: int = 0) -> list[list[di
     return rows
 
 
+def people_behind(x: np.ndarray, voices: list[np.ndarray], seed: int) -> np.ndarray:
+    """x のうしろに、voices から選んだ 4 人の声を、x より BEHIND_DB 小さく重ねる。"""
+    from asr.augment import mix_at_snr
+    rng, y = np.random.default_rng(seed), np.zeros(len(x), np.float32)
+    for k in rng.choice(len(voices), 4, replace=False):
+        z = voices[k]
+        y += np.resize(np.roll(z, rng.integers(len(z))), len(x)) / np.sqrt(np.mean(z ** 2) + 1e-12)
+    y = mix_at_snr(x, y, BEHIND_DB)
+    return y / max(1, np.abs(y).max())
+
+
 def measure_real(recog, ev: str, limit: int = 0) -> list[list[dict]]:
     """本物の声。d と n は語で数える。探す側と確かめる側は、会話は録音で、数は話す人で、読み上げは 1 本おきに分ける。"""
     from asr import ne_real as nr
     from asr.ne_input import SR, room
     every, rows = list(enumerate(json.load(open(ev + '/list.json', encoding='utf-8')))), []
-    for kind in REAL:
-        rs = [(i, r) for i, r in every if r['kind'] == kind and r['dur'] < 27][:limit or None]
-        xs = [np.concatenate([room(np.fromfile(f"{ev}/{r['file']}", '<i2').astype(np.float32) / 32768, i), np.zeros(SR // 2, np.float32)]) for i, r in rs]
+    sound = lambda r: np.fromfile(f"{ev}/{r['file']}", '<i2').astype(np.float32) / 32768  # noqa: E731
+    for kind in REAL + [BEHIND]:
+        rs = [(i, r) for i, r in every if r['kind'] == ('read' if kind == BEHIND else kind) and r['dur'] < 27][::3 if kind == BEHIND else 1][:limit or None]
+        voices = [sound(r) for _, r in every if r['kind'] == 'talk' and r['dur'] > 4] if kind == BEHIND else []
+        xs = [people_behind(sound(r), voices, i) if voices else room(sound(r), i) for i, r in rs]
+        xs = [np.concatenate([x, np.zeros(SR // 2, np.float32)]) for x in xs]
         parts = sorted({r['rec'] for _, r in rs}) if kind == 'talk' else []
         for q, hyps in enumerate(hear(recog, xs, kind)):
             if q == len(rows):
@@ -167,7 +185,7 @@ def measure_real(recog, ev: str, limit: int = 0) -> list[list[dict]]:
 
 def table(rows: list[dict], side: str = 'explore') -> dict:
     """side は本物の声と数の言い方だけに効く（ほかは、もともと探す側だけを測る）。"""
-    by = {s: [r for r in rows if r['set'] == s and r.get('side', side) == side] for s in SETS + REAL + [SAY]}
+    by = {s: [r for r in rows if r['set'] == s and r.get('side', side) == side] for s in SETS + REAL + [BEHIND, SAY]}
     care = by['eval_care2']
 
     def rate(name: str, k: str) -> float:
@@ -177,7 +195,8 @@ def table(rows: list[dict], side: str = 'explore') -> dict:
         return 100 * sum(r['d'] for r in by[name]) / max(1, sum(r['n'] for r in by[name]))
     return {'dev': wrong('eval_explore'), 'care': wrong('eval_care2'), 'terms': 100 * sum(r['terms'][0] for r in care) / max(1, sum(r['terms'][1] for r in care)),
             'short': rate('eval_short', 'exact'), 'silence': rate('eval_silence', 'wrote'), 'noise': rate('eval_noise', 'wrote'),
-            'foreign': rate('eval_foreign', 'wrote'), 'read': wrong('read'), 'talk': wrong('talk'), 'lost': 100 - rate('talk', 'wrote'), 'number': rate('number', 'exact'), 'say': rate(SAY, 'exact')}
+            'foreign': rate('eval_foreign', 'wrote'), 'read': wrong('read'), 'talk': wrong('talk'), 'lost': 100 - rate('talk', 'wrote'), 'number': rate('number', 'exact'), 'say': rate(SAY, 'exact'),
+            BEHIND: wrong(BEHIND)}
 
 
 def diff(rows: list[dict], ref: list[dict], name: str = 'eval_explore', side: str = 'explore') -> tuple[float, float, float]:
@@ -192,18 +211,19 @@ def diff(rows: list[dict], ref: list[dict], name: str = 'eval_explore', side: st
 
 
 def pick(now: list[dict], spare: list[dict], res: dict):
-    """res = {名前: 1 本ごとの数字}。使うものの名前を返す（決め方は上の説明の 2 回目）。None = 学習なしの候補（spare）のまま。"""
+    """res = {名前: 1 本ごとの数字}。使うものの名前を返す（決め方は上の説明の 3 回目）。None = spare（2 回目は学習なしの候補、3 回目は第 2 版）のまま。"""
     base, ok = table(now), []
     for k, rows in res.items():
         t = table(rows)
         if all(t[n] >= base[n] - 1 for n in ('terms', 'short', 'number')) and all(t[n] <= base[n] + 1 for n in ('silence', 'noise')) \
                 and t['dev'] <= base['dev'] + .3 and t['foreign'] <= 10:
-            ok.append((t['talk'] - t['say'], k))
+            ok.append((t['talk'] - t['say'] + t[BEHIND] / 2, k))
     if not ok:
         return None
     best = min(ok)[1]
-    talk, say = (diff(res[best], spare, n, 'confirm') for n in ('talk', SAY))
-    return best if (talk[2] < 0 or say[1] > 0) and talk[1] <= 0 and say[2] >= 0 else None
+    ds = [diff(res[best], spare, n, 'confirm') for n in ('talk', BEHIND, SAY)]
+    gain = [(-hi, -lo) for _, lo, hi in ds[:2]] + [ds[2][1:]]                    # どれも、上がるほど良い差にした 95% の幅
+    return best if any(lo > 0 for lo, _ in gain) and all(hi >= 0 for _, hi in gain) else None
 
 
 def main() -> None:
@@ -244,13 +264,13 @@ def main() -> None:
     for i, g in enumerate(g for gs in got for g in gs):
         k, t = f'{g["a"]} → {g["b"]} の {g["x"]:.2f}、less {g["less"]:.1f}', table(g['rows'])
         res[k] = g['rows']
-        print(f'{("【いま】", "【学習なしの候補】")[i] if i < 2 else ""}{k}: 会話 {t["talk"]:.1f}%（空 {t["lost"]:.1f}%） 読み上げ {t["read"]:.1f}% 本物の声の数 {t["number"]:.1f}% 数の言い方 {t["say"]:.1f}% ｜ '
+        print(f'{("【いま】", "【比べる相手】")[i] if i < 2 else ""}{k}: 会話 {t["talk"]:.1f}%（空 {t["lost"]:.1f}%） 読み上げ {t["read"]:.1f}%（うしろで人が話していると {t[BEHIND]:.1f}%） 本物の声の数 {t["number"]:.1f}% 数の言い方 {t["say"]:.1f}% ｜ '
               f'dev {t["dev"]:.2f}% 介護の文 {t["care"]:.2f}% 用語 {t["terms"]:.1f}% 短い言葉 {t["short"]:.1f}% ｜ 書いた: 無音 {t["silence"]:.1f}% 環境音 {t["noise"]:.1f}% 日本語 {t["foreign"]:.1f}%')
     (now, spare), rest = list(res)[:2], dict(list(res.items())[2:])
     k = pick(res[now], res[spare], rest) or spare
     print('使うもの:', k)
     for ref in dict.fromkeys((now, spare)):
-        for name in ('talk', 'read', SAY) if ref != k else ():
+        for name in ('talk', 'read', BEHIND, SAY) if ref != k else ():
             d, lo, hi = diff(res[k], res[ref], name, 'confirm')
             q = {SAY: 'say'}.get(name, name)
             print(f'確かめる側の{name}: {ref} {table(res[ref], "confirm")[q]:.1f}% → {table(res[k], "confirm")[q]:.1f}%（差 {d:+.1f} 点、95% の幅 {lo:+.1f}〜{hi:+.1f}）')

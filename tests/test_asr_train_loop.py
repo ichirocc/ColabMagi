@@ -265,7 +265,7 @@ def test_mix_weights_and_pick():
     with pytest.raises(ValueError):
         mx.mix(a, {**b, 'x': a['w']}, 0.5)
 
-    def rows(talk, say=50, dev=8, terms=90, short=50, noise=0, foreign=0, sure=True):
+    def rows(talk, say=50, dev=8, terms=90, short=50, noise=0, foreign=0, behind=30, sure=True):
         zero = {'wrote': 1, 'exact': 0, 'terms': [0, 0]}
         out = [{**zero, 'set': 'eval_explore', 'i': i, 'd': dev, 'n': 100} for i in range(60)]
         out += [{**zero, 'set': 'eval_care2', 'i': i, 'd': 1, 'n': 20, 'terms': [int(i < terms), 1]} for i in range(100)]
@@ -274,6 +274,7 @@ def test_mix_weights_and_pick():
             out += [{**zero, 'set': s, 'i': i, 'd': 0, 'n': 0, 'wrote': int(i < k)} for i in range(100)]
         side = lambda i: {'side': ('explore', 'confirm')[i % 2]}  # noqa: E731
         out += [{**zero, **side(i), 'set': 'talk', 'i': i, 'd': talk + (i % 3 if i % 2 == 0 or sure else 40 * (i % 4 - 2)), 'n': 100} for i in range(60)]
+        out += [{**zero, **side(i), 'set': mx.BEHIND, 'i': i, 'd': behind, 'n': 100} for i in range(60)]
         out += [{**zero, **side(i), 'set': mx.SAY, 'i': i, 'd': 0, 'n': 1, 'exact': int(i < 2 * say)} for i in range(200)]
         return out + [{**zero, 'set': 'number', 'i': i, 'd': 0, 'n': 1, 'exact': 1, 'side': 'explore'} for i in range(10)]
     now, spare = rows(40), rows(31)
@@ -285,7 +286,21 @@ def test_mix_weights_and_pick():
     assert pick(a=rows(30, say=70, foreign=11), b=rows(29, say=60, foreign=10)) == 'b'      # 日本語の声に書いてよいのは 10% まで
     assert pick(a=rows(30, say=70, noise=5), b=rows(29, say=60, dev=8.4)) is None           # 環境音に書く / 読み上げの誤りが増える → 学習なしの候補のまま
     assert pick(a=rows(35, say=70)) is None and pick(a=rows(25, say=30)) is None            # 片方が確かに悪くなるものは使わない
-    assert pick(a=rows(31)) is None and pick(a=rows(31, sure=False)) is None                # 確かめる側で、どちらも確かに良くはならない
+    assert pick(a=rows(31)) is None and pick(a=rows(31, sure=False)) is None                # 確かめる側で、どれも確かに良くはならない
+    assert pick(a=rows(31, behind=20)) == 'a' and pick(a=rows(25, behind=31)) is None       # うしろで人が話す所だけ良くなるのも良い。そこが悪くなるものは使わない
+    assert pick(a=rows(29, behind=26), b=rows(28, behind=30)) == 'a'                        # うしろで人が話す所の誤りは、合計に半分の重みで入る
+
+
+def test_people_behind_the_reader():
+    """読み上げのうしろに重ねる 4 人の声は、決めた差だけ小さく、同じ番号なら毎回同じ（モデルどうしを同じ音で比べるため）。"""
+    np = pytest.importorskip('numpy')
+    pytest.importorskip('scipy')
+    from asr import mix_eval as mx
+    rng = np.random.default_rng(0)
+    x, voices = .05 * rng.standard_normal(16000).astype(np.float32), [rng.standard_normal(n).astype(np.float32) for n in (9000, 20000, 5000, 7000, 12000)]
+    y = mx.people_behind(x, voices, 3)
+    assert len(y) == len(x) and np.abs(y).max() < 1 and np.array_equal(y, mx.people_behind(x, voices, 3))
+    assert abs(10 * np.log10(np.mean(x ** 2) / np.mean((y - x) ** 2)) - mx.BEHIND_DB) < .2
 
 
 def test_lower_score_for_writing_nothing():

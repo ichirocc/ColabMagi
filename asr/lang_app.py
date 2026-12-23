@@ -271,12 +271,14 @@ def report(files: list[str], out: str):
                 print(line, ' ', what)
             both = sum(r['ja_sure'] and r['ne_chars'] > 0 for r in rs)
             print(f'  日本語のモデルが確かとした {pct(sum(r["ja_sure"] for r in rs), len(rs))}、ネパール語のモデルが書いた {pct(sum(r["ne_chars"] > 0 for r in rs), len(rs))}、両方 {both} 本')
-    print('\n######## 日本語のモデルを確かとする線を変えると（日本語 → 届かなければネパール語のモデル → Whisper）########')
-    for h, name in ((0, '線を選ぶ半分'), (1, '確かめる半分')):
-        print(name)
-        for line in (SURE, -0.25, -0.2, -0.18, LINE, -0.14, -0.12, -0.1, -0.05, 9.0):
-            c = {s: [decide(r, f'J({line})+N+W')[0] == 'ne' for r in by[s] if half(r) == h] for s in (*NE_SETS, *JA_SETS, *NO_SETS)}
-            print(f'  {line:5.2f}: ネパール語とされたのは、' + '、'.join(f'{s} {100 * sum(v) / max(1, len(v)):.1f}%' for s, v in c.items()))
+    for what, rule, lines in (('日本語のモデルを確かとする線を変えると（日本語 → 届かなければネパール語のモデル → Whisper）', 'J({})+N+W', (SURE, -0.25, -0.2, -0.18, LINE, -0.14, -0.12, -0.1, -0.05, 9.0)),
+                              ('ネパール語のモデルの文を、その場で受け取る線を変えると（いまのアプリの順）', f'J({LINE})+N({{}})+W?', (-9.0, -0.6, TAKE, -0.45, -0.4, -0.35, -0.3, -0.25, -0.2))):
+        print(f'\n######## {what}########')
+        for h, name in ((0, '線を選ぶ半分'), (1, '確かめる半分')):
+            print(name)
+            for line in lines:
+                c = {s: [decide(r, rule.format(line))[0] == 'ne' for r in by[s] if half(r) == h] for s in (*NE_SETS, *JA_SETS, *NO_SETS)}
+                print(f'  {line:5.2f}: ネパール語とされたのは、' + '、'.join(f'{s} {100 * sum(v) / max(1, len(v)):.1f}%' for s, v in c.items()))
     json.dump(rows, open(out, 'w'))
 
 

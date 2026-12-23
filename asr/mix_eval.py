@@ -3,6 +3,7 @@
   python -m asr.mix_eval data D R                        # 評価に要る音だけを取り込む
   python -m asr.mix_eval run --a before_s3a --b model --x 0.8 --less "0 1 2 3" --data D --rl R --real ev --out x.json
   python -m asr.mix_eval report x*.json
+  python asr/mix_eval.py blend A.ckpt B.ckpt --x 0.7 --out 出発点.ckpt      # 混ぜた重みを、学習の出発点に使える形で書く（kaggle_asr.START_MIX）
 
 学び直したモデルは、学習に使った音に強くなるかわりに、ほかの音に少し弱くなることがある（12-23 の 3a では、FLEURS dev の誤りが 8.1% → 7.2% と下がったあと、
 学習を続けるほど 7.5% まで戻った）。学習前 + x ×（学習後 − 学習前）と混ぜると、両方の良い所が残ることが多い（WiSE-FT, Wortsman ほか 2022）。
@@ -45,6 +46,15 @@ def mix(a: dict, b: dict, x: float) -> dict:
     if a.keys() != b.keys():
         raise ValueError(f'重みの名前が合いません: {sorted(a.keys() ^ b.keys())[:5]}')
     return {k: (a[k].float() + x * (b[k].float() - a[k].float())).to(b[k].dtype) if b[k].is_floating_point() else b[k] for k in b}
+
+
+def blend(a: str, b: str, x: float, out: str) -> None:
+    """2 つの保存を混ぜた重みを、学習の出発点に使える形で書く。"""
+    import torch
+    from asr import asr_model as am
+    ka, kb = (torch.load(f, map_location='cpu', weights_only=False) for f in (a, b))
+    torch.save({'state_dict': mix(am.ckpt_weights(ka), am.ckpt_weights(kb), x), 'asr_meta': kb.get('asr_meta', {}), 'global_step': 0}, out)
+    print(f'{os.path.basename(a)} → {os.path.basename(b)} の割合 {x} で混ぜた重みを出発点にします', flush=True)
 
 
 def entries(data: str, rl: str) -> dict:
@@ -194,8 +204,11 @@ def main() -> None:
     p.add_argument('--less', default='0')
     p.add_argument('--work', default='/tmp/mix')
     p.add_argument('--limit', type=int, default=0)
+    p = sub.add_parser('blend'); p.add_argument('a'); p.add_argument('b'); p.add_argument('--x', type=float, required=True); p.add_argument('--out', required=True)
     p = sub.add_parser('report'); p.add_argument('files', nargs='+')
     a = ap.parse_args()
+    if a.cmd == 'blend':
+        return blend(a.a, a.b, a.x, a.out)
     if a.cmd == 'data':
         return fetch_data(a.data, a.rl)
     if a.cmd == 'run':

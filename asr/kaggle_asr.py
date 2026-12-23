@@ -229,7 +229,7 @@ BUDGET_H = __BUDGET_H__
 EXPECT_STORE = __EXPECT_STORE__     # True: 保管場所に前回の続きがあるはず（無ければ最初からやり直さずに止める）
 NATIVE = __NATIVE__                 # 元モデルが、もとからネパール語のモデルか（進め方の違いは kaggle_asr.py の NATIVE の説明）
 GATE_H = 0.4 if NATIVE else 0.75    # 仕上げの段の判定（2 モデル × 評価セット全部）に残す時間。もとからネパール語のモデルは小さく、L4 で 3 分だった（12-23）
-FULL, FULL_ARGS, S3_ARGS = __FULL__  # 全部の層の数 / 全部の層を学ぶ段の設定 / これから学ぶ仕上げの段の設定
+FULL, FULL_ARGS, S3_ARGS, START_MIX = __FULL__  # 全部の層の数 / 全部の層を学ぶ段の設定 / これから学ぶ仕上げの段の設定 / その出発点の混ぜ方
 STORE_OUT = f'{OUT}/store'          # → Actions が magi-asr-store の新バージョンにする
 STATE = f'{STORE_OUT}/state'        # 再開用（last.ckpt / best.ckpt / train_state.json）
 ADOPTED = f'{STORE_OUT}/adopted'    # 採用モデル（学習済み部分＋評価結果）
@@ -480,6 +480,14 @@ try:
     if not count and any(name == 's3n' for name, _ in S3_ARGS):
         raise RuntimeError('数の学習データ（magi-asr-ne-extra の count）がありません')
     count_args = ['--count-data', count] if count else []
+    tk = [os.path.dirname(os.path.dirname(p)) for p in glob.glob('/kaggle/input/**/manifests/train_talk.jsonl', recursive=True)]
+    talk_args = []  # 本物のふだんの話し声（magi-asr-ne-talk）
+    if tk:
+        if os.stat(tk[0]).st_dev != os.stat('/tmp').st_dev:
+            tk[0] = shutil.copytree(tk[0], '/tmp/asr_talk', dirs_exist_ok=True)
+        talk_args = ['--talk-data', tk[0]]
+    elif any(name == 's3n' for name, _ in S3_ARGS):
+        raise RuntimeError('本物の話し声（magi-asr-ne-talk）がありません')
     if os.path.exists(f'{STATE}/LAYERS'):
         targs_s1 = layer_args(targs_s1, int(open(f'{STATE}/LAYERS').read().strip()))
     status = train_loop(STATE, targs_s1, deadline)
@@ -513,6 +521,8 @@ try:
         rl_id = json.load(open(f'{rl}/rl_report.json')).get('finished', '') + '|' + data_id
         if count:
             rl_id += '|' + json.load(open(f'{count}/count_report.json'))['finished']
+        if talk_args:
+            rl_id += '|' + json.load(open(f'{talk_args[1]}/talk_report.json'))['finished']
         if shutil.disk_usage('/tmp').free > 12e9:
             shutil.copytree(rl, '/tmp/asr_rl', dirs_exist_ok=True)
             rl = '/tmp/asr_rl'
@@ -535,8 +545,13 @@ try:
                 res['stage3'][name] = 'no_time'; status = 'paused'
                 break
             dl3 = T_START + (BUDGET_H - GATE_H) * 3600
+            start = f'{ADOPTED}/model.ckpt'
+            if name in START_MIX:  # 学習する前の重みと混ぜたものから始める
+                start = '/tmp/start_mix.ckpt'
+                sh([sys.executable, '-u', f'{W}/code/asr/mix_eval.py', 'blend', f'{ADOPTED}/model_before_s3a.ckpt', f'{ADOPTED}/model.ckpt',
+                    '--x', str(START_MIX[name]), '--out', start], tries=1)
             targs = ['--vram-frac', '0.80', '--val-every', '400', '--save-every', '200', '--workers', '-1',
-                     '--rl-data', rl, '--init-from', f'{ADOPTED}/model.ckpt'] + extra + count_args + more
+                     '--rl-data', rl, '--init-from', start] + extra + count_args + talk_args + more
             st3 = train_loop(S3, calmer(targs, S3), dl3)
             print(f'Stage 3 {name}: 学習 {st3}', flush=True)
             res['stage3'][name] = st3
@@ -562,7 +577,9 @@ try:
                 shutil.copy(cand3, f'{ADOPTED}/eval.json')
                 print(f'✅ Stage 3 {name}: 採用（本番アプリへの反映はしない）', ev3['decision']['reason'], flush=True)
             else:
-                print(f'↩️ Stage 3 {name}: 不採用（前の採用モデルのまま）:', ev3['decision']['reason'], flush=True)
+                # 本物の会話の声は、この判定では測っていない。重みは残し、asr/mix_eval.py が本物の声で測って、使うかどうかを決める
+                shutil.copy(f'{S3}/best.ckpt', f'{ADOPTED}/model_trained_{name}.ckpt')
+                print(f'↩️ Stage 3 {name}: 不採用（前の採用モデルのまま。重みは残します）:', ev3['decision']['reason'], flush=True)
             open(f'{S3}/GATED', 'w').write(json.dumps(ev3['decision'], ensure_ascii=False))
             for f in ('last.ckpt', 'best.ckpt'):  # 判定が済んだ段の重みは保管場所から外す（1 つ約 2GB。採用ぶんは adopted/ にある）
                 if os.path.exists(f'{S3}/{f}'):
@@ -816,10 +833,14 @@ if NATIVE:
     S3_ARGS = (('s3a', ['--train-layers', '17', '--epochs', '4', '--lr-head', '2e-4', '--lr-enc', '5e-5', '--llrd', '0.9', '--warmup', '500',
                         '--fleurs-rep', '3', '--max-batch-sec', '480']),
                ('s3b', ['--train-layers', '17', '--epochs', '1', '--lr-head', '5e-5', '--lr-enc', '5e-6', '--warmup', '100', '--grpo']),
-               # 数の学習（12-23）: 3a の採用モデルから、数を言う声と、数字のある録音を増やして短く学ぶ。FLEURS は 1 回ずつ（3a は同じ文を
-               # 繰り返して覚えてしまい、1.3 周を過ぎると自然な声の誤りが増えた）
+               # 数と話し声の学び直し（12-23）: 数を言う声と、数字のある録音を増やし、本物のふだんの話し声を足して、短く学ぶ。FLEURS は 1 回ずつ
+               # （3a は同じ文を繰り返して覚えてしまい、1.3 周を過ぎると自然な声の誤りが増えた）。何も書かないことを教える音は 15% → 10% に減らす
                ('s3n', ['--train-layers', '17', '--epochs', '2', '--lr-head', '1e-4', '--lr-enc', '3e-5', '--llrd', '0.9', '--warmup', '200',
-                        '--max-batch-sec', '360']))
+                        '--max-batch-sec', '360', '--rl-neg-frac', '0.10']))
+# 出発点の混ぜ方: 学習する前の重み + x ×（いま採用中の重み − 学習する前の重み）。書いていない段は、いま採用中の重みから。
+# 3a は、本物の会話の 5 本に 1 本に何も書かなくなっていた（asr/ne_real.py）。0.7 で混ぜると、会話の語の誤りが 43% → 35%、数の正答が 76% → 82%、
+# FLEURS dev の誤りが 7.4% → 7.0% と良くなり、短い言葉の正答だけが 56% → 52% と落ちる（asr/mix_eval.py、実行 51308129985）。落ちる所は、この段で学び直す
+START_MIX = {'s3n': 0.7}
 S3_ALL = S3_ARGS
 if NATIVE:  # 動かすのは、まだの段だけ（3a は採用、3b は不採用で済み）。済んだ段を残すと、データを作り直したときに、それも最初から学び直してしまう
     S3_ARGS = tuple(x for x in S3_ALL if x[0] == 's3n')
@@ -897,13 +918,13 @@ def talk_kernel(kdir: str, sha: str, args: list[str]):
 
 
 def gpu_kernel(kdir: str, sha: str, with_store: bool, budget_h: float = 10.8, with_rl: bool = False, root: str = '/kaggle',
-               with_extra: bool = False):
+               with_extra: bool = False, with_talk: bool = False):
     """root: 入力（input/）と出力（working/）の置き場。Kaggle では /kaggle。Colab では自分専用のフォルダ（colab_asr.ROOT）。"""
     u = _user()
     code = (GPU_ENTRY.replace('__SHA__', repr(sha)).replace('__REPO__', repr(REPO_URL))
             .replace('__BUDGET_H__', repr(float(budget_h))).replace('__NEMO__', NEMO_VERSION)
             .replace('__EXPECT_STORE__', repr(bool(with_store)))
-            .replace('__BASE_NAME__', repr(base_name())).replace('__NATIVE__', repr(NATIVE)).replace('__FULL__', repr((FULL_LAYERS, FULL_ARGS, S3_ARGS)))
+            .replace('__BASE_NAME__', repr(base_name())).replace('__NATIVE__', repr(NATIVE)).replace('__FULL__', repr((FULL_LAYERS, FULL_ARGS, S3_ARGS, START_MIX)))
             .replace('__BASE_SOURCE__', repr(BASE_SOURCES[base_name()])).replace('__TRAIN_ARGS__', repr(TRAIN_ARGS)).replace('__STORE__', STORE_SLUG)
             .replace('/kaggle/', f'{root}/'))
     _write(kdir, code, {
@@ -911,8 +932,8 @@ def gpu_kernel(kdir: str, sha: str, with_store: bool, budget_h: float = 10.8, wi
         'kernel_type': 'script', 'is_private': True, 'enable_gpu': True, 'enable_internet': True,
         'machine_shape': 'NvidiaTeslaT4',
         'dataset_sources': [f'{u}/{STORE_SLUG}'] if with_store else [], 'competition_sources': [],
-        # Stage 3 用データ（magi-asr-ne-rl の出力）と、切り分けた録音（magi-asr-ne-extra）は、できていれば添付する（無ければ無しで進む）
-        'kernel_sources': [f'{u}/{DATA_SLUG}'] + [f'{u}/{x}' for x, on in ((RL_SLUG, with_rl), (EXTRA_SLUG, with_extra)) if on],
+        # Stage 3 用データ（magi-asr-ne-rl の出力）、切り分けた録音（magi-asr-ne-extra）、話し声（magi-asr-ne-talk）は、できていれば添付する
+        'kernel_sources': [f'{u}/{DATA_SLUG}'] + [f'{u}/{x}' for x, on in ((RL_SLUG, with_rl), (EXTRA_SLUG, with_extra), (TALK_SLUG, with_talk)) if on],
         'model_sources': [],
     })
 
@@ -1332,6 +1353,7 @@ def main():
     a2.add_argument('--with-store', action='store_true'); a2.add_argument('--budget-h', type=float, default=10.8)
     a2.add_argument('--with-rl', action='store_true')
     a2.add_argument('--with-extra', action='store_true')
+    a2.add_argument('--with-talk', action='store_true')
     a10 = sub.add_parser('extra-kernel'); a10.add_argument('dir'); a10.add_argument('--sha', required=True)
     a12 = sub.add_parser('talk-kernel'); a12.add_argument('dir'); a12.add_argument('--sha', required=True); a12.add_argument('--args', default='')
     a3 = sub.add_parser('collect'); a3.add_argument('outdir'); a3.add_argument('store_dir')
@@ -1385,7 +1407,7 @@ def main():
             with open(gh, 'a') as f:
                 f.write(f'next={"train" if ok else ""}\n')
     elif a.cmd == 'gpu-kernel':
-        gpu_kernel(a.dir, a.sha, a.with_store, a.budget_h, a.with_rl, with_extra=a.with_extra)
+        gpu_kernel(a.dir, a.sha, a.with_store, a.budget_h, a.with_rl, with_extra=a.with_extra, with_talk=a.with_talk)
     elif a.cmd == 'extra-kernel':
         extra_kernel(a.dir, a.sha)
     elif a.cmd == 'talk-kernel':

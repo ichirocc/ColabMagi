@@ -189,6 +189,11 @@ def test_count_round_mix_and_gate(tmp_path):
     n = collections.Counter(e['src'] for e in got)
     assert n == {'tts_count': 60, 'care': 60, 'ja': 60, 'fleurs_train': 20, 'openslr54': 180, 'silence': 20}
     assert sum(e['text'].startswith('कति') for e in got) == 50 and mix['count_voice'] == 60 and mix['count_real'] == 50
+    put('talk', 'train_talk.jsonl', [('talk', 'अनि त्यसपछि', 70)])                                             # 話し声は、短い読み上げの枠に入る
+    got, mix = ta.build_entries_rl(str(tmp_path / 'base'), str(tmp_path / 'rl'), 1, neg_frac=0.10, count=str(tmp_path / 'count'), talk=str(tmp_path / 'talk'))
+    n = collections.Counter(e['src'] for e in got)
+    assert n['talk'] == mix['talk'] == 70 and n['fleurs_train'] == mix['fleurs'] == 20 and n['ja'] == 34
+    assert n['talk'] + n['fleurs_train'] + n['openslr54'] == 171 and all(e['root'] == f'{tmp_path}/talk/shards' for e in got if e['src'] == 'talk')
 
     ents = [{'text': 'ज्वरो ३७ दशमलव ५ छ', 'side': 'confirm'}, {'text': 'पल्स १ सय १० छ', 'side': 'confirm'}] * 20
     real = [{'text': 'सन् १९ सय ९० मा', 'side': 'confirm'}] * 40

@@ -634,6 +634,7 @@ def run(max_hours: float, sha: str, use_drive: bool = True, after: str = '') -> 
         #    （prep_report.json は音声より先に届くので、それだけでは揃ったと言えない）
         for slug, what, must in ((ka.DATA_SLUG, '学習データ（約 10GB）', 'prep_report.json'),
                                  (ka.EXTRA_SLUG, '長い録音を切り分けたデータと、数を言う声（約 1GB）', 'extra_report.json'),
+                                 (ka.TALK_SLUG, '本物の話し声（約 1GB）', 'talk_report.json'),
                                  (ka.RL_SLUG, 'Stage 3 用データ（約 2GB）', 'rl_report.json')):
             d, tq = f'{KIN}/{slug}', time.time()
             if os.path.exists(f'{d}/{FETCHED}'):

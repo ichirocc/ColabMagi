@@ -71,20 +71,24 @@ def build_entries(data: str, silence_frac: float, tts_frac: float, seed: int, li
 
 
 def build_entries_rl(data: str, rl_data: str, seed: int, replay_frac: float = 0.5, neg_frac: float = 0.15,
-                     silence_frac: float = 0.05, limit: int | None = None, extra: str = '', fleurs_rep: int = 1, count: str = ''):
+                     silence_frac: float = 0.05, limit: int | None = None, extra: str = '', fleurs_rep: int = 1, count: str = '',
+                     talk: str = ''):
     """Stage 3（仕上げ）の混ぜ方。新しい文（rl_pos: 介護の文と用語の合成音声）だけで学習すると、実音声の精度が落ちる
     （分野への寄りすぎ）。そこで Stage 1 の実音声を replay_frac ぶん混ぜ続ける（合成は実音声の 1 倍以下 ＝ 上限 4 倍の内側）。
       rl_pos  全部
       rl_neg  「何も書かないのが正しい」音（日本語・雑音）。全体の neg_frac まで
       real    Stage 1 の実音声（全体の replay_frac）。自然な声の文（FLEURS）は全部を fleurs_rep 回、残りの枠を短い読み上げから無作為に
       silence その場で作る環境音（全体の silence_frac）
-    count: 数を言う声（num_data.py の出力）。あれば、その全部と同じ本数の介護の文を rl_pos の代わりにし、短い読み上げからは数字のある録音を先に全部入れる"""
+    count: 数を言う声（num_data.py の出力）。あれば、その全部と同じ本数の介護の文を rl_pos の代わりにし、短い読み上げからは数字のある録音を先に全部入れる
+    talk: 本物のふだんの話し声（talk_data.py の出力）。あれば、その全部を real の枠に入れる（短い読み上げがその分減る）"""
     rng = np.random.default_rng(seed)
     root = f'{rl_data}/shards'
     pos = am.read_manifest(f'{rl_data}/manifests/rl_pos.jsonl', root=root)
     neg = am.read_manifest(f'{rl_data}/manifests/rl_neg.jsonl', root=root)
     real = real_entries(data, extra)
     natural = [e for e in real if e.get('src') == 'fleurs_train'] * fleurs_rep
+    if talk:
+        natural += am.read_manifest(f'{talk}/manifests/train_talk.jsonl', root=f'{talk}/shards')
     short = [e for e in real if e.get('src') != 'fleurs_train']
     if not pos:
         raise SystemExit(f'Stage 3 のデータがありません: {rl_data}/manifests/rl_pos.jsonl')
@@ -108,7 +112,8 @@ def build_entries_rl(data: str, rl_data: str, seed: int, replay_frac: float = 0.
     real += [short[i] for i in rng.permutation(len(short))[:n_real - len(real)]]
     sil = [{'silence': int(s), 'dur': float(d), 'text': '', 'src': 'silence'}
            for s, d in zip(rng.integers(0, 2**31 - 1, n_sil), rng.uniform(0.6, 8.0, n_sil))]
-    return pos + neg + real + sil, {'rl_pos': len(pos), 'rl_neg': len(neg), 'real_replay': len(real), 'fleurs': len(natural), 'silence': n_sil,
+    return pos + neg + real + sil, {'rl_pos': len(pos), 'rl_neg': len(neg), 'real_replay': len(real), 'fleurs': sum(e['src'] == 'fleurs_train' for e in natural),
+                                    'silence': n_sil, **({'talk': sum(e['src'] == 'talk' for e in natural)} if talk else {}),
                                     **({'count_voice': sum(e.get('src') == 'tts_count' for e in pos), 'count_real': len(num)} if count else {})}
 
 
@@ -205,6 +210,7 @@ def main():
     ap.add_argument('--fleurs-rep', type=int, default=1, help='FLEURS（自然な声の文）を 1 周に何回聞かせるか')
     ap.add_argument('--rl-data', default='', help='Stage 3: rl_data.py の出力。指定すると混ぜ方が Stage 3 用になる')
     ap.add_argument('--count-data', default='', help='数を言う声（num_data.py の出力）。--rl-data と一緒に使う')
+    ap.add_argument('--talk-data', default='', help='本物のふだんの話し声（talk_data.py の出力）。--rl-data と一緒に使う')
     ap.add_argument('--rl-replay-frac', type=float, default=0.5, help='Stage 3: 実音声（Stage 1 のデータ）を混ぜ続ける割合')
     ap.add_argument('--rl-neg-frac', type=float, default=0.15, help='Stage 3: 何も書かないのが正しい音の割合')
     ap.add_argument('--grpo', action='store_true', help='Stage 3b: 報酬つきの学習（仕様書 §4.3。asr/grpo.py）。--rl-data と一緒に使う')
@@ -360,7 +366,7 @@ def main():
 
     if a.rl_data:
         entries, mix = build_entries_rl(a.data, a.rl_data, a.seed, a.rl_replay_frac, a.rl_neg_frac, limit=a.limit or None,
-                                        extra=a.extra_data, fleurs_rep=a.fleurs_rep, count=a.count_data)
+                                        extra=a.extra_data, fleurs_rep=a.fleurs_rep, count=a.count_data, talk=a.talk_data)
     else:
         entries, mix = build_entries(a.data, a.silence_frac, a.tts_frac, a.seed, a.limit or None,
                                      drop_voices=set(a.drop_voice.split(',')) - {''}, extra=a.extra_data, fleurs_rep=a.fleurs_rep)
@@ -374,6 +380,8 @@ def main():
     if a.count_data:  # 数の学習では、数の文（探索側）も一緒に測って、いちばん良い所を選ぶ
         val += [e for e in am.read_manifest(f'{a.count_data}/manifests/eval_count.jsonl', root=f'{a.count_data}/shards')
                 if e['side'] == 'explore'][:a.val_limit or None]
+    if a.talk_data:  # 話し声を忘れていないかも測る（正解の代わりは、学習する前のモデルが書いた文）
+        val += am.read_manifest(f'{a.talk_data}/manifests/eval_talk.jsonl', root=f'{a.talk_data}/shards')[:a.val_limit or None]
     shard_root = f'{a.data}/shards'
 
     world = a.devices if cuda else 1

@@ -229,6 +229,18 @@ def test_finishing_stage_ends_when_the_best_can_no_longer_change():
     assert v([0.0732, 0.0766, 0.0805], 0.4, 0.0729) is None and v([0.12, 0.13, 0.14], 0.3, 0.0729) == 'DIVERGED'
 
 
+def test_blend_writes_a_start_for_training(tmp_path):
+    """混ぜた重みを、学習の出発点（--init-from）として読める形で書く。平均した重み（EMA）があれば、それを混ぜる。"""
+    torch = pytest.importorskip('torch')
+    from asr import asr_model as am, mix_eval as mx
+    a, b, out = (str(tmp_path / n) for n in ('a.ckpt', 'b.ckpt', 'start.ckpt'))
+    torch.save({'state_dict': {'w': torch.tensor([0.0, 10.0])}}, a)
+    torch.save({'state_dict': {'w': torch.tensor([9.0, 9.0])}, 'ema': {'avg': {'w': torch.tensor([10.0, 0.0])}}, 'asr_meta': {'train_layers': 17}, 'global_step': 700}, b)
+    mx.blend(a, b, 0.7, out)
+    got = torch.load(out, map_location='cpu', weights_only=False)
+    assert torch.allclose(am.ckpt_weights(got)['w'], torch.tensor([7.0, 3.0])) and got['asr_meta']['train_layers'] == 17 and got['global_step'] == 0
+
+
 def test_mix_weights_and_pick():
     """学習前と学習後の重みを混ぜる計算と、割合の選び方（探す側の数字だけ。ほかの指標を落とす割合は選ばない）。"""
     torch = pytest.importorskip('torch')

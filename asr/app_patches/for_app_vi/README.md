@@ -14,7 +14,7 @@
 ## 2 つ目: アプリ側
 
 - `VietAsr.java` と `src/jni_zipformer.rs`: モデルを `files/VietASR/` から読み、1 つの部分を文にする。ほかの音声モデルと同じく、10 分使わないとき・メモリが足りないとき・切り替えを切ったときに手放す。
-- ベトナム語だけの部分は、内蔵の Whisper の代わりに VietASR が聞く。モデルが失敗したときだけ Whisper に戻る。
+- ベトナム語だけの部分は、内蔵の Whisper の代わりに VietASR が聞く。モデルが失敗したときだけ Whisper に戻る。設定 `geminiViAsr` がオンのとき（利用者のスマホではオフ）は、これまでどおり Gemini の文が先で、VietASR は、Gemini が時間内に答えないときの Whisper の代わりになる。
 - 日本語とベトナム語の 2 つで聞く部分は、言葉の決め方を変えない（日本語の Parakeet → Whisper の 2 行）。Whisper がベトナム語とした部分の文だけを、VietASR のものにする。先に VietASR に聞けば Whisper の数秒を省けるので、`asr/lang_vi.py` で測ってから決める。
 - モデルの画面に 1 行、設定「ベトナム語を新しいモデルで聞く」（`vietAsr`、初めはオン。ダウンロードするまでは何も変わらない）。
 - 取り場所は公開元（Hugging Face の [zzasdf/viet_iter3_pseudo_label](https://huggingface.co/zzasdf/viet_iter3_pseudo_label)、Apache-2.0、版と SHA-256 を固定）。4 つで 70 MB。こちらから配り直すものは無い。

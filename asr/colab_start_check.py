@@ -4,7 +4,7 @@
   python asr/colab_start_check.py <コードの版>           取り込みと、戻す塊を作る所まで（学習は 1 歩進んだことにする。約 10 分）
   python asr/colab_start_check.py <コードの版> --train   学習も本当に動かす（CPU で 2 歩ずつ。上 6 層の続き → 12 層 → 全 24 層）
 環境変数 ASR_BASE=indic を付けると、元モデルを IndicConformer に替えたときの道を通す（保管場所が無い所から → 学習前のモデルを測る →
-仕上げの学習 2 段（全 17 層）と、それぞれの合否判定 → スマホ用の書き出し）。
+仕上げの学習（kaggle_asr.S3_ARGS の段。全 17 層）と、その合否判定 → スマホ用の書き出し）。
 
   ・Colab と同じ中身のイメージの中で、/kaggle/input を読むだけのマウントにして動かす（本物の Colab がそうなっているという推定）。
   ・colab_asr.run() と kaggle_asr.GPU_ENTRY をそのまま使う。偽物に替えるのは、札の読み書き、保管場所への書き込み（中身だけ見て送らない）、
@@ -28,7 +28,7 @@ from asr import colab_asr as ca  # noqa: E402
 # 学習データが欠けていないか: 目録が指す場所が、音声の塊の中に全部あるか
 WHOLE = r'''
     n, short = 0, 0
-    for root in {data, *[os.path.dirname(os.path.dirname(p)) for x in ('rl_pos', 'train_extra')
+    for root in {data, *[os.path.dirname(os.path.dirname(p)) for x in ('rl_pos', 'train_extra', 'train_count', 'train_talk')
                          for p in glob.glob(f'__KIN__/**/manifests/{x}.jsonl', recursive=True)]}:
         size = {os.path.basename(p): os.path.getsize(p) for p in glob.glob(f'{root}/shards/*')}
         for mf in sorted(glob.glob(f'{root}/manifests/*.jsonl')):
@@ -69,7 +69,7 @@ def edit(src: str, train: bool) -> str:
     swap("    if os.path.exists(f'{STATE}/LAYERS'):\n", f"    targs_s1 += {short}\n    if os.path.exists(f'{{STATE}}/LAYERS'):\n")
     swap('layers < FULL and best > 0.20', 'layers < FULL')  # 4 件だけの検証では、線（20%）を切ることがある
     swap("'--out', f'{ADOPTED}/eval.json']", "'--out', f'{ADOPTED}/eval.json', '--limit', '6']")
-    swap("f'{ADOPTED}/model.ckpt'] + extra + more\n", f"f'{{ADOPTED}}/model.ckpt'] + extra + more + {short}\n")
+    swap("start] + extra + count_args + talk_args + more\n", f"start] + extra + count_args + talk_args + more + {short}\n")
     swap("'--prev-out', prev3]", "'--prev-out', prev3, '--limit', '4']")
     swap("    if (status == 'trained' and os.path.exists(f'{STATE}/best.ckpt')", "    if (False and os.path.exists(f'{STATE}/best.ckpt')")
     return src
@@ -100,7 +100,7 @@ def main() -> int:
     print('Kaggle で音声の学習が動いているか:', ca.kaggle_asr_running())
     ca.ka._kaggle, ca.ka.gpu_kernel = kaggle, kernel
     ca.kaggle_asr_running, ca.other_colab, ca.gpu_name = lambda: False, lambda: False, lambda: '（確認用。GPU なし）'
-    ca.REBUILD_MIN = 0  # 作り直しの途中でも待たず、揃っている前の版で確かめる
+    ca.REBUILD_MIN = 40  # 作り直しの途中なら、本物と同じように待つ。長さは、この仕事の制限時間（90 分）に収まるまで
     ca.read_lock = lambda slug='': (None, '')
     notes = []
     ca.write_lock = lambda held, note='', *a, **k: notes.append((held, note)) or True
@@ -118,7 +118,7 @@ def main() -> int:
     print(f'一番大きいプログラムが使ったメモリ {resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * 1024 / 1e9:.1f}GB / この機械の RAM {ram / 1e9:.1f}GB')
     prog = sent[0][1]['progress'] if len(sent) == 1 and sent[0][0] == ca.ka.STORE_SLUG else {}
     # どの段が（学習する層を増やした回, 歩数）どこまで進んでいるはずか。もとからネパール語のモデルは、仕上げの段だけを学ぶ
-    want = {'state': (12, 1)} if not train else {'state_s3a': (0, 2), 'state_s3b': (0, 2)} if ca.ka.NATIVE else {'state': (24, 2)}
+    want = {'state': (12, 1)} if not train else {f'state_{name}': (0, 2) for name, _ in ca.ka.S3_ARGS} if ca.ka.NATIVE else {'state': (24, 2)}
     good = rc == 0 and not left and all((prog.get(s, {}).get('layers'), prog.get(s, {}).get('gs')) == w for s, w in want.items())
     if not good:
         print('--- 終わりの 80 行 ---\n' + clean('\n'.join(ln[:300] for ln in open(whole, encoding='utf-8').read().split('\n')[-80:])))

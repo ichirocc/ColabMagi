@@ -1,11 +1,11 @@
-# アプリに渡す変更（asr/app_patches/for_app_ne_first = 日本語とネパール語の聞き分けで、日本語とはっきり分からない声を、ネパール語の新しいモデルが先に聞く）を当てて、
-# 試験と画面側の組み立てが通るか、公開したモデルをアプリと同じ所から取れるかを確かめる。1 つ目の変更（for_app_ne）は magi.434 に入った。
-# アプリのリポジトリは読むだけ。
+# アプリに渡す変更（asr/app_patches/for_app_ne_v2 = ネパール語のモデルを 2 つ目の版にする）を当てて、試験と画面側の組み立てが通るか、
+# 公開したモデルをアプリと同じ所から取れるか（まだ公開していなければ、しない）を確かめる。アプリのリポジトリは読むだけ。
+# 前の変更は、for_app_ne が magi.434 に、for_app_ne_first が magi.439 に入った。
 name: アプリに渡す変更（ネパール語の新しいモデル）を当てて確かめる
 on:
   push:
     branches: ['claude/project-thread-eqbu74']
-    paths: ['asr/app_patches/for_app_ne_first/*.patch', 'asr/app_patches/for_app_ne_first/*.sh', '.github/workflows/asr-app-ne.yml']
+    paths: ['asr/app_patches/for_app_ne_v2/*', '.github/workflows/asr-app-ne.yml']
   workflow_dispatch:
 
 permissions:
@@ -39,8 +39,7 @@ jobs:
           (yes | sdkmanager --licenses > /dev/null; sdkmanager "platforms;android-36" "build-tools;36.0.0" > /dev/null) &
           git clone -q --filter=blob:none --no-checkout https://github.com/ichirocc/MagiTranslator app && cd app
           git sparse-checkout set --no-cone '/*' '!/models/personal/' && git checkout -q $BASE && git log --oneline -1 | cut -c1-60
-          git -c user.name=t -c user.email=t@t am -q ../asr/app_patches/for_app_ne_first/0*.patch
-          bash ../asr/app_patches/for_app_ne_first/config_line.sh
+          git -c user.name=t -c user.email=t@t am -q ../asr/app_patches/for_app_ne_v2/0*.patch
           T=app/src/test/java/nie/translator/rtranslator; M=app/src/main/java/nie/translator/rtranslator
           for t in settings/FlagDefaultsTest settings/SettingsScreensTest downloader/ModelSourcesTest; do
             c=nie.translator.rtranslator.${t/\//.}; mkdir -p t/$c
@@ -62,11 +61,14 @@ jobs:
       - name: 公開したモデルを、アプリに書いた場所から取る
         run: |
           F=app/app/src/main/java/nie/translator/rtranslator
-          URL=$(grep -o 'https://github.com/[^"]*Parakeet_ne_v1.zip' $F/downloader/ModelSources.java)
-          SHA=$(grep -A1 'Parakeet_ne_v1.zip"' $F/downloader/ModelSources.java | grep -oE '[0-9a-f]{64}')
+          NAME=$(grep -oE 'Parakeet_ne_v[0-9]+' $F/Global.java | head -1); VER=${NAME##*_}
+          URL=$(grep -o "https://github.com/[^\"]*$NAME.zip" $F/downloader/ModelSources.java)
+          SHA=$(grep -A1 "$NAME.zip\"," $F/downloader/ModelSources.java | grep -oE '[0-9a-f]{64}')
+          echo "$NAME $SHA"
+          [ "$(sed -n 1p asr/PUBLISH)" = "$SHA" ] && [[ "$(sed -n 2p asr/PUBLISH)" = "$VER "* ]] || { echo '⚠️ この版は、まだ公開していません（asr/PUBLISH が別の版）。取れるかどうかは、公開してからもう一度動かして確かめます'; exit 0; }
           curl -sSfL --retry 40 --retry-delay 15 --retry-all-errors -o m.zip "$URL" 2> curl.log || { tail -1 curl.log; exit 1; }   # 公開の実行（asr-publish.yml）と同時に始まったときは待つ
           echo "$SHA  m.zip" | sha256sum -c -
           unzip -l m.zip | awk 'NR>3 && $4 {print $4}' | sort > have.txt; cat have.txt
           for f in $(sed -n '/String\[\] FILES/,/};/p' $F/voice_translation/neural_networks/voice/ParakeetNe.java | grep -oE '"[^"]+"' | tr -d '"'); do grep -qx "Parakeet_ne/$f" have.txt || { echo "$f がありません"; exit 1; }; done
-          echo "アプリに書いた大きさ: $(grep -A4 '"Parakeet_ne_v1.zip",' $F/Global.java | grep -oE '^ +[0-9]+' | tr -d ' ') KB、本当の大きさ: $(( $(stat -c %s m.zip) / 1024 )) KB"
+          echo "アプリに書いた大きさ: $(grep -A4 "\"$NAME.zip\"," $F/Global.java | grep -oE '^ +[0-9]+' | tr -d ' ') KB、本当の大きさ: $(( $(stat -c %s m.zip) / 1024 )) KB"
         shell: bash

@@ -1,0 +1,38 @@
+# 本物のふだんの話し声（公開の VoxLingua107 のネパール語、72 時間・動画 406 本）から、学習に足す分を選び、学習する前のモデルに文字を書かせる
+# （Kaggle の CPU。GPU 枠は使わない。中身は asr/talk_data.py）。音も文も非公開のノートブックの出力に置くだけで、記録に出すのは本数と時間だけ。
+# 起動: asr/TALK（1 行目 = talk_data.py に渡す設定、2 行目 = 理由）を書き換えて push、または workflow_dispatch
+name: 本物の話し声を学習に足す（Kaggle CPU）
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']      # main に入れたときに、勝手に始まらないように
+    paths: ['asr/TALK']
+  workflow_dispatch:
+concurrency: magi-asr-talk
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+      KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install -q -U kaggle six
+      - name: 起動して、終わるのを待つ
+        run: |
+          K="$KAGGLE_USERNAME/magi-asr-ne-talk"
+          python asr/kaggle_asr.py talk-kernel /tmp/k --sha "$GITHUB_SHA" --args="$(head -1 asr/TALK)"
+          kaggle kernels push -p /tmp/k
+          for i in $(seq 1 280); do
+            sleep 60
+            S=$(kaggle kernels status "$K" 2>&1 || true)
+            [ $((i % 5)) = 0 ] && echo "$(date -u +%H:%M) $S"
+            if echo "$S" | grep -qiE 'complete|error|cancel'; then echo "$S"; break; fi
+          done
+      - name: できたもの
+        run: |
+          kaggle kernels output "$KAGGLE_USERNAME/magi-asr-ne-talk" -p /tmp/x -o --file-pattern '(result\.json|talk_report\.json)$' > /dev/null
+          cat /tmp/x/result.json | tee -a "$GITHUB_STEP_SUMMARY"
+          python -c "import json; raise SystemExit(0 if json.load(open('/tmp/x/result.json')).get('ok') else 1)"

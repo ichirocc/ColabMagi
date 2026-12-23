@@ -98,6 +98,7 @@ GPU_SLUG = 'magi-asr-ne-gpu'
 CPU_SLUG = 'magi-asr-ne-cpu'  # 誤りの書き出し（CPU。GPU 枠を使わない）
 RL_SLUG = 'magi-asr-ne-rl'    # Stage 3（仕上げ・強化学習）用のデータ作り（CPU）。データ準備（magi-asr-ne-data）とは別の出力
 EXTRA_SLUG = 'magi-asr-ne-extra'  # 12 秒を超えて使っていなかった録音を切り分けた学習データ（CPU。long_clips.py）と、数を言う声（num_data.py）
+TALK_SLUG = 'magi-asr-ne-talk'  # 本物のふだんの話し声（CPU。talk_data.py）
 STORE_SLUG = 'magi-asr-store-indic' if NATIVE else 'magi-asr-store'
 TRANSLATION_STORE = 'magi-store'  # 読み取り専用（介護文のネパール語側を TTS 原稿にする）
 INDIC_NE = 'https://huggingface.co/OpenVoiceOS-Model-Exports/ai4bharat-indicconformer-ne-onnx/resolve/main'
@@ -621,24 +622,7 @@ finally:
 sys.exit(0)
 '''
 
-CPU_ENTRY = COMMON + r'''
-MINE_ARGS = __MINE_ARGS__
-CKPT_NAME = __CKPT_NAME__
-try:
-    os.makedirs(W, exist_ok=True)
-    clone()
-    packs = glob.glob('/kaggle/input/**/asr_store.pack', recursive=True)
-    assert packs, '保管場所 __STORE__ が添付されていません'
-    import tarfile
-    ST = '/tmp/asr_store'  # 読むだけ（このノートブックの出力には入れない＝保管場所を書き換えない）
-    with tarfile.open(packs[0]) as t:
-        t.extractall(ST, filter='fully_trusted')
-    res['progress'] = progress_all(ST)
-    print('保管場所:', sorted(os.listdir(ST)), json.dumps(res['progress'], ensure_ascii=False), flush=True)
-    data = [os.path.dirname(os.path.dirname(p)) for p in glob.glob('/kaggle/input/**/manifests/train_real.jsonl', recursive=True)]
-    assert data, 'データ準備の出力（magi-asr-ne-data）が添付されていません'
-    data = data[0]
-    import importlib.metadata as md
+NEMO_ON_CPU = r'''    import importlib.metadata as md
     pins = []
     for p in ('torch', 'torchaudio', 'torchvision'):
         try:
@@ -657,7 +641,26 @@ try:
         sh([sys.executable, '-m', 'pip', 'install', '-q', 'torch==2.9.*', 'torchaudio==2.9.*', 'torchvision==0.24.*',
             'nemo_toolkit[asr]==__NEMO__', 'soundfile', 'scipy', 'onnx-asr', 'onnxruntime'], tries=2)
         subprocess.check_call(check)
-    # 保存済みラベルの直し表（語の途中で切れた正解を戻す）。作れなくても規則だけで大半は直る
+'''
+
+CPU_ENTRY = COMMON + r'''
+MINE_ARGS = __MINE_ARGS__
+CKPT_NAME = __CKPT_NAME__
+try:
+    os.makedirs(W, exist_ok=True)
+    clone()
+    packs = glob.glob('/kaggle/input/**/asr_store.pack', recursive=True)
+    assert packs, '保管場所 __STORE__ が添付されていません'
+    import tarfile
+    ST = '/tmp/asr_store'  # 読むだけ（このノートブックの出力には入れない＝保管場所を書き換えない）
+    with tarfile.open(packs[0]) as t:
+        t.extractall(ST, filter='fully_trusted')
+    res['progress'] = progress_all(ST)
+    print('保管場所:', sorted(os.listdir(ST)), json.dumps(res['progress'], ensure_ascii=False), flush=True)
+    data = [os.path.dirname(os.path.dirname(p)) for p in glob.glob('/kaggle/input/**/manifests/train_real.jsonl', recursive=True)]
+    assert data, 'データ準備の出力（magi-asr-ne-data）が添付されていません'
+    data = data[0]
+''' + NEMO_ON_CPU + r'''    # 保存済みラベルの直し表（語の途中で切れた正解を戻す）。作れなくても規則だけで大半は直る
     try:
         subprocess.call([sys.executable, '-u', f'{W}/code/asr/label_fix.py', '--out', '/tmp/label_fix.json'], timeout=900)
     except Exception as e:
@@ -769,6 +772,28 @@ finally:
 sys.exit(0)
 '''
 
+TALK_ENTRY = COMMON + r'''
+try:
+    os.makedirs(W, exist_ok=True)
+    clone()
+''' + NEMO_ON_CPU + r'''
+    base = '/tmp/base.nemo'
+    sh([sys.executable, '-u', f'{W}/code/asr/indic.py', '--out', base])
+    rc, why = supervise([sys.executable, '-u', f'{W}/code/asr/talk_data.py', '--out', OUT, '--base', base] + __TALK_ARGS__, wall_ts=T_START + 6 * 3600)
+    if rc != 0:
+        raise RuntimeError(f'話し声のデータ作りが失敗 rc={rc} {why}')
+    res['talk'] = json.load(open(f'{OUT}/talk_report.json'))
+    res['ok'] = True
+except BaseException as e:
+    print('❌', repr(e), flush=True)
+    res['error'] = repr(e)[:500]
+finally:
+    res['elapsed_h'] = round((time.time() - T_START) / 3600, 2)
+    json.dump(res, open(f'{OUT}/result.json', 'w'), ensure_ascii=False)
+    print('RESULT', json.dumps(res, ensure_ascii=False)[:3000], flush=True)
+sys.exit(0)
+'''
+
 # Stage 1 の学習設定（仕様書 §2 の表どおり。VRAM はユーザー選択で T4 の約15GBまで＝測定で自動決定）
 # 上 12 層は 1 周だけ（全 24 層へ進む前の足ならし）。12-20〜22 の上 6 層の学習は、始めの半周で頭打ちになり、その後の 4 周では検証が
 # 下がらなかった。学習データと同じ種類の声（OpenSLR54 の別の話者）でも 23% 誤る ＝ 周を重ねるより、学ぶ層を増やすほうが効く
@@ -856,6 +881,16 @@ def extra_kernel(kdir: str, sha: str):
     u = _user()
     _write(kdir, EXTRA_ENTRY.replace('__SHA__', repr(sha)).replace('__REPO__', repr(REPO_URL)).replace('__INDIC__', INDIC_NE), {
         'id': f'{u}/{EXTRA_SLUG}', 'title': EXTRA_SLUG, 'code_file': 'entry.py', 'language': 'python',
+        'kernel_type': 'script', 'is_private': True, 'enable_gpu': False, 'enable_internet': True,
+        'dataset_sources': [], 'competition_sources': [], 'kernel_sources': [], 'model_sources': [],
+    })
+
+
+def talk_kernel(kdir: str, sha: str, args: list[str]):
+    """本物の話し声のデータ作り（CPU）。公開の音声と公開のモデルだけを使い、ほかの出力や保管場所には触れない。"""
+    u = _user()
+    _write(kdir, TALK_ENTRY.replace('__SHA__', repr(sha)).replace('__REPO__', repr(REPO_URL)).replace('__NEMO__', NEMO_VERSION).replace('__TALK_ARGS__', repr(args)), {
+        'id': f'{u}/{TALK_SLUG}', 'title': TALK_SLUG, 'code_file': 'entry.py', 'language': 'python',
         'kernel_type': 'script', 'is_private': True, 'enable_gpu': False, 'enable_internet': True,
         'dataset_sources': [], 'competition_sources': [], 'kernel_sources': [], 'model_sources': [],
     })
@@ -1298,6 +1333,7 @@ def main():
     a2.add_argument('--with-rl', action='store_true')
     a2.add_argument('--with-extra', action='store_true')
     a10 = sub.add_parser('extra-kernel'); a10.add_argument('dir'); a10.add_argument('--sha', required=True)
+    a12 = sub.add_parser('talk-kernel'); a12.add_argument('dir'); a12.add_argument('--sha', required=True); a12.add_argument('--args', default='')
     a3 = sub.add_parser('collect'); a3.add_argument('outdir'); a3.add_argument('store_dir')
     a3.add_argument('--current', default=None, help='今の保管場所の塊（無ければ空文字）。指定すると巻き戻りを検査する')
     a3.add_argument('--run-id', default='')
@@ -1352,6 +1388,8 @@ def main():
         gpu_kernel(a.dir, a.sha, a.with_store, a.budget_h, a.with_rl, with_extra=a.with_extra)
     elif a.cmd == 'extra-kernel':
         extra_kernel(a.dir, a.sha)
+    elif a.cmd == 'talk-kernel':
+        talk_kernel(a.dir, a.sha, a.args.split())
     else:
         res = collect(a.outdir, a.store_dir, a.current, a.run_id, free=True)
         print(json.dumps(res, ensure_ascii=False, indent=1))

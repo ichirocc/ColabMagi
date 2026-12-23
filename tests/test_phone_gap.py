@@ -139,6 +139,13 @@ def test_many_translations_of_training_sentences(tmp_path):
     assert sizes['draw'] == 3 and shard == (1, 2)
     items = Q.load_items(str(tmp_path), {**{k: 0 for k in Q.SETS}, 'draw': 3})
     assert [(x['id'], x['src'], x['row']['ref']) for x in items] == [('draw:0', '文0', 'câu 0'), ('draw:1', '文1', 'câu 1'), ('draw:2', '文2', 'câu 2')]
+    # part = 1 つのファイルに入れた何種類かの文から、選んだ種類だけを訳す（1 度の送りで、条件の違う 2 つの測定をする）
+    with open(tmp_path / 'draw_sources.jsonl', 'w', encoding='utf-8') as f:
+        f.writelines(json.dumps({'src_lang': 'ja', 'tgt_lang': 'vi', 'source': f'文{i}', 'target': f'câu {i}', 'part': 'abc'[i % 3]}, ensure_ascii=False) + '\n' for i in range(6))
+    for part, want in (('b', ['文1', '文4']), ('a,c', ['文0', '文2', '文3', '文5'])):
+        sizes, shard = Q._sizes(['draw=99', f'part={part}', '0/2'])
+        assert shard == (0, 2)
+        assert [(x['id'], x['src']) for x in Q.load_items(str(tmp_path), {**{k: 0 for k in Q.SETS}, 'draw': 99, 'part': sizes['part']})] == [(f'draw:{j}', w) for j, w in enumerate(want)]
     lg = np.full(200, -50.0, dtype=np.float32)
     lg[[7, 8, 9]] = [2.0, 1.6, -3.0]
     pick = lambda k: [Q.Llama.pick(None, lg, np.random.default_rng([k, i])) for i in range(200)]

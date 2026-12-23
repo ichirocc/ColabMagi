@@ -4,6 +4,7 @@
 
   訳す:   python tools/phone_gap_cpu.py gen <作業フォルダ> <モデル.gguf> <追加学習.gguf | none> <train | app | app_hist> <出力.jsonl> [flores=300 blind=600 ...] [分割 i/n]
   意味の近さの点を足す: python tools/phone_gap_cpu.py mx <作業フォルダ> <出力.jsonl> <採点モデルの置き場> [gen と同じ問題数]
+  draw の一部だけ: part=名前 を足すと、draw_sources.jsonl の part がその名前の行だけを使う
   何通りも訳す: gen に n=8 を足すと、1 問につき貪欲 1 つと抽選 8 通りを書き出す（同じ訳は 1 つにまとめる。先頭が貪欲）
   比べる: python tools/phone_gap_cpu.py report <作業フォルダ> 基準=<出力.jsonl> 名前=<出力.jsonl> ...   （同じ名前を何度も書くと分割ぶんを合わせる）
 <追加学習.gguf> は「a.gguf@0.7」で強さ、「a.gguf@0.5+b.gguf@0.5」で 2 つの混ぜ合わせ
@@ -69,8 +70,11 @@ def load_items(work: str, sizes: dict) -> list:
         add('field', LS.field_held(LS._read([os.path.join(work, 'distill_cpo_claude.jsonl')])))
     if sizes.get('draw'):
         with open(os.path.join(work, 'draw_sources.jsonl'), encoding='utf-8') as f:
+            # part = 1 つのファイルに何種類かの文を入れて、別々の条件で訳させるとき（part=名前 か part=名前,名前 の行だけ使う）
+            part = [x for x in str(sizes.get('part') or '').split(',') if x]
             # gloss = アプリの規則が付けた用語のヒント（アプリと同じ形で訳させて、まちがいを探すとき）
-            add('draw', [{'sl': r['src_lang'], 'tl': r['tgt_lang'], 'src': r['source'], 'ref': r.get('target'), 'glossary': r.get('gloss'), 'pair': r.get('pair')} for r in map(json.loads, f)])
+            add('draw', [{'sl': r['src_lang'], 'tl': r['tgt_lang'], 'src': r['source'], 'ref': r.get('target'), 'glossary': r.get('gloss'), 'pair': r.get('pair')}
+                         for r in map(json.loads, f) if not part or r.get('part') in part])
     for name, path in (('words', os.path.join(os.path.dirname(P.__file__), 'dev_words_claude.jsonl')), ('ask', os.path.join(work, 'ask_words.jsonl'))):
         if sizes.get(name):
             with open(path, encoding='utf-8') as f:
@@ -227,6 +231,9 @@ def _sizes(args: list) -> tuple:
             continue
         if '=' in a:
             k, v = a.split('=')
+            if k == 'part':
+                sizes[k] = v
+                continue
             assert k in SETS, f'セット名が違います: {k}'
             sizes[k] = int(v)
         else:

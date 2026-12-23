@@ -34,6 +34,7 @@ FLEURS = HF + '/datasets/google/fleurs/resolve/main/data/ja_jp/'
 BENCH = HF + '/datasets/third-intelligence/asr-ja-bench/resolve/v2.0/data/speech-bsd/'
 NOISE = HF + '/datasets/third-intelligence/asr-ja-noise-bench/resolve/v1.0/'
 APP_MODEL = 'https://github.com/ichirocc/MagiTranslator/releases/download/models-v1/Parakeet_ja_v4.zip'
+NE_MODEL = 'https://github.com/ichirocc/ColabMagi/releases/download/parakeet-ne-v1/Parakeet_ne_v1.zip'
 TAIL = np.zeros(SR // 2, np.float32)        # アプリは部分の後ろに 0.5 秒の無音を足して認識する（parakeetTailPad）
 
 
@@ -167,13 +168,14 @@ def prep(out: str):
 
 # ---- モデル ----
 class Parakeet:
-    """アプリの今の処理（ParakeetJa.java・tools/parakeet_ja/reference_decode.py）と同じ手順: 80 帯の log-mel → int8 の encoder → TDT の貪欲法。"""
+    """アプリの今の処理（ParakeetJa.java・tools/parakeet_ja/reference_decode.py）と同じ手順: 80 帯の log-mel → int8 の encoder → TDT の貪欲法。
+    ネパール語の新しいモデル（url=NE_MODEL）も同じ形。そちらは RNN-T で、durations が空（次のフレームへ進むのは空きのときだけ）。"""
 
-    def __init__(self, d='app_model'):
+    def __init__(self, d='app_model', url=APP_MODEL):
         import onnxruntime as ort
         import zipfile
         if not os.path.isdir(d):
-            zipfile.ZipFile(get(APP_MODEL, 'app.zip')).extractall(d)
+            zipfile.ZipFile(get(url, d + '.zip')).extractall(d)
         d = os.path.dirname(glob.glob(d + '/**/config.json', recursive=True)[0])
         so = ort.SessionOptions()
         so.intra_op_num_threads = 4
@@ -210,7 +212,7 @@ class Parakeet:
         toks, t, same, logp = [], 0, 0, []
         while t < int(n[0]):
             y = self.joint.run(None, {'encoder_frame': e[:, :, t:t + 1].transpose(0, 2, 1), 'pred': g})[0].reshape(-1)
-            k, step = int(np.argmax(y[:V + 1])), c['durations'][int(np.argmax(y[V + 1:]))]
+            k, step = int(np.argmax(y[:V + 1])), c['durations'][int(np.argmax(y[V + 1:]))] if c['durations'] else 0
             if k != blank:
                 toks.append((k, t))
                 logp.append(-np.log(np.exp(y[:V + 1] - y[k]).sum()))

@@ -38,7 +38,6 @@ jobs:
       - name: スマホ用のファイルを用意する
         run: |
           bash asr/app_parakeet/make.sh asr/app_parakeet/MODEL
-          python3 -m asr.parakeet_app zip model Parakeet_ne.zip   # アプリに書く SHA-256 と大きさを知るため（ファイルはどこにも出さない）
           if grep -q '^mix' asr/app_parakeet/MODEL; then mkdir drop && mv Parakeet_ne.zip drop/ && python3 asr/handoff.py pack drop for_claude.bin --pub asr/HANDOFF_PUB.pem; fi
       - uses: actions/upload-artifact@v4
         with:

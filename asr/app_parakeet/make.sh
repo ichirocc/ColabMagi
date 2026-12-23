@@ -25,4 +25,5 @@ if [ ! -f model/encoder.int8.onnx ]; then
   fi
 fi
 ls -l model
+python3 -m asr.parakeet_app zip model Parakeet_ne.zip   # アプリに書く SHA-256 と大きさ。測ったファイルと公開するファイルが同じかも、これで分かる
 python3 -m asr.parakeet_app seal model model.bin

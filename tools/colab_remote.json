@@ -1,6 +1,6 @@
 {
- "n": 6,
- "action": "usage",
+ "n": 7,
+ "action": "stop",
  "stages": "cpo,loop,gate",
  "machines": [
   "--gpu A100 --high-mem",

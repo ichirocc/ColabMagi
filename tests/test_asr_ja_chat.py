@@ -5,7 +5,7 @@ import pytest
 def test_only_what_is_said_is_left():
     pytest.importorskip('numpy')
     from asr.ja_chat import spoken
-    assert spoken('そうですね（笑） スース―するのが苦手で．．．') == 'そうですね スースーするのが苦手で。。。'
+    assert spoken('そうですね（笑） スース―するのが苦手で．．．') == 'そうですね スースーするのが苦手で、'
     assert spoken('いいですね～♪　750円，３℃でもWiFiはあるｗｗ') == 'いいですねー 750円、3度でもWiFiはある'
     assert spoken('1.5時間…？') == '1.5時間、?'
 

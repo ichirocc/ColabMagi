@@ -36,10 +36,10 @@ KINDS = {'quiet': '静かな所', 'cafe': f'カフェの音の中（声より {C
 
 def spoken(text: str) -> str:
     """書いた会話から、声に出さない印（（笑）や、文の終わりの w、顔文字の残り）を除く。"""
-    t = unicodedata.normalize('NFKC', text).replace('°C', '度')
+    t = unicodedata.normalize('NFKC', re.sub(r'…+|・・+|[．.]{2,}|--+', '、', text)).replace('°C', '度')
     t = re.sub(r'\([^()]{0,8}\)|[wW]{1,}(?=$|[。、!?\s])|[♪♡☆★→←△○×^*_#"\u200e]', '', t)
-    t = re.sub(r'[~〜]+|(?<=[ぁ-ゔァ-ヴ])[―—–-]+', 'ー', re.sub(r'(?<!\d)[.,]|[.,](?!\d)', lambda m: '。' if m[0] == '.' else '、', t))
-    return ' '.join(re.sub(r'…+|・・+|--+', '、', t).split())
+    t = re.sub(r'(?<!\d)[.,]|[.,](?!\d)', lambda m: '。' if m[0] == '.' else '、', t)
+    return ' '.join(re.sub(r'[~〜]+|(?<=[ぁ-ゔァ-ヴ])[―—–-]+', 'ー', t).split())
 
 
 def choose(dialogues: list[list[str]], count: int = COUNT) -> list[dict]:

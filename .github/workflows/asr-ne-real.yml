@@ -81,11 +81,10 @@ jobs:
           export RTRANSLATOR_THREADS=4
           time python3 -m asr.whisper_app run --data d --bin app/rtranslator-native/target/release/examples/whisper_ne_clips --model model/Whisper_ne --init init.onnx --out d/raw.tsv
           time python3 -m asr.ne_real hear --data d --raw d/raw.tsv --tokenizer tokenizer.json --base base --out n${{ matrix.shard }}.json
-      - uses: actions/upload-artifact@v4
+      - uses: ./.github/actions/keep
         with:
           name: n${{ matrix.shard }}
           path: n${{ matrix.shard }}.json
-          retention-days: 7
 
   report:
     needs: run

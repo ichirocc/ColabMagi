@@ -103,7 +103,7 @@ jobs:
           fi
           python3 -m asr.parakeet_app score --data d --raw d/raw.tsv --out p${{ matrix.shard }}.json
           python3 -m asr.parakeet_app score --data d --raw d/raw.tsv --out c${{ matrix.shard }}.json --ctc
-      - uses: actions/upload-artifact@v4
+      - uses: ./.github/actions/keep
         with:
           name: p${{ matrix.shard }}
           path: '[pc]${{ matrix.shard }}.json'
@@ -113,11 +113,11 @@ jobs:
           time python3 -m asr.ne_real hear --data r --new model --out texts/real${{ matrix.shard }}.json
           time python3 -m asr.ne_count hear --data c --new model --out texts/count${{ matrix.shard }}.json
           python3 -m asr.parakeet_app seal texts texts${{ matrix.shard }}.bin
-      - uses: actions/upload-artifact@v4
+      - uses: ./.github/actions/keep
         with:
           name: texts${{ matrix.shard }}
           path: texts${{ matrix.shard }}.bin
-          retention-days: 1
+          days: '1'
 
   report:
     needs: run

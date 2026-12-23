@@ -3,6 +3,7 @@
 # 12-23 の 1 回目（実行 51264744120）は、声だけの音で測った。2 回目は --ends を付け、アプリの切り出しと同じように、声の前後に静かな間がある音で測る。
 # 測るモデル: asr/app_lang/MODEL の 1 行目。release = 公開した parakeet-ne-v1、ほかは、まだ公開していない候補（書き方は asr/app_parakeet/make.sh）。
 # 2 行目が「only talk number」のように始まれば、その組の音だけを測る（組の名前は asr/lang_app.py の NE_SETS など）。
+# 「part 5」のように始まる行があれば、12 に分けた音のうち、その番号の分だけを測る（1 台だけ失敗したときの、測り直し）。
 # 記録に出すのは数字だけ。試験の音（一部は非公開、一部は配り直せない公開の音声）と、文字にした結果は、機械の外へ出さない。
 name: 日本語とネパール語の聞き分けを測る（ARM の CPU）
 on:
@@ -44,6 +45,7 @@ jobs:
     timeout-minutes: 40
     outputs:
       made: ${{ steps.m.outputs.made }}
+      parts: ${{ steps.m.outputs.parts }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -54,6 +56,8 @@ jobs:
           KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
           KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
         run: |
+          P="$(sed -n 's/^part //p' asr/app_lang/MODEL)"
+          echo "parts=[${P:-0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}]" >> "$GITHUB_OUTPUT"
           if [ "$(head -1 asr/app_lang/MODEL)" != release ]; then
             bash asr/app_parakeet/make.sh asr/app_lang/MODEL
             echo 'made=1' >> "$GITHUB_OUTPUT"
@@ -74,7 +78,7 @@ jobs:
       fail-fast: false
       max-parallel: 6      # GitHub の 20 台は翻訳の側と分け合う。音声は、ほかの測定と合わせて 10 台まで
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        shard: ${{ fromJSON(needs.model.outputs.parts) }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -118,7 +122,7 @@ jobs:
           export RTRANSLATOR_THREADS=4
           time timeout 75m app/rtranslator-native/target/release/examples/lang_clips w "$(dirname "$(find ja -name config.json)")" ne/Parakeet_ne app/app/src/main/res/raw/whisper_ne_allowed_tokens.bin pieces.bin d/list.txt d/raw.tsv || echo '時間切れ（測れた分だけで数える）'
           python3 -m asr.lang_app score --data d --raw d/raw.tsv --tokenizer tokenizer.json --app app --out s${{ matrix.shard }}.json
-      - uses: actions/upload-artifact@v4
+      - uses: ./.github/actions/keep
         with:
           name: s${{ matrix.shard }}
           path: s${{ matrix.shard }}.json

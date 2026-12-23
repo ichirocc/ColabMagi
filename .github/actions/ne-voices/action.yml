@@ -10,7 +10,7 @@ runs:
       uses: actions/cache@v4
       with:
         path: ev
-        key: ne-real-v1
+        key: ne-real-v2
     - if: steps.c.outputs.cache-hit != 'true'
       shell: bash
       run: pip install -q numpy scipy soundfile pyarrow && python3 -u -m asr.ne_real prep --out ev && du -sh ev

@@ -51,11 +51,10 @@ jobs:
           python3 -m asr.mix_eval data /tmp/in/data /tmp/in/rl /tmp/in/extra
           python3 -m asr.mix_eval run --a "$A" --b "$B" --x "$X" --less "$L" --data /tmp/in/data --rl /tmp/in/rl --say /tmp/in/extra/count --real ev --out "x${{ matrix.n }}.json" > log.txt 2>&1 || { tail -c 3000 log.txt | tr -cd ' -~\n'; exit 1; }
           grep ' 本 ' log.txt; df -h / | cat
-      - uses: actions/upload-artifact@v4
+      - uses: ./.github/actions/keep
         with:
           name: x${{ matrix.n }}
           path: x${{ matrix.n }}.json
-          if-no-files-found: ignore
 
   report:
     needs: run

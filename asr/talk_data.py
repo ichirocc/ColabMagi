@@ -17,6 +17,7 @@
 動画の持ち主の権利があるので、音も文も配らない（非公開のノートブックの出力に置くだけ）。
 
 出力（--out）: shards/*.bin（FLAC の塊）、manifests/train_talk.jsonl、manifests/eval_talk.jsonl（学習に使わない動画。書いた割合を見るため）、talk_report.json
+学習には、これをそのまま使わず、正解文を 3 つのモデルの多数決で選び直したものを使う（asr/vote_data.py）。
   python asr/talk_data.py --base base.nemo --out OUT [--per-video 25] [--limit N]
 """
 from __future__ import annotations

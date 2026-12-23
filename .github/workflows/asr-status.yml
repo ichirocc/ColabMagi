@@ -46,10 +46,18 @@ jobs:
           path: units.bin
           if-no-files-found: ignore
           retention-days: 1
-      - name: 話し声のデータ作り（失敗していたら、エラーの所。文は出さない）
+      - name: 話し声のデータ作りと、正解文の多数決（動いていれば進み具合、失敗していたらエラーの所。文は出さない）
         run: |
-          kaggle kernels output "$KAGGLE_USERNAME/magi-asr-ne-talk" -p /tmp/x -o --file-pattern '(\.log|result\.json)$' > /dev/null 2>&1 || true
-          [ ! -s /tmp/x/result.json ] || { cat /tmp/x/result.json; echo; grep -q '"ok": true' /tmp/x/result.json || python asr/kaggle_asr.py failure /tmp/x/*.log; }
+          for N in talk vote; do
+            K="$KAGGLE_USERNAME/magi-asr-ne-$N"; S=$(kaggle kernels status "$K" 2>&1 || true); echo "== $S"
+            if echo "$S" | grep -qi running; then
+              timeout 60 kaggle kernels logs -f "$K" > /tmp/$N.txt 2>&1 || true
+              grep -aoE '[0-9]+/[0-9]+ [^ 0-9]+ [0-9]+ ' /tmp/$N.txt | grep -aoE '[0-9]+/[0-9]+|[0-9]+ $' | tail -2 | paste -sd' ' || true      # 「何本/全部の本数 秒」だけ（日本語は化けて届くことがあるので、数字だけ）
+              continue
+            fi
+            kaggle kernels output "$K" -p /tmp/x$N -o --file-pattern '(\.log|result\.json)$' > /dev/null 2>&1 || true
+            [ ! -s /tmp/x$N/result.json ] || { cat /tmp/x$N/result.json; echo; grep -q '"ok": true' /tmp/x$N/result.json || python asr/kaggle_asr.py failure /tmp/x$N/*.log; }
+          done
       - run: |
           for K in magi-asr-ne-rl magi-asr-ne-gpu; do echo "== $K"; kaggle kernels status "$KAGGLE_USERNAME/$K" 2>&1 | tee /tmp/st.txt || true; done
           for S in magi-asr-store magi-asr-store-indic; do echo "== $S"; kaggle datasets files "$KAGGLE_USERNAME/$S" 2>&1 | tail -4 || true; done

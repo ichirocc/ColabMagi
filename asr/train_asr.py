@@ -207,7 +207,7 @@ def main():
     ap.add_argument('--ema-every', type=int, default=10, help='平均を進める間隔（更新の回数）')
     ap.add_argument('--accum', type=int, default=1)
     ap.add_argument('--batch-sec', type=float, default=0, help='0 なら VRAM を測って決める')
-    ap.add_argument('--max-batch-sec', type=float, default=0, help='測って決めるときの上限（大きすぎると、1 周の更新の回数が減って学びが浅くなる）。0 = なし')
+    ap.add_argument('--max-batch-sec', type=float, default=0, help='測って決めるときの上限。GPU 全部を合わせた秒数（大きすぎると、1 周の更新の回数が減って学びが浅くなる）。0 = なし')
     ap.add_argument('--vram-frac', type=float, default=0.80, help='測定ピークの上限（実学習は音声長のばらつきで少し増える）')
     ap.add_argument('--devices', type=int, default=1)
     ap.add_argument('--silence-frac', type=float, default=0.10)
@@ -348,7 +348,7 @@ def main():
             # （損失の計算中の OOM は、まれに CUDA ごと落ちて捕まえられないことがある）
             tot_gib = torch.cuda.get_device_properties(0).total_memory / 2**30
             cands = [c for c in [1920, 1440, 1200, 960, 720, 600, 480, 360, 240, 180, 120, 60]
-                     if c <= min(tot_gib * a.vram_frac / 0.035, a.max_batch_sec or 1e9)]
+                     if c <= min(tot_gib * a.vram_frac / 0.035, (a.max_batch_sec or 1e9) / a.devices)]
             batch_sec = probe_batch_sec(model, enc_top, head, model.tokenizer.vocab_size,
                                         cands or [60], a.vram_frac, reserve=ema_bytes if ema_gpu else 0)
             model.cpu()

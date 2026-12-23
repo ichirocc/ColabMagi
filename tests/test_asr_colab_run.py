@@ -81,7 +81,7 @@ class Kaggle:
         if a[:2] == ('kernels', 'output'):
             os.makedirs(p, exist_ok=True)
             what = name.rsplit('-', 1)[-1]
-            open(f'{p}/{what if what in ("rl", "extra", "talk") else "prep"}_report.json', 'w').write('{}')
+            open(f'{p}/{dict(rl="rl", extra="extra", vote="talk").get(what, "prep")}_report.json', 'w').write('{}')
             return 0, ''
         if a[1] == 'list':
             return 0, '\n'.join(f'u/{d},x' for d in os.listdir(self.box))

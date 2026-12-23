@@ -100,6 +100,7 @@ CPU_SLUG = 'magi-asr-ne-cpu'  # 誤りの書き出し（CPU。GPU 枠を使わ�
 RL_SLUG = 'magi-asr-ne-rl'    # Stage 3（仕上げ・強化学習）用のデータ作り（CPU）。データ準備（magi-asr-ne-data）とは別の出力
 EXTRA_SLUG = 'magi-asr-ne-extra'  # 12 秒を超えて使っていなかった録音を切り分けた学習データ（CPU。long_clips.py）と、数を言う声（num_data.py）
 TALK_SLUG = 'magi-asr-ne-talk'  # 本物のふだんの話し声（CPU。talk_data.py）
+VOTE_SLUG = 'magi-asr-ne-vote'  # その正解文を、3 つのモデルの多数決で選び直したもの（CPU。vote_data.py）。学習にはこちらを使う
 STORE_SLUG = 'magi-asr-store-indic' if NATIVE else 'magi-asr-store'
 TRANSLATION_STORE = 'magi-store'  # 読み取り専用（介護文のネパール語側を TTS 原稿にする）
 INDIC_NE = 'https://huggingface.co/OpenVoiceOS-Model-Exports/ai4bharat-indicconformer-ne-onnx/resolve/main'
@@ -478,7 +479,7 @@ try:
         extra = ['--extra-data', ex[0]]
         targs_s1 += extra
     count = f'{ex[0]}/count' if ex and os.path.exists(f'{ex[0]}/count/count_report.json') else ''  # 数を言う声と、数の評価セット
-    if not count and any(name == 's3n' for name, _ in S3_ARGS):
+    if not count and any('--count-max' in more for _, more in S3_ARGS):
         raise RuntimeError('数の学習データ（magi-asr-ne-extra の count）がありません')
     count_args = ['--count-data', count] if count else []
     tk = [os.path.dirname(os.path.dirname(p)) for p in glob.glob('/kaggle/input/**/manifests/train_talk.jsonl', recursive=True)]
@@ -487,8 +488,8 @@ try:
         if os.stat(tk[0]).st_dev != os.stat('/tmp').st_dev:
             tk[0] = shutil.copytree(tk[0], '/tmp/asr_talk', dirs_exist_ok=True)
         talk_args = ['--talk-data', tk[0]]
-    elif any(name == 's3n' for name, _ in S3_ARGS):
-        raise RuntimeError('本物の話し声（magi-asr-ne-talk）がありません')
+    elif any('--count-max' in more for _, more in S3_ARGS):
+        raise RuntimeError('本物の話し声（magi-asr-ne-vote）がありません')
     if os.path.exists(f'{STATE}/LAYERS'):
         targs_s1 = layer_args(targs_s1, int(open(f'{STATE}/LAYERS').read().strip()))
     status = train_loop(STATE, targs_s1, deadline)
@@ -547,10 +548,11 @@ try:
                 break
             dl3 = T_START + (BUDGET_H - GATE_H) * 3600
             start = f'{ADOPTED}/model.ckpt'
-            if name in START_MIX:  # 学習する前の重みと混ぜたものから始める
+            if name in START_MIX:  # 保管場所の 2 つの重みを混ぜたものから始める（名前の付け方は mix_eval.py と同じ）
+                *pair, share = START_MIX[name]
                 start = '/tmp/start_mix.ckpt'
-                sh([sys.executable, '-u', f'{W}/code/asr/mix_eval.py', 'blend', f'{ADOPTED}/model_before_s3a.ckpt', f'{ADOPTED}/model.ckpt',
-                    '--x', str(START_MIX[name]), '--out', start], tries=1)
+                sh([sys.executable, '-u', f'{W}/code/asr/mix_eval.py', 'blend', *[f"{ADOPTED}/{'' if k == 'model' else 'model_'}{k}.ckpt" for k in pair],
+                    '--x', str(share), '--out', start], tries=1)
             targs = ['--vram-frac', '0.80', '--val-every', '400', '--save-every', '200', '--workers', '-1',
                      '--rl-data', rl, '--init-from', start] + extra + count_args + talk_args + more
             st3 = train_loop(S3, calmer(targs, S3), dl3)
@@ -812,6 +814,38 @@ finally:
 sys.exit(0)
 '''
 
+VOTE_ENTRY = COMMON + r'''
+try:
+    os.makedirs(W, exist_ok=True)
+    clone()
+    talk = [os.path.dirname(p) for p in glob.glob('/kaggle/input/**/talk_report.json', recursive=True)]
+    assert talk, '話し声のデータ（magi-asr-ne-talk）がありません'
+    packs = glob.glob('/kaggle/input/**/asr_store.pack', recursive=True)
+    assert packs, '保管場所 __STORE__ が添付されていません'
+    import tarfile
+    with tarfile.open(packs[0]) as t:  # 読むだけ（重みは、このノートブックの出力には入れない）
+        m = next(m for m in t if os.path.normpath(m.name) == 'adopted/model_trained_s3n.ckpt')
+        with t.extractfile(m) as r, open('/tmp/new.ckpt', 'wb') as w:
+            shutil.copyfileobj(r, w, 1 << 24)
+''' + NEMO_ON_CPU + r'''
+    sh([sys.executable, '-u', f'{W}/code/asr/indic.py', '--out', '/tmp/base.nemo'])
+    sh([sys.executable, '-u', f'{W}/code/asr/indic.py', '--out', '/tmp/big.nemo', '--big'])
+    rc, why = supervise([sys.executable, '-u', f'{W}/code/asr/vote_data.py', '--talk', talk[0], '--base', '/tmp/base.nemo', '--big', '/tmp/big.nemo',
+                         '--ckpt', '/tmp/new.ckpt', '--out', OUT] + __VOTE_ARGS__, wall_ts=T_START + 11 * 3600)
+    if rc != 0:
+        raise RuntimeError(f'多数決が失敗 rc={rc} {why}')
+    res['talk'] = json.load(open(f'{OUT}/talk_report.json'))
+    res['ok'] = True
+except BaseException as e:
+    print('❌', repr(e), flush=True)
+    res['error'] = repr(e)[:500]
+finally:
+    res['elapsed_h'] = round((time.time() - T_START) / 3600, 2)
+    json.dump(res, open(f'{OUT}/result.json', 'w'), ensure_ascii=False)
+    print('RESULT', json.dumps(res, ensure_ascii=False)[:3000], flush=True)
+sys.exit(0)
+'''
+
 # Stage 1 の学習設定（仕様書 §2 の表どおり。VRAM はユーザー選択で T4 の約15GBまで＝測定で自動決定）
 # 上 12 層は 1 周だけ（全 24 層へ進む前の足ならし）。12-20〜22 の上 6 層の学習は、始めの半周で頭打ちになり、その後の 4 周では検証が
 # 下がらなかった。学習データと同じ種類の声（OpenSLR54 の別の話者）でも 23% 誤る ＝ 周を重ねるより、学ぶ層を増やすほうが効く
@@ -839,13 +873,18 @@ if NATIVE:
                # 合成の声は、数・1 語だけ・文を 3 等分にする: 小さな試し（実行 51315900757）で、数の正答は 82% → 94%、1 語だけの声は 57.0% → 56.3% とほぼ保てた
                ('s3n', ['--train-layers', '17', '--epochs', '2', '--lr-head', '1e-4', '--lr-enc', '3e-5', '--llrd', '0.9', '--warmup', '200',
                         '--max-batch-sec', '360', '--rl-neg-frac', '0.10', '--count-max', '8000']))
+    # 話し声の正解文を良くして、もう一度（12-26 から、無料の Kaggle）。s3n と同じやり方で、話し声だけを替える: 声は 2 倍、短い返事も足し、正解文は 3 つの
+    # モデルの多数決で選び（vote_data.py）、数の言葉は数字に直してある。Colab の T4 と同じ 240 秒ぶんずつ（Kaggle の 2 枚では、1 枚あたり 120 秒）。
+    # 出発点を 2 通り試し、本物の声で良いほうを選ぶ（mix_eval.py）: s3v = s3n と同じ出発点から、s3w = 学び終えた s3n（第 2 版）の続きから
+    S3_ARGS += tuple((name, with_args(dict(S3_ARGS)['s3n'], {'--max-batch-sec': '240'})) for name in ('s3v', 's3w'))
 # 出発点の混ぜ方: 学習する前の重み + x ×（いま採用中の重み − 学習する前の重み）。書いていない段は、いま採用中の重みから。
 # 3a は、本物の会話の 5 本に 1 本に何も書かなくなっていた（asr/ne_real.py）。0.7 で混ぜると、会話の語の誤りが 43% → 35%、数の正答が 76% → 82%、
 # FLEURS dev の誤りが 7.4% → 7.0% と良くなり、短い言葉の正答だけが 56% → 52% と落ちる（asr/mix_eval.py、実行 51308129985）。落ちる所は、この段で学び直す
-START_MIX = {'s3n': 0.7}
+# s3v が採用されると「いま採用中の重み」が入れ替わるが、s3w はそれを使わないので、この順なら、どちらの出発点も動かない
+START_MIX = {'s3n': ('before_s3a', 'model', 0.7), 's3v': ('before_s3a', 'model', 0.7), 's3w': ('before_s3a', 'trained_s3n', 1.0)}
 S3_ALL = S3_ARGS
-if NATIVE:  # 動かすのは、まだの段だけ（3a は採用、3b は不採用で済み）。済んだ段を残すと、データを作り直したときに、それも最初から学び直してしまう
-    S3_ARGS = tuple(x for x in S3_ALL if x[0] == 's3n')
+if NATIVE:  # 動かすのは、まだの段だけ（3a は採用、3b と s3n は判定で不採用。s3n の重みは第 2 版に使った）。済んだ段を残すと、データを作り直したときに、それも最初から学び直してしまう
+    S3_ARGS = tuple(x for x in S3_ALL if x[0] in ('s3v', 's3w'))
 
 
 def _user() -> str:
@@ -919,6 +958,17 @@ def talk_kernel(kdir: str, sha: str, args: list[str]):
     })
 
 
+def vote_kernel(kdir: str, sha: str, args: list[str]):
+    """話し声の正解文の多数決（CPU）。話し声のデータと保管場所の重みは読むだけ。"""
+    u = _user()
+    _write(kdir, (VOTE_ENTRY.replace('__SHA__', repr(sha)).replace('__REPO__', repr(REPO_URL)).replace('__NEMO__', NEMO_VERSION).replace('__STORE__', STORE_SLUG)
+                  .replace('__VOTE_ARGS__', repr(args))), {
+        'id': f'{u}/{VOTE_SLUG}', 'title': VOTE_SLUG, 'code_file': 'entry.py', 'language': 'python',
+        'kernel_type': 'script', 'is_private': True, 'enable_gpu': False, 'enable_internet': True,
+        'dataset_sources': [f'{u}/{STORE_SLUG}'], 'competition_sources': [], 'kernel_sources': [f'{u}/{TALK_SLUG}'], 'model_sources': [],
+    })
+
+
 def gpu_kernel(kdir: str, sha: str, with_store: bool, budget_h: float = 10.8, with_rl: bool = False, root: str = '/kaggle',
                with_extra: bool = False, with_talk: bool = False):
     """root: 入力（input/）と出力（working/）の置き場。Kaggle では /kaggle。Colab では自分専用のフォルダ（colab_asr.ROOT）。"""
@@ -934,8 +984,8 @@ def gpu_kernel(kdir: str, sha: str, with_store: bool, budget_h: float = 10.8, wi
         'kernel_type': 'script', 'is_private': True, 'enable_gpu': True, 'enable_internet': True,
         'machine_shape': 'NvidiaTeslaT4',
         'dataset_sources': [f'{u}/{STORE_SLUG}'] if with_store else [], 'competition_sources': [],
-        # Stage 3 用データ（magi-asr-ne-rl の出力）、切り分けた録音（magi-asr-ne-extra）、話し声（magi-asr-ne-talk）は、できていれば添付する
-        'kernel_sources': [f'{u}/{DATA_SLUG}'] + [f'{u}/{x}' for x, on in ((RL_SLUG, with_rl), (EXTRA_SLUG, with_extra), (TALK_SLUG, with_talk)) if on],
+        # Stage 3 用データ（magi-asr-ne-rl の出力）、切り分けた録音（magi-asr-ne-extra）、話し声（magi-asr-ne-vote）は、できていれば添付する
+        'kernel_sources': [f'{u}/{DATA_SLUG}'] + [f'{u}/{x}' for x, on in ((RL_SLUG, with_rl), (EXTRA_SLUG, with_extra), (VOTE_SLUG, with_talk)) if on],
         'model_sources': [],
     })
 
@@ -1366,7 +1416,8 @@ def main():
     a2.add_argument('--with-talk', action='store_true')
     a10 = sub.add_parser('extra-kernel'); a10.add_argument('dir'); a10.add_argument('--sha', required=True)
     a13 = sub.add_parser('failure'); a13.add_argument('log')
-    a12 = sub.add_parser('talk-kernel'); a12.add_argument('dir'); a12.add_argument('--sha', required=True); a12.add_argument('--args', default='')
+    for k in ('talk-kernel', 'vote-kernel'):
+        a12 = sub.add_parser(k); a12.add_argument('dir'); a12.add_argument('--sha', required=True); a12.add_argument('--args', default='')
     a3 = sub.add_parser('collect'); a3.add_argument('outdir'); a3.add_argument('store_dir')
     a3.add_argument('--current', default=None, help='今の保管場所の塊（無ければ空文字）。指定すると巻き戻りを検査する')
     a3.add_argument('--run-id', default='')
@@ -1423,8 +1474,8 @@ def main():
         extra_kernel(a.dir, a.sha)
     elif a.cmd == 'failure':
         print(failure(a.log))
-    elif a.cmd == 'talk-kernel':
-        talk_kernel(a.dir, a.sha, a.args.split())
+    elif a.cmd in ('talk-kernel', 'vote-kernel'):
+        (talk_kernel if a.cmd == 'talk-kernel' else vote_kernel)(a.dir, a.sha, a.args.split())
     else:
         res = collect(a.outdir, a.store_dir, a.current, a.run_id, free=True)
         print(json.dumps(res, ensure_ascii=False, indent=1))

@@ -1,4 +1,4 @@
-From a554cf40de2370cba61df88a5a9229c5117702b6 Mon Sep 17 00:00:00 2001
+From c8a78c242a7415bd848d52ca52f53b60ef409d9d Mon Sep 17 00:00:00 2001
 From: ColabMagi <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 07:10:47 +0000
 Subject: [PATCH] Nepali model hears Japanese+Nepali parts the Japanese one is
@@ -11,7 +11,6 @@ part ends there. Setting parakeetNeFirstDual, on by default, has no effect while
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01RWR1fsRXEzEM3KutrkroTV
 ---
- .../nie/translator/rtranslator/Global.java    |  2 +-
  .../rtranslator/settings/FlagDefaults.java    |  2 +-
  .../settings/SettingsFragment.java            |  3 +-
  .../neural_networks/voice/ParakeetNe.java     | 15 +++-
@@ -19,21 +18,8 @@ Claude-Session: https://claude.ai/code/session_01RWR1fsRXEzEM3KutrkroTV
  app/src/main/res/values-ja/strings.xml        |  2 +
  app/src/main/res/values/strings.xml           |  2 +
  app/src/main/res/xml/preferences_advanced.xml |  7 ++
- 8 files changed, 90 insertions(+), 14 deletions(-)
+ 7 files changed, 89 insertions(+), 13 deletions(-)
 
-diff --git a/app/src/main/java/nie/translator/rtranslator/Global.java b/app/src/main/java/nie/translator/rtranslator/Global.java
-index 1b238d7..72d9412 100644
---- a/app/src/main/java/nie/translator/rtranslator/Global.java
-+++ b/app/src/main/java/nie/translator/rtranslator/Global.java
-@@ -186,7 +186,7 @@ public class Global extends Application {
-             android.content.SharedPreferences sp = androidx.preference.PreferenceManager.getDefaultSharedPreferences(this);
-             nie.translator.rtranslator.settings.AdoptedFlags.apply(sp);   //magi.182: A/B-adopted flags always on, retired ones held
-             StringBuilder c = new StringBuilder("config");
--            for (String k : new String[]{"cpuSplitLanes", "cpuAdaptiveShare", "cpuThreadBudget", "countingFix", "numberRepair", "jaBelowZero", "jaPhrases", "fixedTerms", "neRequests", "viWords", "ctcDigitFill", "plamoBusyNoExamples", "plamoOneExample", "parakeetValidLength", "ctcOneCharTail", "capPartJoin", "voiceQueueDropStale", "geluNeon", "npuEncoder", "npuStage1", "micNoiseSuppressor", "micVoiceRecognition", "micBeamform", "markRecognition", "parakeetJa", "parakeetNameBoost", "asrContextTerms", "parakeetTailPad", "parakeetParallel", "parakeetFirstDual", "dualGuard", "latencyGuards", "speculateAsr", "speculateStabilityLog", "parakeetNative", "parakeetShadowJa", "parakeetNe", "earlySourceBubble", "instantRow", "instantRowText", "plamoViDraft", "whisperReducedRam", "useTatoeba", "walkieTalkieAutoTTS", "isMicAutomatic",
-+            for (String k : new String[]{"cpuSplitLanes", "cpuAdaptiveShare", "cpuThreadBudget", "countingFix", "numberRepair", "jaBelowZero", "jaPhrases", "fixedTerms", "neRequests", "viWords", "ctcDigitFill", "plamoBusyNoExamples", "plamoOneExample", "parakeetValidLength", "ctcOneCharTail", "capPartJoin", "voiceQueueDropStale", "geluNeon", "npuEncoder", "npuStage1", "micNoiseSuppressor", "micVoiceRecognition", "micBeamform", "markRecognition", "parakeetJa", "parakeetNameBoost", "asrContextTerms", "parakeetTailPad", "parakeetParallel", "parakeetFirstDual", "dualGuard", "latencyGuards", "speculateAsr", "speculateStabilityLog", "parakeetNative", "parakeetShadowJa", "parakeetNe", "parakeetNeFirstDual", "earlySourceBubble", "instantRow", "instantRowText", "plamoViDraft", "whisperReducedRam", "useTatoeba", "walkieTalkieAutoTTS", "isMicAutomatic",
-                     "saveRecognitionAudio", "sceneLog", "sceneControl", "gateDenoised", "plamoShortHistory", "plamoTightJaCap", "plamoBusyLastTurn", "jaTransferContext", "parakeetSoundTerms", "parakeetCtcCheck", "asrCompareTail", "asrTopicTerms", "logConversationText", "geminiJaAsr", "androidJaAsr", "asrCompareJa", "abCompareAsr", "abCompareTranslation", "abCompareMic", "dualCutInput", "geminiViAsr", "nanoJaNe", "nanoJaVi", "jaFixDraft"}) {
-                 Object v = sp.getAll().get(k);
-                 c.append(' ').append(k).append('=').append(v == null ? "default" : v);
 diff --git a/app/src/main/java/nie/translator/rtranslator/settings/FlagDefaults.java b/app/src/main/java/nie/translator/rtranslator/settings/FlagDefaults.java
 index 1d331a8..d4417d7 100644
 --- a/app/src/main/java/nie/translator/rtranslator/settings/FlagDefaults.java
@@ -222,10 +208,10 @@ index 2c218b3..7af2986 100644
          private boolean parakeetEmpty = false;
          /** magi.233: the first (prompted) pass's text and score, when it is transcribed again without the prompt */
 diff --git a/app/src/main/res/values-ja/strings.xml b/app/src/main/res/values-ja/strings.xml
-index b702755..cd138e9 100644
+index 5fc443d..51cc729 100644
 --- a/app/src/main/res/values-ja/strings.xml
 +++ b/app/src/main/res/values-ja/strings.xml
-@@ -243,6 +243,8 @@
+@@ -241,6 +241,8 @@
      <string name="description_parakeet_ne">インドの研究グループAI4Bharatの公開モデル（IndicConformer-120M、MIT）を、介護の言葉と「雑音や日本語の声では何も書かない」ことに向けて学習したものです。同じ試験の文字誤り率は6.9%（上のWhisperは24.8%）で、声の無い音に文字を書いた割合は0%（64%）でした。ダウンロード後は、ネパール語の認識に自動で使います（再起動は不要）。設定の「ネパール語を新しいモデルで聞く」を切ると、上の「ネパール語の音声認識」に戻ります。</string>
      <string name="preference_title_parakeet_ne">ネパール語を新しいモデルで聞く</string>
      <string name="preference_description_parakeet_ne">ダウンロードしてあるときに使います。切ると、これまでのモデル（Whisper）で聞きます</string>
@@ -235,10 +221,10 @@ index b702755..cd138e9 100644
      <string name="description_whisper_ne">ネパール語向けに学習したWhisper（devrahulbanjara/whisper-small-nepali、Apache-2.0）。内蔵モデルはネパール語をヒンディー語風の言葉で書き取りがちですが、これを入れると大きく改善します（試験の文字誤り率26.8%、前のネパール語モデルは33.0%）。ダウンロード後はネパール語の認識に自動で使います。</string>
      <string name="plamo_license_title">PLaMoコミュニティライセンス</string>
 diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
-index ac22e95..b69a275 100644
+index c2e0c3c..60b7140 100644
 --- a/app/src/main/res/values/strings.xml
 +++ b/app/src/main/res/values/strings.xml
-@@ -281,6 +281,8 @@
+@@ -278,6 +278,8 @@
      <string name="description_parakeet_ne">The public model of AI4Bharat (IndicConformer-120M, MIT), trained further on care words and on writing nothing for noise and Japanese speech. In the same test its character error rate was 6.9% (the Whisper above 24.8%), and it wrote text for 0% of the clips without speech (64%). Used for Nepali automatically once downloaded (no restart needed). With the setting "Hear Nepali with the new model" off, the model above is used again.</string>
      <string name="preference_title_parakeet_ne">Hear Nepali with the new model</string>
      <string name="preference_description_parakeet_ne">Used once it is downloaded. Off: the previous model (Whisper)</string>

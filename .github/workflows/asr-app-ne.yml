@@ -5,14 +5,14 @@ name: アプリに渡す変更（ネパール語の新しいモデル）を当�
 on:
   push:
     branches: ['claude/project-thread-eqbu74']
-    paths: ['asr/app_patches/for_app_ne_first/*.patch', '.github/workflows/asr-app-ne.yml']
+    paths: ['asr/app_patches/for_app_ne_first/*.patch', 'asr/app_patches/for_app_ne_first/*.sh', '.github/workflows/asr-app-ne.yml']
   workflow_dispatch:
 
 permissions:
   contents: read
 
 env:
-  BASE: '1b1150f683618dbaf2c72f0afa06e27860b52e01'   # 変更を当てる版（magi.435）。引用符を外すと、53e1578 のような版は数と読まれる
+  BASE: 'main'   # 変更を当てる版。main = アプリのいちばん新しい版。版の番号を書くときも引用符は付けたまま（外すと、53e1578 のような版は数と読まれる）
 
 jobs:
   check:
@@ -40,6 +40,7 @@ jobs:
           git clone -q --filter=blob:none --no-checkout https://github.com/ichirocc/MagiTranslator app && cd app
           git sparse-checkout set --no-cone '/*' '!/models/personal/' && git checkout -q $BASE && git log --oneline -1 | cut -c1-60
           git -c user.name=t -c user.email=t@t am -q ../asr/app_patches/for_app_ne_first/0*.patch
+          bash ../asr/app_patches/for_app_ne_first/config_line.sh
           T=app/src/test/java/nie/translator/rtranslator; M=app/src/main/java/nie/translator/rtranslator
           for t in settings/FlagDefaultsTest settings/SettingsScreensTest downloader/ModelSourcesTest; do
             c=nie.translator.rtranslator.${t/\//.}; mkdir -p t/$c

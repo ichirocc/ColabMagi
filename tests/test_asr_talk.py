@@ -35,7 +35,9 @@ def test_which_texts_are_used():
     assert td.verdict(text, 'म आज बिहान बजार गाको थिएँ', 3, ok) == ''
     assert td.verdict(text, 'म भोलि घर गाको छु', 3, ok) == '食い違い'
     assert td.verdict('', text, 3, ok) == '何も書かなかった'
-    assert td.verdict(text + ' १०', text, 3, ok) == '数字'
+    assert td.verdict(text + ' १०', text, 3, ok) == '数の食い違い'
+    assert td.verdict('आज पच्चिस जना आए', 'आज २५ जना आए', 3, ok) == ''                     # 書き方が違うだけで、同じ数
+    assert td.verdict('आज पच्चिस जना आए', 'आज २६ जना आए', 3, ok) == '数の食い違い'
     assert td.verdict(text + ' x', text, 3, ok) == '書けない文字'
     assert td.verdict('हो', 'हो', 9, ok) == '速さ' == td.verdict(text, text, 0.5, ok)
 

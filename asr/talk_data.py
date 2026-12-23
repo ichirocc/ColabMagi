@@ -9,7 +9,8 @@
   ・1 本の動画に寄らないように、動画ごとに同じ本数を、始めから終わりまで均等に選ぶ
   ・同じモデルの 2 つの出力（RNNT と CTC）が大きく食い違う文は、書き間違いが多いので使わない。会話の録音 264 本（正解つき）で確かめると、
     食い違い 30% まで残せば 80% の本数が残り、正解との語の誤りは 28.6% → 24.8% になる
-  ・数字のある文は使わない（数の書き方は、正解の分かっている声で教える）
+  ・数のある文は、2 つの出力の数が同じものだけを使う。正解文では、数の言葉も数字にする（textnorm.label。12-23 は、数字のある文だけを捨てて、
+    言葉の数を残していた。もとのモデルは数を言葉で書くので、学び直したモデルも、本物の声の数を言葉で書くことが増えた）
   ・12-23 の試しでは、話し声 240 本のうち、いまのモデルだけが何も書かなかったものが 31 本あった
   ・（12-24）声の途中の間（ま）で切った、短い返事や言いかけも足す。学び直したモデルも、「हो」「हजुर」のような 1 秒ほどの本物の返事の 1 割に、
     何も書かなかった。アプリは間で声を切るので、短い声は多い。2 つの出力が、1 字も違わない所だけを使う
@@ -35,7 +36,7 @@ import numpy as np
 import soundfile as sf
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from asr import augment, long_clips, prep_data as pd, textnorm  # noqa: E402
+from asr import augment, long_clips, ne_count, prep_data as pd, textnorm  # noqa: E402
 from asr.ne_real import distance  # noqa: E402
 
 URL = 'https://cs.taltech.ee/staff/tanel.alumae/data/voxlingua107/ne.zip'       # 作者の配布元（7.5GB）
@@ -71,12 +72,12 @@ def held_out(name: str) -> bool:
 
 def verdict(rnnt: str, ctc: str, sec: float, writable) -> str:
     """使うなら空。使わないならその理由。"""
-    a, b = rnnt.split(), ctc.split()
+    a, b = textnorm.label(rnnt).split(), textnorm.label(ctc).split()
     if not a:
         return '何も書かなかった'
-    if re.search('[0-9०-९]', rnnt):
-        return '数字'
-    if not writable(rnnt):
+    if ne_count.numbers(rnnt) != ne_count.numbers(ctc):
+        return '数の食い違い'
+    if not writable(' '.join(a)):
         return '書けない文字'
     if not PACE[0] <= len(a) / sec <= PACE[1]:
         return '速さ'
@@ -124,7 +125,7 @@ def build(out: str, base: str, per_video: int, limit: int = 0) -> dict:
             if not no:
                 words = [(textnorm.normalize(w), t0, t1) for w, t0, t1 in long_clips.words_of(*zip(*when))] if when else []
                 for y, text, short in [(x, a, False)] + [(y, t, True) for y, t in pieces(x, words, a)]:
-                    e = sw.add_array(y) | {'dur': round(len(y) / pd.SR, 3), 'text': text, 'src': 'talk', 'video': hashlib.md5(video(n).encode()).hexdigest()[:8],
+                    e = sw.add_array(y) | {'dur': round(len(y) / pd.SR, 3), 'text': textnorm.label(text), 'src': 'talk', 'video': hashlib.md5(video(n).encode()).hexdigest()[:8],
                                            'trim': False, 'piece': short}
                     rows['eval' if held_out(n) else 'train'].append(e)
         if s // 64 % 10 == 0:

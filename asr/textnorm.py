@@ -63,8 +63,10 @@ def apart(text: str) -> str:
 
 
 def label(raw: str) -> str:
-    """原文から、学習の正解文を作る。数字に付いた語尾は離す（2011मा → २ हजार ११ मा）。付いたままだと、アプリが 2011 につなげられない。"""
-    return normalize(spoken_numbers(apart(raw)))
+    """原文から、学習の正解文を作る。数字に付いた語尾は離す（2011मा → २ हजार ११ मा）。付いたままだと、アプリが 2011 につなげられない。
+    数の言葉（पच्चिस）も数字にする。言葉と数字が混ざった正解文で教えると、同じ声を、あるときは数字、あるときは言葉で書くようになる。"""
+    from asr.ne_numbers import in_digits        # 数の言葉の表は、このファイルを使う側にある
+    return in_digits(normalize(spoken_numbers(apart(raw))))
 
 
 def normalize_v1(text: str) -> str:

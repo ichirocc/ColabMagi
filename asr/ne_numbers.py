@@ -10,7 +10,7 @@ _reading: बिहान 97 → बिहान नाप्दा 97。どれ�
 import re
 from decimal import Decimal
 
-from asr.textnorm import apart
+from asr.textnorm import _DEV_DIGITS, apart
 
 WORDS = [
     ('एघार', 11),
@@ -173,6 +173,30 @@ def comparable(text: str) -> str:
 def shown(text: str) -> str:
     """アプリの数の直しのあとの文。数字に付いた語尾は離す（声では同じなので、付けて書いたか離して書いたかは誤りに数えない）。"""
     return apart(normalize(apart(text)))
+
+
+def in_digits(text: str) -> str:
+    """学習の正解文（textnorm.normalize のあと）の数の言葉を、数字にする。1 つの言葉に 1 つの数字: उन्नाइस सय अठासीदेखि → १९ सय ८८ देखि、पच्चिस जना → २५ जना、
+    सैंतीस दशमलव पाँच → ३७ दशमलव ५。1〜10 は、位の語か दशमलव のとなりだけ（दुई जना はそのまま）。アプリの数の直しで読むと、直す前と同じ数になる。
+    話し声の正解文は、学習する前のモデルが書いたもので、数を言葉で書く。そのまま教えると、読み上げの数まで言葉で書くようになった（12-24、第 2 版）。"""
+    w = [t.partition(HAIR)[::2] for t in _apart(_digits(text)).split(' ')]        # (語, 付いていた語尾)
+    out = []
+    for k, (t, end) in enumerate(w):
+        before = w[k - 1][0] if k and not w[k - 1][1] else ''
+        after = w[k + 1][0] if k + 1 < len(w) and not end else ''
+        v, scaled = None if _all_digits(t) else _word(t), _scale(before) > 0
+        if t == 'सत्र':                                                            # 17 か「会期」。となりで見分ける
+            digits = scaled or _unit_or_scale(after)
+        elif t == 'छ':                                                            # 6 か「です」
+            digits = _scale(after) > 0 or before in POINT or (scaled and _unit_or_scale(after))
+        else:
+            digits = v is not None and (v > 10 or scaled or _scale(after) > 0 or before in POINT or after in POINT)
+        if digits:
+            t = str(v)
+        elif not end and out and _all_digits(out[-1]):                            # 2 हजार 5 सयको -> 5 सय को（数字の原文と同じ形に）
+            t, end = next(((x, t[len(x):]) for x in SCALE_WORDS if t.startswith(x) and (_ending(t[len(x):]) or _unit_or_scale(t[len(x):]))), (t, ''))
+        out += [t, end] if end and (_all_digits(t) or _scale(t) > 0) else [t + end]
+    return ' '.join(out).translate(_DEV_DIGITS)
 
 
 def normalize(text):

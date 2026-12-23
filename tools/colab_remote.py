@@ -12,11 +12,12 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.path.join(HERE, '..', 'runner')]
 DIR = os.environ.get('COLAB_REMOTE_DIR', '/tmp/colab_remote')   # 接続の情報。次の job へは暗号化して渡す
-NAME, WATCH_S = 'magi', 19000
+NAME, WATCH_S, PAUSE_S = 'magi', 19000, 90
 
 
 def conf() -> dict:
@@ -62,9 +63,9 @@ def hourly(text: str) -> float:
     return float(m[1]) if m else 0.0
 
 
-def cell(start: bool, hours: float = 8.0) -> int:
+def cell(start: bool, hours: float = 8.0, waited: float = 0.0) -> int:
     e = os.environ
-    a = ['exec', '-s', NAME, '-f', os.path.join(HERE, 'colab_cell.py'), '--timeout', '0', '--env', f'MAGI_WATCH_S={WATCH_S}', '--env', f'MAGI_START={int(start)}']
+    a = ['exec', '-s', NAME, '-f', os.path.join(HERE, 'colab_cell.py'), '--timeout', '0', '--env', f'MAGI_WATCH_S={WATCH_S - waited:.0f}', '--env', f'MAGI_START={int(start)}']
     if start:
         a += ['--env', f"KAGGLE_API_TOKEN={e['KAGGLE_API_TOKEN']}", '--env', f"KAGGLE_USERNAME={e['KAGGLE_USERNAME']}", '--env', f"MAGI_STAGES={conf().get('stages', 'cpo,loop,gate')}",
               '--env', f'MAGI_HOURS={hours:.2f}']
@@ -90,13 +91,18 @@ def first() -> int:
     if colab_lock.is_held(lock):
         print('⛔ ほかの Colab が動いています:', colab_lock.describe(lock).split('/')[0])
         return output('none')
-    for kind in c.get('machines') or ['--gpu A100 --high-mem', '--gpu A100']:   # 上から順に、取れたもので動かす
-        if cli('new', '-s', NAME, *kind.split(), keep='new.log')[0] == 0:
-            mine = hourly(cli('usage', keep='usage.txt')[1]) - hourly(text)   # 利用者がつないだままの分は数えない
-            hours = min(c.get('max_hours', 8), c['max_units'] / mine if c.get('max_units') and mine > 0 else 99)
-            print(f'✅ Colab を取りました: {kind}（長くて {hours:.1f} 時間）')
-            return cell(True, hours)
-    return output('none') or 1
+    t0 = time.time()
+    while True:
+        for kind in c.get('machines') or ['--gpu A100 --high-mem', '--gpu A100']:   # 上から順に、取れたもので動かす
+            if cli('new', '-s', NAME, *kind.split(), keep='new.log')[0] == 0:
+                mine = hourly(cli('usage', keep='usage.txt')[1]) - hourly(text)   # 利用者がつないだままの分は数えない
+                hours = min(c.get('max_hours', 8), c['max_units'] / mine if c.get('max_units') and mine > 0 else 99)
+                print(f'✅ Colab を取りました: {kind}（長くて {hours:.1f} 時間）')
+                return cell(True, hours, time.time() - t0)   # 待った分だけ見守りを短くする（1 つの job は 6 時間まで）
+        if time.time() - t0 > 60 * c.get('wait_min', 0):
+            return output('none') or 1
+        print(f'どの機械も空いていません。待ちます（{(time.time() - t0) / 60:.0f} 分たちました）', flush=True)
+        time.sleep(PAUSE_S)
 
 
 def main(argv: list) -> int:

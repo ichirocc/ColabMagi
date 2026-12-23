@@ -58,6 +58,20 @@ def test_stops_before_using_more_units_than_allowed(tmp_path, monkeypatch, capsy
     assert out == ['state=finished'] and '長くて 6.5 時間' in said and '2.1' not in said
 
 
+def test_waits_until_a_machine_is_free(tmp_path, monkeypatch, capsys):
+    slept = []
+    monkeypatch.setattr(R.time, 'sleep', slept.append)
+    monkeypatch.setattr(R.time, 'time', lambda: 1000.0 + sum(slept))
+    cfg = {'action': 'start', 'machines': ['--gpu A100 --high-mem'], 'wait_min': 4}   # 見本の道具は、この機械をいつも断る
+    rc, out, said, calls = _go(tmp_path, monkeypatch, capsys, ['first'], cfg)
+    assert rc == 1 and out == ['state=none'] and slept == [R.PAUSE_S] * 3 and [c.split()[0] for c in calls] == ['usage'] + ['new'] * 4 and '待ちます' in said
+    envs = []
+    monkeypatch.setattr(R, 'cli', lambda *a, keep='': envs.extend(a) or (0, 'WATCH finished'))
+    monkeypatch.setattr(R, 'output', lambda s: 0)
+    R.cell(True, 2.0, 600.0)
+    assert f'MAGI_WATCH_S={R.WATCH_S - 600}' in envs
+
+
 def test_only_checks_the_permit_when_asked_for_usage(tmp_path, monkeypatch, capsys):
     rc, out, said, calls = _go(tmp_path, monkeypatch, capsys, ['first'], {'action': 'usage'})
     assert rc == 0 and out == ['state=none'] and calls == ['usage'] and '✅' in said

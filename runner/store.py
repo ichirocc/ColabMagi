@@ -401,7 +401,7 @@ SOURCE_PATTERNS = ['care_*.jsonl', 'eval_benchmark_care_ref_*.jsonl', 'eval_benc
 MIRROR_PREFIXES = ('adapter_production_current/',)
 # 学習データ（build/）を作り直さなくてよい追加ファイル。Phase 3 が実行時に直接読む（Claude 作成の強化学習ペア）。
 # SOURCE_PATTERNS に無い名前は取り込み時に黙って捨てられるので、届けるファイルは必ずどちらかに載せる
-SIDE_PATTERNS = ['distill_cpo_claude.jsonl', 'eval_benchmark_field_regression_weak.jsonl', 'pivot_human_*.jsonl',
+SIDE_PATTERNS = ['distill_cpo_claude.jsonl', 'distill_cpo_mined.jsonl', 'eval_benchmark_field_regression_weak.jsonl', 'pivot_human_*.jsonl',
                  'human_phrases_*.jsonl', 'eval_benchmark_fresh_judge.jsonl', 'care_ref_anchor_*.json',  # 弱点評価と累積の比較相手は判定の参考だけ（prepare のやり直し不要）
                  'draw_sources.jsonl',  # 自分の訳を何通りも作らせる学習用の文（tools/phone_gap_cpu.py の draw）
                  'ask_words.jsonl',  # 弱点を探すために訳させる文（同じく ask）

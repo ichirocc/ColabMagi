@@ -21,6 +21,7 @@ import json
 import os
 import random
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -36,6 +37,7 @@ OUT = os.environ.get('TPU_OUT', '/kaggle/working')
 TMP = os.environ.get('TPU_TMP', '/tmp/tpu')
 WORK, BUILD, BIG, HF = (os.path.join(TMP, d) for d in ('work', 'build', 'build_big', 'hf'))
 ALT_BACK = 'pivot_human_alt_vi_ja.jsonl'  # ALT（日→越の人の訳）を逆向きにしたもの
+MINED = 'distill_cpo_mined.jsonl'  # 本番が実際にまちがえた文の対（正 = 人の訳、誤 = 本番の訳。保管場所だけに置く）
 MODEL, REV = 'pfnet/plamo-3-translate-0.8b', '81cf269eda669a128657aae7337fe6518eda772a'
 GGUF_REV = '7de4409f'
 LANES, LENGTH = 8, 384  # 1 歩で見る量 = 8 列 × 384 語 ≒ 32 文（GPU の学習の実効バッチと同じ）
@@ -46,13 +48,13 @@ DEFAULT = {'init': 'new', 'scale': 1.0, 'form': 'mix', 'general': 'human', 'ctx'
            'p2': {'epochs': 2, 'lr': 2e-5, 'ratio': 2.0, 'warm': 0.1, 'wd': 0.03, 'drop': 0.05, 'neft': 0.0, 'clip': 0.5},
            'cpo': None, 'ann': None}
 # 強化学習（正しい訳と誤った訳の対）と仕上げ。どちらもパイプラインの Phase 3・4 と同じ値。条件に "cpo": {} のように書くと使う
-# usual = パイプラインと同じ対（候補集・合成・いまの誤訳）を使う。rank = 自分の訳を並べて作る対も使う（RANK の値を上書きする辞書。None なら使わない）
+# usual = パイプラインと同じ対（候補集・合成・いまの誤訳）を使う。mined = 本番が実際にまちがえた文の対（MINED）も使う。rank = 自分の訳を並べて作る対も使う（RANK の値を上書きする辞書。None なら使わない）
 # hard = 正しい訳と誤った訳の差（1 語あたりの対数確率）がこの値より小さい対、つまりまだ見分けられていない対だけを学ばせる（毎回選び直す。残りは easy の割合だけ混ぜる）。
 # hold = 対と一緒に「変えたくない文」（学習用の人の訳から hold_rows 文）を流し、その文での語の確率を学習前の重みに近いままにする力の強さ（KL）。0 なら使わない。
 #   苦手な型だけを hard で学ばせて hold で残りを守るのが、12-23 に手元で本番の訳をいちばん良くした学ばせ方（一般文 +1.5・現場の型も本番より上）
 #   もう見分けられる対まで何周も学ばせると、正しい訳そのものの丸暗記が進んで、一般文と介護文の訳が悪くなる（12-22 の候補: 学習の前より、開発用の 3 セットとも意味の近さが悪化）
 OPTIONAL = {'cpo': {'passes': 2, 'epochs': 2, 'lr': 6e-6, 'ratio': 1.0, 'warm': 0.1, 'wd': 0.01, 'drop': 0.05, 'neft': 0.0, 'clip': 1.0, 'beta': 1.5, 'nll': 1.0,
-                    'usual': True, 'rank': None, 'hard': None, 'easy': 0.1, 'hold': 0.0, 'hold_rows': 2000},
+                    'usual': True, 'mined': False, 'rank': None, 'hard': None, 'easy': 0.1, 'hold': 0.0, 'hold_rows': 2000},
             'ann': {'epochs': 1, 'lr': 1.5e-5, 'ratio': 1.0, 'warm': 0.1, 'wd': 0.02, 'drop': 0.05, 'neft': 0.0, 'clip': 0.5, 'forgot': 1500}}
 # 自分の訳を並べて作る対: 方向ごとに src 文を、1 文 n 通りずつ抽選で訳し、人の訳に近いものを正・遠いものを誤にする。by = 近さの測り方（both / chrf / mx）。
 # 誤が「いまの訳」の対はすべて使い（合わせて most 組まで）、「遠い訳」の対はその far 倍まで足す。val_up = 検証損失の悪化の上限（limits を見よ）。
@@ -94,8 +96,9 @@ def tpu_env() -> dict | None:
     env = {k: v for k, v in os.environ.items() if k not in ('PJRT_DEVICE', 'JAX_PLATFORMS')}
     clean = {k: v for k, v in env.items() if k != 'TPU_LIBRARY_PATH'}
     tries = ((None, env), (None, clean), ('jax[tpu]==0.11.0', clean), ('jax[tpu]', clean))
-    if want == 'gpu':  # Colab に最初から入っている JAX は古いことがあるので、試験したものと同じ版を先に入れる
-        tries = (('jax[cuda12]==0.11.0', env), ('jax[cuda12]', env), (None, env))
+    if want == 'gpu' or os.environ.get('COLAB_RELEASE_TAG'):  # Colab に最初から入っている JAX は古いことがあるので、試験したものと同じ版を先に入れる
+        kind = 'cuda12' if want == 'gpu' else 'tpu'
+        tries = ((f'jax[{kind}]==0.11.0', clean), (f'jax[{kind}]', clean), (None, env))
     for pkg, e in tries:
         if pkg and not pip('-U', pkg):
             continue
@@ -228,11 +231,24 @@ def write_rules(big: int) -> dict:
     return cfg
 
 
+def renew() -> None:
+    """動いている間に保管場所へ足した材料を使えるように、取り直す（Colab だけ。Kaggle の TPU では、始めに渡された版しか読めない）。"""
+    import store
+    fresh = os.path.join(TMP, 'fresh')
+    store.pull(fresh)
+    os.environ['TPU_PACK'] = os.path.join(store._side(fresh), store.PACK)
+    for p in (WORK, BUILD, BIG, os.path.join(TMP, 'own.json'), *glob.glob(os.path.join(TMP, 'ref_*.json'))):  # 開発用の問題も変わりうるので、物差しも測り直す
+        shutil.rmtree(p) if os.path.isdir(p) else os.path.exists(p) and os.remove(p)
+
+
 def prepare() -> None:
-    """保管場所の材料とモデルをそろえ、学習データを作る（1 回だけ。2 つ目の run からは使い回す）。"""
-    mark = os.path.join(TMP, 'prepared')
+    """保管場所の材料とモデルをそろえ、学習データを作る（1 回だけ。2 つ目の run からは使い回す）。計画の pull の数を変えると、保管場所から取り直して作り直す。"""
+    mark, turn = os.path.join(TMP, 'prepared'), str(read_plan().get('pull', 0))
     if os.path.exists(mark):
-        return
+        with open(mark, encoding='utf-8') as f:
+            if (f.read() or '0') == turn:
+                return
+        renew()
     t0 = time.time()
     if not os.path.isdir(WORK):
         packs = [os.environ['TPU_PACK']] if os.environ.get('TPU_PACK') else glob.glob('/kaggle/input/**/store.pack', recursive=True)
@@ -262,7 +278,8 @@ def prepare() -> None:
         if not os.path.exists(os.path.join(out, 'opus_cache')):
             os.symlink(os.path.join(TMP, 'opus_cache'), os.path.join(out, 'opus_cache'))
         P.prepare_reboot_v1_data(WORK, os.path.join(TMP, 'x'), out)
-    open(mark, 'w').close()
+    with open(mark, 'w', encoding='utf-8') as f:
+        f.write(turn)
     log(f'学習データを作りました {time.time() - t0:.0f} 秒')
 
 
@@ -976,6 +993,8 @@ class Session:
             if h:
                 me = hashlib.sha1(b''.join(x.tobytes() for ab in l.values() for x in ab)).hexdigest()
                 rs = once((me, v['form'] == 'train'), lambda: self.pairs(l, v['form'])) if h['usual'] else []
+                if h['mined']:
+                    rs = rs + read_jsonl(os.path.join(WORK, MINED))
                 if h['rank'] is not None:
                     how = {**RANK, **h['rank'], **({'src': self.run['rank_src']} if self.run.get('rank_src') else {}), **({'gap': -1} if self.run.get('rank_any') else {})}
                     rs = rs + self.ranked(once((me, v['form'], *(how[k] for k in ('src', 'n', 'temp', 'top_p', 'seed'))), lambda: self.drawn(l, v['form'], how)), how)

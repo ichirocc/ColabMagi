@@ -313,6 +313,30 @@ def test_only_pairs_not_yet_told_apart_are_learned(tmp_path, monkeypatch):
     assert T.unlearned(rows, got, {'hard': None}, 1) == rows and T.unlearned(rows, got, {**h, 'easy': 1.0}, 1) == rows
 
 
+def test_new_material_is_fetched_when_the_plan_asks_for_it(tmp_path, monkeypatch):
+    import store
+    monkeypatch.setattr(T, 'TMP', str(tmp_path))
+    for k in ('WORK', 'BUILD', 'BIG'):
+        monkeypatch.setattr(T, k, str(tmp_path / k))
+        (tmp_path / k).mkdir()
+    for f in ('prepared', 'own.json', 'ref_9.json', 'keep.txt'):
+        (tmp_path / f).write_text('')
+    pulled, plan = [], {}
+    monkeypatch.setattr(store, 'pull', pulled.append)
+    monkeypatch.setattr(T, 'read_plan', lambda: plan)
+    monkeypatch.setenv('TPU_PACK', 'もとの場所')
+    T.prepare()
+    assert not pulled and (tmp_path / 'WORK').exists()   # 計画に pull が無ければ、そのまま使い回す
+    plan['pull'] = 1
+
+    def stop(*a, **k):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(T.os, 'makedirs', stop)   # 取り直したあとの、展開の始まりで止める
+    with pytest.raises(KeyboardInterrupt):
+        T.prepare()
+    assert pulled == [str(tmp_path / 'fresh')] and sorted(os.listdir(tmp_path)) == ['keep.txt', 'prepared'] and os.environ['TPU_PACK'].endswith(store.PACK)
+
+
 def test_mix_adds_the_matrices():
     a, b = ({m: (x, np.random.default_rng(s).normal(size=y.shape).astype(np.float32)) for m, (x, y) in M.lora_init(s, r=4).items()} for s in (1, 2))
     full = lambda l, m, i: l[m][1][i] @ l[m][0][i]

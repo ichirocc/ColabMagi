@@ -1,8 +1,8 @@
-"""Colab の GPU で、大きな学習（runner/tpu_train.py: 最初からの学び直しと、条件の比べ）を動かす。TPU の順番待ちの代わり。
+"""Colab の GPU か TPU（どちらも 1 台）で、大きな学習（runner/tpu_train.py: 最初からの学び直しと、条件の比べ）を動かす。Kaggle の TPU の順番待ちの代わり。
 
   python runner/colab_lab.py --max-hours 3
 
-計画は tools/colab_lab.json（書き方は tools/tpu_train.json と同じ。GPU は 1 台なので、条件は 1 つずつ順に動く）。動いている間に足した計画も拾う。
+計画は tools/colab_lab.json（書き方は tools/tpu_train.json と同じ。1 台なので、条件は 1 つずつ順に動く）。動いている間に足した計画も拾う。
 材料は保管場所から取り、本番には触れない。run が終わるたびに、次の 2 つを保管場所に足す（書く間だけ、取り込みと同じ短い札を立てる）:
   lab_report.tar.gz                   点の表・開発用の問題の訳・実行の記録
   adapter_try_lab_<順位>.safetensors   総合点が高い重み（計画の keep 個）。GitHub の CPU で判定にかけられる形
@@ -76,7 +76,9 @@ def main(argv: list | None = None) -> int:
     t0 = time.time()
     subprocess.check_call([sys.executable, '-m', 'pip', 'install', '-q', '-U', 'kaggle', 'six'])
     store.pull(f'{ROOT}/lab_in')
-    os.environ.update(TPU_GPU='1', TPU_PLAN=PLAN, TPU_PACK=os.path.join(store._side(f'{ROOT}/lab_in'), store.PACK), TPU_OUT=OUT, TPU_TMP=f'{ROOT}/lab',
+    if shutil.which('nvidia-smi'):
+        os.environ['TPU_GPU'] = '1'
+    os.environ.update(TPU_PLAN=PLAN, TPU_PACK=os.path.join(store._side(f'{ROOT}/lab_in'), store.PACK), TPU_OUT=OUT, TPU_TMP=f'{ROOT}/lab',
                       TPU_LIMIT_H=str(a.max_hours - (time.time() - t0) / 3600), XLA_PYTHON_CLIENT_MEM_FRACTION='0.92', PYTHONUNBUFFERED='1')
     print(f'材料を取りました {time.time() - t0:.0f} 秒', flush=True)
     p, mark, saved, shown = subprocess.Popen([sys.executable, '-u', f'{HERE}/tpu_train.py']), f'{OUT}/top.tar', None, time.time()  # top.tar は run が終わるたびに作り直される

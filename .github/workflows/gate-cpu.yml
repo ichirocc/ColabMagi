@@ -100,6 +100,11 @@ jobs:
         with:
           path: /tmp/gc
           key: gate-cpu-${{ github.run_id }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gate-wheel
+          path: /tmp/gc/wheel/*.whl
+          retention-days: 3
       - id: jm
         uses: actions/cache/restore@v4
         with:
@@ -129,6 +134,14 @@ jobs:
         with:
           python-version: '3.11'
       - uses: actions/cache/restore@v4
+        id: gc
+        continue-on-error: true
+        with:
+          path: /tmp/gc
+          key: gate-cpu-${{ github.run_id }}
+          fail-on-cache-miss: true
+      - if: steps.gc.outcome == 'failure'   # 置き場の時間切れは、もう 1 回だけ取り直す（2026-12-23 に 14 個中 5 個が落ちた）
+        uses: actions/cache/restore@v4
         with:
           path: /tmp/gc
           key: gate-cpu-${{ github.run_id }}
@@ -157,6 +170,14 @@ jobs:
         with:
           python-version: '3.11'
       - uses: actions/cache/restore@v4
+        id: gc
+        continue-on-error: true
+        with:
+          path: /tmp/gc
+          key: gate-cpu-${{ github.run_id }}
+          fail-on-cache-miss: true
+      - if: steps.gc.outcome == 'failure'   # 置き場の時間切れは、もう 1 回だけ取り直す（2026-12-23 に 14 個中 5 個が落ちた）
+        uses: actions/cache/restore@v4
         with:
           path: /tmp/gc
           key: gate-cpu-${{ github.run_id }}
@@ -194,11 +215,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - uses: actions/cache/restore@v4
+      - uses: actions/download-artifact@v4
         with:
-          path: /tmp/gc
-          key: gate-cpu-${{ github.run_id }}
-          fail-on-cache-miss: true
+          name: gate-wheel
+          path: /tmp/wheel
       - uses: actions/cache/restore@v4
         with:
           path: /tmp/jm
@@ -212,7 +232,7 @@ jobs:
           N: ${{ strategy.job-total }}
         run: |
           set -eo pipefail
-          pip install -q /tmp/gc/wheel/*.whl numpy
+          pip install -q /tmp/wheel/*.whl numpy
           bash tools/get_judge_model.sh /tmp/jm
           $ENC -d -in /tmp/enc/spec.enc -out /tmp/spec.json
           python tools/gate_cpu.py judge /tmp/spec.json /tmp/jm/judge-00001-of-00002.gguf /tmp/jd.jsonl "$I/$N"
@@ -265,6 +285,14 @@ jobs:
         with:
           python-version: '3.11'
       - uses: actions/cache/restore@v4
+        id: gc
+        continue-on-error: true
+        with:
+          path: /tmp/gc
+          key: gate-cpu-${{ github.run_id }}
+          fail-on-cache-miss: true
+      - if: steps.gc.outcome == 'failure'   # 置き場の時間切れは、もう 1 回だけ取り直す（2026-12-23 に 14 個中 5 個が落ちた）
+        uses: actions/cache/restore@v4
         with:
           path: /tmp/gc
           key: gate-cpu-${{ github.run_id }}

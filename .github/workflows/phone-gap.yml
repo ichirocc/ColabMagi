@@ -103,6 +103,14 @@ jobs:
         with:
           python-version: '3.11'
       - uses: actions/cache/restore@v4
+        id: pg
+        continue-on-error: true
+        with:
+          path: /tmp/pg
+          key: phone-gap-${{ github.run_id }}
+          fail-on-cache-miss: true
+      - if: steps.pg.outcome == 'failure'   # 置き場の時間切れは、もう 1 回だけ取り直す
+        uses: actions/cache/restore@v4
         with:
           path: /tmp/pg
           key: phone-gap-${{ github.run_id }}

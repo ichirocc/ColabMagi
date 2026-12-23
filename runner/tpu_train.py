@@ -660,7 +660,7 @@ class Session:
         self.max_new = int(run.get('max_new', 256))
         self.c = Chips()
         self.M = self.c.M
-        self.all = [merged(v) for v in run['variants']]
+        self.all, self.made = [merged(v) for v in run['variants']], {}
         self.use(self.all[:self.c.n])
         jnp = self.c.jnp
         self.host = {'bf16': self.M.load_base(os.path.join(HF, 'model.safetensors'), jnp.bfloat16)}
@@ -982,13 +982,13 @@ class Session:
 
     def cpo(self, loras: list) -> list:
         """passes 回まで、1 回ごとに採否を決めながら進める（採否の決まりはパイプラインと同じ。落ちたらその回の前の重みに戻して終わる）。"""
-        P, c, cc, made = self.P, self.c, self.cfg['training']['phase3_cpo'], {}
+        P, c, cc = self.P, self.c, self.cfg['training']['phase3_cpo']
         rows = []
 
-        def once(k, make):  # 同じ重みから作るものは、条件の間で使い回す
-            if k not in made:
-                made[k] = make()
-            return made[k]
+        def once(k, make):  # 同じ重みから作るものは、条件の間で使い回す（1 台で条件を順に動かすときも）
+            if k not in self.made:
+                self.made[k] = make()
+            return self.made[k]
         for v, l in zip(self.pad, loras):
             h, rs = v['cpo'], []
             if h:
@@ -1020,8 +1020,8 @@ class Session:
         start = now[2]
         first, still = list(loras), [[] for _ in self.pad]  # first = 「変えたくない文」の手本（この段の始めの重み）
         if any(v['cpo'] and v['cpo'].get('hold') for v in self.pad):
-            still = [once(('hold', v['form'], int((v['cpo'] or {}).get('hold_rows') or OPTIONAL['cpo']['hold_rows'])),
-                          lambda: self.held_still(int((v['cpo'] or {}).get('hold_rows') or OPTIONAL['cpo']['hold_rows']), v['form'], {r['source'] for rs in rows for r in rs})) for v in self.pad]
+            used, size = frozenset(r['source'] for rs in rows for r in rs), lambda v: int((v['cpo'] or {}).get('hold_rows') or OPTIONAL['cpo']['hold_rows'])
+            still = [once(('hold', v['form'], size(v), used), lambda: self.held_still(size(v), v['form'], used)) for v in self.pad]
             log(f"[cpo] 変えたくない文 {self.row_of([sum(len(b['rows']) for b in s) for s in still], '.0f')}")
         for k in range(max(v['cpo']['passes'] for v in self.pad if v['cpo'])):
             learn = [unlearned(r, g, v['cpo'], seed + k) if a and k < v['cpo']['passes'] else [] for a, r, g, v in zip(alive, train, now[3], self.pad)]

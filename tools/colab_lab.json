@@ -60,6 +60,25 @@
    ]
   },
   {
+   "id": "k2",
+   "refs": 1,
+   "from_best": ["k1"],
+   "variants": [
+    {"name": "again", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "epochs": 1, "lr": 3e-05, "hard": null, "easy": 0.0, "nll": 0.2, "drop": 0.0, "hold": 1.0, "usual": false, "rank": {"seed": 2}}},
+    {"name": "fast", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "epochs": 1, "lr": 6e-05, "hard": null, "easy": 0.0, "nll": 0.2, "drop": 0.0, "hold": 1.0, "usual": false, "rank": {"seed": 2}}},
+    {"name": "twice", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "epochs": 2, "lr": 3e-05, "hard": null, "easy": 0.0, "nll": 0.2, "drop": 0.0, "hold": 1.0, "usual": false, "rank": {"seed": 2}}}
+   ]
+  },
+  {
+   "id": "k3",
+   "refs": 1,
+   "from_best": ["k1", "k2"],
+   "variants": [
+    {"name": "again", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "epochs": 1, "lr": 3e-05, "hard": null, "easy": 0.0, "nll": 0.2, "drop": 0.0, "hold": 1.0, "usual": false, "rank": {"seed": 3}}},
+    {"name": "fast", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "epochs": 1, "lr": 6e-05, "hard": null, "easy": 0.0, "nll": 0.2, "drop": 0.0, "hold": 1.0, "usual": false, "rank": {"seed": 3}}}
+   ]
+  },
+  {
    "id": "n2",
    "refs": 1,
    "variants": [
@@ -69,7 +88,7 @@
   {
    "id": "m1",
    "refs": 1,
-   "from_best": ["c1", "k1", "n1", "n2"],
+   "from_best": ["k1", "k2", "k3", "n1", "n2"],
    "mixes": [{"a": 0.8}, {"a": 0.8, "p": 0.2}, {"a": 0.6, "p": 0.4}, {"a": 0.4, "p": 0.6}, {"a": 0.5, "b": 0.5}, {"a": 0.4, "b": 0.3, "p": 0.3}]
   }
  ]

@@ -1,0 +1,40 @@
+# 人に読み上げてもらう文（asr/app_context/read_aloud.tsv）を、比べるために機械の声（VOICEVOX）でも作る。人の録音はここでは扱わない。中身は asr/ja_read.py。
+name: 読み上げの文を機械の声にする
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']
+    paths: ['asr/ja_read.py', 'asr/app_context/read_aloud.tsv', '.github/workflows/asr-ja-read.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: asr-ja-read
+  cancel-in-progress: true
+
+jobs:
+  voice:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        k: [0, 1, 2]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: 声にする
+        run: |
+          pip install -q numpy
+          docker run -d -p 50021:50021 voicevox/voicevox_engine:cpu-latest > /dev/null
+          for i in $(seq 60); do curl -s http://127.0.0.1:50021/version && break; sleep 2; done
+          python3 -m asr.ja_read voice --out v --shard ${{ matrix.k }}/3
+          mv v/rows.json v/rows${{ matrix.k }}.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: read-voice-${{ matrix.k }}
+          path: v
+          retention-days: 1

@@ -1,13 +1,42 @@
 {
- "n": 2,
+ "n": 3,
+ "tag": "hint",
  "keep": 4,
  "big_rows": 20000,
  "idle_min": 0,
  "fix_min": 0,
  "run_max_h": 2.0,
- "pull": 1,
- "note": "Colab の GPU で動かす学習の計画（runner/colab_lab.py）。書き方は tools/tpu_train.json と同じ。keep = 保管場所に置く上位の重みの数、big_rows = general が more・pure のときの方向ごとの行数、refs = 物差しに測る重みの数（1 = 本番、2 = ＋元のモデル）。pull = 数を増やすと、保管場所の材料を取り直してから次の run に進む。動いている間に足した run も続けて動く。終わってから idle_min 分たっても足されなければ終わる",
+ "pull": 2,
+ "note": "Colab の GPU で動かす学習の計画（runner/colab_lab.py）。書き方は tools/tpu_train.json と同じ。keep = 保管場所に置く上位の重みの数、big_rows = general が more・pure のときの方向ごとの行数、refs = 物差しに測る重みの数（1 = 本番、2 = ＋元のモデル）。pull = 数を増やすと、保管場所の材料を取り直してから次の run に進む。動いている間に足した run も続けて動く。終わってから idle_min 分たっても足されなければ終わる past = 済んだ run の記録（動かさない）。新しい機械では runs にあるものを最初から全部動かすので、済んだものは past へ移す",
  "runs": [
+  {
+   "id": "h0",
+   "refs": 1,
+   "variants": [{"name": "lab7", "mix": [["try:lab_7", 1.0]]}]
+  },
+  {
+   "id": "h1",
+   "refs": 1,
+   "variants": [
+    {"name": "hint", "init": "try:lab_7", "p1": null, "p2": null, "cpo": {"passes": 1, "epochs": 1, "lr": 3e-05, "hard": null, "easy": 0.0, "nll": 0.2, "drop": 0.0, "hold": 1.0, "kept": true, "usual": false, "rank": {"seed": 6, "numbers": 0.3, "digits": 1500}, "helped": {"src": 4000, "n": 2, "seed": 1}}}
+   ]
+  },
+  {
+   "id": "h2",
+   "refs": 1,
+   "from_best": ["h1"],
+   "variants": [
+    {"name": "again", "init": "@best", "p1": null, "p2": null, "cpo": {"rank": {"seed": 7}, "helped": {"seed": 2}}}
+   ]
+  },
+  {
+   "id": "m5",
+   "refs": 1,
+   "from_best": ["h0", "h1", "h2"],
+   "mixes": [{"h2": 0.7, "h1": 0.3}, {"h2": 0.5, "h0": 0.5}, {"h2": 0.7, "h0": 0.3}]
+  }
+ ],
+ "past": [
   {
    "id": "t0",
    "refs": 1,

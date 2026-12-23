@@ -1,12 +1,13 @@
 """ネパール語の数詞 -> アラビア数字（評価用の写し）。
 
-正本は MagiTranslator app/src/main/java/nie/translator/rtranslator/jane/NeNumberNormalizer.java（main 74ecab3, 2026-12-23）。
+正本は MagiTranslator app/src/main/java/nie/translator/rtranslator/jane/NeNumberNormalizer.java（PR 150 の 8e2ec13, 2026-12-24）。
 アプリでは ne->ja 翻訳の入口（forNeJa）で音声認識の結果にもかかるので、ASR 側のアプリには重ねて入れない（二重変換を防ぐ）。
 ここは評価（認識結果と正解の両方をそろえてから比べる）専用。Java の走査をそのまま写している。表や規則を変えたら写し直す
 （tests/test_asr_ne_numbers.py がアプリのテストと同じ例で確かめる）。
-アプリの main a042b1c（PR 144）で増えた言い回しの直し（3 चोटि → 3 पटक、हजुर → तपाईं など。pipeline/ne_numbers.py の _usual）は写さない。翻訳に渡す文を
-読みやすくするためのもので、ここに入れると、聞きまちがえた語まで同じ語に直って、誤りとして数えられなくなる。数の決まりは a042b1c でも同じ。
+写していないもの: 翻訳に渡す文を読みやすくするために、語を足したり言いかえたりする所（_usual: 3 चोटि → 3 पटक、हजुर → तपाईं など。_degree: 38.5 → 38.5 डिग्री。
+_reading: बिहान 97 → बिहान नाप्दा 97。どれも pipeline/ne_numbers.py の側）。ここに入れると、聞きまちがえた語まで同じ語に直って、誤りとして数えられなくなる。
 """
+import re
 from decimal import Decimal
 
 from asr.textnorm import apart
@@ -136,23 +137,42 @@ SMALL = [
     ('दश', 10),
 ]
 UNITS = ['मिनेट', 'मिनट', 'घण्टा', 'घन्टा', 'घंटा', 'सेकेन्ड', 'दिन', 'हप्ता', 'वर्ष', 'बर्ष', 'साल', 'महिना', 'जना', 'वटा', 'ओटा', 'पटक', 'रुपैयाँ', 'रुपियाँ', 'बजे', 'किलो', 'ग्राम', 'लिटर', 'मिलि', 'मिटर', 'प्रतिशत', 'डिग्री', 'गते']
+# 同じ数のほかの書き方（音声認識と人の文）。_fold がそろえるつづり（पच्चिस, पैतीस）は、書かなくてよい
+FORMS = [
+    ('अठारा', 18), ('उनाइस', 19), ('अठाइस', 28), ('उनतिस', 29), ('उन्तिस', 29), ('उन्चालिस', 39), ('ब्यालिस', 42), ('तिरचालिस', 43),
+    ('चौवालिस', 44), ('सैतालिस', 47), ('उनपचास', 49), ('उनन्पचास', 49), ('एकावन्न', 51), ('बावन्न', 52), ('चौवन्न', 54), ('सन्तावन्न', 57),
+    ('अन्ठावन्न', 58), ('एकसाठी', 61), ('बैसट्ठी', 62), ('छैसट्ठी', 66), ('सतसाठी', 67), ('छ्यासी', 86), ('ब्यानब्बे', 92), ('पञ्चानब्बे', 95),
+    ('पंचानब्बे', 95), ('छ्यानब्बे', 96), ('तिन', 3), ('दुइ', 2), ('दूई', 2), ('पांच', 5),
+]
+
+
+def _fold(t):
+    """数の言葉のつづりをそろえる: 長い i と短い i、鼻音の印、ट्ठ と ठ्ठ、न्नब्बे と नब्बे（पैंतीस, पैँतिस, पैतिस はどれも 35）。"""
+    return t.replace('ी', 'ि').replace('ई', 'इ').replace('ँ', '').replace('ं', '').replace('ठ्ठ', 'ट्ठ').replace('न्नब्बे', 'नब्बे')
+
+
 NUM = {}
 WORD_11_99 = set()
-for _w, _v in WORDS:
-    NUM[_w] = _v
-    WORD_11_99.add(_w)
-for _w, _v in SMALL:
-    NUM.setdefault(_w, _v)
+for _w, _v in WORDS + FORMS + SMALL:
+    NUM.setdefault(_fold(_w) if _v > 10 else _w, _v)
+    if _v > 10:
+        WORD_11_99.add(_fold(_w))
 SCALE_WORDS = ('करोड', 'लाख', 'हजार', 'सय')
 SCALE_VALUES = (10000000, 100000, 1000, 100)
 HUNDRED, LIMIT = Decimal(100), Decimal('1e15')
+_first = {v: w for w, v in reversed(SMALL)}
+ONE_WORD = {str(v): w for v, w in _first.items()} | {w: _first[v] for w, v in SMALL + FORMS if v <= 10}
 
 
 def comparable(text: str) -> str:
-    """評価で比べる形（正解と認識結果の両方に当てる）: アプリの数の直しのあと、1〜10 は言葉にそろえ（2 = दुई）、数字に付いた語尾は離す
-    （11मा = 11 मा）。どちらで書いてもアプリでは同じ意味なので、誤りに数えない。"""
-    one = {str(v): w for w, v in reversed(SMALL)} | {'दश': 'दस'}
-    return ' '.join(one.get(w, w) for w in normalize(apart(text)).split())
+    """評価で比べる形（正解と認識結果の両方に当てる）: アプリの数の直しのあと、1〜10 は 1 つの言葉にそろえ（2 = दुई = दुइ）、数字に付いた語尾は離す
+    （11मा = 11 मा、पच्चिसदेखि = 25 देखि）。どちらで書いてもアプリでは同じ意味なので、誤りに数えない。"""
+    return ' '.join(ONE_WORD.get(w, w) for w in shown(text).split())
+
+
+def shown(text: str) -> str:
+    """アプリの数の直しのあとの文。数字に付いた語尾は離す（声では同じなので、付けて書いたか離して書いたかは誤りに数えない）。"""
+    return apart(normalize(apart(text)))
 
 
 def normalize(text):
@@ -181,9 +201,18 @@ def _all_digits(t):
     return bool(t) and all(_isd(c) for c in t)
 
 
+def _word(t):
+    """数の言葉の値。数の言葉でなければ None。"""
+    if t in NUM or len(t) > 20:
+        return NUM.get(t)
+    f = _fold(t)
+    return NUM[f] if f in WORD_11_99 else None
+
+
 def _number(t):
-    if t in NUM:
-        return Decimal(NUM[t])
+    v = _word(t)
+    if v is not None:
+        return Decimal(v)
     if len(t) > 15:
         return None
     if '.' not in t:
@@ -211,11 +240,11 @@ def _attached_scale(t):
 
 
 def _quarters(t):
-    return {'सवा': 1, 'साढे': 2, 'साढ़े': 2, 'पौने': -1}.get(t, 0)
+    return {'सवा': 1, 'साढे': 2, 'साढ़े': 2, 'साडे': 2, 'पौने': -1}.get(t, 0)
 
 
 def _half(t):
-    return Decimal('1.5') if t == 'डेढ' else Decimal('2.5') if t in ('अढाई', 'अढाइ') else None
+    return Decimal('1.5') if t == 'डेढ' else Decimal('2.5') if t in ('अढाई', 'अढाइ', 'ढाई', 'ढाइ') else None
 
 
 def _unit_or_scale(t):
@@ -245,10 +274,45 @@ def _at(tok, joined, k):
     return tok[k] if 0 < k < len(tok) and joined[k] else ''
 
 
+# केही सय 18、करिब सय 18 は「118」ではない
+MANY = {'केही', 'कयौं', 'कैयौं', 'कैयन', 'थुप्रै', 'हरेक', 'प्रति', 'प्रत्येक', 'करिब', 'झन्डै'}
+# 2 हजार 11मा、2 हजार 5 सयको: 位の語のある数の最後に付いた語尾。数を読む間だけ、細い空白で離しておく
+_L = '\u0900-\u0963\u0970-\u097F'
+_S = '[ \t\n\x0b\f\r]+'
+ENDING_ON = re.compile(f'(?:सय|हजार|लाख|करोड){_S}[0-9]{{1,3}}(?=[{_L}])'
+                       f'|(?:हजार|लाख|करोड){_S}[0-9{_L}]+{_S}(?:सय|हजार|लाख)(?=(?:को|का|की|ले|लाई|मा|बाट|देखि|सम्म|भन्दा|भित्र|वटा|जना|जति)(?![{_L}]))')
+HAIR = '\u200A'
+
+
+def _counted(tok, joined, k):
+    """位の語 k の前に、数か केही・करिब がある。"""
+    before = tok[k - 1] if k > 0 and joined[k] else ''
+    return _number(before) is not None or _half(before) is not None or _quarters(before) != 0 or _scale(before) > 0 or before in MANY
+
+
+def _lone_hundred(tok, joined, k):
+    """सय 18 -> 118（音声認識は「एक」を言わないまま書く）。(値, 最後の語の番号)、ちがうものは (-1, -1)（सय 2 सय は 100 か 200）。"""
+    n = _at(tok, joined, k + 1)
+    if k >= len(tok) or tok[k] != 'सय' or not (_all_digits(n) and len(n) <= 2) or _scale(_at(tok, joined, k + 2)) > 0 or _counted(tok, joined, k):
+        return -1, -1
+    return 100 + int(n), k + 1
+
+
+def _lone_thousand(tok, joined, k):
+    """हजार 5 सय -> 1500（「एक」を言わない形。そのままだと 500 と読まれる）。"""
+    if tok[k] != 'हजार' or _counted(tok, joined, k):
+        return -1, -1
+    rest, z = _small(tok, joined, k + 1)
+    return (-1, -1) if rest < 100 or _scale(_at(tok, joined, z + 1)) > 0 else (1000 + rest, z)
+
+
 def _small(tok, joined, k):
     """語 k から始まる 3 けたまでの整数（एक सय चालीस = 140）と、その最後の語の番号。無ければ (-1, -1)。"""
     if k >= len(tok) or (k > 0 and not joined[k]):
         return -1, -1
+    lone = _lone_hundred(tok, joined, k)
+    if lone[0] > 0:
+        return lone
     end = [-1]
     known = _number(tok[k])
     r = None if known is None and _attached_number(tok[k]) is None else _big(tok, joined, k, None, end)
@@ -288,6 +352,123 @@ def _phrase(tok, joined, k, pressure):
             return None
         return f'{a}/{low}', z
     return None
+
+
+# 数の言葉に付ける語尾（पच्चिसदेखि, बिसभन्दा, दुई हजार पाँचमा）。ほかの残りは別の単語（चालिसा, बाह्रमासे, असिना）
+ENDINGS = ('को', 'का', 'की', 'ले', 'लाई', 'मा', 'बाट', 'देखि', 'सम्म', 'भन्दा', 'भित्र', 'पछि', 'अघि', 'मध्ये', 'तिर', 'जति', 'मै')
+AFTER_ENDING = {'', 'को', 'का', 'की', 'मा', 'बाट', 'नै', 'पनि'}
+ORDINAL = {'ौँ', 'ौं', 'औँ', 'औं'}
+NOW = {'अहिले', 'अब', 'ल', 'लौ', 'ए'}
+BEFORE = {'अगाडि', 'अगाडी', 'अघि', 'पहिले', 'पहिला', 'पछि', 'ढिलो', 'ढिला'}
+MORE = {'बढी', 'बढि', 'कम', 'माथि', 'तल', 'धेरै', 'ज्यादा', 'घटी'}
+TIME_ENDING = {'मा', 'सम्म', 'देखि', 'तिर', 'पछि', 'अघि', 'बाट', 'सम्ममा', 'देखिनै', 'पछिको'}
+WITH_HALF = ('किलो', 'केजी', 'लिटर', 'मिटर', 'ग्राम', 'मिलि', 'सेन्टि', 'प्रतिशत')
+RISES = tuple('झर|झार|पुग|पुर|बढ|घट|ओर्ल|उक्ल|खस'.split('|'))
+MEASURED = tuple('सुगर|चिनी|तौल|वजन|हिमोग्लोबिन|प्रेसर|अक्सिजन|तापक्रम|तापमान|ज्वरो|दाम|भाउ|मूल्य'.split('|'))
+
+
+def _unsaid(n, q, after, value):
+    """単位を言わない半端: साढे सैंतीसभन्दा माथि（体温）-> 37.5、साढे आठमा（時刻）-> 8:30、सुगर साढे सातमा झर्यो（値）-> 7.5。ほか（साढे तीन जना）は None。"""
+    h = int(n) if n is not None and len(n) <= 2 else 0
+    if h < 1:
+        return None
+    if value:
+        return f'{h}.25' if q == 1 else f'{h}.5' if q == 2 else f'{h - 1}.75'
+    if q == 2 and h > 10 and after is not None and after.startswith(WITH_HALF):
+        return f'{h}.5'
+    if q == 2 and 35 <= h <= 42 and not _unit_or_scale(after):
+        return f'{h}.5'
+    if h > 12 or after is None or not (after in TIME_ENDING or after.startswith('बज्')):
+        return None
+    return f'{h}:15' if q == 1 else f'{h}:30' if q == 2 else f'{12 if h == 1 else h - 1}:45'
+
+
+def _range(tok, joined, k):
+    """डेढदेखि दुई वर्ष（1 年半から 2 年）は時刻ではない。साढे सातदेखि आठ बजेसम्म は時刻。"""
+    if _at(tok, joined, k) != 'देखि':
+        return False
+    to = k + 2 if _quarters(_at(tok, joined, k + 1)) else k + 1
+    t, unit = _at(tok, joined, to), _at(tok, joined, to + 1)
+    return (_number(t) is not None or _half(t) is not None) and _unit_or_scale(unit) and not unit.startswith('बजे')
+
+
+def _rises(tok, k, verb):
+    """語 k の前に測るものがあり、その値へ上がる・下がる: सुगर साढे सातमा झर्यो。"""
+    return verb < len(tok) and tok[verb].startswith(RISES) and any(t.startswith(MEASURED) for t in tok[:k])
+
+
+DIGIT_WORDS = ['शून्य', 'एक', 'दुई', 'तीन', 'चार', 'पाँच', 'छ', 'सात', 'आठ', 'नौ']
+_D = '(?:शून्य|जिरो|एक|दुई|तीन|चार|पाँच|छ|सात|आठ|नौ|[0-9])'
+ONE_BY_ONE = re.compile(f'(?<![\u0900-\u097F0-9.,:/-]){_D}(?:{_S}{_D}){{2,10}}(?=(?:को|मा|लाई|बाट|ले|मै)?(?![{_L}0-9.:/-]))')
+
+
+def _one_by_one(s):
+    """1 けたずつ言う番号: एक एक नौमा -> 119मा、कोठा दुई शून्य तीन -> 203。ゼロの入った番号、119、部屋・番号・電話の後だけ（एक दुई तीन は数えている）。"""
+    out, pos = [], 0
+    for m in ONE_BY_ONE.finditer(s):
+        w = m[0].split()
+        d = ''.join(t if _isd(t[0]) else '0' if t == 'जिरो' else str(DIGIT_WORDS.index(t)) for t in w)
+        end = m.end()
+        if w[-1] == 'छ' and not s[end:].startswith(('को', 'मा', 'लाई', 'बाट', 'ले')):  # 最後の छ は「です」
+            d, end = d[:-1], m.start() + len(m[0][:m[0].rindex('छ')].rstrip())
+        rising = all(int(b) == int(a) + 1 for a, b in zip(d, d[1:]))
+        known = '0' in d or d == '119' or (re.search(f'(?:कोठा|रुम|नम्बर|फोन){_S}$', s[max(0, m.start() - 14):m.start()]) is not None and not rising)
+        if len(d) < 3 or not known or _unit_or_scale(s[end:].strip() or None):
+            continue
+        out.append(s[pos:m.start()] + d)
+        pos = end
+    return ''.join(out) + s[pos:]
+
+
+def _ending(t):
+    return any(t.startswith(e) and t[len(e):] in AFTER_ENDING for e in ENDINGS)
+
+
+def _apart(s):
+    """数の言葉に何か付いて書かれた語を、細い空白で離す: पच्चिसदेखि -> 25देखि、सत्रजना -> 17 जना、दुई हजार पाँचमा -> 2005मा。"""
+    out, before, first, i, n = [], '', '', 0, len(s)
+    while i < n:
+        if not _word_char(s[i]):
+            if not s[i].isspace():
+                before = ''
+            out.append(s[i])
+            i += 1
+            continue
+        j = i
+        while j < n and _word_char(s[j]):
+            j += 1
+        out.append(_apart_word(s[i:j], before, first, s.startswith(' दशक', j)))
+        first, before, i = before, s[i:j], j
+    return ''.join(out)
+
+
+def _apart_word(t, before, first, decade):
+    if _word(t) is not None or _scale(t) > 0:
+        return t
+    fraction = _quarters(before) != 0 or _half(before) is not None
+    scaled = (_scale(before) > 0 and (_number(first) is not None or _half(first) is not None)) or _attached_number(before) is not None
+    for h in range(len(t) - 2, 0, -1):
+        head, rest = t[:h], t[h:]
+        unit, ending, v = (_unit_or_scale(rest) and _scale(rest) == 0) or rest.startswith('चोटि'), _ending(rest), _word(head)
+        # 前に半端があるとき（अढाई सयभन्दा を 2500 と訳した）と、25 सयको だけ。दुई सयमा、45 हजारको は正しく訳せる
+        if _scale(head) > 0 and (unit or ending) and (fraction or (_quarters(first) != 0 and _number(before) is not None)
+                                                     or (head == 'सय' and _number(before) is not None and (_word(before) is None or _word(before) > 10))):
+            return head + (' ' if unit else HAIR) + rest
+        if _half(head) is not None and ending:
+            return head + HAIR + rest
+        if v is None:
+            continue
+        if rest in ORDINAL:  # सत्रौँ を 70 番目と訳した。बीसौँ と पचासौँ は「何十もの」の意味もある
+            return f'{v}{HAIR}औँ' if not fraction and (scaled or (v > 10 and v not in (20, 50))) else t
+        if not unit and not ending:
+            continue
+        if fraction:
+            return head + (' ' if unit else HAIR) + rest
+        # पाँचजना、दुईलाई は正しく訳せる。सत्रमा は会期に、असीमा は名前、सत्तरीको दशक は 70 年代
+        if not scaled and (v < 11 or (not unit and (head == 'सत्र' or (decade and rest == 'को') or (head.startswith('अस') and not head.startswith('अस्') and rest in ('मा', 'ले'))))):
+            return t
+        return f'{v}{" " if unit else HAIR}{rest}'
+    return t
 
 
 def _whole(v):
@@ -357,7 +538,7 @@ def _big(tok, joined, at, first, last):
 
 
 def _normalize(text):
-    s = _digits(text)
+    s = ENDING_ON.sub(lambda m: m[0] + HAIR, _apart(_one_by_one(_digits(text))))
     n = len(s)
     spans = []
     i = 0
@@ -419,11 +600,26 @@ def _normalize(text):
                 repl[k], run_end[k] = part, num_at + 1
                 k = num_at + 2
                 continue
+            n = _whole(v if q else Decimal(int(half)))
+            after2 = _at(tok, joined, num_at + 2)
+            value = (not _unit_or_scale(after) and _rises(tok, k, num_at + 2)) or (after == 'भन्दा' and after2 in MORE)
+            bare = None if _range(tok, joined, num_at + 1) else _unsaid(n, q or 2, 'अघि' if after == 'भन्दा' and after2 in BEFORE else after, value)
+            if bare is None and after is not None and q != 2 and after.startswith(('भयो', 'भइ')) and (k == 0 or not joined[k] or tok[k - 1] in NOW):
+                bare = _unsaid(n, q or 2, 'मा', False)  # पौने नौ भयो を 59 歳と訳した。साढे सात भयो は正しく訳せる
+            if bare is not None:
+                repl[k], run_end[k] = bare, num_at
+                k = num_at + 1
+                continue
             first = v + Decimal(q) / 4 if q else v
             r = _big(tok, joined, num_at, first, last)
             if r is not None:
                 repl[k], run_end[k] = r, last[0]
             k = max(num_at, last[0]) + 1
+            continue
+        lone = max(_lone_hundred(tok, joined, k), _lone_thousand(tok, joined, k))
+        if lone[0] > 0:
+            repl[k], run_end[k] = str(lone[0]), lone[1]
+            k = lone[1] + 1
             continue
         if _number(tok[k]) is None and _attached_number(tok[k]) is None:
             k += 1
@@ -437,10 +633,11 @@ def _normalize(text):
         if last[0] >= k:
             k = last[0] + 1
             continue
-        if tok[k] not in WORD_11_99 or (tok[k] == 'सत्र' and not _unit_or_scale(nxt)):
+        v = _word(tok[k])
+        if v is None or v < 11 or (tok[k] == 'सत्र' and not _unit_or_scale(nxt)):
             k += 1
             continue
-        repl[k], run_end[k] = str(NUM[tok[k]]), k
+        repl[k], run_end[k] = str(v), k
         k += 1
     out, pos, k = [], 0, 0
     while k < w:
@@ -451,4 +648,4 @@ def _normalize(text):
         pos = spans[run_end[k]][1]
         k = run_end[k] + 1
     out.append(s[pos:])
-    return ''.join(out)
+    return ''.join(out).replace(HAIR, '')

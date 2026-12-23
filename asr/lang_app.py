@@ -201,7 +201,7 @@ def score(data: str, raw: str, tokenizer: str, app: str, out: str):
         rows = [('' if h == '1' else rules.clean(tok([int(t) for t in ids.split(',') if t])), float(s) / max(1, int(c)), float(q)) for ids, s, c, q, h in (x[8:13], x[13:18])]
         t, s = x[1].strip(), float(x[2])
         hyp = textnorm.normalize(x[4])
-        d, n = textnorm.cer_counts(ne_numbers.normalize(r['ref']), ne_numbers.normalize(hyp)) if r['ref'] else (0, 0)
+        d, n = textnorm.cer_counts(ne_numbers.shown(r['ref']), ne_numbers.shown(hyp)) if r['ref'] else (0, 0)
         res.append({'set': r['set'], 'id': r['id'], 'dur': r['dur'], 'voiced': voiced(np.fromfile(r['files'][0], '<f4')),
                     'ja_sure': bool(t) and s >= -0.3 and rules.japanese(t) and not rules.noise(t, s), 'ja_chars': len(t), 'ja_score': s,
                     'ne_chars': len(hyp), 'ne_score': float(x[5]), 'd': d, 'n': n, 'exact': int(bool(r['ref']) and hyp == r['ref']),

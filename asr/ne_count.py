@@ -26,8 +26,8 @@ SR = 16000
 WORD = {0: 'शून्य'}
 for _w, _v in nn.SMALL + nn.WORDS:
     WORD.setdefault(_v, _w)
-VALUE = {w: str(v) for w, v in nn.SMALL + nn.WORDS} | {'सय': '100', 'हजार': '1000', 'लाख': '100000', 'शून्य': '0'}
-SMALL_UNIT = re.compile(r'^(एक|दुई|तीन|चार|पाँच|सात|आठ|नौ|दस|दश)(वटा|ओटा|जना|पटक|वर्ष|औँ|औं|दिन)')
+VALUE = {w: str(v) for w, v in nn.SMALL + nn.WORDS + nn.FORMS} | {'सय': '100', 'हजार': '1000', 'लाख': '100000', 'शून्य': '0'}
+SMALL_UNIT = re.compile(r'^(एक|दुई|दुइ|तीन|तिन|चार|पाँच|सात|आठ|नौ|दस|दश)(वटा|ओटा|जना|पटक|वर्ष|औँ|औं|दिन)')
 HOW = {'whisper': '前のモデル（Whisper）', 'ne': '新しいモデル', 'ctc': '新しいモデルのもう 1 つの出力（CTC）', 'new': '候補'}
 
 

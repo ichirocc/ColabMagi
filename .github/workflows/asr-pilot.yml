@@ -1,9 +1,10 @@
 # 仕上げの段の小さな試し学習を、無料の CPU の機械で、やり方ごとに同時にする（asr/pilot_cpu.py の説明）。
-# いまの問い: 数の学び直し（s3n。正解文の数の書き方を直し、数を言う声を足す）で、数が正しくなり、ほかが悪くならないか。
-#   本番は 2 周・1 回 360 秒ぶん。ここでは量を 1 割もない大きさにするので、本番と同じ学習率と、動く量が本番に近くなる高めの学習率の 2 通り
-#   （前の問い: 12-23 朝の、3a の学習率 3 通り = 実行 51152903869 / 12-23 昼の、報酬の段の新しい式と前の式 = 実行 51218302646）
+# いまの問い: 数の学び直し（s3n）で、1 語だけの声の正答を落とさない混ぜ方はどちらか。いままでの混ぜ方（数を言う声を全部と、介護の声から同じ本数）と、
+#   3 等分（数を言う声 8,000 本、1 語だけの声を全部、文 8,000 本）。出発点は本番と同じ、混ぜた重み。量は本番の 1 割もないので、学習率を高くして、動く量を本番に近づける
+#   （前の問い: 12-23 朝の、3a の学習率 3 通り = 実行 51152903869 / 12-23 昼の、報酬の段の新しい式と前の式 = 実行 51218302646 /
+#    12-23 夕方の、数の学び直しの学習率 2 通り = 実行 51293975770。数の正答は 77〜79% → 90〜94%、1 語だけの声は 59% → 54〜55%）
 # データと重みは Kaggle の非公開の場所から読むだけ。記録に出すのは数字だけ（文は出さない）。モデルは残さない。
-# 起動: asr/PILOT（1 行目 = 出発点にする重みの名前。model = いま採用中、before_s3b = 3b の前）を書き換えて push
+# 起動: asr/PILOT（1 行目 = 出発点にする重みの名前。model = いま採用中、before_s3b = 3b の前、「A B 割合」= 2 つを混ぜたもの）を書き換えて push
 name: 音声の小さな試し学習（CPU）
 on:
   push:
@@ -26,8 +27,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {way: 本番と同じ学習率, enc: '3e-5', head: '1e-4'}
-          - {way: 高めの学習率, enc: '1e-4', head: '3e-4'}
+          - {way: いままでの混ぜ方, count: 0}
+          - {way: 3 等分, count: 8000}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -61,5 +62,5 @@ jobs:
         run: |
           python3 asr/label_fix.py --out /tmp/label_fix.json | tail -3 | cut -c1-200   # 保存済みの正解の直し表（本番の学習と同じ）
           echo "== ${{ matrix.way }}"
-          python3 -u asr/pilot_cpu.py --stage s3n --weights "$(head -1 asr/PILOT)" --lr-enc ${{ matrix.enc }} --lr-head ${{ matrix.head }} --limit 1500 --eval-limit 300 \
-            --more '--warmup 60' --data /tmp/in/data --rl /tmp/in/rl --extra /tmp/in/extra --count /tmp/in/num/count
+          python3 -u asr/pilot_cpu.py --stage s3n --weights "$(head -1 asr/PILOT)" --lr-enc 1e-4 --lr-head 3e-4 --limit 1500 --eval-limit 300 \
+            --more '--warmup 60 --count-max ${{ matrix.count }}' --data /tmp/in/data --rl /tmp/in/rl --extra /tmp/in/extra --count /tmp/in/num/count

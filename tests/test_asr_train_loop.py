@@ -9,6 +9,7 @@ import sys
 import tarfile
 import textwrap
 import time
+import types
 
 import pytest
 
@@ -239,6 +240,17 @@ def test_blend_writes_a_start_for_training(tmp_path):
     mx.blend(a, b, 0.7, out)
     got = torch.load(out, map_location='cpu', weights_only=False)
     assert torch.allclose(am.ckpt_weights(got)['w'], torch.tensor([7.0, 3.0])) and got['asr_meta']['train_layers'] == 17 and got['global_step'] == 0
+
+
+def test_export_reads_the_weights_it_was_given(tmp_path, monkeypatch):
+    """スマホ用のファイルを書き出すとき、重みを渡されたら、トークナイザが無くても必ず読む（元のモデルのまま、黙って書き出さない）。"""
+    torch = pytest.importorskip('torch')
+    from asr import export_onnx as ex
+    m, read, f = torch.nn.Linear(1, 1), [], str(tmp_path / 'c.ckpt')
+    torch.save({'state_dict': {'w': 1}}, f)
+    monkeypatch.setitem(sys.modules, 'asr_model', types.SimpleNamespace(
+        build_model=lambda *a, **k: m, apply_freeze=lambda *a: None, ckpt_weights=lambda c: c['state_dict'], load_trainable=lambda model, w: read.append(w)))
+    assert ex.load_model('base.nemo', None, f, 17) is m and read == [{'w': 1}]
 
 
 def test_mix_weights_and_pick():

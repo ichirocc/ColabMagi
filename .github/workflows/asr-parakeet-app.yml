@@ -2,6 +2,8 @@
 # 今のアプリの Whisper（asr-whisper-app.yml の結果）と同じ音で比べる。中身は asr/parakeet_app.py。
 # 重みは Kaggle の非公開の保管場所から読む。機械の間は暗号化して渡し、終わりに消す。記録に出すのは数字だけ（文は出さない）。
 # asr/app_parakeet/MODEL の 1 行目が indic なら、公開のネパール語モデル IndicConformer（asr/indic.py）を同じ形に直して測る。store なら保管場所のモデル。
+# 「mix A B 割合 引く数」なら、保管場所の 2 つの重みを混ぜ、「何も書かない」点数を下げたもの（asr/mix_eval.py で選んだ候補）。候補は、本物の声・数・
+# 訳の確かめにも使うので、Claude だけが開ける形（asr/handoff.py）でも 1 日だけ置く。
 # 起動: asr/app_parakeet/WHISPER_RUN（1 行目 = 比べる Whisper の実行の番号）か MODEL を書き換えて push
 name: 学習したネパール語のモデルをアプリの中で測る（ARM の CPU）
 on:
@@ -35,12 +37,15 @@ jobs:
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /usr/share/swift &
           pip install -q kaggle six cryptography numpy scipy soundfile
-          M=$(head -1 asr/app_parakeet/MODEL); echo "測るモデル: $M"
-          [ "$M" = indic ] || python3 -m asr.parakeet_app fetch --out model --work w
+          read -r M A B X LESS < asr/app_parakeet/MODEL; echo "測るモデル: $M $A $B $X $LESS"
+          [ "$M" != store ] || python3 -m asr.parakeet_app fetch --out model --work w
           if [ ! -f model/encoder.int8.onnx ]; then
             pip install -q --extra-index-url https://download.pytorch.org/whl/cpu torch==2.9.1+cpu torchaudio==2.9.1+cpu "nemo_toolkit[asr]==3.0.0" onnx==1.24.0 onnxruntime==1.32.0 onnxscript==0.7.2
             if [ "$M" = indic ]; then
               (python3 asr/indic.py --out base.nemo && python3 asr/export_onnx.py --base base.nemo --out model --source 'ai4bharat/indicconformer_stt_ne_hybrid_rnnt_large (MIT)') > export.log 2>&1 || { tail -c 3000 export.log; exit 1; }
+            elif [ "$M" = mix ]; then
+              python3 -m asr.parakeet_app mix "$A" "$B" "$X" --out w; python3 asr/kaggle_asr.py base base.nemo
+              python3 asr/export_onnx.py --base base.nemo --ckpt w/best.ckpt --train-layers 17 --less "${LESS:-0}" --out model --source 'ai4bharat/indicconformer_stt_ne_hybrid_rnnt_large (MIT) fine-tuned for Nepali (parakeet_ne)' > export.log 2>&1 || { tail -c 3000 export.log; exit 1; }
             else
               python3 asr/kaggle_asr.py base base.nemo
               SRC=$(python3 -c 'from asr import kaggle_asr as k; print(k.BASE_SOURCES[k.base_name()])')
@@ -48,13 +53,21 @@ jobs:
             fi
           fi
           ls -l model; python3 -m asr.parakeet_app seal model model.bin
-          python3 -m asr.parakeet_app zip model Parakeet_ne_v1.zip   # アプリに書く SHA-256 と大きさを知るため（ファイルはどこにも出さない）
+          python3 -m asr.parakeet_app zip model Parakeet_ne.zip   # アプリに書く SHA-256 と大きさを知るため（ファイルはどこにも出さない）
+          if [ "$M" = mix ]; then mkdir drop && mv Parakeet_ne.zip drop/ && python3 asr/handoff.py pack drop for_claude.bin --pub asr/HANDOFF_PUB.pem; fi
       - uses: actions/upload-artifact@v4
         with:
           name: sealed
           path: model.bin
           retention-days: 1
           compression-level: 0
+      - uses: actions/upload-artifact@v4
+        with:
+          name: for_claude
+          path: for_claude.bin
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: ignore
 
   run:
     needs: export

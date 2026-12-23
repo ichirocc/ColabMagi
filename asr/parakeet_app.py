@@ -2,6 +2,7 @@
 
   python -m asr.parakeet_app fetch --out model --work w              Kaggle の非公開の保管場所から、採用中のスマホ用のファイルを model に取り出す。
          スマホ用のファイルがまだ無ければ、採用中のモデル（それも無ければ途中のいちばん良い保存）とトークナイザを w に置く（asr/export_onnx.py で直す）
+  python -m asr.parakeet_app mix before_s3a model 0.9 --out w         保管場所の 2 つの重みを混ぜて w/best.ckpt に置く（asr/mix_eval.py で選んだ割合）
   python -m asr.parakeet_app seal model model.bin ／ open model.bin model   別の機械へ渡すための暗号化と、その逆（鍵は Kaggle の秘密から作る）
   python -m asr.whisper_app prep --shard 0/8 --out d [--rl 場所]      試験の音（Whisper のときと同じもの）
   python -m asr.parakeet_app run --data d --bin 実行ファイル --model model --out d/raw.tsv
@@ -70,6 +71,12 @@ def fetch(out: str, work: str):
             print(what + 'を使います')
             return
     raise SystemExit('保管場所に、測れるモデルがありません')
+
+
+def mixed(a: str, b: str, x: float, work: str):
+    from asr import mix_eval
+    f = mix_eval.fetch_weights([a, b], work)
+    mix_eval.blend(f[a], f[b], x, work + '/best.ckpt')
 
 
 def _key() -> bytes:
@@ -188,6 +195,7 @@ def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest='cmd', required=True)
     p = sub.add_parser('fetch'); p.add_argument('--out', required=True); p.add_argument('--work', required=True)
+    p = sub.add_parser('mix'); p.add_argument('a'); p.add_argument('b'); p.add_argument('x', type=float); p.add_argument('--out', required=True)
     for x in ('seal', 'open'):
         p = sub.add_parser(x); p.add_argument('src'); p.add_argument('dst')
     p = sub.add_parser('zip'); p.add_argument('model'); p.add_argument('dst')
@@ -202,6 +210,9 @@ def main():
     a = ap.parse_args()
     if a.cmd == 'fetch':
         fetch(a.out, a.work)
+    elif a.cmd == 'mix':
+        os.makedirs(a.out, exist_ok=True)
+        mixed(a.a, a.b, a.x, a.out)
     elif a.cmd in ('seal', 'open'):
         (seal if a.cmd == 'seal' else unseal)(a.src, a.dst)
     elif a.cmd == 'zip':

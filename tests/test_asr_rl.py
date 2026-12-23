@@ -195,6 +195,12 @@ def test_count_round_mix_and_gate(tmp_path):
     assert n['talk'] == mix['talk'] == 70 and n['fleurs_train'] == mix['fleurs'] == 20 and n['ja'] == 34
     assert n['talk'] + n['fleurs_train'] + n['openslr54'] == 171 and all(e['root'] == f'{tmp_path}/talk/shards' for e in got if e['src'] == 'talk')
 
+    with open(tmp_path / 'rl' / 'manifests' / 'rl_pos.jsonl', 'a') as f:                                       # 3 等分に近い混ぜ方: 1 語だけの声は全部
+        f.write('\n' + '\n'.join(json.dumps({'shard': 's', 'off': 0, 'len': 1, 'dur': 1.0, 'text': 'खुट्टा', 'src': 'word', 'short': True}) for _ in range(45)))
+    got, mix = ta.build_entries_rl(str(tmp_path / 'base'), str(tmp_path / 'rl'), 1, count=str(tmp_path / 'count'), count_max=50)
+    n = collections.Counter(e['src'] for e in got)
+    assert (n['tts_count'], n['word'], n['care']) == (50, 45, 50) and mix['single_words'] == 45 and mix['rl_pos'] == 145
+
     ents = [{'text': 'ज्वरो ३७ दशमलव ५ छ', 'side': 'confirm'}, {'text': 'पल्स १ सय १० छ', 'side': 'confirm'}] * 20
     real = [{'text': 'सन् १९ सय ९० मा', 'side': 'confirm'}] * 40
 

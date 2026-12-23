@@ -45,7 +45,7 @@ def log(*a):
 
 def load_model(base: str, tok: str | None, ckpt: str | None, n_train_layers: int):
     import asr_model as am
-    if tok:
+    if tok or ckpt:  # もとからネパール語のモデルは、トークナイザが要らない（渡された重みを読まずに、元のモデルのまま書き出さないこと）
         model = am.build_model(base, tok, spec_aug_strength=1.0)
         if ckpt:
             am.apply_freeze(model, n_train_layers)
@@ -329,6 +329,7 @@ def main():
     ap.add_argument('--train-layers', type=int, default=int(os.environ.get('ASR_TRAIN_LAYERS', '6')))
     ap.add_argument('--out', required=True)
     ap.add_argument('--source', default='nvidia/parakeet-tdt_ctc-0.6b-ja (CC BY 4.0) fine-tuned for Nepali (parakeet_ne)')
+    ap.add_argument('--less', type=float, default=0.0, help='「何も書かない」（blank）の点数から引く数（asr/mix_eval.py で選んだもの）。書き出すファイルの中で下げるので、アプリの側は変えない')
     ap.add_argument('--keep-fp32', action='store_true')
     ap.add_argument('--verify-wavs', nargs='*', default=[])
     ap.add_argument('--verify-data', default='', help='prep_data の出力。--verify-set の先頭 --verify-n 件で突き合わせる')
@@ -337,8 +338,11 @@ def main():
     a = ap.parse_args()
     torch.set_num_threads(max(1, os.cpu_count() or 1))
     model = load_model(a.base, a.tok, a.ckpt, a.train_layers)
+    if a.less:
+        import asr_model as am
+        am.lower_blank(model, a.less)
     conf = export(model, a.out, a.source, a.keep_fp32)
-    rep = {'config': conf, 'sizes': {f: os.path.getsize(os.path.join(a.out, f)) for f in APP_FILES}}
+    rep = {'config': conf, 'less': a.less, 'sizes': {f: os.path.getsize(os.path.join(a.out, f)) for f in APP_FILES}}
     arrays = []
     if a.verify_data:
         import asr_model as am

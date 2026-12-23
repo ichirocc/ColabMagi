@@ -237,8 +237,8 @@ def main() -> None:
         k = pick(res)
         print(f'使うもの: x = {k[0]:.2f}、less = {k[1]:.1f}')
         for name in ('talk', 'read') if k != NOW else ():
-            print(f'確かめる側の{name}: いま {table(res[NOW], "confirm")[name]:.1f}% → {table(res[k], "confirm")[name]:.1f}%'
-                  '（差 %+.1f 点、95%% の幅 %+.1f〜%+.1f）' % diff(res[k], res[NOW], name, 'confirm'))
+            d, lo, hi = diff(res[k], res[NOW], name, 'confirm')
+            print(f'確かめる側の{name}: いま {table(res[NOW], "confirm")[name]:.1f}% → {table(res[k], "confirm")[name]:.1f}%（差 {d:+.1f} 点、95% の幅 {lo:+.1f}〜{hi:+.1f}）')
 
 
 if __name__ == '__main__':

@@ -2,7 +2,7 @@
 
   ASR_BASE=indic python asr/pilot_cpu.py --lr-enc 5e-5 --lr-head 2e-4 --data D --rl R --extra E                       # 3a を、学習前のモデルから
   ASR_BASE=indic python asr/pilot_cpu.py --stage s3b --weights model --lr-enc 5e-6 --lr-head 5e-5 --data D --rl R …   # 3b を、いま採用中のモデルから
-  ASR_BASE=indic python asr/pilot_cpu.py --stage s3n --weights model --lr-enc 3e-5 --lr-head 1e-4 --count C/count …     # 数の学び直しを、同じく
+  ASR_BASE=indic python asr/pilot_cpu.py --stage s3n --weights "before_s3a model 0.7" --lr-enc 3e-5 --lr-head 1e-4 --count C/count …     # 数の学び直しを、混ぜた重みから
 
 本番と同じプログラム（train_asr.py / eval_asr.py）、同じ混ぜ方で、量だけを 1 割ほどに減らす（--limit = 介護の文の件数）。学習率は、この短い学習の中で
 上がって下がりきる。学習前と学習後を、同じ音で測って比べる。出すのは数字だけ（文は出さない）。モデルは残さない。
@@ -48,7 +48,7 @@ def table(a: dict, b: dict) -> list[str]:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument('--stage', default='s3a', choices=[n for n, _ in ka.S3_ALL])
-    ap.add_argument('--weights', default='', help='出発点にする、保管場所の adopted/ の重み（model = いま採用中、before_s3b = 3b の前）。空 = 学習前のモデル')
+    ap.add_argument('--weights', default='', help='出発点にする、保管場所の adopted/ の重み（model = いま採用中、before_s3b = 3b の前）。「A B 割合」なら 2 つを混ぜたもの。空 = 学習前のモデル')
     ap.add_argument('--lr-enc', required=True)
     ap.add_argument('--lr-head', required=True)
     ap.add_argument('--data', required=True)
@@ -81,7 +81,12 @@ def main() -> None:
             f.writelines(rows * max(1, round(COUNT_CLIPS / len(rows))))
     if a.weights:
         from asr import mix_eval
-        os.replace(mix_eval.fetch_weights([a.weights], a.work)[a.weights], start)
+        *names, x = a.weights.split() if ' ' in a.weights else (a.weights, '')
+        f = mix_eval.fetch_weights(names, a.work)
+        if x:
+            mix_eval.blend(f[names[0]], f[names[1]], float(x), start)
+        else:
+            os.replace(f[names[0]], start)
         run('eval_asr.py', '--model', f'nemo:{start}', '--out', f'{a.work}/before.json', *measure)
     else:
         run('eval_asr.py', '--model', 'base:', '--save', start, '--out', f'{a.work}/before.json', *measure)

@@ -405,6 +405,7 @@ SIDE_PATTERNS = ['distill_cpo_claude.jsonl', 'distill_cpo_mined.jsonl', 'eval_be
                  'human_phrases_*.jsonl', 'eval_benchmark_fresh_judge.jsonl', 'care_ref_anchor_*.json',  # 弱点評価と累積の比較相手は判定の参考だけ（prepare のやり直し不要）
                  'draw_sources.jsonl',  # 自分の訳を何通りも作らせる学習用の文（tools/phone_gap_cpu.py の draw）
                  'ask_words.jsonl',  # 弱点を探すために訳させる文（同じく ask）
+                 'app_path_rows.jsonl', 'own_kept_rows.jsonl',  # runner/tpu_train.py の helped の材料と、学習のあとも訳を変えたくない自作の文
                  'adapter_try_*.safetensors']  # 手元で少しだけ学ばせた重み（GitHub で測る・判定にかけるための置き場。本番ではない。要らなくなったら空のファイルを送って上書きする）
 
 

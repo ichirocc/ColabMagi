@@ -1,0 +1,63 @@
+# ふだんの会話の文（RealPersonaChat、CC BY-SA 4.0）を機械の声（VOICEVOX）にして、アプリの日本語の音声認識に聞かせる。無料の CPU だけ。中身は asr/ja_chat.py。
+name: ふだんの会話を機械の声にして、日本語の認識を測る
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']
+    paths: ['asr/ja_chat.py', '.github/workflows/asr-ja-chat.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: asr-ja-chat
+  cancel-in-progress: true
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        k: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/cache/restore@v4
+        with:
+          path: ev
+          key: ja-ev-v1       # asr-ja-compare.yml が作った評価の音声。カフェの音だけを使う。無ければ、静かな所だけを測る
+      - name: 声にする
+        run: |
+          pip install -q numpy soundfile onnxruntime
+          docker run -d -p 50021:50021 voicevox/voicevox_engine:cpu-latest > /dev/null
+          for i in $(seq 60); do curl -s http://127.0.0.1:50021/version && break; sleep 2; done
+          time python3 -m asr.ja_chat voice --out v --shard ${{ matrix.k }}/4
+          docker stop $(docker ps -q) > /dev/null
+      - name: アプリのモデルで文字にする
+        run: |
+          time python3 -m asr.ja_chat hear --out v --ev ev
+          mv v/rows.json rows${{ matrix.k }}.json
+      - uses: ./.github/actions/keep
+        with:
+          name: rows${{ matrix.k }}
+          path: rows${{ matrix.k }}.json
+
+  report:
+    needs: run
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: rows*
+          merge-multiple: true
+      - run: |
+          pip install -q numpy pyopenjtalk-plus "jacer @ git+https://github.com/third-intelligence/jacer@v1.2.0"
+          python3 -m asr.ja_chat report rows*.json

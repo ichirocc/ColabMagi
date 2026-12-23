@@ -102,7 +102,7 @@ def build(out: str, base: str, per_video: int, limit: int = 0) -> dict:
     import torch
     torch.set_num_threads(os.cpu_count() or 4)
     t0 = time.time()
-    z = zipfile.ZipFile(pd.download(URL, '/tmp/vox_ne.zip'))
+    z = zipfile.ZipFile(pd.download(URL, '/tmp/vox_ne.zip', tries=12))        # 配布元が数分つながらないことがある（12-24）
     names = [(i.filename, (i.file_size - 44) / 2 / pd.SR) for i in z.infolist() if i.filename.endswith('.wav')]
     todo = choose(names, per_video)
     if limit:
@@ -123,7 +123,7 @@ def build(out: str, base: str, per_video: int, limit: int = 0) -> dict:
             no = verdict(a, b, sec, lambda t: not am.unknown_chars(tok, t))
             why[no or '使う'] += 1
             if not no:
-                words = [(textnorm.normalize(w), t0, t1) for w, t0, t1 in long_clips.words_of(*zip(*when))] if when else []
+                words = [(v, t0, t1) for w, t0, t1 in long_clips.words_of(*zip(*when)) for v in textnorm.normalize(w).split()] if when else []
                 for y, text, short in [(x, a, False)] + [(y, t, True) for y, t in pieces(x, words, a)]:
                     e = sw.add_array(y) | {'dur': round(len(y) / pd.SR, 3), 'text': textnorm.label(text), 'src': 'talk', 'video': hashlib.md5(video(n).encode()).hexdigest()[:8],
                                            'trim': False, 'piece': short}

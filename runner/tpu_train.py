@@ -33,6 +33,7 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path[:0] = [HERE, os.path.join(ROOT, 'pipeline')]
+os.environ.setdefault('TORCH_DEVICE_BACKEND_AUTOLOAD', '0')   # Colab の TPU の torch は、読み込むときに自分で TPU につなごうとして止まる（TPU は JAX が使う）
 OUT = os.environ.get('TPU_OUT', '/kaggle/working')
 TMP = os.environ.get('TPU_TMP', '/tmp/tpu')
 WORK, BUILD, BIG, HF = (os.path.join(TMP, d) for d in ('work', 'build', 'build_big', 'hf'))

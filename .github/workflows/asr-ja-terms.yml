@@ -1,0 +1,128 @@
+# アプリの「用語の強調」（介護の用語への加点）を測る。介護の文を合成の声にし、アプリの実行部で設定を変えながら文字にする（ARM の CPU）。
+# アプリのリポジトリは読むだけ。アプリの辞書の語が混じりうるので、文字にした結果は暗号化した塊だけを置く（開けるのは Claude の手元の鍵だけ）。
+name: 用語の強調を測る（ARM の CPU）
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']
+    paths: ['asr/ja_terms.py', 'asr/app_terms/**', '.github/workflows/asr-ja-terms.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BASE: 3677f6496c1196aabe3f01d853bc63cadabe3b30   # magi.428
+  SETS: ""      # 測る組（例: 普通の言葉,普通の言葉+雑音）。空なら全部
+
+jobs:
+  voice:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        text: [sentences, everyday, sentences_b, everyday_b, sentences_c, everyday_c, sentences_d, everyday_d]
+        k: [0, 1, 2]
+    steps:
+      - uses: actions/checkout@v4
+      - id: c
+        uses: actions/cache@v4
+        with:
+          path: voice
+          key: ja-terms-voice-2-${{ matrix.text }}-${{ matrix.k }}-${{ hashFiles(format('asr/app_terms/{0}.txt', matrix.text)) }}
+      - if: steps.c.outputs.cache-hit != 'true'
+        run: |
+          pip install -q numpy
+          docker run -d -p 50021:50021 voicevox/voicevox_engine:cpu-latest > /dev/null
+          for i in $(seq 60); do curl -s http://127.0.0.1:50021/version && break; sleep 2; done
+          python -m asr.ja_terms voice --text ${{ matrix.text }} --out voice/${{ matrix.text }} --shard ${{ matrix.k }}/3
+      - run: ls voice/* | wc -l
+      - uses: actions/upload-artifact@v4
+        with:
+          name: voice-${{ matrix.text }}-${{ matrix.k }}
+          path: voice
+          retention-days: 1
+
+  measure:
+    needs: voice
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    strategy:
+      matrix:
+        k: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: voice-*
+          path: voice
+          merge-multiple: true
+      - uses: actions/cache/restore@v4
+        with:
+          path: ev
+          key: ja-ev-v1       # asr-ja-compare.yml が作った評価の音声（公開の会話と雑音）
+          fail-on-cache-miss: true
+      - name: 準備
+        run: |
+          # app.patch = アプリに入れる版、terms.patch = その上に足す測定用の切り替え
+          git clone -q https://github.com/ichirocc/MagiTranslator app && git -C app checkout -q $BASE && git -C app apply ../asr/app_terms/app.patch && git -C app apply ../asr/app_terms/terms.patch
+          cp asr/app_terms/parakeet_terms.rs app/rtranslator-native/examples/; mkdir app/rtranslator-native/data; cp asr/app_terms/kanji_yomi.tsv app/rtranslator-native/data/
+          (curl -sL -o m.zip https://github.com/ichirocc/MagiTranslator/releases/download/models-v1/Parakeet_ja_v4.zip; unzip -q m.zip -d model) &
+          (cd app/rtranslator-native && cargo build -q --release --example parakeet_terms 2>&1 | grep -E "^error" -A9 || true) &
+          pip install -q numpy soundfile cryptography
+          python3 -m asr.ja_terms list --ev ev --voice voice --out x --shard ${{ matrix.k }}/8 --sets "$SETS"
+          mkdir cls && javac -nowarn -d cls -sourcepath app/app/src/main/java asr/app_terms/AppText.java
+          J="java -cp cls:app/app/src/main/resources nie.translator.rtranslator.voice_translation.neural_networks.voice.AppText"
+          $J terms app/app/src/main/assets > x/terms.txt; $J names > x/names.txt
+          python3 - <<'PY'
+          from asr.ja_terms import sentences
+          app = open('x/terms.txt', encoding='utf-8').read().split('\n')
+          mine = list(dict.fromkeys(f for _, t, _ in sentences() for w in t for f in w))
+          open('x/both.txt', 'w', encoding='utf-8').write('\n'.join(dict.fromkeys(mine + app)))
+          print('アプリの一覧', len(app), '測る用語を足した一覧', len(dict.fromkeys(mine + app)))
+          PY
+          wait
+      - name: 文字にする
+        run: |
+          M=$(dirname "$(find model -name config.json | head -1)")
+          V=app:0:0:2.5:0,ship      # 今のアプリと、直しを入れたアプリ（アプリと同じ呼び出し方）
+          T=asr/app_terms
+          RTRANSLATOR_THREADS=4 app/rtranslator-native/target/release/examples/parakeet_terms $M x/terms.txt,x/both.txt x/names.txt $V x/files.tsv $T/sound_terms.tsv $T/sound_guard.txt $T/sound_context.tsv > x/out.jsonl
+          wc -l < x/out.jsonl
+          python3 -m asr.ja_terms report --out x
+          rm x/*.f32 && python3 asr/handoff.py pack x terms-${{ matrix.k }}.bin --pub asr/HANDOFF_PUB.pem
+      - uses: actions/upload-artifact@v4
+        with:
+          name: terms-${{ matrix.k }}
+          path: terms-${{ matrix.k }}.bin
+          retention-days: 3
+
+  # アプリに入れる版が、画面側（Java と設定画面）も含めて組み立てられるか
+  app:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
+      - name: 差分を当てて試験する
+        run: |
+          git clone -q --filter=blob:none --no-checkout https://github.com/ichirocc/MagiTranslator app && cd app
+          git sparse-checkout set --no-cone '/*' '!/models/personal/' && git checkout -q $BASE && git apply ../asr/app_terms/app.patch
+          mkdir rtranslator-native/data && cp ../asr/app_terms/kanji_yomi.tsv rtranslator-native/data/
+          for f in terms.tsv guard.txt context.tsv; do cp ../asr/app_terms/sound_$f app/src/main/resources/jane/asr_sound_$f; done
+          (cd rtranslator-native && cargo test --release --features jni 2>&1 | grep -E "^test result|FAILED|panicked|^error" -A3) &
+          for t in FlagDefaultsTest SettingsScreensTest; do
+            mkdir -p t/$t && javac -encoding UTF-8 -d t/$t app/src/test/java/nie/translator/rtranslator/settings/$t.java && java -cp t/$t nie.translator.rtranslator.settings.$t | tail -1
+          done
+          wait
+      - name: 画面側を組み立てる
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" > /dev/null
+          cd app && chmod +x gradlew && ./gradlew -q :app:compileReleaseJavaWithJavac -x cargoBuildRust 2>&1 | grep -vE "^(Note|warning)" | tail -40; test ${PIPESTATUS[0]} = 0 && ls app/build/intermediates/javac/release/*/classes/nie/translator/rtranslator/voice_translation/neural_networks/voice/ParakeetJa.class
+        shell: bash

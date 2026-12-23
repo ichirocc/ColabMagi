@@ -1,0 +1,2 @@
+# 1 行目に「すること チェックポイント 追加引数…」。書き換えて push すると asr-mine.yml が動く（CPU。GPU 枠は使わない）
+mine last

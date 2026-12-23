@@ -1,0 +1,454 @@
+"""ネパール語の数詞 -> アラビア数字（評価用の写し）。
+
+正本は MagiTranslator app/src/main/java/nie/translator/rtranslator/jane/NeNumberNormalizer.java（main 74ecab3, 2026-12-23）。
+アプリでは ne->ja 翻訳の入口（forNeJa）で音声認識の結果にもかかるので、ASR 側のアプリには重ねて入れない（二重変換を防ぐ）。
+ここは評価（認識結果と正解の両方をそろえてから比べる）専用。Java の走査をそのまま写している。表や規則を変えたら写し直す
+（tests/test_asr_ne_numbers.py がアプリのテストと同じ例で確かめる）。
+アプリの main a042b1c（PR 144）で増えた言い回しの直し（3 चोटि → 3 पटक、हजुर → तपाईं など。pipeline/ne_numbers.py の _usual）は写さない。翻訳に渡す文を
+読みやすくするためのもので、ここに入れると、聞きまちがえた語まで同じ語に直って、誤りとして数えられなくなる。数の決まりは a042b1c でも同じ。
+"""
+from decimal import Decimal
+
+from asr.textnorm import apart
+
+WORDS = [
+    ('एघार', 11),
+    ('बाह्र', 12),
+    ('तेह्र', 13),
+    ('चौध', 14),
+    ('पन्ध्र', 15),
+    ('सोह्र', 16),
+    ('सत्र', 17),
+    ('अठार', 18),
+    ('उन्नाइस', 19),
+    ('उन्नाईस', 19),
+    ('बिस', 20),
+    ('बीस', 20),
+    ('एक्काइस', 21),
+    ('एक्काईस', 21),
+    ('बाइस', 22),
+    ('बाईस', 22),
+    ('तेइस', 23),
+    ('तेईस', 23),
+    ('चौबीस', 24),
+    ('पच्चीस', 25),
+    ('छब्बीस', 26),
+    ('सत्ताइस', 27),
+    ('सत्ताईस', 27),
+    ('अट्ठाइस', 28),
+    ('अठ्ठाइस', 28),
+    ('अठ्ठाईस', 28),
+    ('अट्ठाईस', 28),
+    ('उनन्तीस', 29),
+    ('तीस', 30),
+    ('एकतीस', 31),
+    ('बत्तीस', 32),
+    ('तेत्तीस', 33),
+    ('चौँतीस', 34),
+    ('चौंतीस', 34),
+    ('पैँतीस', 35),
+    ('पैंतीस', 35),
+    ('छत्तीस', 36),
+    ('सैँतीस', 37),
+    ('सैंतीस', 37),
+    ('अठतीस', 38),
+    ('अड्तीस', 38),
+    ('उनन्चालीस', 39),
+    ('चालिस', 40),
+    ('चालीस', 40),
+    ('एकचालीस', 41),
+    ('बयालीस', 42),
+    ('त्रिचालीस', 43),
+    ('चवालीस', 44),
+    ('पैँतालीस', 45),
+    ('पैंतालिस', 45),
+    ('पैंतालीस', 45),
+    ('छयालीस', 46),
+    ('सतचालीस', 47),
+    ('अठचालीस', 48),
+    ('उनन्चास', 49),
+    ('पचास', 50),
+    ('एकाउन्न', 51),
+    ('बाउन्न', 52),
+    ('त्रिपन्न', 53),
+    ('चउन्न', 54),
+    ('पचपन्न', 55),
+    ('छपन्न', 56),
+    ('सन्ताउन्न', 57),
+    ('अन्ठाउन्न', 58),
+    ('उनन्साठी', 59),
+    ('साठी', 60),
+    ('साठ्ठी', 60),
+    ('एकसट्ठी', 61),
+    ('बयसट्ठी', 62),
+    ('त्रिसट्ठी', 63),
+    ('चौँसट्ठी', 64),
+    ('चौंसट्ठी', 64),
+    ('पैँसट्ठी', 65),
+    ('पैंसट्ठी', 65),
+    ('छयसट्ठी', 66),
+    ('सतसट्ठी', 67),
+    ('अठसट्ठी', 68),
+    ('उनन्सत्तरी', 69),
+    ('सत्तरी', 70),
+    ('एकहत्तर', 71),
+    ('बहत्तर', 72),
+    ('त्रिहत्तर', 73),
+    ('चौहत्तर', 74),
+    ('पचहत्तर', 75),
+    ('छयहत्तर', 76),
+    ('सतहत्तर', 77),
+    ('अठहत्तर', 78),
+    ('उनासी', 79),
+    ('असी', 80),
+    ('अस्सी', 80),
+    ('एकासी', 81),
+    ('बयासी', 82),
+    ('त्रियासी', 83),
+    ('चौरासी', 84),
+    ('पचासी', 85),
+    ('छयासी', 86),
+    ('सतासी', 87),
+    ('अठासी', 88),
+    ('उनान्नब्बे', 89),
+    ('नब्बे', 90),
+    ('एकान्नब्बे', 91),
+    ('बयान्नब्बे', 92),
+    ('त्रियान्नब्बे', 93),
+    ('चौरान्नब्बे', 94),
+    ('पन्चानब्बे', 95),
+    ('छयान्नब्बे', 96),
+    ('सन्तान्नब्बे', 97),
+    ('अन्ठान्नब्बे', 98),
+    ('उनान्सय', 99),
+]
+SMALL = [
+    ('एक', 1),
+    ('दुई', 2),
+    ('तीन', 3),
+    ('चार', 4),
+    ('पाँच', 5),
+    ('छ', 6),
+    ('सात', 7),
+    ('आठ', 8),
+    ('नौ', 9),
+    ('दस', 10),
+    ('दश', 10),
+]
+UNITS = ['मिनेट', 'मिनट', 'घण्टा', 'घन्टा', 'घंटा', 'सेकेन्ड', 'दिन', 'हप्ता', 'वर्ष', 'बर्ष', 'साल', 'महिना', 'जना', 'वटा', 'ओटा', 'पटक', 'रुपैयाँ', 'रुपियाँ', 'बजे', 'किलो', 'ग्राम', 'लिटर', 'मिलि', 'मिटर', 'प्रतिशत', 'डिग्री', 'गते']
+NUM = {}
+WORD_11_99 = set()
+for _w, _v in WORDS:
+    NUM[_w] = _v
+    WORD_11_99.add(_w)
+for _w, _v in SMALL:
+    NUM.setdefault(_w, _v)
+SCALE_WORDS = ('करोड', 'लाख', 'हजार', 'सय')
+SCALE_VALUES = (10000000, 100000, 1000, 100)
+HUNDRED, LIMIT = Decimal(100), Decimal('1e15')
+
+
+def comparable(text: str) -> str:
+    """評価で比べる形（正解と認識結果の両方に当てる）: アプリの数の直しのあと、1〜10 は言葉にそろえ（2 = दुई）、数字に付いた語尾は離す
+    （11मा = 11 मा）。どちらで書いてもアプリでは同じ意味なので、誤りに数えない。"""
+    one = {str(v): w for w, v in reversed(SMALL)} | {'दश': 'दस'}
+    return ' '.join(one.get(w, w) for w in normalize(apart(text)).split())
+
+
+def normalize(text):
+    """失敗しても例外を出さず、元の文を返す（アプリと同じ）。"""
+    if not text:
+        return text
+    try:
+        return _normalize(text)
+    except (ArithmeticError, ValueError, RecursionError):
+        return text
+
+
+def _word_char(c):
+    return ('\u0900' <= c <= '\u097F' and c not in '\u0964\u0965') or '0' <= c <= '9'
+
+
+def _isd(c):
+    return '0' <= c <= '9'
+
+
+def _digits(s):
+    return ''.join(chr(ord('0') + ord(c) - ord('०')) if '०' <= c <= '९' else c for c in s if c not in '\u200c\u200d')
+
+
+def _all_digits(t):
+    return bool(t) and all(_isd(c) for c in t)
+
+
+def _number(t):
+    if t in NUM:
+        return Decimal(NUM[t])
+    if len(t) > 15:
+        return None
+    if '.' not in t:
+        return Decimal(t) if len(t) <= 12 and _all_digits(t) else None
+    a, b = t.split('.', 1)
+    return Decimal(t) if _all_digits(a) and _all_digits(b) else None
+
+
+def _scale(t):
+    return SCALE_VALUES[SCALE_WORDS.index(t)] if t in SCALE_WORDS else 0
+
+
+def _attached_number(t):
+    for u in SCALE_WORDS:
+        if t.endswith(u) and len(t) > len(u):
+            return _number(t[:-len(u)])
+    return None
+
+
+def _attached_scale(t):
+    for u, v in zip(SCALE_WORDS, SCALE_VALUES):
+        if t.endswith(u):
+            return v
+    return 0
+
+
+def _quarters(t):
+    return {'सवा': 1, 'साढे': 2, 'साढ़े': 2, 'पौने': -1}.get(t, 0)
+
+
+def _half(t):
+    return Decimal('1.5') if t == 'डेढ' else Decimal('2.5') if t in ('अढाई', 'अढाइ') else None
+
+
+def _unit_or_scale(t):
+    return t is not None and (_scale(t) > 0 or any(t.startswith(u) for u in UNITS))
+
+
+HOURS, MEASURES, QUARTER = ('घण्टा', 'घन्टा', 'घंटा'), ('किलो', 'लिटर', 'मिटर', 'ग्राम', 'केजी', 'डिग्री'), Decimal('0.25')
+PRESSURE, POINT = ('रक्तचाप', 'प्रेसर', 'बिपी', 'बीपी'), ('दशमलव', 'पोइन्ट', 'प्वाइन्ट', 'पोइण्ट')
+
+
+def _quarter(n, q, unit):
+    """सवा दुई घण्टा -> 2 घण्टा 15 मिनेट、सवा दुई किलो -> 2.25 किलो、साढे सैंतीस डिग्री -> 37.5 डिग्री（半分は体温だけ）。"""
+    hs = _whole(n)
+    if unit is None or hs is None or len(hs) > 3 or n <= 0 or (q == 2 and not unit.startswith('डिग्री')):
+        return None
+    for h in HOURS:
+        if unit.startswith(h):
+            m = int(hs) * 60 + q * 15
+            return (f'{m // 60} {h} ' if m >= 60 else '') + f'{m % 60} मिनेट' + unit[len(h):]
+    if unit.startswith(MEASURES):
+        return f"{format((n + QUARTER * q).normalize(), 'f')} {unit}"
+    return None
+
+
+def _at(tok, joined, k):
+    """空白だけをはさんで前の語に続く語。無ければ空。"""
+    return tok[k] if 0 < k < len(tok) and joined[k] else ''
+
+
+def _small(tok, joined, k):
+    """語 k から始まる 3 けたまでの整数（एक सय चालीस = 140）と、その最後の語の番号。無ければ (-1, -1)。"""
+    if k >= len(tok) or (k > 0 and not joined[k]):
+        return -1, -1
+    end = [-1]
+    known = _number(tok[k])
+    r = None if known is None and _attached_number(tok[k]) is None else _big(tok, joined, k, None, end)
+    if r is None:
+        if end[0] >= k or known is None:
+            return -1, -1
+        r, end[0] = _whole(known), k
+    return (-1, -1) if r is None or len(r) > 3 else (int(r), end[0])
+
+
+def _phrase(tok, joined, k, pressure):
+    """モデルが読みちがえる数の言い方（語 k から）。(書き直し, 最後の語の番号)、無ければ None。"""
+    n1 = _at(tok, joined, k + 1)
+    if tok[k] == 'आधा' and n1.startswith('लिटर'):
+        return '500 मिलिलिटर' + n1[len('लिटर'):], k + 1
+    a, e = _small(tok, joined, k)
+    if a < 0:
+        return None
+    u, u2 = _at(tok, joined, e + 1), _at(tok, joined, e + 2)
+    if a <= 10 and u.startswith(('तारिख', 'गते')):
+        return str(a), e
+    if a < 10 and u.startswith(('चौथाइ', 'चौथाई', 'तिहाइ', 'तिहाई')):
+        of = 4 if u.startswith('चौ') else 3
+        return None if a >= of else (f'{a}/{of}' + u[len('चौथाइ' if of == 4 else 'तिहाइ'):], e + 1)
+    if u in POINT:  # अठतीस दशमलव दुई -> 38.2
+        f = _number(u2) if u2 else None
+        fs = None if f is None else _whole(f)
+        return None if fs is None or len(fs) > 2 else (f'{a}.{fs}', e + 2)
+    if u == 'बज्न' and 1 <= a <= 24:  # आठ बज्न दस मिनेट बाँकी -> 7:50 बजे
+        m, z = _small(tok, joined, e + 2)
+        if not 1 <= m <= 59 or not _at(tok, joined, z + 1).startswith('मिनेट') or _at(tok, joined, z + 2) != 'बाँकी':
+            return None
+        return f'{12 if a == 1 else a - 1}:{60 - m:02d} बजे', z + 2
+    if pressure and 60 <= a <= 260:  # 血圧の話のとき: एक सय चालीस नब्बे -> 140/90
+        low, z = _small(tok, joined, e + 2 if u in ('बाइ', 'बाई', 'बाय') else e + 1)
+        if low < 30 or low >= a or low > 160 or _unit_or_scale(_at(tok, joined, z + 1)):
+            return None
+        return f'{a}/{low}', z
+    return None
+
+
+def _whole(v):
+    s = v.normalize()
+    return format(s, 'f') if s == s.to_integral_value() else None
+
+
+def _big(tok, joined, at, first, last):
+    total = cur = Decimal(0)
+    last_big = float('inf')
+    hundred = units = last_num = False
+    scales, end = 0, at
+    last[0] = -1
+    for k in range(at, len(tok)):
+        if k > at and not joined[k]:
+            break
+        t = tok[k]
+        sc = _scale(t)
+        if sc == 0:
+            v = first if (k == at and first is not None) else _number(t)
+            attached = 0
+            if v is None:
+                v = _attached_number(t)
+                if v is None:
+                    break
+                attached = _attached_scale(t)
+            if last_num:
+                break
+            if k > at and t == 'छ' and not _unit_or_scale(tok[k + 1] if k + 1 < len(tok) and joined[k + 1] else None):
+                break  # सुगर दुई सय छ = 200 です（206 ではない）
+            if cur != 0:
+                if not hundred or units or v >= HUNDRED:
+                    break
+                cur += v
+                units = True
+            else:
+                cur = v
+            last_num = True
+            end = k
+            if attached == 0:
+                continue
+            sc = attached
+        if cur <= 0:
+            ok = False
+        elif sc == 100:
+            ok = not hundred and cur < HUNDRED
+        else:
+            ok = sc < last_big
+        if not ok:
+            last[0] = k
+            return None
+        if sc == 100:
+            cur *= HUNDRED
+            hundred, units = True, False
+        else:
+            total += cur * sc
+            cur = Decimal(0)
+            last_big, hundred, units = sc, False, False
+        last_num = False
+        scales += 1
+        end = k
+    if scales == 0:
+        return None
+    s = total + cur
+    last[0] = end
+    return _whole(s) if 0 < s < LIMIT else None
+
+
+def _normalize(text):
+    s = _digits(text)
+    n = len(s)
+    spans = []
+    i = 0
+    while i < n:
+        if not _word_char(s[i]):
+            i += 1
+            continue
+        j = i
+        while j < n and (_word_char(s[j]) or (s[j] == '.' and j + 1 < n and _isd(s[j - 1]) and _isd(s[j + 1]))):
+            j += 1
+        spans.append((i, j))
+        i = j
+    w = len(spans)
+    tok = [s[a:b] for a, b in spans]
+    joined = [False] + [s[spans[k - 1][1]:spans[k][0]].isspace() or spans[k - 1][1] == spans[k][0] for k in range(1, w)]
+    repl, run_end, last = [None] * w, [0] * w, [0]
+    pressure = any(t.startswith(PRESSURE) for t in tok)
+    k = 0
+    while k < w:
+        nxt = tok[k + 1] if k + 1 < w and joined[k + 1] else None
+        ph = _phrase(tok, joined, k, pressure)
+        if ph is not None:
+            repl[k], run_end[k] = ph
+            k = ph[1] + 1
+            continue
+        q, half = _quarters(tok[k]), _half(tok[k])
+        if nxt is not None and _number(nxt) is None and (q in (1, -1) or tok[k] == 'पौन'):   # 自分の数が無い: सवा घण्टा = 1 と 4 分の 1、पौन किलो = 4 分の 3、सवा सय = 125
+            r = _quarter(Decimal(1), 1 if q == 1 else -1, nxt)
+            last[0] = k + 1
+            if r is None and q == 1 and _scale(nxt) > 0:
+                r = _big(tok, joined, k, Decimal(1) + QUARTER, last)
+            if r is not None:
+                repl[k], run_end[k] = r, last[0]
+                k = last[0]
+            k += 1
+            continue
+        if q or half is not None:
+            num_at = k + 1 if q else k
+            v = (_number(nxt) if nxt is not None else None) if q else half
+            if v is None:
+                k += 1
+                continue
+            after = tok[num_at + 1] if num_at + 1 < w and joined[num_at + 1] else None
+            if after is not None and after.startswith('बजे'):
+                r = None
+                if not q:
+                    r = f'{int(half)}:30'
+                else:
+                    hs = _whole(v)
+                    h = int(hs) if hs is not None and len(hs) <= 2 else -1
+                    if 1 <= h <= 24:
+                        r = f'{h}:15' if q == 1 else f'{h}:30' if q == 2 else f'{12 if h == 1 else h - 1}:45'
+                if r is not None:
+                    repl[k], run_end[k] = r, num_at
+                k = num_at + 1
+                continue
+            part = _quarter(v if q else Decimal(int(half)), q or 2, after)   # डेढ = 1 と 4 分の 2
+            if part is not None:
+                repl[k], run_end[k] = part, num_at + 1
+                k = num_at + 2
+                continue
+            first = v + Decimal(q) / 4 if q else v
+            r = _big(tok, joined, num_at, first, last)
+            if r is not None:
+                repl[k], run_end[k] = r, last[0]
+            k = max(num_at, last[0]) + 1
+            continue
+        if _number(tok[k]) is None and _attached_number(tok[k]) is None:
+            k += 1
+            continue
+        last[0] = -1
+        r = _big(tok, joined, k, None, last)
+        if r is not None:
+            repl[k], run_end[k] = r, last[0]
+            k = last[0] + 1
+            continue
+        if last[0] >= k:
+            k = last[0] + 1
+            continue
+        if tok[k] not in WORD_11_99 or (tok[k] == 'सत्र' and not _unit_or_scale(nxt)):
+            k += 1
+            continue
+        repl[k], run_end[k] = str(NUM[tok[k]]), k
+        k += 1
+    out, pos, k = [], 0, 0
+    while k < w:
+        if repl[k] is None:
+            k += 1
+            continue
+        out.append(s[pos:spans[k][0]] + repl[k])
+        pos = spans[run_end[k]][1]
+        k = run_end[k] + 1
+    out.append(s[pos:])
+    return ''.join(out)

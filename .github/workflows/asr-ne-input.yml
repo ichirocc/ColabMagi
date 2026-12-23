@@ -1,0 +1,56 @@
+# 短い声を、公開したネパール語のモデルにどう渡すといちばん正しく書けるか（足す無音の形、何も書かないときの書き直し）を比べる。学習はしない。中身は asr/ne_input.py。
+# 記録に出すのは数だけ。試験の音（一部は非公開）と、文字にした結果は、機械の外へ出さない。
+name: 短い声のモデルへの渡し方を比べる
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']
+    paths: ['asr/ne_input.py', '.github/workflows/asr-ne-input.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: asr-ne-input
+  cancel-in-progress: true
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: 試験の音を取る
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+        run: |
+          pip install -q numpy scipy soundfile onnxruntime kaggle six
+          sleep $((${{ matrix.shard }} * 4))
+          python3 asr/kaggle_asr.py fetch-output magi-asr-ne-rl rl manifests/eval_noise.jsonl > rl.log 2>&1 || { tail -c 300 rl.log; exit 1; }
+          python3 -m asr.whisper_app prep --shard ${{ matrix.shard }}/10 --out d --rl rl && rm -rf rl
+      - run: time python3 -u -m asr.ne_input run --data d --out i${{ matrix.shard }}.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: i${{ matrix.shard }}
+          path: i${{ matrix.shard }}.json
+
+  report:
+    needs: run
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: i*
+          merge-multiple: true
+          path: parts
+      - run: pip install -q numpy scipy soundfile && python3 -m asr.ne_input report parts/i*.json

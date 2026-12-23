@@ -1,0 +1,65 @@
+# 仕上げの段の小さな試し学習を、無料の CPU の機械で、やり方ごとに同時にする（asr/pilot_cpu.py の説明）。
+# いまの問い: 数の学び直し（s3n。正解文の数の書き方を直し、数を言う声を足す）で、数が正しくなり、ほかが悪くならないか。
+#   本番は 2 周・1 回 360 秒ぶん。ここでは量を 1 割もない大きさにするので、本番と同じ学習率と、動く量が本番に近くなる高めの学習率の 2 通り
+#   （前の問い: 12-23 朝の、3a の学習率 3 通り = 実行 51152903869 / 12-23 昼の、報酬の段の新しい式と前の式 = 実行 51218302646）
+# データと重みは Kaggle の非公開の場所から読むだけ。記録に出すのは数字だけ（文は出さない）。モデルは残さない。
+# 起動: asr/PILOT（1 行目 = 出発点にする重みの名前。model = いま採用中、before_s3b = 3b の前）を書き換えて push
+name: 音声の小さな試し学習（CPU）
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']
+    paths: ['asr/PILOT']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: asr-pilot
+  cancel-in-progress: true
+
+jobs:
+  pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {way: 本番と同じ学習率, enc: '3e-5', head: '1e-4'}
+          - {way: 高めの学習率, enc: '1e-4', head: '3e-4'}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: 場所と部品
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL
+          sudo swapoff -a; sudo rm -f /mnt/swapfile /swapfile; sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
+          pip install -q kaggle six --extra-index-url https://download.pytorch.org/whl/cpu torch==2.9.1+cpu torchaudio==2.9.1+cpu "nemo_toolkit[asr]==3.0.0" soundfile scipy "piper-tts>=1.7"
+          nproc; lscpu | grep 'Model name'; free -g; df -h / | cat
+      - name: データを取る
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+        run: |
+          python3 asr/num_data.py --out /tmp/in/num --limit 450 > /tmp/num.log 2>&1 &   # 数を言う声は、本番のデータができるのを待たず、ここで少しだけ作る
+          python3 asr/kaggle_asr.py fetch-output magi-asr-ne-data /tmp/in/data prep_report.json
+          python3 asr/kaggle_asr.py fetch-output magi-asr-ne-rl /tmp/in/rl rl_report.json
+          python3 asr/kaggle_asr.py fetch-output magi-asr-ne-extra /tmp/in/extra extra_report.json
+          wait; tail -1 /tmp/num.log | cut -c1-600
+          test -f /tmp/in/num/count/count_report.json
+          du -sh /tmp/in/*; df -h / | cat
+          python3 -c "import json; c = json.load(open('/tmp/in/rl/rl_report.json')); print(c['finished'], c['counts'])"
+      - name: 試し学習
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+          ASR_BASE: indic
+          ASR_LABEL_FIX: /tmp/label_fix.json
+        run: |
+          python3 asr/label_fix.py --out /tmp/label_fix.json | tail -3 | cut -c1-200   # 保存済みの正解の直し表（本番の学習と同じ）
+          echo "== ${{ matrix.way }}"
+          python3 -u asr/pilot_cpu.py --stage s3n --weights "$(head -1 asr/PILOT)" --lr-enc ${{ matrix.enc }} --lr-head ${{ matrix.head }} --limit 1500 --eval-limit 300 \
+            --more '--warmup 60' --data /tmp/in/data --rl /tmp/in/rl --extra /tmp/in/extra --count /tmp/in/num/count

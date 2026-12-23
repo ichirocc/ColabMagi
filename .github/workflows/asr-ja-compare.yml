@@ -1,0 +1,81 @@
+# 日本語の認識モデルを公開の音声で比べる（アプリの今のモデル Parakeet_ja_v4 と、入れ替え候補）。無料の CPU だけ。中身は asr/ja_compare.py。
+name: 日本語の認識モデルを比べる
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']
+    paths: ['asr/ja_compare.py', '.github/workflows/asr-ja-compare.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: asr-ja-compare
+  cancel-in-progress: true
+
+env:
+  EV: ja-ev-v1        # 評価の音声の作り方を変えたら番号を上げる
+
+jobs:
+  prep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - id: c
+        uses: actions/cache@v4      # 公開コーパスの音声（非商用の条件つき）。次のジョブへ渡すだけで、成果物として配らない
+        with:
+          path: ev
+          key: ${{ env.EV }}
+      - if: steps.c.outputs.cache-hit != 'true'
+        run: |
+          pip install -q numpy soundfile
+          python3 -u -m asr.ja_compare prep --out ev
+  run:
+    needs: prep
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        model: [parakeet, haas, kanaria]
+        k: [0, 1, 2]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/cache/restore@v4
+        with:
+          path: ev
+          key: ${{ env.EV }}
+          fail-on-cache-miss: true
+      - run: |
+          pip install -q numpy soundfile scipy onnxruntime onnx kaldi-native-fbank sherpa-onnx
+          python3 -u -m asr.ja_compare run --ev ev --model ${{ matrix.model }} --shard ${{ matrix.k }}/3 --out res-${{ matrix.model }}-${{ matrix.k }}.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: res-${{ matrix.model }}-${{ matrix.k }}
+          path: res-*.json
+          retention-days: 7
+  report:
+    needs: run
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/cache/restore@v4
+        with:
+          path: ev
+          key: ${{ env.EV }}
+          fail-on-cache-miss: true
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: res-*
+          merge-multiple: true
+      - run: |
+          pip install -q numpy soundfile "jacer @ git+https://github.com/third-intelligence/jacer@v1.2.0"
+          python3 -u -m asr.ja_compare report --ev ev res-*.json

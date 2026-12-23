@@ -1,0 +1,59 @@
+# Google が配っている Colab の公開イメージ（Colab の機械と同じ中身）の中で、音声の学習の部品が入って動き出すかを確かめる。
+# GPU は無いので、確かめるのは部品の組み合わせ・損失の計算・学習の始めから保存と再開まで（asr/colab_env_check.py の説明）。
+name: Colab と同じ中身で音声の学習が始まるか
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']
+    paths: ['asr/colab_env_check.py', 'asr/train_asr.py', 'asr/tdt_loss.py', '.github/workflows/asr-colab-env.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:   # 直した版を入れたら、前の版の確認は止める
+  group: asr-colab-env
+  cancel-in-progress: true
+
+env:
+  IMAGE: us-docker.pkg.dev/colab-images/public/runtime:latest
+
+jobs:
+  env:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {start: 音声だけ, base: nvidia}
+          - {start: 翻訳のあとに続けて, base: nvidia}
+          - {start: 音声だけ, base: indic}   # 元モデルをネパール語のモデルに替えたとき（asr/BASE）
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: claude/project-thread-uqmpqm   # 翻訳の Colab のコード（部品の入れ方と戻し方を同じにする）
+          path: translation
+      - name: 空きを作る（イメージは約 20GB、開くとその 2〜3 倍）
+        run: |
+          df -h / /mnt | cat
+          sudo systemctl stop docker docker.socket containerd
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache /usr/share/swift /usr/local/share/powershell /usr/local/share/chromium /opt/az /usr/share/miniconda /usr/local/julia* &
+          sudo rm -rf /var/lib/docker /var/lib/containerd &
+          wait
+          root=$(df --output=avail / | tail -1); mnt=$(df --output=avail /mnt | tail -1)
+          if [ "$mnt" -gt "$root" ]; then
+            sudo mkdir -p /mnt/docker /mnt/containerd
+            sudo ln -s /mnt/docker /var/lib/docker; sudo ln -s /mnt/containerd /var/lib/containerd
+          fi
+          sudo systemctl start containerd docker
+          df -h / /mnt | cat
+      - name: Colab のイメージを取る
+        run: |
+          time docker pull -q "$IMAGE"
+          docker image inspect "$IMAGE" --format '{{.Created}} {{.Size}} {{json .Config.Entrypoint}}'
+          df -h / /mnt | cat
+      - name: 部品を入れて、学習の始めから保存と再開まで
+        run: |
+          docker run --rm --shm-size=4g --entrypoint /bin/bash -e ASR_BASE=${{ matrix.base }} -v "$PWD:/content/asr_code/ColabMagi" -w /content "$IMAGE" -lc \
+            'python3 --version; df -h /content | tail -1; ls -d /usr/local/cuda* 2>/dev/null; cat /etc/os-release | head -2; python3 -u /content/asr_code/ColabMagi/asr/colab_env_check.py ${{ matrix.start != '音声だけ' && '--after /content/asr_code/ColabMagi/translation' || '' }}'

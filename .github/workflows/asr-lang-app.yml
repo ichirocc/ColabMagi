@@ -16,7 +16,21 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  voices:      # 日本語の評価の音声（asr-ja-compare.yml と同じもの。公開の会話と雑音で、非商用の条件つき。次のジョブへ渡すだけで、配らない）
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - id: c
+        uses: actions/cache@v4
+        with:
+          path: ev
+          key: ja-ev-v1
+      - if: steps.c.outputs.cache-hit != 'true'
+        run: pip install -q numpy soundfile && python3 -u -m asr.ja_compare prep --out ev && du -sh ev
+
   run:
+    needs: voices
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     strategy:
@@ -31,7 +45,7 @@ jobs:
       - uses: actions/cache/restore@v4
         with:
           path: ev
-          key: ja-ev-v1       # asr-ja-compare.yml が作った日本語の評価の音声
+          key: ja-ev-v1
           fail-on-cache-miss: true
       - name: 準備
         env:

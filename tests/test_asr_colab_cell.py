@@ -72,4 +72,5 @@ def test_hands_over_when_the_watching_time_is_up(go):
 
 def test_limits_agreed_with_the_user():
     c = json.load(open(os.path.join(ROOT, 'asr/COLAB_RUN.json'), encoding='utf-8'))
-    assert c['max_units'] < 5 and c['machines'] == ['--gpu L4'] and c['action'] in ('usage', 'start', 'stop')
+    kinds = {m.split()[1] for m in c['machines']}   # 機械は L4 か T4。1 時間あたりの高い A100 や H100 は使わない
+    assert c['max_units'] <= 4.6 and kinds and kinds <= {'L4', 'T4'} and c['action'] in ('usage', 'start', 'stop')

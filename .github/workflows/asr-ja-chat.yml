@@ -3,7 +3,7 @@ name: ふだんの会話を機械の声にして、日本語の認識を測る
 on:
   push:
     branches: ['claude/project-thread-eqbu74']
-    paths: ['asr/ja_chat.py', '.github/workflows/asr-ja-chat.yml']
+    paths: ['asr/ja_chat.py', 'asr/app_terms/sound_guard.txt', '.github/workflows/asr-ja-chat.yml']
   workflow_dispatch:
 
 permissions:

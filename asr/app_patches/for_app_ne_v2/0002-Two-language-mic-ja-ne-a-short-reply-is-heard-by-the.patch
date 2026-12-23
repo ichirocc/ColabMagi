@@ -1,0 +1,111 @@
+From 01c59260745f802872a522ce94bc6362f1d6c39f Mon Sep 17 00:00:00 2001
+From: ColabMagi <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 17:25:51 +0000
+Subject: [PATCH] Two-language mic (ja + ne): a short reply is heard by the
+ Nepali model too
+
+The Japanese model writes one in six short Nepali replies and spoken numbers (up to about 1.2 s of voice) as a short Japanese
+word and is sure of it. When its score for such a part is below -0.06, the Nepali model hears the part too, and its text is
+taken unless it scores more than 0.25 less. Longer parts and clear Japanese are taken at once, as before.
+
+Measured on 5,348 clips (ColabMagi asr/lang_app.py) with the second version of the Nepali model; the lines were chosen on one
+half of the clips, the Nepali figures are from the other: single spoken numbers told Nepali 72 -> 83%, single short words
+74 -> 80%, conversation 86 -> 88%, care sentences 95 -> 97%. Japanese parts taken as Nepali: 5 -> 9 of 1,691. 0.03 s more per
+Japanese part on average. With the first version of the model the gain is the same.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01RWR1fsRXEzEM3KutrkroTV
+---
+ .../neural_networks/voice/PhraseSplit.java    | 12 ++++++++++++
+ .../neural_networks/voice/Recognizer.java     | 19 +++++++++++--------
+ .../voice/PhraseSplitTest.java                |  5 +++++
+ 3 files changed, 28 insertions(+), 8 deletions(-)
+
+diff --git a/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/PhraseSplit.java b/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/PhraseSplit.java
+index 61ba74ac..40f1fa5d 100644
+--- a/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/PhraseSplit.java
++++ b/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/PhraseSplit.java
+@@ -79,6 +79,18 @@ public final class PhraseSplit {
+         return speechReads >= 0 && speechReads <= DUAL_EMPTY_MAX_SPEECH_READS;
+     }
+ 
++    /** a Japanese and Nepali part with at most this many speech reads (~120 ms each): one or two words */
++    static final int DUAL_SHORT_MAX_SPEECH_READS = 10;
++    /** the Japanese model writes one in six short Nepali replies and numbers as a short Japanese word and is sure of it. For
++     *  most of them its score is below this, for Japanese only in a quarter of the short parts (ColabMagi asr/lang_app.py) */
++    static final double DUAL_SHORT_ASK_BELOW = -0.06;
++    /** the Nepali text of such a part is taken when it scores at most this much less than the Japanese one */
++    static final double DUAL_SHORT_BEHIND = 0.25;
++    /** whether the Nepali model hears a part the Japanese model is sure of too (speechReads -1: unknown, no) */
++    public static boolean askNepaliWhenShort(int speechReads, double jaScore) {
++        return speechReads >= 0 && speechReads <= DUAL_SHORT_MAX_SPEECH_READS && jaScore < DUAL_SHORT_ASK_BELOW;
++    }
++
+     public static boolean skipWhisperAfterEmpty(int voicedReads, double maxVoicing, int speechReads) {
+         return skipWhisperAfterEmpty(voicedReads, maxVoicing) || (speechReads >= 0 && speechReads <= WHISPER_SKIP_MAX_SPEECH_READS);
+     }
+diff --git a/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/Recognizer.java b/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/Recognizer.java
+index 3f471ce7..21588b66 100644
+--- a/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/Recognizer.java
++++ b/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/Recognizer.java
+@@ -2183,14 +2183,14 @@ public class Recognizer extends NeuralNetworkApi {
+ 
+     /**
+      * Setting parakeetNeFirstDual: the Nepali model hears a Japanese and Nepali part the Japanese model is not sure of
+-     * (ParakeetNe.ASK_BELOW), before the built-in Whisper compares its two rows. It is trained to write nothing for Japanese
+-     * speech and noise, so what it writes is Nepali speech and is the result; when it writes nothing the part is not Nepali:
+-     * the Japanese text is taken as before, or Whisper's Japanese row decides alone (notNepali). When it is unsure
+-     * (ParakeetNe.TAKE_FROM) all goes on as before. Only beside Japanese: what it writes for speech in a third language is
+-     * not known.
++     * (ParakeetNe.ASK_BELOW; a short part: PhraseSplit.askNepaliWhenShort), before the built-in Whisper compares its two rows.
++     * It is trained to write nothing for Japanese speech and noise, so what it writes is Nepali speech and is the result; when
++     * it writes nothing the part is not Nepali: the Japanese text is taken as before, or Whisper's Japanese row decides alone
++     * (notNepali). When its text scores below takeFrom all goes on as before. Only beside Japanese: what it writes for speech
++     * in a third language is not known.
+      * @return whether the part is answered
+      */
+-    private boolean nepaliFirstInDual(DataContainer d) {
++    private boolean nepaliFirstInDual(DataContainer d, double takeFrom) {
+         if (d.nepaliFirst != null || d.neDual || d.languageCode2 == null || d.gen != generation.get()) return false;
+         String one = bareLanguage(d.languageCode), two = bareLanguage(d.languageCode2);
+         boolean first = "ne".equals(one) && "ja".equals(two);
+@@ -2199,7 +2199,7 @@ public class Recognizer extends NeuralNetworkApi {
+         if (r == null) return false;
+         d.nepaliFirst = r;
+         if (r.text.isEmpty()) return false;
+-        if (r.score < ParakeetNe.TAKE_FROM) {
++        if (r.score < takeFrom) {
+             android.util.Log.i(ParakeetNe.TAG, "first (two languages): unsure, not taken at once");
+             return false;
+         }
+@@ -2965,7 +2965,10 @@ public class Recognizer extends NeuralNetworkApi {
+                 + " taken=" + sure);
+         if (ahead != null) logHeardAheadStability(ahead, d, r, sure);   //magi.413
+         //before the rules below: for Nepali the Japanese model writes nothing (a short word) or Japanese it is not very sure of
+-        if ((!sure || r.score < ParakeetNe.ASK_BELOW) && nepaliFirstInDual(d)) return true;
++        if ((!sure || r.score < ParakeetNe.ASK_BELOW) && nepaliFirstInDual(d, ParakeetNe.TAKE_FROM)) return true;
++        //a short Nepali word it writes as a Japanese one, rather sure of it: the text of the Nepali model wins unless it scores clearly less
++        if (sure && PhraseSplit.askNepaliWhenShort(PhraseSplit.partSpeechReads(d.data), r.score)
++                && nepaliFirstInDual(d, r.score - PhraseSplit.DUAL_SHORT_BEHIND)) return true;
+         //neither model wrote anything: nobody spoke, or too unclear for both. Whisper's two rows take the longest of all there and
+         //added little: Japanese for 0.2% of the Japanese parts (all beside loud voices), made-up text for 2% of the parts without
+         //speech (ColabMagi asr/lang_app.py). In compare mode Gemini's text is still weighed against Whisper's
+diff --git a/app/src/test/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/PhraseSplitTest.java b/app/src/test/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/PhraseSplitTest.java
+index 4ee2fb67..aff19d97 100644
+--- a/app/src/test/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/PhraseSplitTest.java
++++ b/app/src/test/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/PhraseSplitTest.java
+@@ -211,6 +211,11 @@ public class PhraseSplitTest {
+             yes(PhraseSplit.emptyShortInDual(6), "magi.399: 13:22:13 (6 reads, Nepali row) not run");
+             yes(!PhraseSplit.emptyShortInDual(56), "magi.399: 56 speech reads still given to Whisper");
+             yes(!PhraseSplit.emptyShortInDual(-1), "magi.399: unknown reads given to Whisper");
++            yes(PhraseSplit.askNepaliWhenShort(4, -0.12), "a short reply the Japanese model is not quite sure of: the Nepali model hears it too");
++            yes(PhraseSplit.askNepaliWhenShort(10, -0.07), "ten speech reads are short");
++            yes(!PhraseSplit.askNepaliWhenShort(11, -0.12), "a longer part: as before");
++            yes(!PhraseSplit.askNepaliWhenShort(4, -0.03), "clear Japanese is taken at once");
++            yes(!PhraseSplit.askNepaliWhenShort(-1, -0.12), "unknown reads: as before");
+             yes(!PhraseSplit.skipWhisperAfterEmpty(1, 0.77, 3), "magi.398: はい with more speech reads still given to Whisper");
+             yes(!PhraseSplit.skipWhisperAfterEmpty(1, 0.77, -1), "magi.398: speech reads unknown: as before");
+             yes(!PhraseSplit.skipWhisperAfterEmpty(5, 0.50), "magi.271: 5 voiced reads given to Whisper");
+-- 
+2.43.0
+

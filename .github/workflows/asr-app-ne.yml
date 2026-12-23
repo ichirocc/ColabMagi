@@ -1,4 +1,4 @@
-# アプリに渡す変更（asr/app_patches/for_app_ne_v2 = ネパール語のモデルを 2 つ目の版にする）を当てて、試験と画面側の組み立てが通るか、
+# アプリに渡す変更（asr/app_patches/for_app_ne_v2 = ネパール語のモデルを 2 つ目の版にする、短い返事を聞き分ける）を当てて、試験と画面側の組み立てが通るか、
 # 公開したモデルをアプリと同じ所から取れるか（まだ公開していなければ、しない）を確かめる。アプリのリポジトリは読むだけ。
 # 前の変更は、for_app_ne が magi.434 に、for_app_ne_first が magi.439 に入った。
 name: アプリに渡す変更（ネパール語の新しいモデル）を当てて確かめる
@@ -46,6 +46,12 @@ jobs:
             javac -encoding UTF-8 -d t/$c $T/$t.java $([ $t = downloader/ModelSourcesTest ] && echo $M/downloader/ModelSources.java) && java -cp t/$c $c | tail -1
           done
           wait
+        shell: bash
+      - name: 聞き分けの決まりの試験（組み立てるファイルの一覧は、アプリの release-build.yml から読む）
+        run: |
+          cd app && mkdir -p j && cp -r app/src/main/resources/. j/
+          javac -nowarn -encoding UTF-8 -d j $(sed -n '/mkdir -p \/tmp\/jtng/,/^ *java /p' .github/workflows/release-build.yml | grep -oE 'app/src/[^ ]+\.java')
+          java -cp j nie.translator.rtranslator.voice_translation.neural_networks.voice.PhraseSplitTest | tail -1
         shell: bash
       - name: 画面側の組み立て
         run: |

@@ -60,8 +60,9 @@ OPTIONAL = {'cpo': {'passes': 2, 'epochs': 2, 'lr': 6e-6, 'ratio': 1.0, 'warm': 
             'ann': {'epochs': 1, 'lr': 1.5e-5, 'ratio': 1.0, 'warm': 0.1, 'wd': 0.02, 'drop': 0.05, 'neft': 0.0, 'clip': 0.5, 'forgot': 1500}}
 # 自分の訳を並べて作る対: 方向ごとに src 文を、1 文 n 通りずつ抽選で訳し、人の訳に近いものを正・遠いものを誤にする。by = 近さの測り方（both / chrf / mx）。
 # 誤が「いまの訳」の対はすべて使い（合わせて most 組まで）、「遠い訳」の対はその far 倍まで足す。val_up = 検証損失の悪化の上限（limits を見よ）。
+# digits = 数字の対も方向ごとにこの組まで足す（written を見よ）。numbers = 訳させる文のうち、数字の入った文から選ぶ割合。
 # temp: いまの本番で試すと（学習用の介護 48 文）、いまの訳より良い訳が見つかる文は 0.6 で 38%、1.0 で 23%（1.0 は崩れた訳が増える）
-RANK = {'src': 3000, 'n': 8, 'temp': 0.6, 'top_p': 0.95, 'seed': 1, 'by': 'both', 'gap': 0.1, 'far': 1.0, 'most': 8000, 'val_up': 0.06}
+RANK = {'src': 3000, 'n': 8, 'temp': 0.6, 'top_p': 0.95, 'seed': 1, 'by': 'both', 'gap': 0.1, 'far': 1.0, 'most': 8000, 'val_up': 0.06, 'digits': 0, 'numbers': 0.0}
 PHASES = ('p1', 'p2', 'cpo', 'ann')
 PAIRS = 16  # CPO の 1 歩で見る組の数（GPU の実効バッチと同じ）
 HOLD_LANES = 4  # 「変えたくない文」を 1 歩に流す量（列の数）
@@ -71,6 +72,8 @@ WEIGHT = {'general': 0.25, 'app': 0.25, 'field': 0.15, 'care': 0.1, 'care_new': 
 # 強化学習の対の「正しい訳」（answers）と文字 3 つ組がこの割合以上重なる問題は、採点に使わない。似た文を学んだ条件だけが得をするため
 # （12-23 の n3: 現場の型の問題が +17.9 に見えたが、似た文のない 48 問では本番と同じだった）
 NEAR = 0.3
+# 数字落ち・禁止の反転（致命）が本番より 1 問多いごとに、総合点から引く点。判定は 1,841 問で本番と並ばないと通らないので、ほかが良くても候補にならない
+FATAL = 0.1
 
 
 def digest(path: str) -> str:
@@ -583,8 +586,8 @@ def merged(v: dict) -> dict:
     return out
 
 
-def ranking(runs: list) -> list:
-    """終わった run の条件を点の高い順に。[(点, run の id, 条件の中身), ...]"""
+def ranking(runs: list, by: str = 'score') -> list:
+    """終わった run の条件を点の高い順に。[(点, run の id, 条件の中身), ...]。by = plain なら、致命の数を引く前の点で並べる。"""
     cands = []
     for rid in runs:
         p = os.path.join(OUT, rid, 'result.json')
@@ -593,7 +596,7 @@ def ranking(runs: list) -> list:
                 x = json.load(f)
             for v in x['run']['variants']:
                 last = [r[v['name']] for r in x['result'].values() if v['name'] in r][-1:]  # その条件の、いちばん後の段の点
-                cands += [(r['score'], rid, v) for r in last]
+                cands += [(r.get(by, r['score']), rid, v) for r in last]
     return sorted(cands, key=lambda c: -c[0])
 
 
@@ -602,7 +605,7 @@ def resolve(run: dict) -> dict:
     条件に from があれば、その条件だけ from の run から選ぶ（例: 一から学んだものと、本番から続けたものの両方を育てる）。"""
     if not run.get('from_best'):
         return run
-    top = ranking(run['from_best'])
+    top = ranking(run['from_best'], run.get('by', 'score'))
     rid, best = top[0][1:] if top else (None, {})
     if top:
         log('ここまでの上位:', ' / '.join(f"{r}/{v['name']} {x:+.2f}" for x, r, v in top[:5]))
@@ -724,13 +727,26 @@ class Session:
             with open(path, encoding='utf-8') as f:
                 x = json.load(f)
             if x.get('graded') == len(self.clean):
+                old = [r for ph in x['result'].values() for r in ph.values() if 'plain' not in r]  # 問題は同じで、致命の数を引いていないころの点
+                for r in old:
+                    r.update(plain=r['score'], score=round(r['score'] - worse(r['fatal'], x['ref']['production']), 3))
+                if old:
+                    with open(path, 'w', encoding='utf-8') as f:
+                        json.dump(x, f, ensure_ascii=False, indent=1)
                 continue
-            log('点を付け直します', x['run']['id'])
-            ref, got = self.reference(), {ph: {} for ph in x['result']}  # 段の順番は変えない（順位は最後の段の点で決まる）
-            for ph in got:
+            saved = {ph: [] for ph in x['result']}  # 段の順番は変えない（順位は最後の段の点で決まる）
+            for ph in saved:
                 for p in glob.glob(os.path.join(os.path.dirname(path), f'preds_{ph}.json')) + glob.glob(os.path.join(os.path.dirname(path), f'preds_{ph}_*.json')):
                     with open(p, encoding='utf-8') as f:
-                        got[ph].update(self.show(self.grade(json.load(f)), ref['production']))
+                        saved[ph].append(json.load(f))
+            if any(len(y) != len(self.dev) for ps in saved.values() for q in ps for v in q.values() for y in v.values()):
+                log('⚠️ 開発用の問題を増やす前の run なので、点はそのまま', x['run']['id'])
+                continue
+            log('点を付け直します', x['run']['id'])
+            ref, got = self.reference(), {ph: {} for ph in saved}
+            for ph, ps in saved.items():
+                for q in ps:
+                    got[ph].update(self.show(self.grade(q), ref['production']))
             x.update(result=got, ref=ref, graded=len(self.clean))
             with open(path, 'w', encoding='utf-8') as f:
                 json.dump(x, f, ensure_ascii=False, indent=1)
@@ -752,14 +768,16 @@ class Session:
 
     def show(self, res: dict, ref: dict) -> dict:
         """本番（ref）との差を 1 行ずつ。総合 = 文字の近さと意味の近さの平均。どちらもセットごとの点の重みつき平均（WEIGHT）を 2 つの見方で平均したもので、
-        意味の近さは採点モデルの 1 点を 10 点とみる（良い方向をプラスにする）。型 = 現場の誤りの型の問題のうち、誤った訳より正しい訳に近い数。"""
+        意味の近さは採点モデルの 1 点を 10 点とみる（良い方向をプラスにする）。型 = 現場の誤りの型の問題のうち、誤った訳より正しい訳に近い数。
+        順位に使う点（score）は、総合（plain）から、本番より多い致命の数の分（FATAL）を引いたもの。"""
         out, whole = {}, lambda d: sum(sum(WEIGHT[s] * x for s, x in v.items()) / sum(WEIGHT[s] for s in v) for v in d.values()) / len(d)
         for n, r in res.items():
             d = {f: {s: round(r[f]['mean'][s] - ref[f]['mean'][s], 2) for s in r[f]['mean']} for f in r}
             m = {f: {s: round(10 * (ref[f]['mx'][s] - x), 2) for s, x in r[f]['mx'].items()} for f in r if 'mx' in r[f] and 'mx' in ref[f]}
             a, b = whole(d), whole(m) if len(m) == len(d) else None
-            out[n] = {'diff': d, 'mx': m, 'score': round(a if b is None else (a + b) / 2, 3), 'chrf': round(a, 3), 'fatal': {f: r[f]['fatal'] for f in r}}
-            log(f"  {n:22} 総合 {out[n]['score']:+.2f}（文字 {a:+.2f} 意味 {'なし' if b is None else f'{b:+.2f}'}）| " + ' | '.join(
+            plain, fatal = a if b is None else (a + b) / 2, {f: r[f]['fatal'] for f in r}
+            out[n] = {'diff': d, 'mx': m, 'score': round(plain - worse(fatal, ref), 3), 'plain': round(plain, 3), 'chrf': round(a, 3), 'fatal': fatal}
+            log(f"  {n:22} 総合 {plain:+.2f}（文字 {a:+.2f} 意味 {'なし' if b is None else f'{b:+.2f}'}）| " + ' | '.join(
                 f'{f} ' + ' '.join(f'{s} {x:+.2f}' + (f'/{m[f][s]:+.2f}' if f in m else '') for s, x in v.items()) + f" 致命 {r[f]['fatal']} 型 {r[f]['right']}" for f, v in d.items()))
         return out
 
@@ -892,8 +910,9 @@ class Session:
                 out[i] = text_of(self.tok, g)
         return out
 
-    def draw_sources(self, per_dir: int, seed: int) -> list:
-        """自分の訳を並べるための学習用の文。方向ごとに per_dir 文: 人の一般文 5 割・介護と会話 3 割 5 分・TED 1 割 5 分（足りなければほかで埋める）。"""
+    def draw_sources(self, per_dir: int, seed: int, numbers: float = 0.0) -> list:
+        """自分の訳を並べるための学習用の文。方向ごとに per_dir 文: 人の一般文 5 割・介護と会話 3 割 5 分・TED 1 割 5 分（足りなければほかで埋める）。
+        numbers > 0 なら、その割合は、種類を問わず数字の入った文から先に選ぶ。"""
         by = {}
         for r in self.rows['big'] + self.rows['p2']:
             if 12 <= len(r['source']) <= 200 and len(r['target']) >= 6:
@@ -902,9 +921,13 @@ class Session:
         out = []
         for _, kinds in sorted(by.items()):
             qs = {k: sorted(v.values(), key=lambda r: hashlib.md5((f'rank{seed}' + r['source']).encode('utf-8')).hexdigest()) for k, v in kinds.items()}
-            got = [r for k, w in (('human', 0.5), ('care', 0.35), ('ted', 0.15)) for r in qs.get(k, [])[:int(per_dir * w)]]
-            rest = [r for k, w in (('human', 0.5), ('care', 0.35), ('ted', 0.15)) for r in qs.get(k, [])[int(per_dir * w):]]
-            out += got + rest[:per_dir - len(got)]
+            first = [r for q in qs.values() for r in q if re.search('[0-9]', r['source'])]
+            first = sorted(first, key=lambda r: hashlib.md5((f'rank{seed}' + r['source']).encode('utf-8')).hexdigest())[:int(per_dir * numbers)]
+            m, used = per_dir - len(first), {id(r) for r in first}
+            qs = {k: [r for r in q if id(r) not in used] for k, q in qs.items()}
+            got = [r for k, w in (('human', 0.5), ('care', 0.35), ('ted', 0.15)) for r in qs.get(k, [])[:int(m * w)]]
+            rest = [r for k, w in (('human', 0.5), ('care', 0.35), ('ted', 0.15)) for r in qs.get(k, [])[int(m * w):]]
+            out += first + got + rest[:m - len(got)]
         return out
 
     def judge(self, trios: list) -> list:
@@ -932,24 +955,28 @@ class Session:
     def drawn(self, lora: dict, form: str, how: dict) -> list:
         """学習用の文を、いまの重みに訳させる（貪欲 1 つ ＋ 抽選 n 通り）。戻り値 = [(行, [(訳, chrF++, 採点モデルの点, 決まりに反するか), ...]), ...]。先頭が貪欲。"""
         P, t = self.P, time.time()
-        rows = self.draw_sources(int(how['src']), int(how['seed']))
+        rows = self.draw_sources(int(how['src']), int(how['seed']), float(how['numbers']))
         f = lambda r: form if form != 'mix' else ('app', 'train')[int(hashlib.md5(r['source'].encode('utf-8')).hexdigest()[:8], 16) % 2]
         ps = [self.enc.prefix(r, f(r), True) for r in rows]
         n = int(how['n'])
         ys = [self.translate_all(lora, ps)]
         many = self.translate_all(lora, ps * n, (float(how['temp']), float(how['top_p']), int(how['seed'])))
         ys += [many[k * len(ps):(k + 1) * len(ps)] for k in range(n)]
-        sb, inv = P._import_sacrebleu(), self.cfg.get('audit_inversion_rules', [])
+        sb = P._import_sacrebleu()
         uniq = [(i, y) for i in range(len(rows)) for y in dict.fromkeys(z[i] for z in ys) if y]
         log(f'[rank] {len(rows)} 文 × {n} 通り → 違う訳 {len(uniq)} | {time.time() - t:.0f} 秒')
         mx = self.judge([(rows[i]['source'], y, rows[i]['target']) for i, y in uniq])
         out = [(r, []) for r in rows]
         for (i, y), m in zip(uniq, mx):
             r = rows[i]
-            bad = not self.run.get('rank_any') and bool(P._has_repetition_loop(y) or P._messy_target(r['tgt_lang'], y) or P._faithfulness_issue(
-                r['src_lang'], r['tgt_lang'], r['source'], y, inv))  # rank_any = 手元の試験で、小さなモデルのでたらめな訳からも対を作る
+            bad = not self.run.get('rank_any') and self.broken(r, y)  # rank_any = 手元の試験で、小さなモデルのでたらめな訳からも対を作る
             out[i][1].append((y, sb.sentence_chrf(y, [r['target']], word_order=2).score, m, bad))
         return out
+
+    def broken(self, r: dict, y: str) -> bool:
+        """訳が決まりに反するか: くり返し・別の文字・数字落ち・禁止の反転。"""
+        P = self.P
+        return bool(P._has_repetition_loop(y) or P._messy_target(r['tgt_lang'], y) or P._faithfulness_issue(r['src_lang'], r['tgt_lang'], r['source'], y, self.cfg.get('audit_inversion_rules', [])))
 
     def pairs(self, lora: dict, form: str) -> list:
         """パイプラインの Phase 3 と同じ順番・同じ種で、対照ペア（いまの重みの誤訳・合成・候補集）を作る。"""
@@ -994,6 +1021,18 @@ class Session:
         now, far = (sorted(kinds[k]) for k in ('いまの訳', '遠い訳'))  # 差の大きい順
         rows = [x[2] for x in (now + far[:int(len(now) * float(how['far']))])[:int(how['most'])]]
         log(f"[rank] 対 {len(rows)} 組（いまの訳が誤 {len(now)}・遠い訳が誤 {len(far)} から）方向 {dict(collections.Counter(r['src_lang'] + '>' + r['tgt_lang'] for r in rows))}")
+        return rows + (self.digit_pairs(drawn, int(how['digits'])) if how['digits'] else [])
+
+    def digit_pairs(self, drawn: list, most: int) -> list:
+        """数字を数字のまま書く対（方向ごとに most 組まで）: いまの訳が数字を言葉で書いていれば、数字に直したものを正に。数字で書けていれば、言葉に変えたものを誤に。"""
+        by, fixed = {}, 0
+        for r, hy in drawn:
+            p = written(r['tgt_lang'], r['source'], hy[0][0]) if hy else None
+            if p and (self.run.get('rank_any') or not self.broken(r, p[0])):
+                by.setdefault((r['src_lang'], r['tgt_lang']), []).append((p[1] != hy[0][0], {'src_lang': r['src_lang'], 'tgt_lang': r['tgt_lang'], 'source': r['source'], 'chosen': p[0], 'rejected': p[1], 'domain': 'rank_digits'}))
+                fixed += p[1] == hy[0][0]
+        rows = [x for v in by.values() for _, x in sorted(v, key=lambda t: t[0])[:most]]  # いまの訳が言葉だったものを先に
+        log(f"[rank] 数字の対 {len(rows)} 組（いまの訳が数字を言葉で書いていた文 {fixed}）方向 {dict(collections.Counter(r['src_lang'] + '>' + r['tgt_lang'] for r in rows))}")
         return rows
 
     def pair_ids(self, rows: list, form: str, ep: int) -> list:
@@ -1036,7 +1075,7 @@ class Session:
                     rs = rs + read_jsonl(os.path.join(WORK, MINED))
                 if h['rank'] is not None:
                     how = {**RANK, **h['rank'], **({'src': self.run['rank_src']} if self.run.get('rank_src') else {}), **({'gap': -1} if self.run.get('rank_any') else {})}
-                    rs = rs + self.ranked(once((me, v['form'], *(how[k] for k in ('src', 'n', 'temp', 'top_p', 'seed'))), lambda: self.drawn(l, v['form'], how)), how)
+                    rs = rs + self.ranked(once((me, v['form'], *(how[k] for k in ('src', 'n', 'temp', 'top_p', 'seed', 'numbers'))), lambda: self.drawn(l, v['form'], how)), how)
             rows.append(rs[::max(1, len(rs) // self.run['pairs_max'])] if self.run.get('pairs_max') else rs)  # 手元の試験では対を減らす
         seed = int(cc['seed'])
         hold = []
@@ -1191,6 +1230,39 @@ def best_pair(hyps: list, by: str, gap: float) -> tuple | None:
         if near(top) - near(h) >= gap:
             return top[0], h[0], kind, near(top) - near(h)
     return None
+
+
+# 数字を言葉で書いた形。原文の数字は、訳でも数字で書く（アプリが数字を見くらべて確かめるため）。ne の 6 は छ（「ある」と同じ字）なので入れない
+_NE, _VI = r'\u0900-\u0963\u0966-\u097F', r'\w'
+_JA_UNIT = '(?=人|つ|回|日|時|分|個|杯|枚|錠|本|年|か月|ヶ月|カ月|週|階|名|番|度|キロ|メートル|センチ|歳|冊|台|種類|か所|ヶ所|箇所|倍)'
+NUMBER_WORDS = {
+    'ne': {n: (w, rf'(?<![{_NE}]){w}(?![{_NE}])') for n, w in {1: 'एक', 2: 'दुई', 3: 'तीन', 4: 'चार', 5: 'पाँच', 7: 'सात', 8: 'आठ', 9: 'नौ', 10: 'दश', 12: 'बाह्र', 15: 'पन्ध्र', 20: 'बीस', 30: 'तीस'}.items()},
+    'vi': {n: (w, rf'(?<!{_VI})(?<!(?<!lần )thứ )(?<!mươi )(?<!mười ){w}(?!{_VI}| mươi| trăm| nghìn| ngàn| triệu| tỷ)') for n, w in {2: 'hai', 3: 'ba', 4: 'bốn', 6: 'sáu', 7: 'bảy', 8: 'tám', 9: 'chín', 10: 'mười', 20: 'hai mươi', 30: 'ba mươi'}.items()},
+    'ja': {n: (w, rf'(?<![一二三四五六七八九十百千第]){w}{_JA_UNIT}') for n, w in enumerate('〇一二三四五六七八九十') if n},
+}
+NUMBER_WORDS['vi'][5] = ('năm', rf'(?<!{_VI})(?<!(?<!lần )thứ )(?<!mươi )(?<!mười )(?<!mỗi )(?<!hàng )(?<!nhiều )(?<!một )năm(?!{_VI}| ngoái| nay| sau| trước| tới| qua| mới| \d| mươi| trăm| nghìn| ngàn| triệu| tỷ)')
+
+
+def written(tl: str, source: str, y: str) -> tuple | None:
+    """原文の数字（1 〜 2 けた）について、(数字で書いた訳, 言葉で書いた訳)。y がどちらでもない数を含むとき（落ちている・読めない）と、変えるところが無いときは None。"""
+    import unicodedata
+    shown = lambda n: '(?<![0-9०-९.,:])(?:%d|%s)(?![0-9०-९.,:])' % (n, str(n).translate(str.maketrans('0123456789', '०१२३४५६७८९')))
+    good = bad = y
+    for n in sorted({int(x) for x in re.findall(r'(?<![0-9.,:/-])[0-9]{1,2}(?![0-9.,:/-])', unicodedata.normalize('NFKC', source))}, reverse=True):
+        w, at = NUMBER_WORDS[tl].get(n, (None, None))
+        if re.search(shown(n), y):
+            if w and (tl != 'ja' or re.search(shown(n) + _JA_UNIT, y)):
+                bad = re.sub(shown(n) + (_JA_UNIT if tl == 'ja' else ''), w, bad, count=1)
+        elif w and len(re.findall(at, y)) == 1:
+            good = re.sub(at, str(n), good)
+        else:
+            return None
+    return (good, y) if good != y else (y, bad) if bad != y else None
+
+
+def worse(fatal: dict, ref: dict) -> float:
+    """致命の数が本番（ref）より多い分だけ引く点（2 つの見方の平均）。"""
+    return FATAL * sum(max(0, n - ref[f]['fatal']) for f, n in fatal.items()) / len(fatal)
 
 
 def unlearned(rows: list, gaps, h: dict, seed: int) -> list:

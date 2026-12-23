@@ -271,11 +271,33 @@ def test_scores_of_finished_runs_are_given_again(tmp_path, monkeypatch):
                 (tmp_path / rid / f"preds_{ph}{f'_{i}' if i else ''}.json").write_text(json.dumps({n: same(y)}))
         (tmp_path / rid / 'result.json').write_text(json.dumps({'run': {'id': rid, 'variants': [{'name': n} for n in list(stages.values())[-1]]}, 'ref': {},
                                                                 'result': {ph: {n: {'score': 9.0} for n in names} for ph, names in stages.items()}}))
+    (tmp_path / 'c').mkdir()   # 問題を増やす前の run: 訳の数が合わないので、点はそのまま
+    (tmp_path / 'c' / 'preds_p1.json').write_text(json.dumps({'w': same(bad[:3])}))
+    (tmp_path / 'c' / 'result.json').write_text(json.dumps({'run': {'id': 'c', 'variants': [{'name': 'w'}]}, 'ref': {}, 'result': {'p1': {'w': {'score': -7.0}}}}))
     s.regrade()
+    assert T.ranking(['c'])[0][0] == -7.0
     got = T.ranking(['a', 'b'])
     assert [(r, v['name']) for _, r, v in got] == [('a', 'x'), ('b', 'z'), ('b', 'y')] and got[0][0] == got[1][0] > 0 > got[2][0]
     x = json.loads((tmp_path / 'a' / 'result.json').read_text())
     assert list(x['result']) == ['p1', 'cpo'] and x['graded'] == 2
+
+
+def test_more_lost_numbers_than_production_cost_points(tmp_path, monkeypatch):
+    """数字落ちが本番より多い条件は、ほかが良くても順位を下げる。前の付け方の点は、問題が同じなら、引くだけで直す（何度直しても同じ）。"""
+    monkeypatch.setattr(T, 'OUT', str(tmp_path))
+    s, ref = T.Session.__new__(T.Session), {f: {'mean': {'app': 50.0}, 'fatal': 20} for f in ('train', 'app')}
+    out = s.show({'a': {f: {'mean': {'app': 52.0}, 'fatal': 34, 'right': 0} for f in ref}, 'b': {f: {'mean': {'app': 51.0}, 'fatal': n, 'right': 0} for f, n in (('train', 10), ('app', 22))}}, ref)
+    assert (out['a']['plain'], out['a']['score']) == (2.0, 0.6) and (out['b']['plain'], out['b']['score']) == (1.0, 0.9)
+    s.clean = [1, 2]
+    for rid, r in out.items():
+        (tmp_path / rid).mkdir()
+        old = {**{k: v for k, v in r.items() if k != 'plain'}, 'score': r['plain']}
+        (tmp_path / rid / 'result.json').write_text(json.dumps({'run': {'id': rid, 'variants': [{'name': 'x'}]}, 'ref': {'production': ref}, 'graded': 2, 'result': {'cpo': {'x': old}}}))
+    assert [r for _, r, _ in T.ranking(['a', 'b'])] == ['a', 'b']
+    for _ in range(2):
+        s.regrade()
+        assert [(p, r) for p, r, _ in T.ranking(['a', 'b'])] == [(0.9, 'b'), (0.6, 'a')] and T.ranking(['a', 'b'], 'plain')[0][:2] == (2.0, 'a')
+    assert T.resolve({'id': 'k', 'by': 'plain', 'from_best': ['a', 'b'], 'variants': [{'name': 'n', 'init': '@best'}]})['variants'][0]['init'] == 'a/x'
 
 
 def test_saving_memory_does_not_change_the_training():
@@ -489,6 +511,39 @@ def test_pairs_with_a_mistake_of_today_come_first():
     got = [(r['source'], r['chosen'], r['rejected']) for r in s.ranked(drawn, how)]
     assert got == [('b', '良', '並'), ('a', '良', '遠')]   # いまの訳の誤りが先。遠い訳は同じ数まで、差の大きいものから
     assert len(s.ranked(drawn, {**how, 'far': 2})) == 3 and len(s.ranked(drawn, {**how, 'most': 1})) == 1
+
+
+def test_numbers_stay_in_digits():
+    w = T.written
+    assert w('ne', '2時間のスピーチ', 'दुई घण्टाको भाषण') == ('2 घण्टाको भाषण', 'दुई घण्टाको भाषण')      # いまの訳が言葉 → 数字に直したものが正
+    assert w('ne', '2時間のスピーチ', '२ घण्टाको भाषण') == ('२ घण्टाको भाषण', 'दुई घण्टाको भाषण')          # いまの訳が数字 → 言葉に変えたものが誤
+    assert w('vi', '史上5回目', 'lần thứ năm trong lịch sử') == ('lần thứ 5 trong lịch sử', 'lần thứ năm trong lịch sử')
+    assert w('vi', '5人いました', 'năm ngoái có người') is None and w('vi', '3人で火曜日に', 'thứ ba') is None  # 去年の năm、火曜日の thứ ba は数字ではない
+    assert w('ja', '2 người lúc 3 giờ', '二人で3時に') == ('2人で3時に', '二人で3時に')
+    assert w('ja', 'lúc 3 giờ', 'おやつの時間に') is None and w('ne', '3時と4時', 'तीन बजे') is None           # 落ちている数があれば使わない
+    assert w('ja', '37.5 độ', '37.5度') is None and w('ja', '1 lần', '一緒に') is None
+
+
+def test_digit_pairs_take_the_mistakes_of_today_first():
+    import reboot_v2_pipeline as P
+    s = T.Session.__new__(T.Session)
+    s.P, s.cfg, s.run = P, {}, {}
+    row = lambda k: {'src_lang': 'ja', 'tgt_lang': 'vi', 'source': k}
+    hy = lambda y: [(y, 50.0, 1.0, False), ('別の訳', 40.0, 2.0, False)]
+    drawn = [(row('2人います'), hy('Có 2 người.')), (row('3人います'), hy('Có ba người.')), (row('人がいます'), hy('Có người.')), (row('4人います'), hy('Có người.')), (row('空'), [])]
+    got = [(r['chosen'], r['rejected'], r['domain']) for r in s.digit_pairs(drawn, 9)]
+    assert got == [('Có 3 người.', 'Có ba người.', 'rank_digits'), ('Có 2 người.', 'Có hai người.', 'rank_digits')]
+    assert len(s.digit_pairs(drawn, 1)) == 1 and len(s.ranked(drawn, {**T.RANK, 'gap': 9, 'digits': 9})) == 2 and s.ranked(drawn, {**T.RANK, 'gap': 9}) == []
+
+
+def test_sentences_with_numbers_can_be_drawn_first():
+    s = T.Session.__new__(T.Session)
+    mk = lambda i, d: {'src_lang': 'ja', 'tgt_lang': 'vi', 'source': f'これは試しに書いた文です{chr(0x3042 + i)}' + ('、2人' if d else ''), 'target': 'câu thử nghiệm', 'domain': 'human_x' if i % 2 else 'care_x'}
+    s.rows = {'big': [mk(i, i % 5 == 0) for i in range(40)], 'p2': []}
+    n = lambda rs: sum('2人' in r['source'] for r in rs)
+    a, b = s.draw_sources(10, 1), s.draw_sources(10, 1, 0.5)
+    assert len(a) == len(b) == 10 and n(b) >= 5 and len({r['source'] for r in b}) == 10
+    assert a == s.draw_sources(10, 1, 0.0)
 
 
 def test_ranked_pairs_are_not_refused_for_being_hard():

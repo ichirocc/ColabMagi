@@ -112,6 +112,21 @@
    "variants": [
     {"name": "again", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "epochs": 1, "lr": 3e-05, "hard": null, "easy": 0.0, "nll": 0.2, "drop": 0.0, "hold": 1.0, "usual": false, "rank": {"seed": 4}}}
    ]
+  },
+  {
+   "id": "k5",
+   "refs": 1,
+   "by": "plain",
+   "from_best": ["k3", "m3", "k4"],
+   "variants": [
+    {"name": "digits", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "epochs": 1, "lr": 3e-05, "hard": null, "easy": 0.0, "nll": 0.2, "drop": 0.0, "hold": 1.0, "usual": false, "rank": {"seed": 5, "n": 1, "far": 0.0, "numbers": 1.0, "digits": 1500}}}
+   ]
+  },
+  {
+   "id": "r2",
+   "refs": 1,
+   "regrade": true,
+   "variants": [{"name": "regrade"}]
   }
  ]
 }

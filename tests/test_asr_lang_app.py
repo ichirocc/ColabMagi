@@ -41,3 +41,29 @@ def test_report_shows_what_moving_the_lines_does(tmp_path, capsys):
     share = [float(x.split('ja_conv ')[1].split('%')[0]) for x in table.splitlines() if x.startswith('  -')]
     first = share[:len(share) // 2]                                               # 線を選ぶ半分。線が高いほど、受け取る文は減る
     assert first == sorted(first, reverse=True) and first[0] == 100 and first[-1] < 60
+
+
+def test_real_conversation_is_added_and_can_be_measured_alone(tmp_path, monkeypatch):
+    np = pytest.importorskip('numpy')
+    pytest.importorskip('scipy')
+    sf = pytest.importorskip('soundfile')
+    ev, real, tone = tmp_path / 'ja', tmp_path / 'real', (3000 * np.sin(np.arange(32000) / 20)).astype('<i2')
+    for d in (ev, real):
+        d.mkdir()
+    sf.write(ev / 'a.wav', tone, 16000)
+    (ev / 'list.jsonl').write_text('\n'.join(json.dumps({'set': s, 'wav': 'a.wav', 'dur': 2.0}) for s in ('noise', 'conv')))
+    tone.tofile(real / 'x.s16')
+    (real / 'list.json').write_text(json.dumps([{'file': 'x.s16', 'kind': k, 'ref': 'आज, ठीक छ।', 'dur': d} for k, d in (('talk', 2.0), ('talk', 27.5), ('read', 2.0), ('talk', 2.0))]))
+
+    def care_only(shard, out, rl):
+        import os
+        os.makedirs(out)
+        tone.astype('<f4').tofile(f'{out}/c.f32')
+        json.dump([{'files': [f'{out}/c.f32'], 'id': '7', 'set': 'fleurs', 'ref': 'ठीक', 'dur': 2.0}], open(f'{out}/list.json', 'w'))
+    monkeypatch.setattr(la.whisper_app, 'prep', care_only)
+    got = lambda out: [(r['set'], r['ref']) for r in json.load(open(tmp_path / out / 'list.json'))]  # noqa: E731
+    la.prep('0/1', str(tmp_path / 'all'), '', str(ev), True, str(real))
+    assert sorted({s for s, _ in got('all')} - {'neloud'}) == ['fleurs', 'ja_conv', 'ja_noise', 'nefrag', 'talk']      # neloud は、番号で半分だけに作る
+    la.prep('0/1', str(tmp_path / 'talk'), '', str(ev), True, str(real), 'talk number')
+    assert got('talk') == [('talk', 'आज ठीक छ')] * 2                              # 句読点を外し、27 秒を超えるものと読み上げは入れない
+    assert len((tmp_path / 'talk' / 'list.txt').read_text().split()) == 2

@@ -2,6 +2,7 @@
 # アプリの実行部のまま、スマホと同じ種類の ARM の CPU で測る。中身は asr/lang_app.py。
 # 12-23 の 1 回目（実行 51264744120）は、声だけの音で測った。2 回目は --ends を付け、アプリの切り出しと同じように、声の前後に静かな間がある音で測る。
 # 測るモデル: asr/app_lang/MODEL の 1 行目。release = 公開した parakeet-ne-v1、ほかは、まだ公開していない候補（書き方は asr/app_parakeet/make.sh）。
+# 2 行目が「only talk number」のように始まれば、その組の音だけを測る（組の名前は asr/lang_app.py の NE_SETS など）。
 # 記録に出すのは数字だけ。試験の音（一部は非公開、一部は配り直せない公開の音声）と、文字にした結果は、機械の外へ出さない。
 name: 日本語とネパール語の聞き分けを測る（ARM の CPU）
 on:
@@ -77,6 +78,12 @@ jobs:
           path: ev
           key: ja-ev-v1
           fail-on-cache-miss: true
+      - run: mv ev ev_ja      # 2 つのキャッシュは、どちらも ev という名前で入っている
+      - uses: actions/cache/restore@v4      # 公開の本物の声（ふだんの会話と、1 つだけ言った数。asr-ne-real.yml が作ったもの）
+        with:
+          path: ev
+          key: ne-real-v1
+          fail-on-cache-miss: true
       - if: needs.model.outputs.made
         uses: actions/download-artifact@v4
         with:
@@ -99,7 +106,7 @@ jobs:
           if [ -f model.bin ]; then python3 -m asr.parakeet_app open model.bin ne/Parakeet_ne && rm model.bin && echo 'まだ公開していない候補を測ります'
           else (get ne.zip https://github.com/ichirocc/ColabMagi/releases/download/parakeet-ne-v1/Parakeet_ne_v1.zip; unzip -q ne.zip -d ne; rm ne.zip) & fi
           (sleep $((${{ matrix.shard }} * 4)); python3 asr/kaggle_asr.py fetch-output magi-asr-ne-rl rl manifests/eval_noise.jsonl > rl.log 2>&1 || { tail -c 300 rl.log; touch failed; }; grep ℹ️ rl.log || true
-           python3 -m asr.lang_app prep --shard ${{ matrix.shard }}/12 --out d --rl rl --ev ev --ends || touch failed; rm -rf rl) &
+           python3 -m asr.lang_app prep --shard ${{ matrix.shard }}/12 --out d --rl rl --ev ev_ja --real ev --ends --only "$(sed -n '2s/^only //p' asr/app_lang/MODEL)" || touch failed; rm -rf rl) &
           wait
           python3 -m asr.lang_app pieces tokenizer.json pieces.bin
           [ ! -f failed ] && [ -s d/list.txt ]

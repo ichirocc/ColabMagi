@@ -7,6 +7,7 @@
 
   python -m asr.lang_app prep --shard 0/12 --out d --rl 場所 --ev 場所      試験の音。--rl = Stage 3 用データ（非公開）、--ev = asr/ja_compare.py が作る日本語の音声。
          --ends = 声の前後に、アプリの切り出しと同じような静かな間を付ける（アプリは、声の前を 1.5 秒まで残し、声が 1.3 秒とぎれたら切る）
+         --real = asr/ne_real.py が作る公開の本物の声（ふだんの会話と、1 つだけ言った数も足す）。--only "talk number" = その組だけを測る
   python -m asr.lang_app pieces tokenizer.json pieces.bin                    Whisper の語彙の切れ端を、実行ファイルが読む形に直す
   （実行ファイル asr/app_lang/lang_clips.rs が、3 つのモデルの答えを d/raw.tsv に書く）
   python -m asr.lang_app score --data d --raw d/raw.tsv --tokenizer tokenizer.json --app アプリの場所 --out s0.json
@@ -31,14 +32,14 @@ import numpy as np
 from asr import ne_numbers, textnorm, whisper_app
 
 SR = 16000
-NE_SETS = {'fleurs': '読み上げ（本物の声）', 'nefrag': '読み上げの 1〜4 秒の切れ端（本物の声）', 'neloud': '読み上げ + 人の声や生活音 5 dB（本物の声）', 'care': '介護の文（合成の声）', 'short': '短い言葉（合成の声）'}
+NE_SETS = {'fleurs': '読み上げ（本物の声）', 'nefrag': '読み上げの 1〜4 秒の切れ端（本物の声）', 'neloud': '読み上げ + 人の声や生活音 5 dB（本物の声）', 'talk': 'ふだんの会話（本物の声）', 'number': '数を 1 つだけ（本物の声）', 'care': '介護の文（合成の声）', 'short': '短い言葉（合成の声）'}
 JA_SETS = {'ja_conv': '会話（本物の声）', 'ja_short': '2 秒以下の短い返事（本物の声）', 'ja_read': '読み上げ', 'foreign': '読み上げの切れ端と全文', 'ja_quiet': '小さい声の会話',
            'ja_home0': '会話 + 大きな生活音', 'ja_cafe0': '会話 + 大きな人の声'}
 NO_SETS = {'silence': '無音・作った雑音', 'noise': '本物の環境音', 'ja_noise': '本物の環境音・人の声のざわめき・音楽'}
-SHARE = {'short': 3, 'care': 2, 'foreign': 2, 'silence': 4}       # 多い組は、番号で選んで何分の 1 かにする
+SHARE = {'short': 3, 'care': 2, 'foreign': 2, 'silence': 4, 'number': 3}       # 多い組は、番号で選んで何分の 1 かにする
 
 
-def prep(shard: str, out: str, rl: str, ev: str, ends: bool = False):
+def prep(shard: str, out: str, rl: str, ev: str, ends: bool = False, real: str = '', only: str = ''):
     import random
     import soundfile as sf
     from asr.ja_compare import fit, mix
@@ -69,6 +70,12 @@ def prep(shard: str, out: str, rl: str, ev: str, ends: bool = False):
             x, f = sf.read(f"{ev}/{e['wav']}", dtype='float32')[0], f"{out}/ja_{e['set']}_{j}.f32"
             np.asarray(x, '<f4').tofile(f)
             rows.append({'files': [f], 'id': str(j), 'set': 'ja_' + e['set'], 'ref': None, 'dur': e['dur']})
+    for i, r in enumerate(json.load(open(real + '/list.json', encoding='utf-8')) if real else ()):
+        if i % n == k and r['kind'] in ('talk', 'number') and r['dur'] < 27 and not zlib.crc32(str(i).encode()) % SHARE.get(r['kind'], 1):
+            f = f"{out}/{r['kind']}_{i}.f32"
+            (np.fromfile(f"{real}/{r['file']}", '<i2').astype('<f4') / 32768).tofile(f)
+            rows.append({'files': [f], 'id': str(i), 'set': r['kind'], 'ref': textnorm.normalize(r['ref']), 'dur': r['dur']})
+    rows = [r for r in rows if not only or r['set'] in only.split()]
     for r in rows if ends else ():
         if r['set'] not in (*NO_SETS, 'neloud', 'ja_home0', 'ja_cafe0'):      # 大きな雑音を足した組は、静かな間があるはずがないので、そのまま
             y = room(np.fromfile(r['files'][0], '<f4'), zlib.crc32(r['id'].encode()))
@@ -289,6 +296,8 @@ def main():
     for x in ('--shard', '--out', '--rl', '--ev'):
         p.add_argument(x, required=True)
     p.add_argument('--ends', action='store_true')
+    p.add_argument('--real', default='')
+    p.add_argument('--only', default='')
     p = sub.add_parser('pieces'); p.add_argument('tokenizer'); p.add_argument('out')
     p = sub.add_parser('score')
     for x in ('--data', '--raw', '--tokenizer', '--app', '--out'):
@@ -296,7 +305,7 @@ def main():
     p = sub.add_parser('report'); p.add_argument('files', nargs='+'); p.add_argument('--out', required=True)
     a = ap.parse_args()
     if a.cmd == 'prep':
-        prep(a.shard, a.out, a.rl, a.ev, a.ends)
+        prep(a.shard, a.out, a.rl, a.ev, a.ends, a.real, a.only)
     elif a.cmd == 'pieces':
         pieces(a.tokenizer, a.out)
     elif a.cmd == 'score':

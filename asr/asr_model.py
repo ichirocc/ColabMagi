@@ -326,10 +326,13 @@ class ShardAudio(torch.utils.data.Dataset):
     """エントリ: {shard, off, len, dur, text, trim} または {silence: seed, dur}（その場で環境音を作る・正解は空）。"""
 
     def __init__(self, entries: list[dict], shard_root: str, tokenizer, train: bool, aug_cfg=None,
-                 p_aug_real: float = 0.5, p_aug_tts: float = 0.9, seed: int = 0):
+                 p_aug_real: float = 0.5, p_aug_tts: float = 0.9, seed: int = 0, p_behind: float = 0.0):
+        """p_behind: 学習のとき、文のある声に、うしろの声と音（behind）を重ねる割合。"""
         self.e, self.root, self.tok, self.train = entries, shard_root, tokenizer, train
         self.cfg = aug_cfg or augment.AugConfig()
-        self.p_real, self.p_tts, self.seed = p_aug_real, p_aug_tts, seed
+        self.p_real, self.p_tts, self.p_behind, self.seed = p_aug_real, p_aug_tts, p_behind, seed
+        self.said = [i for i, e in enumerate(entries) if e.get('text')]
+        self.other = [i for i, e in enumerate(entries) if not e.get('text') and 'silence' not in e]      # 何も書かない側（日本語の声、本物の環境音）
         self.epoch = 0
         self._fh = {}
 
@@ -356,6 +359,15 @@ class ShardAudio(torch.utils.data.Dataset):
             x = augment.trim_silence(x)
         return x
 
+    def behind(self, n: int, rng: np.random.Generator) -> np.ndarray:
+        """うしろの声と音 n 点。ほかの学習データから 1〜4 本を、同じ大きさで重ねる。半分は、何も書かない側から選ぶ。"""
+        y = np.zeros(n, np.float32)
+        for _ in range(rng.integers(1, 5)):
+            pool = self.other if self.other and rng.random() < 0.5 else self.said
+            z = self.audio(pool[rng.integers(len(pool))])
+            y += np.resize(np.roll(z, rng.integers(len(z))), n) / (np.sqrt(np.mean(z ** 2)) + 1e-6)
+        return y
+
     def __getitem__(self, k: int):
         # サンプラーは「epoch × 件数 + 番号」を渡してくる（DataLoader のワーカーは epoch の変化を知らないため、
         # 番号に epoch を埋め込んで、epoch ごとに違う現場音・環境音にする。再開しても同じ乱数になる）
@@ -368,6 +380,9 @@ class ShardAudio(torch.utils.data.Dataset):
             p = self.p_tts if e.get('src', '').startswith('tts') else self.p_real
             if rng.random() < p:
                 x = augment.simulate(x, rng, self.cfg)
+            if self.p_behind and e.get('text') and rng.random() < self.p_behind:
+                x = augment.mix_at_snr(x, self.behind(len(x), rng), float(rng.uniform(*augment.BEHIND_DB)))
+                x *= min(1, 0.99 / (float(np.max(np.abs(x))) + 1e-9))
             if rng.random() < 0.5:      # 学習のときだけ（評価用の音声は simulate で作るので、そちらは変えない）
                 x = augment.change_volume(x, rng)
         if self.train:  # 学習は上限 12 秒（§2）。評価・検証は切らない（切ると後半が脱落して誤り率が水増しされる）

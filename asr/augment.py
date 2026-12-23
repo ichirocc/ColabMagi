@@ -14,6 +14,7 @@ from scipy.signal import fftconvolve, resample_poly, butter, sosfilt
 SR = 16000
 MAX_SPEED = 1.25  # 安全圏の上限（§3.1）。これより速い値はエラーにする
 MIN_SPEED = 0.75
+BEHIND_DB = (5.0, 20.0)  # うしろで話している人の声が、話し手の声より何 dB 小さいか（asr_model.ShardAudio.behind）
 
 
 @dataclass

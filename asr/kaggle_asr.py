@@ -875,16 +875,18 @@ if NATIVE:
                         '--max-batch-sec', '360', '--rl-neg-frac', '0.10', '--count-max', '8000']))
     # 話し声の正解文を良くして、もう一度（12-26 から、無料の Kaggle）。s3n と同じやり方で、話し声だけを替える: 声は 2 倍、短い返事も足し、正解文は 3 つの
     # モデルの多数決で選び（vote_data.py）、数の言葉は数字に直してある。Colab の T4 と同じ 240 秒ぶんずつ（Kaggle の 2 枚では、1 枚あたり 120 秒）。
-    # 出発点を 2 通り試し、本物の声で良いほうを選ぶ（mix_eval.py）: s3v = s3n と同じ出発点から、s3w = 学び終えた s3n（第 2 版）の続きから
-    S3_ARGS += tuple((name, with_args(dict(S3_ARGS)['s3n'], {'--max-batch-sec': '240'})) for name in ('s3v', 's3w'))
+    # 3 通り試し、本物の声でいちばん良いものを選ぶ（mix_eval.py）: s3v = s3n と同じ出発点から、s3w = 学び終えた s3n（第 2 版）の続きから、
+    # s3x = s3w に、うしろで人が話している音を重ねる（12-24 の試しでは、うしろの声が 5 dB 小さいだけの所で、読み上げの語の誤りが 20% → 33% に増えた）
+    S3_ARGS += tuple((name, with_args(dict(S3_ARGS)['s3n'], {'--max-batch-sec': '240', **more}))
+                     for name, more in (('s3v', {}), ('s3w', {}), ('s3x', {'--p-behind': '0.25'})))
 # 出発点の混ぜ方: 学習する前の重み + x ×（いま採用中の重み − 学習する前の重み）。書いていない段は、いま採用中の重みから。
 # 3a は、本物の会話の 5 本に 1 本に何も書かなくなっていた（asr/ne_real.py）。0.7 で混ぜると、会話の語の誤りが 43% → 35%、数の正答が 76% → 82%、
 # FLEURS dev の誤りが 7.4% → 7.0% と良くなり、短い言葉の正答だけが 56% → 52% と落ちる（asr/mix_eval.py、実行 51308129985）。落ちる所は、この段で学び直す
-# s3v が採用されると「いま採用中の重み」が入れ替わるが、s3w はそれを使わないので、この順なら、どちらの出発点も動かない
-START_MIX = {'s3n': ('before_s3a', 'model', 0.7), 's3v': ('before_s3a', 'model', 0.7), 's3w': ('before_s3a', 'trained_s3n', 1.0)}
+# s3v が採用されると「いま採用中の重み」が入れ替わるが、あとの 2 つはそれを使わないので、この順なら、どの出発点も動かない
+START_MIX = {'s3n': ('before_s3a', 'model', 0.7), 's3v': ('before_s3a', 'model', 0.7), **{k: ('before_s3a', 'trained_s3n', 1.0) for k in ('s3w', 's3x')}}
 S3_ALL = S3_ARGS
 if NATIVE:  # 動かすのは、まだの段だけ（3a は採用、3b と s3n は判定で不採用。s3n の重みは第 2 版に使った）。済んだ段を残すと、データを作り直したときに、それも最初から学び直してしまう
-    S3_ARGS = tuple(x for x in S3_ALL if x[0] in ('s3v', 's3w'))
+    S3_ARGS = tuple(x for x in S3_ALL if x[0] in ('s3v', 's3w', 's3x'))
 
 
 def _user() -> str:

@@ -1,0 +1,38 @@
+# 公開したネパール語のモデルが、短い言葉と介護の文のどこを間違えるかを、種類ごとに数える（次の学習で何を足すかを決めるため）。中身は asr/ne_errors.py。
+# 記録に出すのは数だけ。発話ごとの文（探索側だけ）は、暗号化した 1 つのファイルで渡し、1 日で消える。
+name: ネパール語のモデルの間違いを種類ごとに数える
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']
+    paths: ['asr/ne_errors.py', '.github/workflows/asr-ne-errors.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: asr-ne-errors
+  cancel-in-progress: true
+
+jobs:
+  count:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: 試験の音を取る
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+        run: |
+          pip install -q numpy scipy soundfile onnxruntime kaggle six cryptography
+          python3 asr/kaggle_asr.py fetch-output magi-asr-ne-rl rl manifests/eval_noise.jsonl > rl.log 2>&1 || { tail -c 300 rl.log; exit 1; }
+      - run: python3 -u -m asr.ne_errors list --rl rl --out x && python3 asr/handoff.py pack x errors.bin --pub asr/HANDOFF_PUB.pem
+      - uses: actions/upload-artifact@v4
+        with:
+          name: errors
+          path: errors.bin
+          retention-days: 1

@@ -1,0 +1,255 @@
+"""asr/kaggle_asr.py の GPU 側プログラムのうち、学習の見張り（train_loop）の判断だけを取り出して確かめる。
+学習プロセスは偽物（印のファイルを書くだけ）に差し替える。"""
+import glob
+import json
+import os
+import pathlib
+import shutil
+import sys
+import tarfile
+import textwrap
+import time
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from asr import kaggle_asr as ka, stop_rule  # noqa: E402
+
+
+def make(tmp_path, runs, left_h=5.0, targs=None, before=(), native=False, stage='state', start_val=None):
+    """runs: 学習 1 回ごとに (書く印の一覧, best_val, rc)。印が None = 始まる前に落ちた。stage = 学習する段のフォルダ。start_val = 学習前の誤り率。
+    戻り値: (状態, 使われた引数の一覧, その段の保存場所)"""
+    src = ka.GPU_ENTRY
+    a = src.index('    def train_loop(sdir, targs, dl):')
+    b = src.index('    targs_s1 = list(__TRAIN_ARGS__)')
+    state = tmp_path / 'state'
+    state.mkdir()
+    here = tmp_path / stage
+    here.mkdir(exist_ok=True)
+    for m in before:
+        (here / m).write_text('1')
+    calls = []
+
+    def supervise(cmd, wall_ts, hb=None, env=None):
+        if 'eval_asr.py' in cmd[2]:  # もとからネパール語のモデルを、学習前に測る所
+            for k in ('--save', '--out'):
+                open(cmd[cmd.index(k) + 1], 'w').write('x')
+            return 0, 'ok'
+        marks, best, rc = runs[len(calls)]
+        calls.append(list(cmd))
+        d = pathlib.Path(cmd[cmd.index('--ckpt-dir') + 1])
+        if marks is None:  # 学習が始まる前に落ちた（印にも保存にも触れない）
+            return rc, 'ok'
+        for m in ('PAUSED', 'PLATEAU', 'DIVERGED', 'OOM', 'NAN'):  # 本物の学習は始めに印を消す
+            p = d / m
+            if p.exists():
+                p.unlink()
+        for m in marks:
+            (d / m).write_text('1')
+        (d / 'train_state.json').write_text(json.dumps({'best_val': best, 'batch_sec': 240, **({'start_val': start_val} if start_val else {})}))
+        return rc, 'ok'
+
+    g = {'os': os, 'sys': sys, 'glob': glob, 'json': json, 'time': time, 'supervise': supervise, 'STATE': str(state), 'W': '/w', 'data': '/d',
+         'base': '/b', 'hb': '/tmp/hb', 'env': {}, 'dv': {'n': 1}, 'fl': {}, 'flags': str(state / 'FLAGS.json'), 'with_args': ka.with_args,
+         'NATIVE': native, 'FULL': 17 if native else 24, 'FULL_ARGS': ka.FULL_ARGS, 'deadline': 0}
+    if native:
+        g.update(ADOPTED=str(tmp_path / 'adopted'), data=str(tmp_path / 'data'), shutil=shutil)
+        (tmp_path / 'adopted').mkdir()
+        (tmp_path / 'data' / 'tokenizer').mkdir(parents=True)
+    exec(textwrap.dedent(src[a:b]), g)
+    t = list(targs or ['--epochs', '5', '--train-layers', '12', '--warmup', '500'])
+    return g['train_loop'](str(here), g['calmer'](t, str(here)), time.time() + left_h * 3600), calls, here
+
+
+def layers_of(cmd):
+    return cmd[cmd.index('--train-layers') + 1]
+
+
+@pytest.mark.parametrize('mark', ['DONE', 'PLATEAU'])
+def test_switch_to_24_when_line_not_reached(tmp_path, mark):
+    # 学習側は、頭打ちのときも最後に DONE を書く。どちらの終わり方でも 20% を切っていなければ全 24 層へ
+    st, calls, d = make(tmp_path, [(['DONE'] + ([mark] if mark != 'DONE' else []), 0.24, 0), (['DONE'], 0.21, 0)])
+    assert st == 'trained' and [layers_of(c) for c in calls] == ['12', '24']
+    assert (d / 'LAYERS').read_text() == '24' and (d / 'DONE').read_text() == 'finished'
+    now = {k: calls[1][calls[1].index(k) + 1] for k in ('--epochs', '--lr-enc', '--llrd', '--warmup')}
+    assert now == {'--epochs': '6', '--lr-enc': '1e-4', '--llrd': '0.9', '--warmup': '1000'}
+    assert all(calls[1].count(k) == 1 for k in now)
+
+
+def test_no_switch_below_line(tmp_path):
+    st, calls, d = make(tmp_path, [(['DONE'], 0.19, 0)])
+    assert st == 'trained' and len(calls) == 1 and not (d / 'LAYERS').exists() and (d / 'DONE').exists()
+
+
+def test_switch_waits_for_next_run_when_no_time(tmp_path):
+    st, calls, d = make(tmp_path, [(['DONE', 'PLATEAU'], 0.24, 0)], left_h=0.3)
+    # DONE を残すと「学習済み」として判定に進んでしまう → 消して、次の実行で 24 層から始める
+    assert st == 'paused' and len(calls) == 1 and (d / 'LAYERS').read_text() == '24' and not (d / 'DONE').exists()
+
+
+def test_diverged_goes_to_gate_with_best(tmp_path):
+    st, calls, d = make(tmp_path, [(['DONE', 'DIVERGED'], 0.254, 0)])
+    assert st == 'trained' and len(calls) == 1 and not (d / 'LAYERS').exists() and (d / 'DONE').read_text() == 'diverged'
+
+
+def test_paused_and_oom(tmp_path):
+    st, calls, d = make(tmp_path, [(['OOM'], 0.24, 76), (['PAUSED'], 0.24, 0)])
+    assert st == 'paused' and len(calls) == 2
+
+
+def test_stage3_is_not_switched(tmp_path):
+    (tmp_path / 'x').mkdir()
+    st, calls, d = make(tmp_path / 'x', [(['DONE'], 0.24, 0)], targs=['--epochs', '2', '--train-layers', '24'])
+    assert st == 'trained' and len(calls) == 1
+
+
+def test_old_pause_mark_does_not_hide_a_crash(tmp_path):
+    # 保管場所から来た「保存して止めた」の印が残っていると、学習が 1 歩も進まずに落ちても「一時停止」と数え、
+    # Colab では 2 時間ごとの区切りを何度も空回りさせる（12-23 の GPU の試しで見つけた）
+    st, calls, d = make(tmp_path, [(None, None, 1), (None, None, 1)], before=('PAUSED',))
+    assert st == 'failed' and len(calls) == 2 and not (d / 'PAUSED').exists()
+
+
+def lr_of(cmd):
+    return cmd[cmd.index('--lr-enc') + 1]
+
+
+FULL = ['--epochs', '6', '--train-layers', '24', '--lr-enc', '1e-4', '--llrd', '0.9', '--warmup', '1000']
+
+
+def test_collapse_with_all_layers_is_retried_once_and_gently(tmp_path):
+    # 全 24 層で崩れたら、最良の重みから学習率を小さくして 1 回だけやり直す。もう一度崩れたら最良で判定へ
+    st, calls, d = make(tmp_path, [(['DONE', 'DIVERGED'], 0.18, 0), (['DONE', 'DIVERGED'], 0.17, 0)], targs=FULL, before=('best.ckpt', 'last.ckpt', 'layers12_last.ckpt'))
+    assert st == 'trained' and [float(lr_of(c)) for c in calls] == [1e-4, 3e-5]
+    assert (d / 'CALM').exists() and (d / 'best.ckpt').exists() and (d / 'DONE').read_text() == 'diverged'
+    assert not (d / 'last.ckpt').exists() and not (d / 'layers12_last.ckpt').exists()  # 次の学習は best.ckpt から始まる
+
+
+def test_nepali_base_starts_at_the_finishing_stage(tmp_path):
+    # もとからネパール語のモデル: 学習の前に、元のモデルを「今の採用モデル」として測る。土台の学習は飛ばす（1 回も動かさない）
+    st, calls, d = make(tmp_path, [], native=True)
+    assert st == 'trained' and not calls and (d / 'GATED').exists()
+    assert (tmp_path / 'adopted' / 'model.ckpt').exists() and (tmp_path / 'adopted' / 'eval.json').exists()
+    p = ka.progress_all(str(tmp_path))['state']
+    assert p['status'] == 'done' and p['has_ckpt']
+
+
+def test_nepali_base_collapse_in_the_finishing_stage(tmp_path):
+    # 仕上げの段で崩れたら、採用モデルの重みから学習率を小さくして 1 回だけやり直す。次の実行で続きから始めるときも、小さいまま
+    t = ['--train-layers', '17', '--epochs', '4', '--lr-enc', '5e-5']
+    st, calls, d = make(tmp_path, [(['DONE', 'DIVERGED'], 0.09, 0), (['PAUSED'], 0.08, 0)], targs=t, native=True, before=('last.ckpt',), stage='state_s3a')
+    assert st == 'paused' and [float(lr_of(c)) for c in calls] == [5e-5, 1.5e-5]
+    assert (d / 'CALM').exists() and not (d / 'last.ckpt').exists() and ka.progress_all(str(tmp_path))['state_s3a']['layers'] == 0
+    shutil.rmtree(tmp_path / 'state'); shutil.rmtree(tmp_path / 'adopted'); shutil.rmtree(tmp_path / 'data')
+    st, calls, d = make(tmp_path, [(['DONE', 'DIVERGED'], 0.08, 0)], targs=t, native=True, stage='state_s3a')
+    assert st == 'trained' and [float(lr_of(c)) for c in calls] == [1.5e-5]
+
+
+def test_finishing_stage_with_a_good_best_is_not_redone(tmp_path):
+    # 仕上げの段で崩れても、始まりより悪くない最良の重みがあれば、学び直さずにそれで判定へ（12-23: 学び直しに L4 を 1 時間使った）
+    t = ['--train-layers', '17', '--epochs', '1', '--lr-enc', '5e-6']
+    best = {'v': 0.0732}
+
+    def go(name):
+        d = tmp_path / name
+        d.mkdir()
+        st, calls, here = make(d, [(['DONE', 'DIVERGED'], best['v'], 0), (['DONE'], 0.07, 0)], targs=t, native=True, before=('best.ckpt', 'last.ckpt'),
+                               stage='state_s3b', start_val=0.0729)
+        return st, len(calls), (here / 'CALM').exists(), (here / 'DONE').read_text()
+    assert go('a') == ('trained', 1, False, 'diverged')
+    best['v'] = 0.0790  # 始めから悪くなっていて、使える重みが無い → 学習率を下げて 1 回だけやり直す
+    assert go('b') == ('trained', 2, True, 'finished')
+
+
+def test_with_args():
+    assert ka.with_args(['--a', '1', '--b', '2'], {'--b': '3', '--c': '4'}) == ['--a', '1', '--b', '3', '--c', '4']
+
+
+def test_gentle_retry_counts_as_newer(tmp_path):
+    # やり直すと歩数は 0 から数え直す。保管場所の見張りが「巻き戻り」と見て捨てないこと
+    st, calls, d = make(tmp_path, [(['DONE', 'DIVERGED'], 0.18, 0)], targs=FULL, before=('best.ckpt', 'last.ckpt'), left_h=0.3)
+    assert st == 'paused' and len(calls) == 1
+    g = {'os': os, 'glob': glob, 'json': json}
+    a = ka.GPU_ENTRY.index('def progress_all(store_dir):')
+    exec(ka.GPU_ENTRY[a:ka.GPU_ENTRY.index('\n\n', a)], g)
+    new = g['progress_all'](str(tmp_path))
+    old = {'state': {'gs': 3000, 'layers': 24, 'has_ckpt': True}}
+    assert ka.ahead(new, old) and not ka.ahead(old, new)
+
+
+def test_removing_the_judged_state_is_not_a_rollback(tmp_path):
+    # 仕上げの段の場所を空けるため、判定が済んだ学習の続き（last.ckpt）を消しても、保管場所の見張りが「巻き戻り」と見て捨てないこと
+    d = tmp_path / 'state'
+    d.mkdir()
+    (d / 'train_state.json').write_text(json.dumps({'gs': 49000, 'layers_changed': {'from': 12, 'to': 24}}))
+    for f in ('last.ckpt', 'best.ckpt', 'DONE'):
+        (d / f).write_text('49000' if f == 'DONE' else 'x')
+    old = ka.progress_all(str(tmp_path))
+    (d / 'GATED').write_text('{}')
+    (d / 'last.ckpt').unlink()
+    new = ka.progress_all(str(tmp_path))
+    assert new == old and not ka.ahead(old, new)
+    with tarfile.open(tmp_path / 'p.pack', 'w') as t:
+        t.add(d, arcname='state')
+    assert ka.pack_info(str(tmp_path / 'p.pack'))['progress'] == new  # 展開せずに読んでも同じ
+    assert ka.ahead(dict(new, state_s3a={'gs': 400, 'layers': 0, 'has_ckpt': True}), old)
+
+
+def test_one_crash_after_the_switch_is_not_the_end(tmp_path):
+    st, calls, d = make(tmp_path, [(['DONE'], 0.24, 0), (None, None, 1), (['DONE'], 0.15, 0)])
+    assert st == 'trained' and [layers_of(c) for c in calls] == ['12', '24', '24']
+
+
+def test_stop_rule_is_patient_at_the_peak():
+    v = stop_rule.verdict
+    assert v([0.25, 0.27, 0.29, 0.30], 0.2, 0.25) is None           # 学習率の山での一時的な悪化
+    assert v([0.25, 0.27, 0.29, 0.30, 0.30, 0.30], 0.4, 0.25) == 'DIVERGED'  # 山を過ぎても戻らない
+    assert v([0.45, 0.60, 0.80], 0.1, 0.25) == 'DIVERGED'           # はっきり崩れた
+    flat = [0.20, 0.199, 0.20, 0.201, 0.2, 0.2, 0.199, 0.2, 0.2]
+    assert v(flat, 0.5, 0.199) is None and v(flat, 0.7, 0.199) == 'PLATEAU'
+    assert v([0.25, 0.22, 0.20, 0.19, 0.18, 0.175, 0.17, 0.165, 0.16], 0.9, 0.16) is None
+    # 誤りが 1 割を切るモデルでは、幅も小さくなる
+    assert v([0.100, 0.105, 0.110], 0.2, 0.095) is None and v([0.135, 0.14, 0.15], 0.2, 0.095) == 'DIVERGED'
+    assert v([0.095, 0.115, 0.116, 0.114], 0.5, 0.095) == 'DIVERGED'
+    assert v([0.095, 0.092, 0.090, 0.089, 0.0885, 0.088, 0.0875, 0.087], 0.9, 0.087) is None
+
+
+def test_finishing_stage_ends_when_the_best_can_no_longer_change():
+    # 12-23 の本番の記録（FLEURS dev の CER）。1 段目は 4,872 歩、2 段目は 3,329 歩、400 歩ごとに検証
+    a = [7.27, 7.19, 7.27, 7.29, 7.34, 7.41, 7.42, 7.43, 7.48, 7.53, 7.52, 7.53, 7.54]
+    b = [7.32, 7.33, 7.66, 8.05, 8.30, 8.34, 8.55]
+    for hist, total, at in ((a, 4872, (2800, 3200)), (b, 3329, (2000,))):
+        why = [(400 * n, stop_rule.verdict([x / 100 for x in hist[:n]], 400 * n / total, min(hist) / 100, finishing=True)) for n in range(1, len(hist) + 1)]
+        first = next(x for x in why if x[1])
+        assert first[1] == 'PLATEAU' and first[0] in at
+    # 良くなり続けている・横ばい（誤差の内）なら止めない。始めから大きく崩れたら、これまでどおり「崩れた」
+    v = lambda h, p, b=None: stop_rule.verdict(h, p, b, finishing=True)  # noqa: E731
+    assert v([0.075, 0.074, 0.073, 0.072, 0.071, 0.070], 0.9, 0.070) is None
+    assert v([0.0725, 0.0720, 0.0730, 0.0731, 0.0729, 0.0732, 0.0730, 0.0731, 0.0730, 0.0731], 0.95, 0.0720) is None
+    assert v([0.0732, 0.0766, 0.0805], 0.4, 0.0729) is None and v([0.12, 0.13, 0.14], 0.3, 0.0729) == 'DIVERGED'
+
+
+def test_mix_weights_and_pick():
+    """学習前と学習後の重みを混ぜる計算と、割合の選び方（探す側の数字だけ。ほかの指標を落とす割合は選ばない）。"""
+    torch = pytest.importorskip('torch')
+    from asr import mix_eval as mx
+    a = {'w': torch.tensor([0.0, 2.0]), 'h': torch.tensor([1.0], dtype=torch.float16), 'n': torch.tensor(3)}
+    b = {'w': torch.tensor([1.0, 0.0]), 'h': torch.tensor([3.0], dtype=torch.float16), 'n': torch.tensor(9)}
+    m = mx.mix(a, b, 0.75)
+    assert m['w'].tolist() == [0.75, 0.5] and m['h'].dtype == torch.float16 and m['h'].item() == 2.5 and m['n'].item() == 9
+    assert all(torch.equal(mx.mix(a, b, 1.0)[k], b[k]) for k in b)
+    with pytest.raises(ValueError):
+        mx.mix(a, {**b, 'x': a['w']}, 0.5)
+
+    def rows(dev, terms=90, short=50, noise=0):
+        out = [{'set': 'eval_explore', 'i': i, 'd': dev + i % 3, 'n': 100, 'wrote': 1, 'exact': 0, 'terms': [0, 0]} for i in range(60)]
+        out += [{'set': 'eval_care2', 'i': i, 'd': 1, 'n': 20, 'wrote': 1, 'exact': 0, 'terms': [int(i < terms), 1]} for i in range(100)]
+        out += [{'set': 'eval_short', 'i': i, 'd': 1, 'n': 5, 'wrote': 1, 'exact': int(i < short), 'terms': [0, 0]} for i in range(100)]
+        for s, k in (('eval_silence', 0), ('eval_noise', noise), ('eval_foreign', 0)):
+            out += [{'set': s, 'i': i, 'd': 0, 'n': 0, 'wrote': int(i < k), 'exact': 0, 'terms': [0, 0]} for i in range(100)]
+        return out
+    one = rows(8)
+    assert mx.table(one)['dev'] == 9 and mx.table(one)['terms'] == 90 and mx.diff(rows(7), one)[0] == -1
+    assert mx.pick({0.5: rows(6), 0.8: rows(7), 1.0: one}) == 0.5
+    assert mx.pick({0.5: rows(6, terms=80), 0.8: rows(7), 1.0: one}) == 0.8   # 用語が 10 点落ちる割合は選ばない
+    assert mx.pick({0.5: rows(6, noise=5), 0.8: rows(8), 1.0: one}) == 1.0    # 環境音に書く / 差が無い → 今のまま

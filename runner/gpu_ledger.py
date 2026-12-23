@@ -253,6 +253,7 @@ def main():
     sub.add_parser('status')
     sd = sub.add_parser('seed', help='台帳を使い始める前の今週の使用時間を記録する')
     sd.add_argument('--owner', required=True); sd.add_argument('--used', type=float, required=True); sd.add_argument('--note', default='')
+    sd.add_argument('--once', action='store_true', help='同じメモの記録が既にあれば何もしない（自動の連鎖で何度呼ばれても 1 回だけ）')
     a = ap.parse_args()
     if a.cmd == 'seed':
         _ensure_branch()
@@ -260,6 +261,8 @@ def main():
             now = dt.datetime.now(dt.timezone.utc)
             doc, sha = load()
             doc.setdefault('policy', DEFAULT_POLICY); doc.setdefault('entries', [])
+            if a.once and any(e.get('run') == f'seed:{a.note}' for e in doc['entries']):
+                print('ℹ️ この補正は記録済み'); sys.exit(0)
             doc['entries'].append({'owner': a.owner, 'run': f'seed:{a.note}', 'kernel': '', 'hours': a.used,
                                    'start': week_start(now).isoformat(), 'expires': week_start(now).isoformat(),
                                    'used': a.used, 'end': now.isoformat()})

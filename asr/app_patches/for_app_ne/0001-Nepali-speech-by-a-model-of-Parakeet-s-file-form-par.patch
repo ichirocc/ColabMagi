@@ -1,0 +1,456 @@
+From 4bafe2637b0b1980c89cdd0a5cba1fb1c498a3e8 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 01:46:51 +0000
+Subject: [PATCH] Nepali speech by a model of Parakeet's file form
+ (parakeetNe), when it is downloaded
+
+The Nepali part of AI4Bharat's IndicConformer-120M (MIT), trained further (ColabMagi, asr/) on care words and on
+writing nothing for noise and Japanese speech. The native Parakeet code reads it as it is; Japanese is not touched.
+Nepali parts, also the ones the built-in Whisper judged Nepali, are recognised by it once Parakeet_ne_v1.zip is
+downloaded in the model screen. Setting parakeetNe (on by default) off, not downloaded, no memory or an error: the
+Nepali Whisper as before. The file is taken from a release of ColabMagi and checked against its SHA-256
+(ModelSources, as PLaMo).
+
+Same clips, int8 files in this app's runtime on ARM, Whisper_ne_v3 -> this model: FLEURS test 24.75 -> 6.87% of
+characters wrong; text written on silence 64 -> 0%, on environment sounds 89.1 -> 0.5%, on Japanese speech
+92.0 -> 0.2% of the clips; care terms right (synthetic voices) 50.4 -> 92.6%; 10 s of speech 2.85 -> 1.17 s; peak memory
+for 10 s of speech 0.78 -> 0.34 GB. Not run on a phone yet.
+---
+ NOTICE.txt                                    |  6 ++
+ .../nie/translator/rtranslator/Global.java    | 16 +++-
+ .../rtranslator/downloader/ModelSources.java  |  5 ++
+ .../rtranslator/settings/FlagDefaults.java    |  1 +
+ .../settings/ModelManagerFragment.java        |  3 +
+ .../neural_networks/voice/ParakeetJa.java     | 16 ++++
+ .../neural_networks/voice/ParakeetNe.java     | 50 +++++++++++
+ .../neural_networks/voice/Recognizer.java     | 87 +++++++++++++++++--
+ .../res/layout/fragment_models_manager.xml    | 18 ++++
+ app/src/main/res/values-ja/strings.xml        |  4 +
+ app/src/main/res/values/strings.xml           |  4 +
+ app/src/main/res/xml/preferences_advanced.xml |  6 ++
+ 12 files changed, 209 insertions(+), 7 deletions(-)
+ create mode 100644 app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/ParakeetNe.java
+
+diff --git a/NOTICE.txt b/NOTICE.txt
+index 881e93f..61d3d7f 100644
+--- a/NOTICE.txt
++++ b/NOTICE.txt
+@@ -18,6 +18,12 @@ PLaMo Community License (https://huggingface.co/pfnet/plamo-3-translate-0.8b/blo
+ part of this repository or of the app package: the app downloads it from the publisher only after the user
+ has accepted that license in the app.
+ 
++IndicConformer
++The optional Nepali speech recognition model (Parakeet_ne) is the Nepali part of AI4Bharat's IndicConformer-120M
++(https://github.com/AI4Bharat/IndicConformerASR), Copyright (c) 2024 AI4Bharat, licensed under the MIT License, trained
++further for MagiTranslator on FLEURS (CC BY 4.0), OpenSLR 54 and 43 (CC BY-SA 4.0), the noise part of MUSAN (CC BY 4.0) and
++synthetic speech. The license and the sources are in the model file (Parakeet_ne/LICENSE.txt).
++
+ Tatoeba
+ The optional "Tatoeba" sentence-pair database (downloaded only when the user turns it on in the model manager)
+ contains sentences and translations from Tatoeba (https://tatoeba.org), licensed under Creative Commons
+diff --git a/app/src/main/java/nie/translator/rtranslator/Global.java b/app/src/main/java/nie/translator/rtranslator/Global.java
+index fb2b43a..5146844 100644
+--- a/app/src/main/java/nie/translator/rtranslator/Global.java
++++ b/app/src/main/java/nie/translator/rtranslator/Global.java
+@@ -186,7 +186,7 @@ public class Global extends Application {
+             android.content.SharedPreferences sp = androidx.preference.PreferenceManager.getDefaultSharedPreferences(this);
+             nie.translator.rtranslator.settings.AdoptedFlags.apply(sp);   //magi.182: A/B-adopted flags always on, retired ones held
+             StringBuilder c = new StringBuilder("config");
+-            for (String k : new String[]{"cpuSplitLanes", "cpuAdaptiveShare", "cpuThreadBudget", "countingFix", "numberRepair", "jaBelowZero", "jaPhrases", "fixedTerms", "ctcDigitFill", "plamoBusyNoExamples", "plamoOneExample", "parakeetValidLength", "ctcOneCharTail", "capPartJoin", "voiceQueueDropStale", "geluNeon", "npuEncoder", "npuStage1", "micNoiseSuppressor", "micVoiceRecognition", "micBeamform", "markRecognition", "parakeetJa", "parakeetNameBoost", "asrContextTerms", "parakeetTailPad", "parakeetParallel", "parakeetFirstDual", "dualGuard", "latencyGuards", "speculateAsr", "speculateStabilityLog", "parakeetNative", "parakeetShadowJa", "earlySourceBubble", "instantRow", "instantRowText", "plamoViDraft", "whisperReducedRam", "useTatoeba", "walkieTalkieAutoTTS", "isMicAutomatic",
++            for (String k : new String[]{"cpuSplitLanes", "cpuAdaptiveShare", "cpuThreadBudget", "countingFix", "numberRepair", "jaBelowZero", "jaPhrases", "fixedTerms", "ctcDigitFill", "plamoBusyNoExamples", "plamoOneExample", "parakeetValidLength", "ctcOneCharTail", "capPartJoin", "voiceQueueDropStale", "geluNeon", "npuEncoder", "npuStage1", "micNoiseSuppressor", "micVoiceRecognition", "micBeamform", "markRecognition", "parakeetJa", "parakeetNameBoost", "asrContextTerms", "parakeetTailPad", "parakeetParallel", "parakeetFirstDual", "dualGuard", "latencyGuards", "speculateAsr", "speculateStabilityLog", "parakeetNative", "parakeetShadowJa", "parakeetNe", "earlySourceBubble", "instantRow", "instantRowText", "plamoViDraft", "whisperReducedRam", "useTatoeba", "walkieTalkieAutoTTS", "isMicAutomatic",
+                     "saveRecognitionAudio", "sceneLog", "sceneControl", "gateDenoised", "plamoShortHistory", "plamoTightJaCap", "plamoBusyLastTurn", "jaTransferContext", "parakeetSoundTerms", "parakeetCtcCheck", "asrCompareTail", "asrTopicTerms", "logConversationText", "geminiJaAsr", "androidJaAsr", "asrCompareJa", "abCompareAsr", "abCompareTranslation", "abCompareMic", "dualCutInput", "geminiViAsr", "nanoJaNe", "nanoJaVi", "jaFixDraft"}) {
+                 Object v = sp.getAll().get(k);
+                 c.append(' ').append(k).append('=').append(v == null ? "default" : v);
+@@ -526,6 +526,20 @@ public class Global extends Application {
+         });
+     }
+ 
++    /** Nepali speech recognition by a model of Parakeet's file form (AI4Bharat IndicConformer-120M, MIT, trained further):
++     *  unpacks to files/Parakeet_ne/, which Recognizer uses for Nepali (setting parakeetNe) */
++    public DownloadGroupInfo getParakeetNeDownloadInfo(){
++        return new DownloadGroupInfo(new DownloadInfo[]{
++                new DownloadInfo(
++                        "Parakeet_ne_v1.zip",
++                        nie.translator.rtranslator.downloader.ModelSources.directUrl("Parakeet_ne_v1.zip"),
++                        getFilesDir().getAbsolutePath() + "/",
++                        149530,
++                        true,
++                        true)
++        });
++    }
++
+     /** PLaMo 3 Translate (GGUF), downloaded from the publisher (never mirrored, see ModelSources.directUrl). */
+     public DownloadGroupInfo getPlamoDownloadInfo(nie.translator.rtranslator.plamo.PlamoModels.Variant variant){
+         return new DownloadGroupInfo(new DownloadInfo[]{
+diff --git a/app/src/main/java/nie/translator/rtranslator/downloader/ModelSources.java b/app/src/main/java/nie/translator/rtranslator/downloader/ModelSources.java
+index eb5d658..cf4e32c 100644
+--- a/app/src/main/java/nie/translator/rtranslator/downloader/ModelSources.java
++++ b/app/src/main/java/nie/translator/rtranslator/downloader/ModelSources.java
+@@ -78,6 +78,11 @@ public final class ModelSources {
+         m.put("plamo-3-translate-2b-Q4_K_M.gguf", new String[]{
+                 "https://huggingface.co/pfnet/plamo-3-translate-2b-GGUF/resolve/caf0267797e8a4ae418e7d8c480746be2ea6040c/plamo-3-translate-2b-Q4_K_M.gguf",
+                 "1ffd9073afcc70e35ccc942428aa2b73d7aa2b9ea779bf504b775369e0276c13"});
++        //Nepali speech (AI4Bharat IndicConformer-120M, MIT, trained further): published by the repository that trains and
++        //exports it (ColabMagi asr/), its license and sources in the notes of that release
++        m.put("Parakeet_ne_v1.zip", new String[]{
++                "https://github.com/ichirocc/ColabMagi/releases/download/parakeet-ne-v1/Parakeet_ne_v1.zip",
++                "66650a6e8fc15df7d203032879a91eac3b156472f1a5f1346783422f7f9eec5d"});
+         DIRECT = Collections.unmodifiableMap(m);
+     }
+ 
+diff --git a/app/src/main/java/nie/translator/rtranslator/settings/FlagDefaults.java b/app/src/main/java/nie/translator/rtranslator/settings/FlagDefaults.java
+index 7b4929b..dae904c 100644
+--- a/app/src/main/java/nie/translator/rtranslator/settings/FlagDefaults.java
++++ b/app/src/main/java/nie/translator/rtranslator/settings/FlagDefaults.java
+@@ -42,6 +42,7 @@ public final class FlagDefaults {
+             "jaBelowZero", "plamoBusyNoExamples", "voiceQueueDropStale", "ctcDigitFill",
+             "plamoOneExample", "parakeetValidLength", "ctcOneCharTail", "capPartJoin",   //magi.428
+             "jaPhrases", "fixedTerms",   //magi.432: merged on by default (PR #141); the button sets them back to on
++            "parakeetNe",
+     };
+ 
+     /**
+diff --git a/app/src/main/java/nie/translator/rtranslator/settings/ModelManagerFragment.java b/app/src/main/java/nie/translator/rtranslator/settings/ModelManagerFragment.java
+index 0ddc7a4..0b5a9dd 100644
+--- a/app/src/main/java/nie/translator/rtranslator/settings/ModelManagerFragment.java
++++ b/app/src/main/java/nie/translator/rtranslator/settings/ModelManagerFragment.java
+@@ -78,6 +78,7 @@ public class ModelManagerFragment extends Fragment {
+     private ResourceManagerView plamoManagerView;
+     private ResourceManagerView whisperNeManagerView;
+     private ResourceManagerView parakeetJaManagerView;   //magi.240
++    private ResourceManagerView parakeetNeManagerView;
+     private Button applyButton;
+     private SegmentProgressBar barRam;
+     private SwitchCompat switchMozillaForVoiceModes;
+@@ -113,6 +114,7 @@ public class ModelManagerFragment extends Fragment {
+         plamoManagerView = view.findViewById(R.id.resourcePlamo);
+         whisperNeManagerView = view.findViewById(R.id.resourceWhisperNe);
+         parakeetJaManagerView = view.findViewById(R.id.resourceParakeetJa);
++        parakeetNeManagerView = view.findViewById(R.id.resourceParakeetNe);
+         applyButton = view.findViewById(R.id.buttonApply);
+         barRam = view.findViewById(R.id.barRam);
+         switchMozillaForVoiceModes = view.findViewById(R.id.switchMozillaForVoiceModes);
+@@ -156,6 +158,7 @@ public class ModelManagerFragment extends Fragment {
+         resourceManagers.put("plamoManager", plamoManager);
+         resourceManagers.put("whisperNeManager", new ResourceManager(activity, global.getWhisperNeDownloadInfo(), whisperNeManagerView, downloadManager));
+         resourceManagers.put("parakeetJaManager", new ResourceManager(activity, global.getParakeetJaDownloadInfo(), parakeetJaManagerView, downloadManager));
++        resourceManagers.put("parakeetNeManager", new ResourceManager(activity, global.getParakeetNeDownloadInfo(), parakeetNeManagerView, downloadManager));
+ 
+         // initialize GUI based on shared preferences
+         restoreGuiPreferenceState();
+diff --git a/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/ParakeetJa.java b/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/ParakeetJa.java
+index 95e86ee..652d7ca 100644
+--- a/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/ParakeetJa.java
++++ b/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/ParakeetJa.java
+@@ -301,6 +301,22 @@ final class ParakeetJa {
+         return "model v2 (re-download for v4)";
+     }
+ 
++    /** A model of the same file form in another folder ({@link ParakeetNe}), only with the native decoder: no sessions,
++     *  no names, no CTC check. null when it cannot be loaded (logged) */
++    @Nullable
++    static ParakeetJa loadNative(File d, String tag, OrtEnvironment env) {
++        long t0 = System.currentTimeMillis();
++        ParakeetJa p = new ParakeetJa(env);
++        try {
++            if (split(d) && nie.translator.rtranslator.tools.NativeLibs.isRust()) p.nativeHandle = nativeLoad(d.getPath());
++        } catch (UnsatisfiedLinkError e) {
++            p.nativeHandle = 0;
++        }
++        if (p.nativeHandle == 0) { Log.w(tag, "not loaded (native decoder)"); return null; }
++        Log.i(tag, "loaded in " + (System.currentTimeMillis() - t0) + " ms (native: features, encoder and decoding in one call)");
++        return p;
++    }
++
+     @Nullable
+     static ParakeetJa load(Context c, OrtEnvironment env) {
+         long t0 = System.currentTimeMillis();
+diff --git a/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/ParakeetNe.java b/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/ParakeetNe.java
+new file mode 100644
+index 0000000..0842b89
+--- /dev/null
++++ b/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/ParakeetNe.java
+@@ -0,0 +1,50 @@
++package nie.translator.rtranslator.voice_translation.neural_networks.voice;
++
++import android.content.Context;
++
++import androidx.annotation.Nullable;
++
++import java.io.File;
++
++import ai.onnxruntime.OrtEnvironment;
++
++/**
++ * Nepali speech recognition with a model of the same file form as Parakeet ja (files/Parakeet_ne/), decoded by the same
++ * native code (rtranslator-native src/parakeet.rs): the Nepali part of AI4Bharat's IndicConformer-120M (MIT), trained
++ * further on care words and on writing nothing for Japanese speech and noise (ColabMagi, asr/). A plain transducer with
++ * 40 ms frames: no duration outputs.
++ *
++ * Used for Nepali parts in place of the Nepali Whisper (files/Whisper_ne/) once it is downloaded and the setting is on.
++ * Off, not downloaded or not loadable: the Nepali Whisper as before. Which language a two-language part is in is still
++ * decided by the built-in Whisper.
++ */
++final class ParakeetNe {
++    static final String TAG = "parakeet_ne";
++    /** setting (on by default): Nepali parts are recognised by this model once it is downloaded */
++    static final String KEY = "parakeetNe";
++    static final String DIR = "Parakeet_ne";
++    static final String[] FILES = {"encoder.int8.onnx", "decoder.int8.onnx", "joint.int8.onnx", "vocab.txt", "mel_fb.bin",
++            "window.bin", "config.json"};
++
++    private ParakeetNe() {}
++
++    static File dir(Context c) {
++        return new File(c.getFilesDir(), DIR);
++    }
++
++    /** whether the model is downloaded (all files, no unpack in progress) */
++    static boolean installed(File d) {
++        if (new File(d, nie.translator.rtranslator.downloader.Downloader.UNPACKING).exists()) return false;
++        for (String f : FILES) if (!new File(d, f).isFile()) return false;
++        return true;
++    }
++
++    static boolean enabled(Context c) {
++        return androidx.preference.PreferenceManager.getDefaultSharedPreferences(c).getBoolean(KEY, true) && installed(dir(c));
++    }
++
++    @Nullable
++    static ParakeetJa load(Context c, OrtEnvironment env) {
++        return ParakeetJa.loadNative(dir(c), TAG, env);
++    }
++}
+diff --git a/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/Recognizer.java b/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/Recognizer.java
+index 69ff747..92c8341 100644
+--- a/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/Recognizer.java
++++ b/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/Recognizer.java
+@@ -767,6 +767,17 @@ public class Recognizer extends NeuralNetworkApi {
+                 data = null;
+             }
+         }
++        if (parakeetNe != null) {   //setting off, or unused for PARAKEET_IDLE_MS: its memory is given back, as Parakeet ja's
++            boolean off = !ParakeetNe.enabled(global);
++            boolean nePart = data != null && ("ne".equals(bareLanguage(data.languageCode))
++                    || (data.languageCode2 != null && "ne".equals(bareLanguage(data.languageCode2))));
++            if (off || (!nePart && SystemClock.elapsedRealtime() - parakeetNeUsedAt > PARAKEET_IDLE_MS)) {
++                closeParakeetNe(off ? "setting off" : "unused for " + PARAKEET_IDLE_MS / 60000 + " min");
++            }
++        }
++        //a Nepali part (also one the built-in Whisper judged Nepali: reportAsMulti) by the Nepali Parakeet-form model,
++        //when it is downloaded and on; the Nepali Whisper below is then neither loaded nor run
++        if (data != null && data.neDual && ParakeetNe.enabled(global) && ensureParakeetNe() && recognizeNepali(data)) data = null;
+         final boolean useNeModel = data != null && data.neDual && ensureNeModel();
+         final OrtSession encSession = useNeModel ? neEncoderSession : encoderSession;
+         final OrtSession cInitSession = useNeModel ? neCacheInitSession : cacheInitSession;
+@@ -1474,7 +1485,7 @@ public class Recognizer extends NeuralNetworkApi {
+                                 neWins = false;
+                             }
+                             if (neWins && compareData == data) clearCompare();   //magi.202: Nepali: Gemini's Japanese is not wanted
+-                            if (neWins && ensureNeModel()) {
++                            if (neWins && ((ParakeetNe.enabled(global) && ensureParakeetNe()) || ensureNeModel())) {
+                                 // the base model decided "this is Nepali": transcribe again with the Nepali model and
+                                 // report the result in place of the base-model Nepali text (scores kept, so ne still wins)
+                                 DataContainer again = new DataContainer(data.data, data.beamSize, "ne", "ne");
+@@ -1841,7 +1852,7 @@ public class Recognizer extends NeuralNetworkApi {
+         if (PhraseSplit.tooMuchText(text, reads)) {
+             //magi.426 (BUG-14): Parakeet does not make up long text; in loud noise the gate counts few speech reads,
+             //so its text is kept when it fits the part's whole length at a speaking rate
+-            if ("parakeet".equals(engine) && audio != null && PhraseSplit.fitsPartLength(text, audio.length, Recorder.SAMPLE_RATE_CANDIDATES[0])) {
++            if (engine.startsWith("parakeet") && audio != null && PhraseSplit.fitsPartLength(text, audio.length, Recorder.SAMPLE_RATE_CANDIDATES[0])) {
+                 android.util.Log.i("result", "kept (parakeet): " + text.length() + " chars over " + reads
+                         + " speech reads, but it fits the part's " + (audio.length * 1000L / Recorder.SAMPLE_RATE_CANDIDATES[0]) + " ms");
+                 return false;
+@@ -1853,8 +1864,12 @@ public class Recognizer extends NeuralNetworkApi {
+     }
+ 
+     private void emitNeResult(DataContainer data, String text, double score) {
+-        if (madeUpAnyEngine("whisper ne", text, data.data)) text = UNDEFINED_TEXT;   //magi.299
+-        answerEngine = "whisper_ne";   //magi.414
++        emitNeResult(data, text, score, "whisper_ne");
++    }
++
++    private void emitNeResult(DataContainer data, String text, double score, String engine) {
++        if (madeUpAnyEngine(engine.replace('_', ' '), text, data.data)) text = UNDEFINED_TEXT;   //magi.299
++        answerEngine = engine;   //magi.414
+         if (data.reportAsMulti) {
+             //magi.218: the recognizer chose Nepali, so the other row is not reported: the service's language detection
+             //could not place a short Nepali text and translated the other row, the low-confidence Japanese the Nepali
+@@ -1895,7 +1910,7 @@ public class Recognizer extends NeuralNetworkApi {
+         if (d.neDual || d.languageCode2 == null) return false;
+         boolean ne = "ne".equals(bareLanguage(d.languageCode)) || "ne".equals(bareLanguage(d.languageCode2));
+         if (!ne || !androidx.preference.PreferenceManager.getDefaultSharedPreferences(global).getBoolean(DUAL_CUT_KEY, false)) return false;
+-        if (neDecoderSession != null) return true;
++        if (neDecoderSession != null || ParakeetNe.enabled(global)) return true;
+         String dir = global.getFilesDir().getPath() + "/Whisper_ne/";
+         if (new java.io.File(dir, nie.translator.rtranslator.downloader.Downloader.UNPACKING).exists()) return false;
+         for (String n : new String[]{"Whisper_encoder.onnx", "Whisper_cache_initializer.onnx", "Whisper_decoder.onnx"}) {
+@@ -2127,6 +2142,64 @@ public class Recognizer extends NeuralNetworkApi {
+         return true;
+     }
+ 
++    // ===== the Nepali model of Parakeet's form (ParakeetNe) =====
++    @Nullable
++    private ParakeetJa parakeetNe;
++    private boolean parakeetNeTried = false;
++    private long parakeetNeUsedAt = 0;
++
++    /** loads it once (on the recognizer thread); false when it cannot be used (the Nepali Whisper then recognises) */
++    private boolean ensureParakeetNe() {
++        if (parakeetNe != null) return true;
++        if (parakeetNeTried) return false;
++        if (!nie.translator.rtranslator.tools.MemoryGuard.hasRoomFor(global,
++                nie.translator.rtranslator.tools.MemoryGuard.sizeOf(ParakeetNe.dir(global)))) {
++            android.util.Log.w(ParakeetNe.TAG, "not enough free memory: Whisper used");
++            return false;   //tried again at the next part
++        }
++        parakeetNeTried = true;
++        parakeetNe = ParakeetNe.load(global, onnxEnv);
++        parakeetNeUsedAt = SystemClock.elapsedRealtime();
++        return parakeetNe != null;
++    }
++
++    private void closeParakeetNe(String why) {
++        if (parakeetNe == null) return;
++        parakeetNe.close();
++        parakeetNe = null;
++        parakeetNeTried = false;   //loaded again by the next Nepali part
++        android.util.Log.i(ParakeetNe.TAG, why + ": released");
++    }
++
++    /** recognises a Nepali part and reports it as the Nepali Whisper's result would be; false on an error (Whisper then).
++     *  Nothing written is an answer too: the model is trained to write nothing for noise and Japanese speech, and the
++     *  Nepali Whisper writes made-up text there */
++    private boolean recognizeNepali(DataContainer data) {
++        long t0 = SystemClock.elapsedRealtime();
++        parakeetNeUsedAt = t0;
++        ParakeetJa.setCtcCheck(false);   //one switch for both models; the check is made for Japanese
++        boolean budget = nie.translator.rtranslator.tools.CpuSplit.budget();
++        if (budget) nie.translator.rtranslator.tools.CpuSplit.recognitionStarts(nie.translator.rtranslator.plamo.PlamoEngine.generating);
++        ParakeetJa.Result r;
++        try {
++            r = parakeetNe.transcribeTail(data.data, ParakeetJa.tailPad(global), ParakeetJa.validLength(global));
++        } finally {
++            if (budget) nie.translator.rtranslator.tools.CpuSplit.recognitionEnds();
++        }
++        if (r == null) return false;
++        long ms = SystemClock.elapsedRealtime() - t0, audioMs = data.data.length * 1000L / Recorder.SAMPLE_RATE_CANDIDATES[0];
++        dumpAudio(data);
++        String text = r.text.isEmpty() ? UNDEFINED_TEXT : r.text;
++        android.util.Log.i("result", "result: " + nie.translator.rtranslator.tools.PrivacyLog.text(text));
++        android.util.Log.i("score", "score: " + r.score);
++        android.util.Log.i("metrics", "asr engine=parakeet_ne lang=ne audio_ms=" + audioMs + " ms=" + ms + " rtf="
++                + (audioMs == 0 ? 0 : Math.round(ms * 100.0 / audioMs) / 100.0) + " enc_ms=" + r.encMs + " dec_ms=" + r.decMs
++                + " frames=" + r.frames + " tokens=" + r.tokens);
++        if (data.gen != generation.get()) text = UNDEFINED_TEXT;   //stopped meanwhile: still answered, with nothing
++        emitNeResult(data, text, r.score, "parakeet_ne");
++        return true;
++    }
++
+     private boolean ensureNeModel() {
+         if (neDecoderSession != null) return true;
+         if (neModelTried && neModelRetryAt > 0 && System.currentTimeMillis() >= neModelRetryAt) { neModelTried = false; neModelRetryAt = 0; }
+@@ -2382,6 +2455,7 @@ public class Recognizer extends NeuralNetworkApi {
+                     session = initSession = encoderSession = cacheInitSession = cacheInitBatchSession = decoderSession = null;
+                     neEncoderSession = neCacheInitSession = neDecoderSession = null;
+                     if (parakeet != null) { parakeet.close(); parakeet = null; }   //magi.240
++                    if (parakeetNe != null) { parakeetNe.close(); parakeetNe = null; }
+                 }
+             });
+         } catch (java.util.concurrent.RejectedExecutionException alreadyDestroyed) {
+@@ -3220,7 +3294,7 @@ public class Recognizer extends NeuralNetworkApi {
+      * utterance in progress) and this returns at once: true when the Nepali model is loaded and a release was queued.
+      */
+     public boolean releaseIdleNeModel() {
+-        if ((neDecoderSession == null && parakeet == null) || enqueueExecutor.isShutdown()) return false;   //racy read, only to skip an obviously useless request
++        if ((neDecoderSession == null && parakeet == null && parakeetNe == null) || enqueueExecutor.isShutdown()) return false;   //racy read, only to skip an obviously useless request
+         return enqueue(this::releaseIdleNeModelNow);   //false when destroy() shut the queue down meanwhile
+     }
+ 
+@@ -3233,6 +3307,7 @@ public class Recognizer extends NeuralNetworkApi {
+                 parakeetTried = false;
+                 android.util.Log.i("parakeet_ja", "released on memory pressure");
+             }
++            closeParakeetNe("memory pressure");
+             if (neDecoderSession == null) return;
+             //magi.212: each closed on its own (one null or failing left the others open, and all were dropped)
+             for (OrtSession sess : new OrtSession[]{neEncoderSession, neCacheInitSession, neDecoderSession}) {
+diff --git a/app/src/main/res/layout/fragment_models_manager.xml b/app/src/main/res/layout/fragment_models_manager.xml
+index c51b915..faf5ed8 100644
+--- a/app/src/main/res/layout/fragment_models_manager.xml
++++ b/app/src/main/res/layout/fragment_models_manager.xml
+@@ -375,6 +375,24 @@
+                     app:modelTitle="@string/title_whisper_ne"
+                     android:layout_weight="2"/>
+             </LinearLayout>
++            <LinearLayout
++                android:layout_width="match_parent"
++                android:layout_height="wrap_content"
++                android:orientation="horizontal"
++                android:screenReaderFocusable="true"
++                android:focusable="false">
++                <nie.translator.rtranslator.tools.gui.ResourceManagerView
++                    android:id="@+id/resourceParakeetNe"
++                    android:layout_width="0dp"
++                    android:layout_height="wrap_content"
++                    android:layout_marginStart="16dp"
++                    android:layout_marginEnd="16dp"
++                    android:focusable="false"
++                    app:modelDescription="@string/description_parakeet_ne"
++                    app:modelSize="146"
++                    app:modelTitle="@string/title_parakeet_ne"
++                    android:layout_weight="2"/>
++            </LinearLayout>
+             <LinearLayout
+                 android:layout_width="match_parent"
+                 android:layout_height="wrap_content"
+diff --git a/app/src/main/res/values-ja/strings.xml b/app/src/main/res/values-ja/strings.xml
+index 6c9c690..b9b1713 100644
+--- a/app/src/main/res/values-ja/strings.xml
++++ b/app/src/main/res/values-ja/strings.xml
+@@ -239,6 +239,10 @@
+     <string name="description_plamo">Built with PLaMo。日本語⇄ネパール語を端末内で翻訳します（0.8Bモデル、RAM約1GB）。このアプリ独自のエンジンで動かし、介護向けに改造しています：介護用語の辞書、名前の読み、それまでの会話、方言を標準語に直した文を渡して訳させ、重大な誤りがある訳はMadladで訳し直します。PLaMoコミュニティライセンスに同意すると、Hugging FaceのPreferred Networks公式リポジトリからダウンロードします。</string>
+     <string name="title_parakeet_ja">日本語の音声認識（Parakeet）</string>
+     <string name="description_parakeet_ja">DeNAが会話向けに追加学習したParakeet（dena-ai/parakeet-tdt_ctc-0.6b-ja-dialogue、CC BY 4.0）。試験で今のWhisperより誤りが約半分でした（難しい20文で10.6%、Whisperは約23%）。雑音だけの音は文字にしません。ダウンロード後は日本語の認識に自動で使います（再起動は不要）。</string>
++    <string name="title_parakeet_ne">ネパール語の音声認識（新しいモデル）</string>
++    <string name="description_parakeet_ne">インドの研究グループAI4Bharatの公開モデル（IndicConformer-120M、MIT）を、介護の言葉と「雑音や日本語の声では何も書かない」ことに向けて学習したものです。同じ試験の文字誤り率は6.9%（上のWhisperは24.8%）で、声の無い音に文字を書いた割合は0%（64%）でした。ダウンロード後は、ネパール語の認識に自動で使います（再起動は不要）。設定の「ネパール語を新しいモデルで聞く」を切ると、上の「ネパール語の音声認識」に戻ります。</string>
++    <string name="preference_title_parakeet_ne">ネパール語を新しいモデルで聞く</string>
++    <string name="preference_description_parakeet_ne">ダウンロードしてあるときに使います。切ると、これまでのモデル（Whisper）で聞きます</string>
+     <string name="title_whisper_ne">ネパール語の音声認識</string>
+     <string name="description_whisper_ne">ネパール語向けに学習したWhisper（devrahulbanjara/whisper-small-nepali、Apache-2.0）。内蔵モデルはネパール語をヒンディー語風の言葉で書き取りがちですが、これを入れると大きく改善します（試験の文字誤り率26.8%、前のネパール語モデルは33.0%）。ダウンロード後はネパール語の認識に自動で使います。</string>
+     <string name="plamo_license_title">PLaMoコミュニティライセンス</string>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 41e0ec3..df487f4 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -277,6 +277,10 @@
+     <string name="description_plamo">Built with PLaMo. Japanese ⇄ Nepali translation on the device (0.8B model, about 1 GB of RAM), run by this app\'s own engine and adapted for care work: it is given the care glossary, readings of names, the conversation so far and plain Japanese for dialect, and a translation with a serious error is redone with Madlad. Downloaded from Preferred Networks on Hugging Face after you accept the PLaMo Community License.</string>
+     <string name="title_parakeet_ja">Japanese speech recognition (Parakeet)</string>
+     <string name="description_parakeet_ja">Parakeet fine-tuned by DeNA for spoken dialogue (dena-ai/parakeet-tdt_ctc-0.6b-ja-dialogue, CC BY 4.0). In tests it made about half the errors of the current Whisper (10.6% on 20 hard sentences, Whisper about 23%). It writes nothing for noise alone. Once downloaded, it is used for Japanese recognition automatically (no restart needed).</string>
++    <string name="title_parakeet_ne">Nepali speech recognition (new model)</string>
++    <string name="description_parakeet_ne">The public model of AI4Bharat (IndicConformer-120M, MIT), trained further on care words and on writing nothing for noise and Japanese speech. In the same test its character error rate was 6.9% (the Whisper above 24.8%), and it wrote text for 0% of the clips without speech (64%). Used for Nepali automatically once downloaded (no restart needed). With the setting "Hear Nepali with the new model" off, the model above is used again.</string>
++    <string name="preference_title_parakeet_ne">Hear Nepali with the new model</string>
++    <string name="preference_description_parakeet_ne">Used once it is downloaded. Off: the previous model (Whisper)</string>
+     <string name="title_whisper_ne">Nepali speech recognition</string>
+     <string name="description_whisper_ne">Whisper fine-tuned for Nepali (devrahulbanjara/whisper-small-nepali, Apache-2.0). The built-in model often writes Nepali as Hindi-like words; this model fixes that (test character error rate 26.8%, versus 33.0% for the previous Nepali model). Used automatically for Nepali once downloaded.</string>
+     <string name="plamo_license_title">PLaMo Community License</string>
+diff --git a/app/src/main/res/xml/preferences_advanced.xml b/app/src/main/res/xml/preferences_advanced.xml
+index 194d315..7017449 100644
+--- a/app/src/main/res/xml/preferences_advanced.xml
++++ b/app/src/main/res/xml/preferences_advanced.xml
+@@ -187,6 +187,12 @@
+         android:title="@string/settings_section_ne"
+         android:layout="@layout/preference_category_magi"
+         app:iconSpaceReserved="false">
++        <androidx.preference.SwitchPreference
++            android:key="parakeetNe"
++            android:defaultValue="true"
++            android:title="@string/preference_title_parakeet_ne"
++            android:summary="@string/preference_description_parakeet_ne"
++            app:iconSpaceReserved="false" />
+         <androidx.preference.SwitchPreference
+             android:key="nanoJaNe"
+             android:defaultValue="false"
+-- 
+2.43.0
+

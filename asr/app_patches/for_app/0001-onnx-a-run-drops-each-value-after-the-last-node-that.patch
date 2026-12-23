@@ -1,0 +1,301 @@
+From 00db188dc1335267e1c4d4b3b4886f936ea484ec Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 09:56:51 +0000
+Subject: [PATCH 1/4] onnx: a run drops each value after the last node that
+ reads it
+
+run_graph kept every intermediate result until the end of the run: Parakeet's encoder grew by about 166 MB per
+second of audio (6.2 GB for 29 s, the longest part Recorder sends at once). run() and the new run_outputs() (what
+jni_ort and Parakeet call) drop a value once nothing reads it any more; run_all() still returns every value for the
+node-by-node checks. The outputs are the same bits.
+
+examples/parakeet_memory prints the memory over load, recognition and release, and a fingerprint of the results.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01RWR1fsRXEzEM3KutrkroTV
+---
+ .../examples/parakeet_memory.rs               | 44 ++++++++++
+ rtranslator-native/src/jni_ort.rs             |  2 +-
+ rtranslator-native/src/onnx/mod.rs            | 88 +++++++++++++++++--
+ rtranslator-native/src/onnx/model.rs          | 14 +++
+ rtranslator-native/src/parakeet.rs            |  4 +-
+ rtranslator-native/src/whisper_native.rs      |  2 +-
+ 6 files changed, 142 insertions(+), 12 deletions(-)
+ create mode 100644 rtranslator-native/examples/parakeet_memory.rs
+
+diff --git a/rtranslator-native/examples/parakeet_memory.rs b/rtranslator-native/examples/parakeet_memory.rs
+new file mode 100644
+index 0000000..6d16dfa
+--- /dev/null
++++ b/rtranslator-native/examples/parakeet_memory.rs
+@@ -0,0 +1,44 @@
++//! Parakeet's memory over load, recognition and release, with a fingerprint of the encoder output and of the text
++//! (the same in every round and after a change that must not alter the results).
++//! `parakeet_memory <model dir> <rounds> <16 kHz mono f32 file>...`
++use rtranslator_native::parakeet::Parakeet;
++use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
++use std::time::{Duration, Instant};
++
++/// anonymous memory in MB (what the app's process holds; the mapped model file does not count)
++fn anon() -> usize {
++    let s = std::fs::read_to_string("/proc/self/status").unwrap();
++    s.lines().find_map(|l| l.strip_prefix("RssAnon:")).unwrap().trim().trim_end_matches(" kB").parse::<usize>().unwrap() / 1024
++}
++
++static PEAK: AtomicUsize = AtomicUsize::new(0);
++static STOP: AtomicBool = AtomicBool::new(false);
++
++fn hash(b: impl Iterator<Item = u8>) -> u64 { b.fold(0xcbf29ce484222325, |h, x| (h ^ x as u64).wrapping_mul(0x100000001b3)) }
++
++fn main() {
++    let a: Vec<String> = std::env::args().collect();
++    let clips: Vec<Vec<f32>> = a[3..].iter().map(|f| std::fs::read(f).unwrap().chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()).collect();
++    let watch = std::thread::spawn(|| while !STOP.load(Relaxed) { PEAK.fetch_max(anon(), Relaxed); std::thread::sleep(Duration::from_millis(5)); });
++    let peak = || PEAK.swap(0, Relaxed).max(anon());
++    println!("start: {} MB", anon());
++    for round in 1..=a[2].parse::<usize>().unwrap() {
++        let t = Instant::now();
++        let p = Parakeet::load(&a[1]).unwrap();
++        println!("round {round}: loaded in {} ms, {} MB (peak {})", t.elapsed().as_millis(), anon(), peak());
++        for pcm in &clips {
++            let (mel, frames) = p.features(pcm);
++            let enc = p.encode(mel, frames).unwrap().0;
++            peak();
++            let t = Instant::now();
++            let o = p.transcribe(pcm, None).unwrap();
++            println!("  {:.1} s: {} ms, {} MB (peak {}), encoder {:016x}, text {:016x}", pcm.len() as f32 / 16000.0, t.elapsed().as_millis(), anon(), peak(),
++                hash(enc.iter().flat_map(|x| x.to_le_bytes())), hash(o.text.bytes()));
++        }
++        drop(p);
++        println!("  released: {} MB", anon());
++        peak();
++    }
++    STOP.store(true, Relaxed);
++    watch.join().unwrap();
++}
+diff --git a/rtranslator-native/src/jni_ort.rs b/rtranslator-native/src/jni_ort.rs
+index e3a4b6b..6e11bcd 100644
+--- a/rtranslator-native/src/jni_ort.rs
++++ b/rtranslator-native/src/jni_ort.rs
+@@ -238,7 +238,7 @@ pub extern "system" fn Java_ai_onnxruntime_OrtSession_nativeRun<'l>(
+         }
+         let flag_h = if run_options == 0 { None } else { Some(crate::handles::get_shared::<std::sync::atomic::AtomicBool>(run_options)?) };
+         let flag = flag_h.as_deref();
+-        let mut all = crate::onnx::with_shared_inputs(&shared, || crate::onnx::with_terminate_flag(flag, || s.run_all(inputs)))?;
++        let mut all = crate::onnx::with_shared_inputs(&shared, || crate::onnx::with_terminate_flag(flag, || s.run_outputs(inputs)))?;
+         let on = env.get_array_length(&out_names).map_err(|e| e.to_string())? as usize;
+         let res = env.new_object_array((3 * on) as jsize, "java/lang/Object", JObject::null()).map_err(|e| e.to_string())?;
+         for i in 0..on {
+diff --git a/rtranslator-native/src/onnx/mod.rs b/rtranslator-native/src/onnx/mod.rs
+index f39d213..b4046ec 100644
+--- a/rtranslator-native/src/onnx/mod.rs
++++ b/rtranslator-native/src/onnx/mod.rs
+@@ -26,15 +26,21 @@ pub struct Session {
+     /// Built once from this session on first use by a caller that runs the model natively (the native Whisper
+     /// decoder); empty otherwise.
+     pub ext: std::sync::OnceLock<Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>>,
++    /// What a run drops after each node (dead_after), worked out at the first run.
++    dead: std::sync::OnceLock<Vec<Vec<String>>>,
+ }
+ 
+ impl Session {
++    pub fn new(model: Model, name: String) -> Session {
++        Session { model, name, ext: std::sync::OnceLock::new(), dead: std::sync::OnceLock::new() }
++    }
++
+     pub fn load(path: &str) -> Result<Session, String> {
+         let mut model = Model::load(path)?;
+         mark_position_tables(&mut model.graph);
+         mark_causal_self_attention(&mut model.graph);
+         fold_reshapes_into_matmul(&mut model.graph);
+-        Ok(Session { model, name: file_name(path), ext: std::sync::OnceLock::new() })
++        Ok(Session::new(model, file_name(path)))
+     }
+ 
+     /// Loads a model and applies the graph rewrites onnxruntime performs at
+@@ -52,7 +58,7 @@ impl Session {
+         }
+         fold_reshapes_into_matmul(&mut model.graph);
+         prepack(&model.graph);
+-        Ok(Session { model, name: file_name(path), ext: std::sync::OnceLock::new() })
++        Ok(Session::new(model, file_name(path)))
+     }
+ 
+     pub fn input_names(&self) -> &[String] {
+@@ -69,14 +75,23 @@ impl Session {
+         // the base Whisper encoder / cache initializer run natively (src/whisper_native.rs: the same outputs)
+         let inputs = match crate::whisper_native::try_run(self, inputs) { Ok(out) => return out, Err(inputs) => inputs };
+         let mut env = inputs;
+-        run_graph(&self.model.graph, &mut env, &[])?;
++        run_nodes(&self.model.graph, &mut env, &[], Some(self.dead()))?;
+         let g = &self.model.graph;
+         g.outputs.iter().map(|o| env.get(o).or_else(|| g.initializers.get(o)).cloned().ok_or_else(|| format!("output {o} not produced"))).collect()
+     }
+ 
+-    /// Runs the graph and returns every intermediate value. A run longer than 300 ms logs its slowest operator
+-    /// types (tag `rt_profile`: model, total, top 6) so a device log shows where the time goes.
+-    pub fn run_all(&self, inputs: HashMap<String, Tensor>) -> Result<HashMap<String, Tensor>, String> {
++    fn dead(&self) -> &[Vec<String>] { self.dead.get_or_init(|| dead_after(&self.model.graph)) }
++
++    /// Runs the graph and returns every intermediate value (the node-by-node checks: memory grows with every node).
++    pub fn run_all(&self, inputs: HashMap<String, Tensor>) -> Result<HashMap<String, Tensor>, String> { self.run_timed(inputs, None) }
++
++    /// Runs the graph and returns its outputs by name, as the app runs its models: every other value is dropped
++    /// after the last node that reads it.
++    pub fn run_outputs(&self, inputs: HashMap<String, Tensor>) -> Result<HashMap<String, Tensor>, String> { self.run_timed(inputs, Some(self.dead())) }
++
++    /// A run longer than 300 ms logs its slowest operator types (tag `rt_profile`: model, total, top 6) so a device
++    /// log shows where the time goes.
++    fn run_timed(&self, inputs: HashMap<String, Tensor>, dead: Option<&[Vec<String>]>) -> Result<HashMap<String, Tensor>, String> {
+         let t0 = std::time::Instant::now();
+         // the app runs every model through here (jni_ort): the base Whisper encoder / cache initializer run
+         // natively as in run() (magi.47-48 checked only run(), so the app's encoder still went through the interpreter)
+@@ -93,7 +108,7 @@ impl Session {
+         };
+         let mut env = inputs;
+         let prev = RUN_PROFILE.with(|p| p.replace(Some(HashMap::new())));
+-        let r = run_graph(&self.model.graph, &mut env, &[]);
++        let r = run_nodes(&self.model.graph, &mut env, &[], dead);
+         let prof = RUN_PROFILE.with(|p| p.replace(prev)).unwrap_or_default();
+         let total = t0.elapsed().as_secs_f64();
+         if total > 0.3 {
+@@ -320,7 +335,27 @@ pub(crate) fn shared_input<'a>(name: &str) -> Option<&'a Tensor> {
+ /// Values are looked up in `env`, then the graph's initializers (never
+ /// copied), then the enclosing scopes `outer` (innermost first).
+ pub fn run_graph(graph: &Graph, env: &mut HashMap<String, Tensor>, outer: &[&HashMap<String, Tensor>]) -> Result<(), String> {
+-    for node in &graph.nodes {
++    run_nodes(graph, env, outer, None)
++}
++
++/// For each node, the values that nothing reads after it (its own unread results too), never an output of the graph.
++/// Without this every intermediate result stayed until the end of the run: Parakeet's encoder held 166 MB per second
++/// of audio (29 s, the longest part the app recognises at once: 6 GB).
++fn dead_after(g: &Graph) -> Vec<Vec<String>> {
++    let mut last: HashMap<&str, usize> = HashMap::new();
++    for (i, n) in g.nodes.iter().enumerate() {
++        for x in n.outputs.iter().map(|x| x.as_str()).chain(n.reads()) { last.insert(x, i); }
++    }
++    let mut dead = vec![Vec::new(); g.nodes.len()];
++    for (x, i) in last {
++        if !x.is_empty() && !g.initializers.contains_key(x) && !g.outputs.iter().any(|o| o == x) { dead[i].push(x.to_string()); }
++    }
++    dead
++}
++
++/// run_graph, dropping the values `dead[i]` after node i.
++fn run_nodes(graph: &Graph, env: &mut HashMap<String, Tensor>, outer: &[&HashMap<String, Tensor>], dead: Option<&[Vec<String>]>) -> Result<(), String> {
++    for (idx, node) in graph.nodes.iter().enumerate() {
+         if terminated() {
+             return Err("Exiting due to terminate flag being set to true.".into());
+         }
+@@ -352,6 +387,7 @@ pub fn run_graph(graph: &Graph, env: &mut HashMap<String, Tensor>, outer: &[&Has
+                 env.insert(name.clone(), t);
+             }
+         }
++        if let Some(d) = dead { for x in &d[idx] { env.remove(x); } }
+     }
+     Ok(())
+ }
+@@ -370,3 +406,39 @@ mod cancel_tests {
+         assert!(super::CANCEL.with(|c| c.get().is_null()));
+     }
+ }
++
++#[cfg(test)]
++mod dead_value_tests {
++    use super::model::{Attr, Graph, Model, Node};
++    use super::tensor::{Data, Tensor};
++    use std::collections::HashMap;
++
++    fn node(op: &str, ins: &[&str], outs: &[&str]) -> Node {
++        let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
++        Node { name: outs[0].into(), op_type: op.into(), domain: String::new(), inputs: v(ins), outputs: v(outs), attrs: HashMap::new(), const_inputs: vec![] }
++    }
++
++    /// only the outputs are left, with the values of a run that keeps everything; `b` is read by a branch only,
++    /// `s` and `z` by nothing, `c` is an output that a later node reads too
++    #[test]
++    fn run_keeps_the_outputs_only() {
++        let mut cond = node("If", &["yes"], &["c"]);
++        for b in ["then_branch", "else_branch"] {
++            cond.attrs.insert(b.into(), Attr::Graph(Box::new(Graph { nodes: vec![node("Relu", &["b"], &["i"])], outputs: vec!["i".into()], ..Graph::default() })));
++        }
++        let graph = Graph {
++            nodes: vec![node("Relu", &["x"], &["a"]), node("Identity", &["a"], &["b"]), cond, node("DynamicQuantizeLinear", &["c"], &["q", "s", "z"]), node("Identity", &["q"], &["out"])],
++            initializers: HashMap::from([("yes".to_string(), Tensor { shape: vec![], data: Data::Bool(vec![true]) })]),
++            inputs: vec!["x".into()],
++            outputs: vec!["out".into(), "c".into()],
++        };
++        let s = super::Session::new(Model { graph, opsets: HashMap::new() }, "test".into());
++        let x = || HashMap::from([("x".to_string(), Tensor::f32(vec![3], vec![-1.0, 0.5, 2.0]))]);
++        let all = s.run_all(x()).unwrap();
++        assert_eq!(all.len(), 8);
++        let out = s.run_outputs(x()).unwrap();
++        assert_eq!(out.len(), 2);
++        assert!(out["out"] == all["out"] && out["c"] == all["c"]);
++        assert_eq!(s.run(x()).unwrap(), vec![all["out"].clone(), all["c"].clone()]);
++    }
++}
+diff --git a/rtranslator-native/src/onnx/model.rs b/rtranslator-native/src/onnx/model.rs
+index b56cedb..9ef89e5 100644
+--- a/rtranslator-native/src/onnx/model.rs
++++ b/rtranslator-native/src/onnx/model.rs
+@@ -30,6 +30,13 @@ pub struct Node {
+ }
+ 
+ impl Node {
++    /// Every name the node reads: its inputs and, with branches (If), what these read (values of the enclosing graph too).
++    pub fn reads(&self) -> Vec<&str> {
++        let mut v: Vec<&str> = self.inputs.iter().map(|x| x.as_str()).collect();
++        for a in self.attrs.values() { if let Attr::Graph(g) = a { v.extend(g.reads()); } }
++        v
++    }
++
+     pub fn attr_i(&self, k: &str, default: i64) -> i64 {
+         match self.attrs.get(k) {
+             Some(Attr::Int(v)) => *v,
+@@ -64,6 +71,13 @@ pub struct Graph {
+     pub outputs: Vec<String>,
+ }
+ 
++impl Graph {
++    /// Every name the graph reads: the inputs of its nodes and its outputs.
++    pub fn reads(&self) -> Vec<&str> {
++        self.nodes.iter().flat_map(|n| n.reads()).chain(self.outputs.iter().map(|x| x.as_str())).collect()
++    }
++}
++
+ #[derive(Debug, Clone)]
+ pub struct Model {
+     pub graph: Graph,
+diff --git a/rtranslator-native/src/parakeet.rs b/rtranslator-native/src/parakeet.rs
+index d77350a..1d63b6c 100644
+--- a/rtranslator-native/src/parakeet.rs
++++ b/rtranslator-native/src/parakeet.rs
+@@ -219,8 +219,8 @@ impl Parakeet {
+         let pick = |want: &str, pos: usize| names.iter().find(|n| *n == want).cloned().unwrap_or_else(|| names[pos].clone());
+         inp.insert(pick("audio_signal", 0), Tensor::f32(vec![1, self.features, frames], mel));
+         inp.insert(pick("length", 1), Tensor::i64(vec![1], vec![frames as i64]));
+-        // run_all: a run over 300 ms logs its slowest operators (rt_profile), as the sessions did through jni_ort
+-        let mut all = self.encoder.run_all(inp)?;
++        // run_outputs: a run over 300 ms logs its slowest operators (rt_profile), as the sessions did through jni_ort
++        let mut all = self.encoder.run_outputs(inp)?;
+         let g = &self.encoder.model.graph;
+         let out: Vec<Tensor> = g.outputs.iter().map(|o| all.remove(o).or_else(|| g.initializers.get(o).cloned()).ok_or_else(|| format!("output {o} not produced"))).collect::<Result<_, _>>()?;
+         drop(all);
+diff --git a/rtranslator-native/src/whisper_native.rs b/rtranslator-native/src/whisper_native.rs
+index dd0bd5c..c9408ed 100644
+--- a/rtranslator-native/src/whisper_native.rs
++++ b/rtranslator-native/src/whisper_native.rs
+@@ -532,7 +532,7 @@ impl NativeEncoder {
+         let initializers: HashMap<String, Tensor> = g.initializers.iter().filter(|(k, _)| used.contains(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+         let front_out = g.nodes[end].outputs[0].clone();
+         let graph = crate::onnx::model::Graph { nodes, initializers, inputs: g.inputs.clone(), outputs: vec![front_out.clone()] };
+-        let front = Session { model: crate::onnx::model::Model { graph, opsets: s.model.opsets.clone() }, name: format!("{} (front)", s.name), ext: std::sync::OnceLock::new() };
++        let front = Session::new(crate::onnx::model::Model { graph, opsets: s.model.opsets.clone() }, format!("{} (front)", s.name));
+         // magi.210: the Nepali fine-tune (Whisper_ne, exported by export-nepali-whisper.yml) is the plain dynamic int8
+         // export: MatMulInteger with its weight scale in a separate Mul, LayerNormalization nodes, the q scale a Constant
+         if gg.node("/layers.0/self_attn/q_proj/MatMul_quant").map(|n| n.op_type == "MatMulInteger").unwrap_or(false) {
+-- 
+2.43.0
+

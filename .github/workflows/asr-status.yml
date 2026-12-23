@@ -1,0 +1,46 @@
+# ASR の Kaggle ノートブックの状態と実行中のログ（要点と末尾）を表示する。読み取りのみ（GPU 枠も使わない）
+# 起動: workflow_dispatch、または asr/STATUS を書き換えてこのブランチに push
+name: ASR の状態確認（Kaggle）
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']      # main に入れたときに、勝手に始まらないように
+    paths: ['asr/STATUS']
+  workflow_dispatch:
+env:
+  KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+  KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+jobs:
+  status:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/checkout@v4
+      - run: pip install -q -U kaggle six
+      - name: Colab の札とログの要点
+        run: python asr/colab_asr.py lock-show || true
+      - run: |
+          for K in magi-asr-ne-rl magi-asr-ne-gpu; do echo "== $K"; kaggle kernels status "$KAGGLE_USERNAME/$K" 2>&1 | tee /tmp/st.txt || true; done
+          for S in magi-asr-store magi-asr-store-indic; do echo "== $S"; kaggle datasets files "$KAGGLE_USERNAME/$S" 2>&1 | tail -4 || true; done
+          grep -qi running /tmp/st.txt || exit 0   # Kaggle の GPU で学習していなければ、記録は Colab の札にある（上）
+          K="$KAGGLE_USERNAME/magi-asr-ne-gpu"
+          timeout 240 kaggle kernels logs -f "$K" > /tmp/log.txt 2>&1 || true
+          # Kaggle のログは UTF-8 が latin-1 として二重に符号化されて届くことがある → 戻せる行だけ戻す
+          python - <<'PY'
+          import re
+          out = []
+          for line in open('/tmp/log.txt', encoding='utf-8', errors='replace').read().replace('\r', '\n').split('\n'):
+              try:
+                  line = line.encode('latin-1').decode('utf-8')
+              except (UnicodeEncodeError, UnicodeDecodeError):
+                  pass
+              if line.strip():
+                  out.append(line[:400])
+          open('/tmp/log2.txt', 'w', encoding='utf-8').write('\n'.join(out) + '\n')
+          PY
+          echo "--- log: $(wc -l < /tmp/log2.txt) 行 ---"
+          echo "--- 要点 ---"
+          grep -E "VRAM|📈|🔎|⭐|⚠️|🛑|💥|🧊|⏸️|⏯️|✅|↩️|📦|❌|🔧|🔁|⏹️|📐|🧠|出発点|層ごと|RESULT|学習プロセス|固定|nemo |Traceback|Error|データ|件|GPU" /tmp/log2.txt | grep -v "nemo_logging\|wer:3" | tail -n 60
+          echo "--- 末尾 ---"; grep -v "wer:3\|Numba\|warn(" /tmp/log2.txt | tail -n 15

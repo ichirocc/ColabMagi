@@ -1,0 +1,54 @@
+# 音声の学習を、本物の GPU（Kaggle の T4）で始めから判定まで短く通す（asr/gpu_trial.py の説明）。保管場所には何も書き戻さない。
+# GPU 枠は共有台帳で予約し、足りなければ動かさない。起動: asr/GPU_TRIAL を書き換えて push（先頭が read なら、前の回の記録を読むだけ）
+name: 音声の学習を本物の GPU で短く試す
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']
+    paths: ['asr/GPU_TRIAL']
+  workflow_dispatch:
+
+permissions:
+  contents: write  # GPU 枠の共有台帳（ブランチ kaggle-ledger）を書くため。コードのブランチには書かない
+
+concurrency: asr-gpu-trial
+
+env:
+  KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+  KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  trial:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -q -U kaggle six && echo "READ=$(grep -c '^read' asr/GPU_TRIAL)" >> "$GITHUB_ENV"
+      - name: 枠を予約して動かす
+        if: env.READ == '0'
+        run: |
+          K="$KAGGLE_USERNAME/magi-asr-ne-trial"
+          if kaggle kernels status "$KAGGLE_USERNAME/magi-asr-ne-gpu" 2>&1 | tee /dev/stderr | grep -qiE 'running|queued'; then echo "🛑 本物の学習が動いているので、試しません"; exit 1; fi
+          python runner/gpu_ledger.py reserve --owner asr --hours 0.5 --run "$GITHUB_RUN_ID" --kernel "$K"
+          python asr/gpu_trial.py kernel /tmp/k --sha "$GITHUB_SHA"
+          kaggle kernels push -p /tmp/k || { python runner/gpu_ledger.py release --owner asr --run "$GITHUB_RUN_ID" --used 0; exit 1; }
+          sleep 20; kaggle kernels status "$K"
+      - name: 終わるのを待つ
+        if: env.READ == '0'
+        run: |
+          for i in $(seq 100); do
+            S=$(kaggle kernels status "$KAGGLE_USERNAME/magi-asr-ne-trial" 2>&1 || true)
+            if echo "$S" | grep -qiE 'complete|error|cancel'; then echo "$S"; exit 0; fi
+            sleep 60
+          done
+          echo "まだ動いています: $S"; exit 1
+      - name: 記録を読む
+        if: always()
+        run: |
+          mkdir -p out && kaggle kernels output "$KAGGLE_USERNAME/magi-asr-ne-trial" -p out -o -q --file-pattern '(\.log|result\.json)$' > /dev/null 2>&1 || true
+          U=$(python -c "import json;print(round(json.load(open('out/result.json'))['elapsed_h'] + 0.05, 2))" 2>/dev/null || true)
+          if [ "$READ" = 0 ]; then python runner/gpu_ledger.py release --owner asr --run "$GITHUB_RUN_ID" ${U:+--used $U}; fi
+          python asr/gpu_trial.py show out

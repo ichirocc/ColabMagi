@@ -1,0 +1,51 @@
+# アプリの日本語の認識モデルを外して読み直すと、同じ音声の聞き取りがどれだけ変わるかを、スマホと同じ ARM の CPU で数える。
+# 直す前と直した後（asr/app_patches/memory.patch）の両方。音声は公開の会話文。文そのものは出さず、変わった本数と文字数だけを出す。
+name: モデルの読み直しで聞き取りが変わるか（ARM の CPU）
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']
+    paths: ['asr/app_reload/**', '.github/workflows/asr-app-reload.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BASE: 97616013f3e2b391e0c0ceb94612f0e1a1a561b8   # 直しを作った版（magi.427）
+
+jobs:
+  reload:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache/restore@v4
+        with:
+          path: ev
+          key: ja-ev-v1       # asr-ja-compare.yml が作った評価の音声
+          fail-on-cache-miss: true
+      - name: 準備（直す前と直した後を作る）
+        run: |
+          git clone -q https://github.com/ichirocc/MagiTranslator before && git -C before checkout -q $BASE
+          cp -r before after && git -C after apply ../asr/app_patches/memory.patch
+          (pip install -q numpy soundfile; curl -sL -o m.zip https://github.com/ichirocc/MagiTranslator/releases/download/models-v1/Parakeet_ja_v4.zip; unzip -q m.zip -d model) &
+          (ls /usr/lib/llvm-*/lib/clang/*/lib/linux/libclang_rt.scudo_standalone-aarch64.so || (sudo apt-get update -q; sudo apt-get install -y -q libclang-rt-18-dev)) > scudo.log 2>&1 &
+          for d in before after; do (cp asr/app_reload/parakeet_reload.rs $d/rtranslator-native/examples/ && cd $d/rtranslator-native && cargo build -q --release --example parakeet_reload 2>&1 | grep -E "^error" -A9 || true) & done
+          wait
+          python3 - <<'PY'
+          import glob, os, soundfile as sf
+          os.makedirs('f32', exist_ok=True)
+          n = 0
+          for p in sorted(glob.glob('ev/wav/conv_*.wav')):
+              x, sr = sf.read(p, dtype='float32')
+              if n < 40 and 2 * sr <= len(x) <= 10 * sr:
+                  x.astype('<f4').tofile('f32/%02d.f32' % n); n += 1
+          print(n, 'clips')
+          PY
+      - name: 数える
+        run: |
+          M=$(dirname "$(find model -name config.json | head -1)")
+          S=$(ls /usr/lib/llvm-*/lib/clang/*/lib/linux/libclang_rt.scudo_standalone-aarch64.so | tail -1)
+          export RTRANSLATOR_THREADS=4
+          echo "== before"; LD_PRELOAD=$S before/rtranslator-native/target/release/examples/parakeet_reload $M 8 f32/*.f32
+          echo "== after";  LD_PRELOAD=$S after/rtranslator-native/target/release/examples/parakeet_reload $M 4 f32/*.f32

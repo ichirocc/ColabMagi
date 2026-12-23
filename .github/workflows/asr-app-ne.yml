@@ -1,0 +1,72 @@
+# アプリに渡す変更（asr/app_patches/for_app_ne_first = 日本語とネパール語の聞き分けで、日本語とはっきり分からない声を、ネパール語の新しいモデルが先に聞く）を当てて、
+# 試験と画面側の組み立てが通るか、公開したモデルをアプリと同じ所から取れるかを確かめる。1 つ目の変更（for_app_ne）は magi.434 に入った。
+# アプリのリポジトリは読むだけ。
+name: アプリに渡す変更（ネパール語の新しいモデル）を当てて確かめる
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']
+    paths: ['asr/app_patches/for_app_ne_first/*.patch', 'asr/app_patches/for_app_ne_first/*.sh', '.github/workflows/asr-app-ne.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BASE: 'main'   # 変更を当てる版。main = アプリのいちばん新しい版。版の番号を書くときも引用符は付けたまま（外すと、53e1578 のような版は数と読まれる）
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
+      - uses: actions/cache@v4   # Gradle の部品。毎回取り直すと、Maven Central に「多すぎる」（429）と断られることがある（12-23）
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-app-${{ env.BASE }}
+          restore-keys: gradle-app-
+      - name: 当てて、設定とモデルの試験
+        run: |
+          (yes | sdkmanager --licenses > /dev/null; sdkmanager "platforms;android-36" "build-tools;36.0.0" > /dev/null) &
+          git clone -q --filter=blob:none --no-checkout https://github.com/ichirocc/MagiTranslator app && cd app
+          git sparse-checkout set --no-cone '/*' '!/models/personal/' && git checkout -q $BASE && git log --oneline -1 | cut -c1-60
+          git -c user.name=t -c user.email=t@t am -q ../asr/app_patches/for_app_ne_first/0*.patch
+          bash ../asr/app_patches/for_app_ne_first/config_line.sh
+          T=app/src/test/java/nie/translator/rtranslator; M=app/src/main/java/nie/translator/rtranslator
+          for t in settings/FlagDefaultsTest settings/SettingsScreensTest downloader/ModelSourcesTest; do
+            c=nie.translator.rtranslator.${t/\//.}; mkdir -p t/$c
+            javac -encoding UTF-8 -d t/$c $T/$t.java $([ $t = downloader/ModelSourcesTest ] && echo $M/downloader/ModelSources.java) && java -cp t/$c $c | tail -1
+          done
+          wait
+        shell: bash
+      - name: 画面側の組み立て
+        run: |
+          cd app && chmod +x gradlew
+          for wait in 60 120 240 0; do
+            if ./gradlew -q :app:compileReleaseJavaWithJavac -x cargoBuildRust > build.log 2>&1; then break; fi
+            grep -vE "^(Note|warning)" build.log | tail -40
+            grep -q '429' build.log && [ $wait -gt 0 ] || exit 1   # 混んでいるときだけ、待ってやり直す
+            sleep $wait
+          done
+          ls app/build/intermediates/javac/release/*/classes/nie/translator/rtranslator/voice_translation/neural_networks/voice/ParakeetNe.class
+        shell: bash
+      - name: 公開したモデルを、アプリに書いた場所から取る
+        run: |
+          F=app/app/src/main/java/nie/translator/rtranslator
+          URL=$(grep -o 'https://github.com/[^"]*Parakeet_ne_v1.zip' $F/downloader/ModelSources.java)
+          SHA=$(grep -A1 'Parakeet_ne_v1.zip"' $F/downloader/ModelSources.java | grep -oE '[0-9a-f]{64}')
+          curl -sSfL --retry 40 --retry-delay 15 --retry-all-errors -o m.zip "$URL" 2> curl.log || { tail -1 curl.log; exit 1; }   # 公開の実行（asr-publish.yml）と同時に始まったときは待つ
+          echo "$SHA  m.zip" | sha256sum -c -
+          unzip -l m.zip | awk 'NR>3 && $4 {print $4}' | sort > have.txt; cat have.txt
+          for f in $(sed -n '/String\[\] FILES/,/};/p' $F/voice_translation/neural_networks/voice/ParakeetNe.java | grep -oE '"[^"]+"' | tr -d '"'); do grep -qx "Parakeet_ne/$f" have.txt || { echo "$f がありません"; exit 1; }; done
+          echo "アプリに書いた大きさ: $(grep -A4 '"Parakeet_ne_v1.zip",' $F/Global.java | grep -oE '^ +[0-9]+' | tr -d ' ') KB、本当の大きさ: $(( $(stat -c %s m.zip) / 1024 )) KB"
+        shell: bash

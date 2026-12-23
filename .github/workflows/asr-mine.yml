@@ -1,0 +1,150 @@
+# 学習済みモデルの誤りを Kaggle の CPU ノートブック（magi-asr-ne-cpu）で発話ごとに書き出し、
+# 実行ログと一緒に暗号化して、ブランチ asr-drop に置く（受け渡し）。GPU 枠は使わない。保管場所 magi-asr-store は読むだけ。
+#   mine    : CPU ノートブックを起動 → 終了を待つ → まとめて暗号化 → asr-drop へ
+#   attach  : 実行中の CPU ノートブックを待つだけ（Actions の6時間上限をまたぐため）
+#   bundle  : ノートブックは起動しない。今ある出力（GPU 学習のログ全文・データ準備の報告・保管場所の記録）だけをまとめる
+#   cleanup : ブランチ asr-drop を消す
+# 暗号化: asr/HANDOFF_PUB.pem（公開鍵）で RSA-OAEP＋AES-GCM。読めるのは秘密鍵の持ち主だけ。
+# 採否の判定専用の発話ごとの中身（FLEURS test・介護重要語と無音の確認側）は入れない（数字だけ）。
+# 起動: workflow_dispatch、または asr/MINE の 1 行目に「mine last」のように書いてこのブランチに push
+name: ASR の誤りの書き出し（Kaggle CPU・暗号化して受け渡し）
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']      # main に入れたときに、勝手に始まらないように
+    paths: ['asr/MINE']
+  workflow_dispatch:
+    inputs:
+      what:
+        description: すること
+        type: choice
+        default: mine
+        options: ["mine", "attach", "bundle", "cleanup"]
+      ckpt:
+        description: 測るチェックポイント
+        type: choice
+        default: last
+        options: ["last", "best", "adopted"]
+      mine_args:
+        description: mine_asr.py への追加引数（例 --train-sample 1000 --skip-confirm）
+        type: string
+        default: ""
+      with_store:
+        description: 保管場所（約 2GB）を取ってきて、履歴と過去の実行ログも入れる
+        type: boolean
+        default: false
+      hop:
+        description: 待ち続けた回数（3 回で止まる）
+        type: string
+        default: "0"
+concurrency: magi-asr-mine
+permissions:
+  contents: write  # ブランチ asr-drop に暗号化ファイルを置くため。コードのブランチには書かない
+  actions: write
+env:
+  KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+  KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+  GH_TOKEN: ${{ github.token }}
+  IN_WHAT: ${{ inputs.what }}
+  IN_CKPT: ${{ inputs.ckpt }}
+  IN_ARGS: ${{ inputs.mine_args }}
+  IN_STORE: ${{ inputs.with_store }}
+  IN_HOP: ${{ inputs.hop || '0' }}
+jobs:
+  mine:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -q -U kaggle six cryptography
+      - name: することを決める
+        id: s
+        run: |
+          WHAT="$IN_WHAT"; CK="$IN_CKPT"; ARGS="$IN_ARGS"
+          if [ -z "$WHAT" ]; then  # push で起動: asr/MINE の最初の（# で始まらない）行「すること チェックポイント 追加引数…」
+            read -r WHAT CK ARGS < <(grep -v '^\s*\(#\|$\)' asr/MINE | head -n1) || true
+          fi
+          CK="${CK:-last}"
+          case "$WHAT" in mine|attach|bundle|cleanup) ;; *) echo "不明: $WHAT"; exit 1;; esac
+          case "$CK" in last|best|adopted) ;; *) echo "不明なチェックポイント: $CK"; exit 1;; esac
+          { echo "what=$WHAT"; echo "ckpt=$CK"; echo "args=$ARGS"; } >> "$GITHUB_OUTPUT"
+          echo "すること: $WHAT / チェックポイント: $CK / 追加引数: $ARGS" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: ブランチ asr-drop を消す
+        if: steps.s.outputs.what == 'cleanup'
+        run: |
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" --delete asr-drop || echo "（もうありません）"
+      - name: CPU ノートブックを起動（実行中なら起動せずにそれを待つ）
+        if: steps.s.outputs.what == 'mine'
+        env:
+          CK: ${{ steps.s.outputs.ckpt }}
+          ARGS: ${{ steps.s.outputs.args }}
+        run: |
+          K="$KAGGLE_USERNAME/magi-asr-ne-cpu"
+          S=$(kaggle kernels status "$K" 2>&1 || true); echo "今の状態: $S"
+          if echo "$S" | grep -qiE 'running|queued'; then
+            echo "▶️ 実行中なので、新しく起動せずに待ちます" | tee -a "$GITHUB_STEP_SUMMARY"; exit 0
+          fi
+          set +e; SS=$(python asr/kaggle_asr.py store-state | tail -n1); set -e
+          if [ "$SS" != ready ]; then echo "🛑 保管場所 magi-asr-store を確かめられません（$SS）" | tee -a "$GITHUB_STEP_SUMMARY"; exit 1; fi
+          python asr/kaggle_asr.py cpu-kernel /tmp/k --sha "$GITHUB_SHA" --ckpt "$CK" --mine-args="$ARGS"
+          kaggle kernels push -p /tmp/k
+          echo "🚀 起動しました（CPU。GPU 枠は使いません）" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: 終了を待つ（最大約5.3時間）
+        id: wait
+        if: steps.s.outputs.what == 'mine' || steps.s.outputs.what == 'attach'
+        run: |
+          K="$KAGGLE_USERNAME/magi-asr-ne-cpu"
+          for i in $(seq 1 160); do
+            sleep 120
+            S=$(kaggle kernels status "$K" 2>&1 || true); echo "$(date -u +%H:%M) $S"
+            if echo "$S" | grep -qiE 'complete|error|cancel'; then echo "state=done" >> "$GITHUB_OUTPUT"; exit 0; fi
+          done
+          echo "state=running" >> "$GITHUB_OUTPUT"
+      - name: まだ実行中なら、待ち続ける実行を予約
+        if: steps.wait.outputs.state == 'running' && fromJSON(inputs.hop || '0') < 3
+        run: |
+          gh workflow run asr-mine.yml --ref "${{ github.ref_name }}" -f what=attach -f hop=$(( IN_HOP + 1 ))
+          echo "🔁 引き続き待つ実行を予約しました" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: 出力を集めて暗号化し、ブランチ asr-drop に置く
+        if: steps.s.outputs.what == 'bundle' || steps.wait.outputs.state == 'done'
+        run: |
+          U="$KAGGLE_USERNAME"
+          mkdir -p /tmp/cpu /tmp/gpu /tmp/data /tmp/drop
+          kaggle kernels output "$U/magi-asr-ne-cpu" -p /tmp/cpu -o > /dev/null 2>&1 || echo "（CPU ノートブックの出力はありません）"
+          kaggle kernels output "$U/magi-asr-ne-gpu" -p /tmp/gpu -o --file-pattern '(\.log|result\.json)$' > /dev/null 2>&1 || echo "（GPU ノートブックの出力は取れません）"
+          kaggle kernels output "$U/magi-asr-ne-data" -p /tmp/data -o --file-pattern '(\.log|result\.json|prep_report\.json|baseline_indicconformer_ne\.json)$' > /dev/null 2>&1 || echo "（データ準備の出力は取れません）"
+          SP=""
+          if [ "$IN_STORE" = "true" ]; then
+            set +e; CUR=$(python asr/kaggle_asr.py fetch-store /tmp/cur | tail -n1); FR=$?; set -e
+            if [ "$FR" = 0 ] && [ -n "$CUR" ]; then SP="$CUR"; else echo "（保管場所は取れませんでした。無しで進めます）"; fi
+          fi
+          echo "--- まとめる中身（名前と大きさ。中身は表示しません） ---"
+          python asr/kaggle_asr.py bundle /tmp/bundle --cpu-out /tmp/cpu --gpu-out /tmp/gpu --data-out /tmp/data ${SP:+--store-pack "$SP"} | tee /tmp/bundle_list.txt
+          NAME="asr_${GITHUB_RUN_ID}"
+          python asr/handoff.py pack /tmp/bundle "/tmp/drop/$NAME.bin" --pub asr/HANDOFF_PUB.pem
+          # 数字だけの要約は実行の概要にも出す（発話の中身は出さない）
+          python - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json, os
+          p = '/tmp/cpu/result.json'
+          if os.path.exists(p):
+              r = json.load(open(p))
+              s = (r.get('summary') or {})
+              print('CPU の書き出し:', 'ok' if r.get('ok') else '失敗', r.get('error', ''), '/ 時間', r.get('elapsed_h'), 'h')
+              for k, v in (s.get('sets') or {}).items():
+                  print(' ', k, json.dumps(v, ensure_ascii=False))
+              if s.get('train_sample'):
+                  print('  train_sample', json.dumps(s['train_sample'], ensure_ascii=False))
+          PY
+          rm -rf /tmp/dropgit && git init -q /tmp/dropgit && cd /tmp/dropgit
+          git checkout -q --orphan asr-drop
+          mkdir drop && cp "/tmp/drop/$NAME.bin" drop/
+          printf 'Encrypted hand-off files (RSA-OAEP + AES-GCM). Only the key holder can read them.\n' > README.md
+          git add -A
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -qm "drop $NAME"
+          for i in 1 2 3 4; do
+            git push -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" asr-drop && break
+            sleep $(( i * 5 ))
+          done
+          echo "📦 受け渡しファイル: ブランチ asr-drop の drop/$NAME.bin（$(stat -c %s "/tmp/drop/$NAME.bin") バイト, sha256 $(sha256sum "/tmp/drop/$NAME.bin" | cut -c1-16)…）" | tee -a "$GITHUB_STEP_SUMMARY"

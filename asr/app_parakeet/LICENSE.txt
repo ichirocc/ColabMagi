@@ -1,0 +1,33 @@
+Parakeet_ne: Nepali speech recognition model for MagiTranslator.
+
+It is the Nepali part of IndicConformer-120M (indicconformer_stt_ne_hybrid_rnnt_large) by AI4Bharat,
+https://github.com/AI4Bharat/IndicConformerASR, trained further and converted to 8-bit ONNX files.
+The further training used:
+- FLEURS (Google), CC BY 4.0
+- OpenSLR 54 and OpenSLR 43 (Google), CC BY-SA 4.0
+- the noise part of MUSAN (OpenSLR 17), CC BY 4.0
+- synthetic speech made with the Piper voices ne_NP google (CC BY-SA 4.0), ne_NP chitwan (CC0) and Japanese kokoro (CC0)
+
+The license of IndicConformer follows.
+
+MIT License
+
+Copyright (c) 2024 AI4Bhārat
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

@@ -16,11 +16,36 @@ jobs:
     steps:
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
       - uses: actions/checkout@v4
-      - run: pip install -q -U kaggle six
+      - uses: actions/checkout@v4
+        with:
+          ref: 40d67293906bfe774e1ce3ef90dbf64ac767b268   # 許可を取り出す道具（翻訳の側。asr-colab-remote.yml と同じ版）
+          path: tr
+      - run: pip install -q -U kaggle six google-colab-cli==0.8.1 cryptography
       - name: Colab の札とログの要点
         run: python asr/colab_asr.py lock-show || true
+      - name: Colab で使ったユニット（学習の途中で、取り決めた上限に近づいていないかを見る。残りの数は出さず、暗号化して渡す）
+        run: |
+          mkdir u && python tr/runner/colab_permit.py restore /tmp/adc.json > /dev/null || exit 0
+          for c in usage sessions; do GOOGLE_APPLICATION_CREDENTIALS=/tmp/adc.json colab --auth=adc --config /tmp/look.json $c > u/$c.txt 2>&1 || true; done
+          rm -f /tmp/adc.json
+          python - <<'PY'
+          import io, json, sys, tarfile
+          sys.path.insert(0, 'tr/tools')
+          from drop_decrypt import encrypt
+          from fetch_drop import key_to_pem
+          b = io.BytesIO()
+          with tarfile.open(fileobj=b, mode='w') as t:
+              t.add('u', '.')
+          open('units.bin', 'wb').write(encrypt(b.getvalue(), key_to_pem(json.load(open('asr/COLAB_RUN.json'))['key'])))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: units
+          path: units.bin
+          if-no-files-found: ignore
+          retention-days: 1
       - run: |
           for K in magi-asr-ne-rl magi-asr-ne-gpu; do echo "== $K"; kaggle kernels status "$KAGGLE_USERNAME/$K" 2>&1 | tee /tmp/st.txt || true; done
           for S in magi-asr-store magi-asr-store-indic; do echo "== $S"; kaggle datasets files "$KAGGLE_USERNAME/$S" 2>&1 | tail -4 || true; done

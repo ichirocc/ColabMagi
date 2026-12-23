@@ -159,6 +159,12 @@ def test_casual_japanese_is_shown_only_without_the_polite_mark(monkeypatch):
         assert got['a'] == 'app' and set(got) == set('abcd')
         assert dict(enc.epoch(rows, 'train', 0, ep, 0.0, 1)) == {k: 'train' for k in 'bcd'}
         assert dict(enc.epoch(rows, 'app', 0, ep, 0.0, 1)) == {k: 'app' for k in 'abcd'}
+    # 音声認識が書く形（句読点なし・文の終わりの「।」だけ）
+    ne = [{'src_lang': 'ne', 'tgt_lang': 'ja', 'source': 'गिलास फुट्यो, नजिक नआउनुहोस्।', 'target': 'コップが割れました。近づかないでください。'}]
+    assert {x[0] for ep in range(20) for x in enc.epoch(ne, 'app', 0, ep, 0.0, 1, 1.0)} == {'गिलास फुट्यो नजिक नआउनुहोस्', 'गिलास फुट्यो नजिक नआउनुहोस्।'}
+    vi = [{**ne[0], 'src_lang': 'vi', 'source': 'Cốc vỡ rồi, đừng lại gần.'}]
+    assert enc.epoch(vi, 'app', 0, 0, 0.0, 1, 1.0) == [('Cốc vỡ rồi, đừng lại gần.', 'app')]
+    assert T.spoken('तापक्रम 38.5 डिग्री छ, बिहान 8:30 मा?', False) == 'तापक्रम 38.5 डिग्री छ बिहान 8:30 मा'
 
 
 def test_plan_is_valid():

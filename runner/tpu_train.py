@@ -40,7 +40,8 @@ MODEL, REV = 'pfnet/plamo-3-translate-0.8b', '81cf269eda669a128657aae7337fe6518e
 GGUF_REV = '7de4409f'
 LANES, LENGTH = 8, 384  # 1 歩で見る量 = 8 列 × 384 語 ≒ 32 文（GPU の学習の実効バッチと同じ）
 BUCKETS = (96, 160, 256, 448)  # 訳すときの入力の長さ（決まった長さにそろえるほどコンパイルが少ない）
-DEFAULT = {'init': 'new', 'scale': 1.0, 'form': 'mix', 'general': 'human', 'ctx': 0.0, 'base': 'bf16', 'seed': 1,
+# bare = ネ→日の行のうち、原文の句読点を外して見せる割合（アプリのネパール語の音声認識は「।」「,」「?」を書かない）
+DEFAULT = {'init': 'new', 'scale': 1.0, 'form': 'mix', 'general': 'human', 'ctx': 0.0, 'bare': 0.0, 'base': 'bf16', 'seed': 1,
            'p1': {'epochs': 2, 'lr': 1.2e-4, 'ratio': 4.0, 'warm': 0.06, 'wd': 0.03, 'drop': 0.05, 'neft': 5.0, 'clip': 1.0},
            'p2': {'epochs': 2, 'lr': 2e-5, 'ratio': 2.0, 'warm': 0.1, 'wd': 0.03, 'drop': 0.05, 'neft': 0.0, 'clip': 0.5},
            'cpo': None, 'ann': None}
@@ -276,6 +277,12 @@ def is_general(r: dict) -> bool:
     return str(r.get('domain') or '').startswith('opus')
 
 
+def spoken(ne: str, end: bool) -> str:
+    """音声認識が書く形のネパール語: 句読点なし。end = アプリが文の終わりにだけ「।」を足した形。数の中の点とコンマは残す。"""
+    t = re.sub(r'(?<!\d)[.,:]|[.,:](?!\d)|[।॥;!?…"“”‘’()]', ' ', ne)
+    return ' '.join(t.split()) + ('।' if end else '')
+
+
 class Encoder:
     """学習の行 → (語の番号, プロンプトの長さ)。形は train（判定の形）・app（アプリの形）。同じ文字列は 1 度だけ変換する。"""
 
@@ -311,11 +318,13 @@ class Encoder:
                 return p + t, len(p)
         return None  # 長すぎる行は途中で切らずに外す
 
-    def epoch(self, rows: list, form: str, parity: int, ep: int, ctx: float, seed: int) -> list:
+    def epoch(self, rows: list, form: str, parity: int, ep: int, ctx: float, seed: int, bare: float = 0.0) -> list:
         """1 周ぶん。mix は行ごとに 2 つの形を半々にし、次の周で入れ替える。ctx = 日ネの行のうち、前の会話や似た例文を付ける割合（アプリの形だけ）。
         くだけた日本語の訳（介護・会話の行）は、ていねいの印が無いと分かるアプリの形だけで見せる（判定の形に混ぜると、介護の訳まで「〜だよ」に寄る）。"""
-        rng, out = random.Random(seed * 1000 + ep), []
+        rng, out, ear = random.Random(seed * 1000 + ep), [], random.Random(seed * 1000 + ep + 500)
         for r in rows:
+            if bare and r['src_lang'] == 'ne' and ear.random() < bare:
+                r = {**r, 'source': spoken(r['source'], ear.random() < 0.5) or r['source']}
             f = form
             if form == 'mix':
                 f = 'app' if (int(hashlib.md5(('f' + r['source']).encode('utf-8')).hexdigest()[:8], 16) + ep) % 2 else 'train'
@@ -798,7 +807,7 @@ class Session:
             h, bs = v[ph], []
             rows = self.general_rows(ph, v['general'], own) if h else []
             for ep in range(int(h['epochs']) if h else 0):
-                bs += self.M.pack(self.enc.epoch(rows, v['form'], off, ep, v['ctx'], v['seed']), LENGTH, LANES, random.Random(v['seed'] * 100 + ep))
+                bs += self.M.pack(self.enc.epoch(rows, v['form'], off, ep, v['ctx'], v['seed'], v['bare']), LENGTH, LANES, random.Random(v['seed'] * 100 + ep))
             batches.append(bs)
         fill = np.mean([(b['seg'] > 0).mean() for bs in batches for b in bs[:50]])
         log(f'[{ph}] 束 {[len(b) for b in batches]} | 詰まり具合 {fill:.2f} | 用意 {time.time() - t0:.0f} 秒')
@@ -1043,7 +1052,7 @@ class Session:
             h = v['ann']
             back = forgotten(care, now[d] - ref, int(h['forgot']), float((ac.get('recover') or {}).get('min_gap', 0.05))) if h else []
             count.append(len(back))
-            batches.append([b for ep in range(h['epochs']) for b in self.M.pack(self.enc.epoch(core + back, v['form'], 1, ep, v['ctx'], v['seed'] + 77), LENGTH, LANES, random.Random(v['seed'] * 100 + 50 + ep))] if h else [])
+            batches.append([b for ep in range(h['epochs']) for b in self.M.pack(self.enc.epoch(core + back, v['form'], 1, ep, v['ctx'], v['seed'] + 77, v['bare']), LENGTH, LANES, random.Random(v['seed'] * 100 + 50 + ep))] if h else [])
         log(f'[ann] 実対訳 {len(core)} 行 ＋ 忘れた文 {count[:len(self.vs)]} | 用意 {time.time() - t0:.0f} 秒')
         pre = c.val(base, cur, two, vals)
         new = self.run_steps('ann', 'sft', base, loras, batches, [v['ann'] or {'warm': 0.1} for v in self.pad], 9)

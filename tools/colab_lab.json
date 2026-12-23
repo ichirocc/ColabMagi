@@ -18,6 +18,7 @@
      "name": "trial",
      "init": "adapter_production_current",
      "general": "more",
+     "bare": 0.2,
      "p1": {"epochs": 1, "lr": 5e-05, "ratio": 2.0, "neft": 0.0},
      "p2": null,
      "cpo": {"passes": 1, "epochs": 1, "lr": 3e-05, "hard": 1.0, "easy": 0.0, "nll": 0.2, "drop": 0.0, "hold": 1.0}

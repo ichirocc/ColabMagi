@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 env:
-  BASE: '53e1578b079e8dbd8ef664c708a0fb7c84ebf52d'   # 変更を作った時点の版（magi.433）。引用符を外すと、53e1578 は数（無限大）と読まれる
+  BASE: 'a042b1c3004ffec4ad9a096a445432d3907027c9'   # 変更を当てる版（magi.433 + PR 144）。引用符を外すと、53e1578 のような版は数と読まれる
 
 jobs:
   check:
@@ -26,6 +26,13 @@ jobs:
       - uses: android-actions/setup-android@v3
         with:
           packages: 'platform-tools'
+      - uses: actions/cache@v4   # Gradle の部品。毎回取り直すと、Maven Central に「多すぎる」（429）と断られることがある（12-23）
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-app-${{ env.BASE }}
+          restore-keys: gradle-app-
       - name: 当てて、設定とモデルの試験
         run: |
           (yes | sdkmanager --licenses > /dev/null; sdkmanager "platforms;android-36" "build-tools;36.0.0" > /dev/null) &
@@ -41,7 +48,13 @@ jobs:
         shell: bash
       - name: 画面側の組み立て
         run: |
-          cd app && chmod +x gradlew && ./gradlew -q :app:compileReleaseJavaWithJavac -x cargoBuildRust > build.log 2>&1 || { grep -vE "^(Note|warning)" build.log | tail -40; exit 1; }
+          cd app && chmod +x gradlew
+          for wait in 60 120 240 0; do
+            if ./gradlew -q :app:compileReleaseJavaWithJavac -x cargoBuildRust > build.log 2>&1; then break; fi
+            grep -vE "^(Note|warning)" build.log | tail -40
+            grep -q '429' build.log && [ $wait -gt 0 ] || exit 1   # 混んでいるときだけ、待ってやり直す
+            sleep $wait
+          done
           ls app/build/intermediates/javac/release/*/classes/nie/translator/rtranslator/voice_translation/neural_networks/voice/ParakeetNe.class
         shell: bash
       - name: 公開したモデルを、アプリに書いた場所から取る

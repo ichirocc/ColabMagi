@@ -134,14 +134,16 @@ def build(out: str, limit: int = 0, renders: int = 3) -> dict:
         if quiet:
             x = room(x, r.randrange(1 << 30))
         return sw.add_array(x) | {'dur': round(len(x) / pd.SR, 3), 'voice': voice, 'spk': spk, 'style': style, 'trim': False}
-    rows = texts()
-    for kind, say, label in rows[:limit or None]:
+    rows, asks = texts(), ne_count.say()
+    if limit:   # 種類がかたよらないように選ぶ
+        rows, asks = (random.Random(5).sample(x, min(limit, len(x))) for x in (rows, asks))
+    for kind, say, label in rows:
         for _ in range(renders):
             voice, spk = ('chitwan-medium', None) if r.random() < .25 else ('google-medium', r.choice([s for s in range(18) if s not in pd.HELDOUT_TTS_SPEAKERS]))
             e = render(say, voice, spk, r.random() < .3)
             if e:
                 train.append(e | {'text': label, 'src': 'tts_count', 'kind': kind})
-    for kind, text in ne_count.say()[:limit or None]:
+    for kind, text in asks:
         e = render(text, 'google-medium', r.choice(sorted(pd.HELDOUT_TTS_SPEAKERS)), True)
         if e:
             side = ('explore', 'confirm')[hashlib.md5(text.encode()).digest()[0] & 1]

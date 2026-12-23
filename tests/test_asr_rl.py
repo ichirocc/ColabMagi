@@ -84,8 +84,28 @@ def test_grpo_reward():
     assert grpo.reward('', '') == 1.0 and grpo.reward('', 'हो') == -2.0      # 無音: 空が正しい / 何か書いたら厳罰
     assert grpo.reward('खुट्टा दुख्छ', 'खुट्टा दुख्छ') == 1.5                    # 完全一致＋重要語
     assert 0 < grpo.reward('खुट्टा दुख्छ', 'कुटा दुख्छ') < 1.0                   # 重要語を落とすとボーナスなし
-    a = grpo.advantages(torch.tensor([[1., 1., 1.], [1., -2., 1.]]))
-    assert a[0].abs().sum() == 0 and a[1, 1] < 0 < a[1, 0]                    # 全員同じ報酬の群は 0（アンカーだけが効く）
+
+
+def test_reward_push_is_bounded_and_in_proportion():
+    """報酬の項の押す力: 群の中の報酬の差と、モデルがその候補を書く見込みに比例する（12-23 に「崩れた」原因と見ている、限りない押し下げを無くした）。"""
+    import pytest
+    torch = pytest.importorskip('torch')
+    from asr import grpo
+
+    def push(nll, r, rep=None):
+        x = torch.tensor([nll], requires_grad=True)
+        v = grpo.regret(x, torch.tensor([r]), None if rep is None else torch.tensor([rep]))
+        v.sum().backward()
+        return round(float(v.detach()), 4), [round(float(g), 4) for g in x.grad[0]]
+    assert push([5., 9., 7.], [1., 1., 1.]) == (0.0, [0.0, 0.0, 0.0])          # 全員同じ報酬の群は 0（アンカーだけが効く）
+    v, g = push([5., 5., 5.], [-2., -2., 1.], [False, True, False])            # 無音に何か書いた（2 つとも同じ文）
+    assert v == 1.5 and g == [-0.75, 0.0, 0.75]                                # 書いた文は下げ、「書かない」は上げる（勾配は nll に対して）
+    one = push([5., 5.], [0.97, 1.0])[1]                                       # 1 文字の違いは、その 100 分の 1 の強さ
+    assert one == [-0.0075, 0.0075]
+    far = push([60., 5.], [0.2, 1.0])                                          # もう書く見込みの無い候補は、押さない
+    assert far == (0.0, [0.0, 0.0])
+    done = push([25., 5.], [-2., 1.0])                                         # 良いほうが選ばれるようになったら、押すのをやめる
+    assert done == (0.0, [0.0, 0.0])
 
 
 def test_resumed_download(monkeypatch):

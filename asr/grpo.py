@@ -7,12 +7,17 @@
   正解が空でない発話: 1.0 − CER（下限 0）＋ 正解に介護の重要語があり、候補にも全部出ていれば +0.5
   正解が空の発話    : 候補が空なら 1.0、何か書いたら −2.0
 損失:
-  群の中で報酬を標準化した値 A_k（平均 0）で、候補の対数尤度を重み付けする:  −Σ_k A_k · log p(候補_k | 音) ÷ K
+  群の中での候補の確からしさ P_k（文まるごとの対数尤度を、群の中だけで合計 1 にしたもの。同じ文は 1 つに数える）で、報酬の期待値を上げる:
+    max_k R_k − Σ_k P_k · R_k      （いちばん良い候補に比べて、いまの期待値がどれだけ損をしているか。0 が最良）
   ＋ anchor × 正解の負の対数尤度（SFT）
-  全候補が同じ報酬（例: 無音で全員が幻覚を書いた / 全員が正解）だと A_k は全部 0 になり、報酬の項は消える。
-  その場合もアンカーの項で更新が入る（§4.3「空出力（即 EOS）の SFT アンカーを併用」）。
+  押す強さは、報酬の差と、モデルがその候補を実際に書く見込み P_k に比例する。無音に何か書いた・介護の用語を落とした、は強く、1 文字の違いは弱く押す。
+  良い候補がもう選ばれるようになれば、押すのをやめる。全候補が同じ報酬の群は、報酬の項が消えて、アンカーの項だけが効く。
 
-対数尤度は TDT 側（アプリが使う側）の損失から取る。エンコーダは 1 回だけ流し、候補の数だけ出力を複製する。
+  12-23 までは、群ごとに報酬を平均 0・標準偏差 1 にそろえた値を、対数尤度に掛けていた。これだと 1 文字の違いも、無音に書いた失敗と同じ強さで押し、
+  もう書く見込みの無い候補（加工した音で書いた文）まで、限りなく押し下げ続ける。本番（Colab）では、ふだんの文の誤り（FLEURS dev）が
+  7.3% → 8.6% と増えて「崩れた」と数えられた。
+
+対数尤度は TDT / RNN-T 側（アプリが使う側）の損失から取る。エンコーダは 1 回だけ流し、候補の数だけ出力を複製する。
 """
 from __future__ import annotations
 
@@ -39,12 +44,13 @@ def reward(ref: str, hyp: str, terms: dict | None = None) -> float:
     return r
 
 
-def advantages(rewards: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
-    """rewards: (B, K)。群（行）ごとに平均 0・標準偏差 1 にする。全部同じ報酬の群は 0。"""
-    mu = rewards.mean(dim=1, keepdim=True)
-    sd = rewards.std(dim=1, keepdim=True, unbiased=False)
-    adv = (rewards - mu) / (sd + eps)
-    return torch.where(sd > 1e-4, adv, torch.zeros_like(adv))
+def regret(nll: torch.Tensor, rewards: torch.Tensor, repeat: torch.Tensor | None = None) -> torch.Tensor:
+    """群（行）ごとの、いちばん良い候補に比べた期待報酬の損。(B,) を返す（0 以上。勾配は、群の中の相対的な報酬の差だけで決まる）。
+    nll: (B, K) 文まるごとの負の対数尤度 / rewards: (B, K) / repeat: (B, K) 同じ文の 2 つ目以降（数えない）"""
+    score = -nll.float()
+    if repeat is not None:
+        score = score.masked_fill(repeat, float('-inf'))
+    return rewards.max(dim=1).values - (torch.softmax(score, dim=1) * rewards).sum(dim=1)
 
 
 def nll_per_sample(model, enc, enc_len, Y, yl):
@@ -77,8 +83,7 @@ def make_candidates(model, tok, views: list[list], refs: list[str], transcribe) 
     return [[h[b] for h in hyps] + [refs[b]] for b in range(len(refs))]
 
 
-def grpo_loss(model, batch, cands: list[list[str]], refs: list[str], tok, terms: dict | None = None,
-              anchor: float = 1.0, clip: float = 2.0):
+def grpo_loss(model, batch, cands: list[list[str]], refs: list[str], tok, terms: dict | None = None, anchor: float = 1.0):
     """batch = (X, xl)（加工していない音）。cands[b] の最後は正解。戻り値 (損失, 記録用の数字)。"""
     X, xl = batch
     B, K = len(cands), len(cands[0])
@@ -99,16 +104,16 @@ def grpo_loss(model, batch, cands: list[list[str]], refs: list[str], tok, terms:
             Y[b * K + k, :len(i)] = torch.tensor(i, dtype=torch.long, device=dev)
             yl[b * K + k] = len(i)
     nll = nll_per_sample(model, enc.repeat_interleave(K, dim=0), enc_len.repeat_interleave(K, dim=0), Y, yl).view(B, K)
-    # 長い文ほど損失が大きいので、文字数（トークン数）＋1 で割って 1 トークンあたりにそろえる
-    nll_tok = nll / (yl.view(B, K).float() + 1.0)
-    R = torch.tensor([[reward(refs[b], c, terms) for c in cands[b]] for b in range(B)], device=dev, dtype=nll.dtype)
-    A = advantages(R).clamp(-clip, clip)
-    pg = (A * nll_tok).sum(dim=1).mean() / K          # −A·log p ＝ A·nll。良い候補は尤度を上げ、悪い候補は下げる
-    sft = nll_tok[:, -1].mean()                        # 正解（最後の候補）のアンカー
+    R = torch.tensor([[reward(refs[b], c, terms) for c in cands[b]] for b in range(B)], device=dev, dtype=torch.float32)
+    # 切ったあとで同じになった候補も、1 つに数える（報酬は切る前の文のものなので、先に出てきたほうを残す）
+    repeat = torch.tensor([[row[k] in row[:k] for k in range(K)] for row in ids], device=dev)
+    pg = regret(nll, R, repeat).mean()
+    # 長い文ほど損失が大きいので、正解（最後の候補）の手本は、文字数（トークン数）＋1 で割って 1 トークンあたりにそろえる
+    sft = (nll[:, -1] / (yl.view(B, K)[:, -1].float() + 1.0)).mean()
     loss = pg + anchor * sft
     model_r = R[:, :-1]
     stats = {'reward_model': float(model_r.mean()), 'reward_best': float(model_r.max(dim=1).values.mean()),
-             'groups_flat': float((A.abs().sum(dim=1) == 0).float().mean()),
+             'groups_flat': float((R.max(dim=1).values == R.min(dim=1).values).float().mean()),
              'halluc': float(((model_r == R_EMPTY_BAD).float().mean())), 'pg': float(pg.detach()), 'sft': float(sft.detach())}
     stats['_enc'] = (enc, enc_len)
     return loss, stats
@@ -152,7 +157,7 @@ def make_training_step(model, tok, terms: dict | None = None, anchor: float = 1.
             avg = {k: round(v / log_every, 3) for k, v in state['acc'].items()}
             state['acc'] = {}
             log_fn(f'🎯 報酬つき学習 step {state["n"]}: 報酬（いまの出力）{avg["reward_model"]} / 群が同点の割合 {avg["groups_flat"]} '
-                   f'/ 無音で何か書いた割合 {avg["halluc"]} / pg {avg["pg"]} / 正解の手本 {avg["sft"]}')
+                   f'/ 無音で何か書いた割合 {avg["halluc"]} / 期待報酬の損 {avg["pg"]} / 正解の手本 {avg["sft"]}')
         return {'loss': loss}
 
     return training_step

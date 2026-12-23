@@ -16,8 +16,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from asr import kaggle_asr as ka, stop_rule  # noqa: E402
 
 
-def make(tmp_path, runs, left_h=5.0, targs=None, before=(), native=False, stage='state'):
-    """runs: 学習 1 回ごとに (書く印の一覧, best_val, rc)。印が None = 始まる前に落ちた。stage = 学習する段のフォルダ。
+def make(tmp_path, runs, left_h=5.0, targs=None, before=(), native=False, stage='state', start_val=None):
+    """runs: 学習 1 回ごとに (書く印の一覧, best_val, rc)。印が None = 始まる前に落ちた。stage = 学習する段のフォルダ。start_val = 学習前の誤り率。
     戻り値: (状態, 使われた引数の一覧, その段の保存場所)"""
     src = ka.GPU_ENTRY
     a = src.index('    def train_loop(sdir, targs, dl):')
@@ -46,7 +46,7 @@ def make(tmp_path, runs, left_h=5.0, targs=None, before=(), native=False, stage=
                 p.unlink()
         for m in marks:
             (d / m).write_text('1')
-        (d / 'train_state.json').write_text(json.dumps({'best_val': best, 'batch_sec': 240}))
+        (d / 'train_state.json').write_text(json.dumps({'best_val': best, 'batch_sec': 240, **({'start_val': start_val} if start_val else {})}))
         return rc, 'ok'
 
     g = {'os': os, 'sys': sys, 'glob': glob, 'json': json, 'time': time, 'supervise': supervise, 'STATE': str(state), 'W': '/w', 'data': '/d',
@@ -145,6 +145,22 @@ def test_nepali_base_collapse_in_the_finishing_stage(tmp_path):
     assert st == 'trained' and [float(lr_of(c)) for c in calls] == [1.5e-5]
 
 
+def test_finishing_stage_with_a_good_best_is_not_redone(tmp_path):
+    # 仕上げの段で崩れても、始まりより悪くない最良の重みがあれば、学び直さずにそれで判定へ（12-23: 学び直しに L4 を 1 時間使った）
+    t = ['--train-layers', '17', '--epochs', '1', '--lr-enc', '5e-6']
+    best = {'v': 0.0732}
+
+    def go(name):
+        d = tmp_path / name
+        d.mkdir()
+        st, calls, here = make(d, [(['DONE', 'DIVERGED'], best['v'], 0), (['DONE'], 0.07, 0)], targs=t, native=True, before=('best.ckpt', 'last.ckpt'),
+                               stage='state_s3b', start_val=0.0729)
+        return st, len(calls), (here / 'CALM').exists(), (here / 'DONE').read_text()
+    assert go('a') == ('trained', 1, False, 'diverged')
+    best['v'] = 0.0790  # 始めから悪くなっていて、使える重みが無い → 学習率を下げて 1 回だけやり直す
+    assert go('b') == ('trained', 2, True, 'finished')
+
+
 def test_with_args():
     assert ka.with_args(['--a', '1', '--b', '2'], {'--b': '3', '--c': '4'}) == ['--a', '1', '--b', '3', '--c', '4']
 
@@ -196,6 +212,21 @@ def test_stop_rule_is_patient_at_the_peak():
     assert v([0.100, 0.105, 0.110], 0.2, 0.095) is None and v([0.135, 0.14, 0.15], 0.2, 0.095) == 'DIVERGED'
     assert v([0.095, 0.115, 0.116, 0.114], 0.5, 0.095) == 'DIVERGED'
     assert v([0.095, 0.092, 0.090, 0.089, 0.0885, 0.088, 0.0875, 0.087], 0.9, 0.087) is None
+
+
+def test_finishing_stage_ends_when_the_best_can_no_longer_change():
+    # 12-23 の本番の記録（FLEURS dev の CER）。1 段目は 4,872 歩、2 段目は 3,329 歩、400 歩ごとに検証
+    a = [7.27, 7.19, 7.27, 7.29, 7.34, 7.41, 7.42, 7.43, 7.48, 7.53, 7.52, 7.53, 7.54]
+    b = [7.32, 7.33, 7.66, 8.05, 8.30, 8.34, 8.55]
+    for hist, total, at in ((a, 4872, (2800, 3200)), (b, 3329, (2000,))):
+        why = [(400 * n, stop_rule.verdict([x / 100 for x in hist[:n]], 400 * n / total, min(hist) / 100, finishing=True)) for n in range(1, len(hist) + 1)]
+        first = next(x for x in why if x[1])
+        assert first[1] == 'PLATEAU' and first[0] in at
+    # 良くなり続けている・横ばい（誤差の内）なら止めない。始めから大きく崩れたら、これまでどおり「崩れた」
+    v = lambda h, p, b=None: stop_rule.verdict(h, p, b, finishing=True)  # noqa: E731
+    assert v([0.075, 0.074, 0.073, 0.072, 0.071, 0.070], 0.9, 0.070) is None
+    assert v([0.0725, 0.0720, 0.0730, 0.0731, 0.0729, 0.0732, 0.0730, 0.0731, 0.0730, 0.0731], 0.95, 0.0720) is None
+    assert v([0.0732, 0.0766, 0.0805], 0.4, 0.0729) is None and v([0.12, 0.13, 0.14], 0.3, 0.0729) == 'DIVERGED'
 
 
 def test_mix_weights_and_pick():

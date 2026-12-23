@@ -240,7 +240,7 @@ try:
     prev = glob.glob('/kaggle/input/**/asr_store.pack', recursive=True)
     if EXPECT_STORE and not prev:
         # 保管場所があるのに読めないまま進むと「最初から学習 → その結果で保管場所を上書き」になり、前回までの学習が消える
-        raise RuntimeError('保管場所 magi-asr-store が添付されていません（前回の続きが読めないので、最初からやり直さずに止めます）')
+        raise RuntimeError('保管場所 __STORE__ が添付されていません（前回の続きが読めないので、最初からやり直さずに止めます）')
     if prev:
         import tarfile
         with tarfile.open(prev[0]) as t:
@@ -378,7 +378,7 @@ try:
                 for f in (pl_f, dv_f, done_f):
                     if os.path.exists(f):
                         os.remove(f)
-                if (how == 'diverged' and layers >= FULL and (sdir != STATE or os.path.exists(f'{STATE}/best.ckpt'))
+                if (how == 'diverged' and layers >= FULL and (os.path.exists(f'{STATE}/best.ckpt') if sdir == STATE else not good_best(sdir))
                         and not os.path.exists(f'{sdir}/CALM')):
                     calm_down(sdir)
                     targs[:] = calmer(targs, sdir)
@@ -437,6 +437,15 @@ try:
         for p in glob.glob(f'{sdir}/layers*_last.ckpt') + [f'{sdir}/last.ckpt']:
             if os.path.exists(p):
                 os.remove(p)
+
+    def good_best(sdir):
+        """仕上げの段に、始まりより（誤差の幅を超えて）悪くない最良の重みがあるか。あれば、そのあと崩れても学び直さず、それで判定へ進む
+        （学び直しは 1 時間ほどの GPU を使う。始めから悪くなったときだけにする）"""
+        try:
+            st = json.load(open(f'{sdir}/train_state.json'))
+            return os.path.exists(f'{sdir}/best.ckpt') and st['best_val'] <= 1.02 * st['start_val']
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
 
     def calmer(targs, sdir):  # 一度崩れた段は、エンコーダの学習率を 3 割に
         if not os.path.exists(f'{sdir}/CALM'):
@@ -612,7 +621,7 @@ try:
     os.makedirs(W, exist_ok=True)
     clone()
     packs = glob.glob('/kaggle/input/**/asr_store.pack', recursive=True)
-    assert packs, '保管場所 magi-asr-store が添付されていません'
+    assert packs, '保管場所 __STORE__ が添付されていません'
     import tarfile
     ST = '/tmp/asr_store'  # 読むだけ（このノートブックの出力には入れない＝保管場所を書き換えない）
     with tarfile.open(packs[0]) as t:
@@ -803,7 +812,7 @@ def cpu_kernel(kdir: str, sha: str, ckpt: str = 'last', mine_args: list[str] | N
     u = _user()
     code = (CPU_ENTRY.replace('__SHA__', repr(sha)).replace('__REPO__', repr(REPO_URL)).replace('__NEMO__', NEMO_VERSION)
             .replace('__INDIC__', INDIC_NE)
-            .replace('__MINE_ARGS__', repr(list(mine_args or []))).replace('__CKPT_NAME__', repr(ckpt)))
+            .replace('__MINE_ARGS__', repr(list(mine_args or []))).replace('__CKPT_NAME__', repr(ckpt)).replace('__STORE__', STORE_SLUG))
     _write(kdir, code, {
         'id': f'{u}/{CPU_SLUG}', 'title': CPU_SLUG, 'code_file': 'entry.py', 'language': 'python',
         'kernel_type': 'script', 'is_private': True, 'enable_gpu': False, 'enable_internet': True,
@@ -842,7 +851,7 @@ def gpu_kernel(kdir: str, sha: str, with_store: bool, budget_h: float = 10.8, wi
             .replace('__BUDGET_H__', repr(float(budget_h))).replace('__NEMO__', NEMO_VERSION)
             .replace('__EXPECT_STORE__', repr(bool(with_store)))
             .replace('__BASE_NAME__', repr(base_name())).replace('__NATIVE__', repr(NATIVE)).replace('__FULL__', repr((FULL_LAYERS, FULL_ARGS, S3_ARGS)))
-            .replace('__BASE_SOURCE__', repr(BASE_SOURCES[base_name()])).replace('__TRAIN_ARGS__', repr(TRAIN_ARGS))
+            .replace('__BASE_SOURCE__', repr(BASE_SOURCES[base_name()])).replace('__TRAIN_ARGS__', repr(TRAIN_ARGS)).replace('__STORE__', STORE_SLUG)
             .replace('/kaggle/', f'{root}/'))
     _write(kdir, code, {
         'id': f'{u}/{GPU_SLUG}', 'title': GPU_SLUG, 'code_file': 'entry.py', 'language': 'python',
@@ -949,7 +958,7 @@ def fetch_output(slug: str, dst: str, must: str, split: bool = True) -> str:
 
 
 def store_state(wait_s: int = 900) -> str:
-    """保管場所 magi-asr-store の状態: 'ready'（使える）/ 'none'（まだ無い）/ 'unknown'（確かめられない）。
+    """保管場所（STORE_SLUG）の状態: 'ready'（使える）/ 'none'（まだ無い）/ 'unknown'（確かめられない）。
     新しい版を作った直後は処理中なので、使えるようになるまで待つ。
     確かめられないときに「無い」と見なすと、保管場所を付けずに最初から学習し、その結果で保管場所を上書きして
     しまう（前回までの学習が消える）。だから 'unknown' のときは呼び出し側で止める。"""
@@ -992,7 +1001,7 @@ def _fetch_store_once(dst: str) -> str:
     if st == 'none':
         return ''
     if st != 'ready':
-        raise SystemExit('保管場所 magi-asr-store の状態を確かめられないので止めます')
+        raise SystemExit(f'保管場所 {STORE_SLUG} の状態を確かめられないので止めます')
     os.makedirs(dst, exist_ok=True)
     pack = os.path.join(dst, 'asr_store.pack')
     rc, out = _kaggle('datasets', 'download', f'{_user()}/{STORE_SLUG}', '-f', 'asr_store.pack', '-p', dst, '-o', '-q')

@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 env:
-  BASE: main   # いちばん新しい版に当たるかも一緒に見る
+  BASE: 3677f6496c1196aabe3f01d853bc63cadabe3b30   # 直しを渡した時点の版（magi.428）。magi.430 からは 4 つとも入っているので、main にはもう当たらない
 
 jobs:
   rust:

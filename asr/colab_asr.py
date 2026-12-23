@@ -45,7 +45,9 @@ LOCK_SLUG = 'magi-asr-colab-lock'
 TTL_S = 90 * 60      # 札の期限（動いている間は延ばし続ける）
 STALE_S = 35 * 60    # これだけ更新が無ければ、Colab は切れたとみなす
 BEAT_S = 10 * 60
+FIRST_BEAT_S = 3 * 60  # 最初の記録は 3 分後に載せる（始まり方を早く確かめられるように）。そのあとは BEAT_S ごと
 TICK_S = 60          # 裏の見回りの間隔（ドライブの印は毎回、札と写しは時間が来たら）
+BEAT_END_S = 10 * 60 # 終わるとき、裏の見回りの最後の仕事（札を書く・ドライブへ写す）を待つ上限
 MIRROR_S = 10 * 60   # ドライブへ途中経過を写す間隔（学習側の保存は約 5 分ごと）
 BUSY_RC = 6
 CLI_S = 180          # 札の読み書きで kaggle コマンドを待つ上限（固まると、裏の見回りが止まってドライブへも写せなくなる）
@@ -59,6 +61,7 @@ LEFT = f'/content/asr_left{TAG}'   # 前の回が保管場所へ戻せないま�
 KERNEL, OVERLAY = '/content/asr_k', '/content/overlay'                  # 学習の実行プログラム / 途中経過を重ねた保管場所
 STORE_NOW, STORE_NEW = '/content/store_now', '/content/store_new'       # 戻すときの、今の保管場所 / 新しい版
 LOG = '/content/asr_colab.log'
+SAVED = '/content/asr_saved'  # 結果を保管場所へ戻し終えて、この Colab に用がなくなった印。ノートブックはこれを見て GPU を返す
 FETCHED = '.asr_fetched'  # 学習データが最後まで届いた印（.complete は、前の版を取る kagglehub が取り込みの途中で作るフォルダの名前）
 LEG_H = 2.0          # ドライブに写せないときに、保管場所へ戻す間隔
 REBUILD_MIN = 60     # 学習データの作り直しを待つ長さ（待つ間も GPU の枠は減る）
@@ -207,7 +210,7 @@ def read_lock(slug: str = LOCK_SLUG) -> tuple[dict | None, str]:
 
 def key_lines(text: str, n: int = 200) -> str:
     """ログの要点（進み具合・警告・結果）。文字起こしの中身（正解文・認識文）は載せない。"""
-    marks = ('VRAM', '📈', '🔎', '⭐', '⚠️', '🛑', '💥', '🧊', '⏸️', '⏯️', '✅', '↩️', '📦', '❌', '🔧', '🔁', '⏹️', '📐', '🧠', '▶️', '📥', '⏳', 'RESULT',
+    marks = ('VRAM', '📈', '🔎', '⭐', '⚠️', '🛑', '💥', '🧊', '⏸️', '⏯️', '✅', '↩️', '📦', '❌', '🔧', '🔁', '⏹️', '📐', '🧠', '▶️', '📥', '⏳', '🎯', 'RESULT',
              '学習プロセス', '固定', 'Traceback', 'Error', '学習データ', 'バッチ:', '保管場所', 'ドライブ', '出発点', '層ごと')
     text = re.sub(r'(https?://[^\s?\'"]+)\?[^\s\'"]+', r'\1?…', text)  # 期限付きの URL は鍵と同じ。公開の記録（asr-status.yml）に出さない
     out = [ln[:400] for ln in text.replace('\r', '\n').split('\n')
@@ -361,10 +364,19 @@ DRIVE_KEEP_GB = 1.5  # 写した後もこれだけは残す
 LOCAL_KEEP_GB = 20   # ドライブへ送るものは Colab のディスクにも一度たまる。学習の保存に要る分を残す
 
 
+_M = threading.Lock()
+
+
 def mirror_to_drive(store_out: str, drive_store: str, seen: dict, two: bool = True) -> int:
     """保管場所の中身（state/ adopted/ など）のうち、前回から変わったファイルだけをドライブへ写す。写した数を返す。
     two: 再開用の重みを 2 つの置き場に交互に書く（ドライブに余裕があるとき）。
-    学習側は別名で書いてから入れ替えるので、ここで開いた重みは必ず書き終わったもの。"""
+    学習側は別名で書いてから入れ替えるので、ここで開いた重みは必ず書き終わったもの。
+    裏の見回りと、区切りの終わりの写しが重なったら、先のものが終わるのを待つ（同じファイルに 2 つの写しが同時に書かないように）。"""
+    with _M:
+        return _mirror(store_out, drive_store, seen, two)
+
+
+def _mirror(store_out: str, drive_store: str, seen: dict, two: bool) -> int:
     n = 0
     names = []
     # 要らなくなったものを先に空にする: 層を増やす前の出発点。学習側に続きの保存ができて消えたときだけ
@@ -428,23 +440,27 @@ def mirror_to_drive(store_out: str, drive_store: str, seen: dict, two: bool = Tr
 
 # ------------------------------------------------------------------ 実行
 
-def check_recordings() -> None:
-    """ドライブの録音で日本語のモデルの誤りを調べる（asr/ja_rec.py）。CPU だけ・優先度は最低で裏で動き、失敗しても学習には関係しない。"""
+def check_recordings() -> subprocess.Popen | None:
+    """ドライブの録音で日本語のモデルの誤りを調べる（asr/ja_rec.py）。CPU だけ・優先度は最低で裏で動き、失敗しても学習には関係しない。
+    始めたら、そのプロセスを返す（終わる前に GPU を返さないように）。"""
     out, env = f'{DRIVE_DIR}/ja_rec.txt', '/content/ja_rec_env'
     if not os.path.isdir('/content/drive/MyDrive') or os.path.exists(out):
-        return
+        return None
     # 学習の環境（NeMo など）と混ざらないよう、別の置き場に入れる
     cmd = (f'{sys.executable} -m pip install -q --target {env} faster-whisper onnxruntime sherpa-onnx kaldi-native-fbank soundfile scipy onnx && '
            f'PYTHONPATH={env}:{os.path.dirname(HERE)} {sys.executable} -m asr.ja_rec --src /content/drive/MyDrive --out {out} --work /content/ja_rec')
-    subprocess.Popen(['nice', '-n', '19', 'bash', '-c', cmd], stdout=open('/content/ja_rec.log', 'wb'), stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                     start_new_session=True, env={**os.environ, 'CUDA_VISIBLE_DEVICES': ''})
+    p = subprocess.Popen(['nice', '-n', '19', 'bash', '-c', cmd], stdout=open('/content/ja_rec.log', 'wb'), stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                         start_new_session=True, env={**os.environ, 'CUDA_VISIBLE_DEVICES': ''})
     log('🎧 ドライブの録音で日本語の聞き取りの誤りを調べます（裏で。結果はドライブの MagiASR/ja_rec.txt だけに書きます）')
+    return p
 
 
 def run(max_hours: float, sha: str, use_drive: bool = True, after: str = '') -> int:
     global AFTER
     AFTER = after
     t0 = time.time()
+    if os.path.exists(SAVED):
+        os.remove(SAVED)
     ka._user()  # Kaggle の設定が無ければ、ここで止まる
     gpu = gpu_name()
     log(f'▶️ 音声の学習 {sha[:7]} / GPU: {gpu or "なし"} / ディスクの空き {shutil.disk_usage("/").free / 1e9:.0f}GB')
@@ -497,6 +513,8 @@ def run(max_hours: float, sha: str, use_drive: bool = True, after: str = '') -> 
                 beat.last = now
                 write_lock(True, 'running', LOG)
             late = 0 if ok else late + 1
+            if stop.is_set():  # 札を書いているあいだに終わりが来た。このあとに「使用中」と書くと、終わったあとも翻訳が始められない
+                return
             if due or (not ok and late <= 20):  # 書けなかった（直前の版の処理中・データの取り込み中）ときは 1 分ごとにやり直す
                 ok = write_lock(True, 'running', '', slug=SHARED_SLUG)  # 共通の札にはログを載せない
             if drive_store and state['entry_started'] and now - last_m >= MIRROR_S:
@@ -504,12 +522,13 @@ def run(max_hours: float, sha: str, use_drive: bool = True, after: str = '') -> 
                 n = mirror_to_drive(store_out, drive_store, seen, state['two'])
                 if n:
                     log(f'💾 ドライブへ途中経過を写しました（{n} ファイル）')
-    beat.last = time.time() - BEAT_S + 180  # 最初の記録は 3 分後に載せる（始まり方を早く確かめられるように）。そのあとは 10 分ごと
+    beat.last = time.time() - BEAT_S + FIRST_BEAT_S
     th = threading.Thread(target=beat, daemon=True)
     th.start()
+    rec = None
     if use_drive:
         try:
-            check_recordings()
+            rec = check_recordings()
         except Exception as e:  # noqa: BLE001
             log('録音の調べは始められませんでした（学習は続けます）:', repr(e)[:200])
 
@@ -739,10 +758,19 @@ def run(max_hours: float, sha: str, use_drive: bool = True, after: str = '') -> 
         return rc
     finally:
         stop.set()
+        th.join(BEAT_END_S)  # 裏の見回りが書き終わってから札を下ろす（あとから「使用中」や動いている印が書き直されないように）
         if alive_mark().get('runtime') == runtime_id():
             os.remove(ALIVE)
         write_lock(False, f'end rc={rc}{why}', LOG)
         write_lock(False, f'end rc={rc}{why}', '', slug=SHARED_SLUG)
+        if rc == 0:
+            if rec is not None and rec.poll() is None:
+                log('🎧 録音の調べが終わるのを待ちます（最長 30 分）')
+                try:
+                    rec.wait(30 * 60)
+                except subprocess.TimeoutExpired:
+                    pass
+            open(SAVED, 'w').close()
 
 
 def main():

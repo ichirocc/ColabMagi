@@ -638,17 +638,16 @@ def main():
             save_state()  # 書くのは rank 0 だけ
             g0_, p0_ = st.get('sched', [0, 0.0])
             ref = min((x for x in (self.best, st.get('start_val')) if x is not None), default=None)
-            why = stop_rule.verdict(hist, min(1.0, p0_ + (trainer.global_step - g0_) / max(1, total_steps())), ref)
-            if why == 'PLATEAU' and a.rl_data:  # 仕上げの段は短く、この検証に出ない所（介護の言葉など）も学んでいる → 最後まで
-                why = None
+            why = stop_rule.verdict(hist, min(1.0, p0_ + (trainer.global_step - g0_) / max(1, total_steps())), ref, finishing=bool(a.rl_data))
             if why:
                 log({'DIVERGED': '🛑 検証の誤り率が 3 回続けて、最良より大きく悪い → 止めます',
-                     'PLATEAU': '⏹️ 頭打ち: 直近 6 回の検証で 0.3 ポイント以上の改善なし'}[why] + f'（この区切りの最良 {min(hist) * 100:.2f}%）')
+                     'PLATEAU': '⏹️ 頭打ち: 3 回続けて最良より悪く、最良の重みはもう入れ替わらない見込み' if a.rl_data else
+                                '⏹️ 頭打ち: 直近 6 回の検証で、はっきりした改善なし'}[why] + f'（この区切りの最良 {min(hist) * 100:.2f}%）')
                 if trainer.is_global_zero:
                     open(os.path.join(a.ckpt_dir, why), 'w').write(f'{a.train_layers} {v}')
                 trainer.should_stop = True
             # 仕上げの段は、介護の言葉や「書かない」音も学ぶ。この検証（自然な声の文だけ）で差が誤差の内なら、長く学んだ重みを取る
-            if self.best is None or v < self.best * (1.02 if a.rl_data else 1):
+            if self.best is None or v < self.best * (stop_rule.NEAR if a.rl_data else 1):
                 near = self.best is not None and v >= self.best
                 self.best = self.best if near else v
                 if ema is not None:

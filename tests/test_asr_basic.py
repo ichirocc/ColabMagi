@@ -374,6 +374,8 @@ def test_unknown_chars():
 
 def test_app_zip(tmp_path, capsys):
     """アプリ用の zip は、中身が同じなら、ファイルの時刻が違っても同じ SHA-256。要らないファイルは入れない。"""
+    for x in ('numpy', 'scipy', 'soundfile'):  # 無い環境では飛ばす（12-23: GitHub の試験の機械に無く、半日ずっと失敗していた）
+        pytest.importorskip(x)
     import re
     import zipfile
     from asr import parakeet_app as pa

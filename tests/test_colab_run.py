@@ -8,6 +8,7 @@ import os
 import shutil
 import sys
 import tarfile
+import threading
 import zipfile
 
 import pytest
@@ -100,7 +101,7 @@ def colab(tmp_path, monkeypatch):
     c = tmp_path / 'content'; c.mkdir()
     box = tmp_path / 'kaggle'; box.mkdir()
     for k, v in dict(ROOT='asr_io', KIN='asr_io/input', KOUT='asr_io/working', LEFT='asr_left', KERNEL='asr_k', OVERLAY='overlay', STORE_NOW='store_now',
-                     STORE_NEW='store_new', LOG='asr_colab.log', LAST_PUSH='last_push.json', ME='me', ALIVE='none/alive.json').items():
+                     STORE_NEW='store_new', LOG='asr_colab.log', SAVED='asr_saved', LAST_PUSH='last_push.json', ME='me', ALIVE='none/alive.json').items():
         monkeypatch.setattr(ca, k, str(c / v))
     monkeypatch.setenv('KAGGLE_USERNAME', 'u')
     monkeypatch.setattr(ca, 'gpu_name', lambda: 'L4, 22 GB')
@@ -155,6 +156,61 @@ def test_legs_until_the_end(colab):
     lock, text = colab.lock()
     assert lock['held'] is False and lock['note'] == 'end rc=0' and '✅ 保管場所へ戻しました' in text
     assert colab.lock(ca.SHARED_SLUG)[0]['held'] is False
+
+
+def test_lock_stays_down_after_the_end(colab, monkeypatch):
+    # 終わる瞬間に裏の見回りが札を書いていても、あとから「使用中」に戻らない（戻ると、次の Colab が 35 分始められない）
+    real, done = ca.write_lock, []
+
+    def slow(held, *a, **k):
+        if held:
+            threading.Event().wait(0.05)
+        ok = real(held, *a, **k)
+        done.append((held, k.get('slug', ca.LOCK_SLUG)))
+        return ok
+    monkeypatch.setattr(ca, 'write_lock', slow)
+    monkeypatch.setattr(ca, 'TICK_S', 0.001)
+    monkeypatch.setattr(ca, 'BEAT_S', 0)
+    monkeypatch.setattr(ca, 'FIRST_BEAT_S', 0)
+    assert colab.run('end') == 0
+    threading.Event().wait(0.3)
+    assert done[-2:] == [(False, ca.LOCK_SLUG), (False, ca.SHARED_SLUG)]
+    assert not colab.lock()[0]['held'] and not colab.lock(ca.SHARED_SLUG)[0]['held']
+
+
+def test_two_copies_to_drive_do_not_overlap(tmp_path, monkeypatch):
+    # 裏の見回りの写しと、区切りの終わりの写しが重なっても、同じファイルに 2 つが同時に書かない（2 つ目は、写す物が無い）
+    (tmp_path / 'store' / 'state').mkdir(parents=True)
+    with zipfile.ZipFile(tmp_path / 'store' / 'state' / 'last.ckpt', 'w') as z:
+        z.writestr('gs', '1')
+    real, busy, most = shutil.copyfile, [0], [0]
+
+    def slow(a, b):
+        busy[0] += 1
+        most[0] = max(most[0], busy[0])
+        threading.Event().wait(0.05)
+        busy[0] -= 1
+        return real(a, b)
+    monkeypatch.setattr(ca.shutil, 'copyfile', slow)
+    seen, n = {}, []
+    ts = [threading.Thread(target=lambda: n.append(ca.mirror_to_drive(str(tmp_path / 'store'), str(tmp_path / 'drive'), seen))) for _ in range(2)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert most[0] == 1 and sorted(n) == [0, 1]
+
+
+def test_gpu_is_given_back_only_when_saved(colab):
+    # ノートブックは、この印があるときだけ GPU を返す。戻せなかったときは、途中経過が残るこの Colab を手放さない
+    colab.kaggle.fail[f'version {ca.ka.STORE_SLUG}'] = 9
+    assert colab.run('end') == 1 and not (colab.dir / 'asr_saved').exists()
+    colab.kaggle.fail.clear()
+    assert colab.run('end') == 0 and (colab.dir / 'asr_saved').exists()
+    nb = json.load(open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(ca.__file__))), 'notebooks', 'asr_colab_run.ipynb')))
+    code = ''.join(nb['cells'][1]['source'])
+    compile(code, 'cell', 'exec')
+    assert code.index("os.path.exists('/content/asr_saved')") < code.index('flush_and_unmount') < code.index('runtime.unassign()')
 
 
 def test_start_fails_once(colab, monkeypatch):

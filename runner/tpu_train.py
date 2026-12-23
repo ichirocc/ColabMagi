@@ -69,7 +69,8 @@ OPTIONAL = {'cpo': {'passes': 2, 'epochs': 2, 'lr': 6e-6, 'ratio': 1.0, 'warm': 
 RANK = {'src': 3000, 'n': 8, 'temp': 0.6, 'top_p': 0.95, 'seed': 1, 'by': 'both', 'gap': 0.1, 'far': 1.0, 'most': 8000, 'val_up': 0.06, 'digits': 0, 'numbers': 0.0}
 # helped = アプリの道で訳したものを手本にする対。材料（HINTED）の 1 行 = 原文 source・アプリが言い換えた文 read・ヒント glossary・人の訳 target（自作の文では空）。
 # told: ヒントを付けた形（アプリがいつも渡す形）で n ＋ 1 通りに訳し、人の訳に近いものを正にする。plain: それを手本に、原文だけを見ても同じ訳が出るように教える（ヒントの言葉を覚えさせる）
-HELPED = {'src': 1000, 'n': 4, 'temp': 0.6, 'top_p': 0.95, 'seed': 1, 'by': 'both', 'gap': 0.1, 'most': 4000, 'told': True, 'plain': True}
+# words = 言葉の授業: 材料の行に word（覚えさせたい言葉の訳）があれば src とは別に全部訳し、ヒントを付けるとその言葉が出て、付けないと出ない文だけを、この組まで手本にする
+HELPED = {'src': 1000, 'n': 4, 'temp': 0.6, 'top_p': 0.95, 'seed': 1, 'by': 'both', 'gap': 0.1, 'most': 4000, 'told': True, 'plain': True, 'words': 6000}
 PHASES = ('p1', 'p2', 'cpo', 'ann')
 PAIRS = 16  # CPO の 1 歩で見る組の数（GPU の実効バッチと同じ）
 HOLD_LANES = 4  # 「変えたくない文」を 1 歩に流す量（列の数）
@@ -1051,23 +1052,25 @@ class Session:
 
     def helped(self, lora: dict, form: str, how: dict) -> list:
         """アプリの道（言い換え ＋ ヒント）で訳したものを手本にする対（HELPED を見よ）。"""
-        by, t, n = {}, time.time(), int(how['n'])
+        by, words, t, n = {}, [], time.time(), int(how['n'])
         for r in read_jsonl(os.path.join(WORK, HINTED)):
-            by.setdefault((r['src_lang'], r['tgt_lang']), []).append(r)
-        rows = [r for _, v in sorted(by.items()) for r in sorted(v, key=lambda r: hashlib.md5((f"help{how['seed']}" + r['source']).encode('utf-8')).hexdigest())[:int(how['src'])]]
+            (words if r.get('word') else by.setdefault((r['src_lang'], r['tgt_lang']), [])).append(r)
+        order = lambda r: hashlib.md5((f"help{how['seed']}" + r['source']).encode('utf-8')).hexdigest()
+        rows = [r for _, v in sorted(by.items()) for r in sorted(v, key=order)[:int(how['src'])]] + (words if how['words'] else [])
         told = [{'src_lang': r['src_lang'], 'tgt_lang': r['tgt_lang'], 'source': r['read'], 'glossary': r['glossary'], 'target': r['target'] or 'です。', 'told': True} for r in rows]  # 自作の文は、ていねいの印を付ける
         ps = [self.enc.prefix(r, 'app', False) for r in told]
         f = lambda r: form if form != 'mix' else ('app', 'train')[int(hashlib.md5(r['source'].encode('utf-8')).hexdigest()[:8], 16) % 2]
         own = self.translate_all(lora, [self.enc.prefix({**w, 'source': r['source']}, f(r), True) for r, w in zip(rows, told)])
-        ys = [self.translate_all(lora, ps)]
-        many = self.translate_all(lora, ps * n, (float(how['temp']), float(how['top_p']), int(how['seed'])))
-        ys += [many[k * len(ps):(k + 1) * len(ps)] for k in range(n)]
+        ys = self.translate_all(lora, ps)
+        human = [i for i, r in enumerate(rows) if r['target']]  # 何通りも訳して選ぶのは、人の訳がある文だけ
+        many = self.translate_all(lora, [ps[i] for i in human] * n, (float(how['temp']), float(how['top_p']), int(how['seed']))) if human else []
+        hyps = {i: list(dict.fromkeys([ys[i]] + many[j::len(human)])) for j, i in enumerate(human)}
         sb, any_ok = self.P._import_sacrebleu(), self.run.get('rank_any')
-        uniq = [(i, y) for i, r in enumerate(rows) if r['target'] for y in dict.fromkeys([z[i] for z in ys] + [own[i]]) if y]
+        uniq = [(i, y) for i in human for y in dict.fromkeys(hyps[i] + [own[i]]) if y]
         near = {(i, y): self.scored(sb, told[i], rows[i]['target'], y, m) for (i, y), m in zip(uniq, self.judge([(rows[i]['source'], y, rows[i]['target']) for i, y in uniq]))}
-        kinds = {'told': [], 'plain': []}
+        kinds = {'told': [], 'plain': [], 'words': []}
         for i, (r, w) in enumerate(zip(rows, told)):
-            hy, one = [near[i, y] for y in dict.fromkeys(z[i] for z in ys) if (i, y) in near], {k: w[k] for k in ('src_lang', 'tgt_lang')}
+            hy, one = [near[i, y] for y in hyps.get(i, ()) if (i, y) in near], {k: w[k] for k in ('src_lang', 'tgt_lang')}
             if hy:
                 p = best_pair(hy, how['by'], float(how['gap']))
                 if p:
@@ -1075,9 +1078,13 @@ class Session:
                 q = best_pair([near[i, own[i]]] + hy, how['by'], float(how['gap'])) if (i, own[i]) in near else None
                 if q and q[2] == 'いまの訳':
                     kinds['plain'].append((-q[3], i, {**one, 'source': r['source'], 'chosen': q[0], 'rejected': q[1], 'domain': 'helped_plain'}))
-            elif not r['target'] and ys[0][i] and own[i] and ys[0][i] != own[i] and (any_ok or not self.broken(w, ys[0][i])):  # 自作の文: アプリの道の訳を、そのまま手本にする
-                kinds['plain'].append((sb.sentence_chrf(own[i], [ys[0][i]], word_order=2).score / 100 - 1, i, {**one, 'source': r['source'], 'chosen': ys[0][i], 'rejected': own[i], 'domain': 'helped_plain'}))
-        out = [x[2] for k in ('told', 'plain') if how[k] for x in sorted(kinds[k], key=lambda x: x[:2])[:int(how['most'])]]
+            elif not r['target'] and ys[i] and own[i] and ys[i] != own[i] and (any_ok or not self.broken(w, ys[i])):  # 自作の文: アプリの道の訳を、そのまま手本にする
+                pair = {**one, 'source': r['source'], 'chosen': ys[i], 'rejected': own[i]}
+                if not r.get('word'):
+                    kinds['plain'].append((sb.sentence_chrf(own[i], [ys[i]], word_order=2).score / 100 - 1, i, {**pair, 'domain': 'helped_plain'}))
+                elif shows(r['word'], ys[i]) and not shows(r['word'], own[i]):
+                    kinds['words'].append((order(r), i, {**pair, 'domain': 'helped_word'}))
+        out = [x[2] for k in ('told', 'plain', 'words') if how[k] for x in sorted(kinds[k], key=lambda x: x[:2])[:int(how['words' if k == 'words' else 'most'])]]
         log(f"[helped] {len(rows)} 文 → 対 {dict(collections.Counter(x['domain'] for x in out))} 方向 {dict(collections.Counter(x['src_lang'] + '>' + x['tgt_lang'] for x in out))} | {time.time() - t:.0f} 秒")
         return out
 
@@ -1314,6 +1321,12 @@ def best_pair(hyps: list, by: str, gap: float) -> tuple | None:
         if near(top) - near(h) >= gap:
             return top[0], h[0], kind, near(top) - near(h)
     return None
+
+
+def shows(word: str, y: str) -> bool:
+    """訳 y に、言葉 word が出ているか。語尾の変わる言葉（ネパール語・日本語の動詞など）は、語の頭の半分で見る。"""
+    y = y.lower()
+    return all(w[:len(w) if w[0] < '\u0900' else max(3, len(w) // 2)] in y for w in word.lower().split())
 
 
 # 否定の文かどうか。たずねる形（〜ませんか、… không?）と、否定でない決まり文句（〜なければならない、〜かもしれません）は数えない

@@ -1,0 +1,145 @@
+# 音をかなで読む小さな部品（asr/ja_kana.py）の材料を作る。アプリの日本語のモデルに音を聞かせて、内側の数字を残す。無料の CPU だけ。
+# 学習用は公開の素材だけ（FLEURS は CC BY 4.0、会話の文は RealPersonaChat で CC BY-SA 4.0、声は VOICEVOX）。確かめ用は非商用の公開コーパスの音を含むので、
+# 暗号化した塊だけを置く（開けるのは Claude の手元の鍵だけ）。
+name: 音をかなで読む部品の材料
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']
+    paths: ['asr/ja_kana.py', '.github/workflows/asr-ja-kana.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: asr-ja-kana
+  cancel-in-progress: true
+
+jobs:
+  # 学習用の会話の声と、確かめ用のふだんの会話 1,000 文の声
+  talk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      matrix:
+        k: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          pip install -q numpy soundfile
+          docker run -d -p 50021:50021 voicevox/voicevox_engine:cpu-latest > /dev/null
+          for i in $(seq 60); do curl -s http://127.0.0.1:50021/version && break; sleep 2; done
+          python3 -m asr.ja_kana voice --out talk/learn${{ matrix.k }} --shard ${{ matrix.k }}/8
+          python3 -m asr.ja_chat voice --out talk/chat${{ matrix.k }} --shard ${{ matrix.k }}/8
+      - uses: ./.github/actions/keep
+        with:
+          name: talk-${{ matrix.k }}
+          path: talk
+          days: '1'
+
+  # 用語の文の声。asr-ja-terms.yml が残したものを使い、無ければ作る
+  terms:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      matrix:
+        text: [sentences, everyday, sentences_b, everyday_b, sentences_c, everyday_c, sentences_d, everyday_d, sentences_e, everyday_e]
+    env:
+      T: ${{ matrix.text }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: c0
+        uses: actions/cache/restore@v4
+        with:
+          path: voice
+          key: ja-terms-voice-2-${{ matrix.text }}-0-${{ hashFiles(format('asr/app_terms/{0}.txt', matrix.text)) }}
+      - id: c1
+        uses: actions/cache/restore@v4
+        with:
+          path: voice
+          key: ja-terms-voice-2-${{ matrix.text }}-1-${{ hashFiles(format('asr/app_terms/{0}.txt', matrix.text)) }}
+      - id: c2
+        uses: actions/cache/restore@v4
+        with:
+          path: voice
+          key: ja-terms-voice-2-${{ matrix.text }}-2-${{ hashFiles(format('asr/app_terms/{0}.txt', matrix.text)) }}
+      - run: |
+          hits="${{ steps.c0.outputs.cache-hit }} ${{ steps.c1.outputs.cache-hit }} ${{ steps.c2.outputs.cache-hit }}"
+          if [ "$hits" != "true true true" ]; then
+            pip install -q numpy
+            docker run -d -p 50021:50021 voicevox/voicevox_engine:cpu-latest > /dev/null
+            for i in $(seq 60); do curl -s http://127.0.0.1:50021/version && break; sleep 2; done
+            for k in 0 1 2; do python3 -m asr.ja_terms voice --text $T --out voice/$T --shard $k/3; done
+          fi
+          ls voice/$T | wc -l
+      - uses: ./.github/actions/keep
+        with:
+          name: voice-${{ matrix.text }}
+          path: voice
+          days: '1'
+
+  learn:
+    needs: talk
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        k: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: talk-*
+          path: talk
+          merge-multiple: true
+      - run: |
+          pip install -q numpy soundfile onnxruntime pyopenjtalk-plus
+          rm -r talk/chat*
+          python3 -m asr.ja_kana learn --voice talk --out e --shard ${{ matrix.k }}/8
+      - uses: ./.github/actions/keep
+        with:
+          name: learn-${{ matrix.k }}
+          path: e
+          days: '2'
+
+  tests:
+    needs: [talk, terms]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        k: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: voice-*
+          path: voice
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: talk-${{ matrix.k }}
+          path: talk
+      - uses: actions/cache/restore@v4
+        with:
+          path: ev
+          key: ja-ev-v1       # asr-ja-compare.yml が作った評価の音声（公開の会話と雑音）
+          fail-on-cache-miss: true
+      - run: |
+          pip install -q numpy soundfile onnxruntime cryptography
+          python3 -m asr.ja_terms list --ev ev --voice voice --out x --shard ${{ matrix.k }}/8
+          python3 -m asr.ja_kana tests --voice x --out e
+          rm x/*.f32
+          python3 -m asr.ja_kana chat --voice talk/chat${{ matrix.k }} --ev ev --out e/chat
+          for d in seen last chat; do python3 asr/handoff.py pack e/$d $d-${{ matrix.k }}.bin --pub asr/HANDOFF_PUB.pem; done
+      - uses: ./.github/actions/keep
+        with:
+          name: tests-${{ matrix.k }}
+          path: '*-${{ matrix.k }}.bin'
+          days: '2'

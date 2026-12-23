@@ -4,7 +4,8 @@
 
 録音は利用者の私物。学習には使わない。音声はこの Colab から出さず、文字にした結果は利用者のドライブの 1 つのファイルにだけ書く。
 画面・ログ・公開の場所に出すのは件数だけ。今のアプリのモデルのほかに、作りの違う 3 つのモデルで同じ録音を文字にし、食い違う所を誤りの候補にする。
-最後の列は、音の近さで介護の用語を直す方法（asr/sound_repair.py）が、この録音で何を直すか。基準はゆるめにして、確率の差と音の違いも書く。
+「用語の直し」の列は、音の近さで介護の用語を直す方法（asr/sound_repair.py）が、この録音で何を直すか。基準はゆるめにして、確率の差と音の違いも書く。
+「アプリの判定」の列は、今のモデルの文をアプリがどう扱うか（app_rule）。モデルが雑音に字を書いても、アプリが捨てていれば害はない。
 --sheet を付けると、アプリの採点の道具（MagiTranslator の tools/asr_eval）で使える表も書く。途中で切れたら、同じ指示をもう一度出せば残りだけを調べる。
 """
 from __future__ import annotations
@@ -12,6 +13,7 @@ from __future__ import annotations
 import argparse
 import os
 import random
+import re
 import subprocess
 import time
 
@@ -26,6 +28,18 @@ def find(src):
 
 
 HEAD = ['録音', '秒', '声dB', '差dB', '言語']
+
+
+def columns(models):
+    return HEAD + models + ['whisper', '用語の直し', 'アプリの判定']
+
+
+def app_rule(text, score):
+    """アプリが 2 つの言語で聞いているとき、今のモデルの文をそのまま使うか（magi.432 の Recognizer.parakeetFirstInDual と同じ基準）。
+    使わないときは、Whisper も聞いて決める。"""
+    if not text:
+        return '空'
+    return '%s(%.2f)' % ('使う' if score >= -0.3 and re.search('[\u3041-\u30ff\u3400-\u9fff]', text) else 'Whisperが決める', score)
 
 
 class Reazon:
@@ -48,13 +62,17 @@ class Reazon:
         return s.result.text
 
 
-def before(path, cols):
-    """前に途中まで調べた結果（列の並びが同じときだけ使う）。{録音の名前: 行}"""
+def before(path, models):
+    """前に途中まで調べた結果 → (使うモデル, {録音の名前: 行})。結果があれば、モデルはその列に合わせる（同じ録音を調べ直さない）。
+    アプリの判定の列が無い前の版のファイルなら、その列を空で足す。"""
     try:
-        lines = open(path, encoding='utf-8').read().split('\n')
-    except OSError:
-        return {}
-    return {x.split('\t')[0]: x.split('\t') for x in lines[1:] if x} if lines[0].split('\t') == cols else {}
+        lines = [x.split('\t') for x in open(path, encoding='utf-8').read().split('\n') if x]
+        had = lines[0][len(HEAD):lines[0].index('whisper')]
+    except (OSError, IndexError, ValueError):
+        return models, {}
+    if lines[0] not in (columns(had), columns(had)[:-1]):
+        return models, {}
+    return had, {x[0]: (x + [''])[:len(columns(had))] for x in lines[1:]}
 
 
 def draft(now, others):
@@ -107,11 +125,10 @@ def main():
     ap.add_argument('--sheet', default='', help='アプリの採点の道具と同じ形の表の書き先')
     a = ap.parse_args()
     t0 = time.time()
-    files, models = find(a.src), a.models.split(',')
-    cols, out_abs = HEAD + models + ['whisper', '用語の直し'], os.path.abspath(a.out)
-    old = before(out_abs, cols)
+    files, out_abs = find(a.src), os.path.abspath(a.out)
+    models, old = before(out_abs, a.models.split(','))
     print('録音', len(files), '本（前に調べた', len(old), '本）', flush=True)
-    files = [p for p in files if os.path.basename(p) not in old]
+    files = [p for p in files if not old.get(os.path.basename(p), [''])[-1]]
     if not files:
         return
     os.makedirs(os.path.join(a.work, 'wav'), exist_ok=True)
@@ -125,22 +142,24 @@ def main():
             if len(x) >= 0.3 * SR:
                 rows.append({'name': os.path.basename(p), 'wav': os.path.abspath(w), 'sec': len(x) / SR, 'level': level(x)})
     print('読めた録音', len(rows), '本', '%.0f 分' % (sum(r['sec'] for r in rows) / 60), flush=True)
-    from faster_whisper import WhisperModel
-    wm = WhisperModel(a.whisper, device='cpu', compute_type='int8', cpu_threads=os.cpu_count() or 4)
+    new = any(r['name'] not in old for r in rows)       # 無ければ、アプリの判定の列だけを足す（ほかのモデルは要らない）
+    if new:
+        from faster_whisper import WhisperModel
+        wm = WhisperModel(a.whisper, device='cpu', compute_type='int8', cpu_threads=os.cpu_count() or 4)
     a.sheet = a.sheet and os.path.abspath(a.sheet)
     os.chdir(a.work)
     from asr import ja_compare as jc
     from asr.sound_repair import SoundTerms
-    fs = [(m, Reazon() if m == 'reazon' else jc.MODELS[m][0]()) for m in models]
+    fs = [(m, Reazon() if m == 'reazon' else jc.MODELS[m][0]()) for m in models if new or m == 'parakeet']
 
     app = dict(fs).get('parakeet')
     sound = app and SoundTerms(app.vocab)
 
     def save(done):
         os.makedirs(os.path.dirname(out_abs), exist_ok=True)
-        lines = sorted(list(old.values()) + [[r['name'], '%.1f' % r['sec'], '%.0f' % r['level'][0], '%.0f' % r['level'][1], r['lang']] + r['text'] for r in done])
+        lines = sorted({**old, **{x[0]: x for x in done}}.values())
         with open(out_abs + '.part', 'w', encoding='utf-8') as f:
-            f.write('\n'.join('\t'.join(x) for x in [cols] + lines) + '\n')
+            f.write('\n'.join('\t'.join(x) for x in [columns(models)] + lines) + '\n')
         os.replace(out_abs + '.part', out_abs)
         if a.sheet:
             print('日本語の録音:', sheet(lines, models, a.sheet), flush=True)
@@ -153,7 +172,12 @@ def main():
         clean = lambda s: ' '.join(s.split())
         try:
             pieces, h = app.pieces(r['wav']) if app else ([], None)
-            r['text'] = [clean(''.join(app.vocab[i] for i, _ in pieces).replace('▁', ' ') if m == 'parakeet' else f(r['wav'])) for m, f in fs]
+            now = clean(''.join(app.vocab[i] for i, _ in pieces).replace('▁', ' ')) if app else ''
+            rule = app_rule(now, app.score) if app else '-'
+            if r['name'] in old:
+                done.append(old[r['name']][:-1] + [rule])
+                continue
+            r['text'] = [now if m == 'parakeet' else clean(f(r['wav'])) for m, f in fs]
             x = sf.read(r['wav'], dtype='float32')[0]      # 配列で渡す（ファイル名だと、PyAV の版の違いで開けないことがある）
             seg, info = wm.transcribe(x, beam_size=5, condition_on_previous_text=False)
             top = sorted(info.all_language_probs or [(info.language, info.language_probability)], key=lambda x: -x[1])[:2]
@@ -161,11 +185,11 @@ def main():
             if info.language != 'ja':        # 日本語として聞くとどうなるかも見る
                 seg, _ = wm.transcribe(x, beam_size=5, condition_on_previous_text=False, language='ja')
             r['text'].append(clean(''.join(s.text for s in seg)))
-            r['text'].append(' '.join('%s→%s(%.1f,%.2f)' % f for f in sound.repair(app.ctc(h), pieces, theta=-20)[1]) if pieces else '')
+            r['text'] += [' '.join('%s→%s(%.1f,%.2f)' % f for f in sound.repair(app.ctc(h), pieces, theta=-20)[1]) if pieces else '', rule]
         except Exception as e:  # noqa: BLE001  1 本の失敗で全部を止めない
             print('読めない録音を飛ばします:', type(e).__name__, flush=True)
             continue
-        done.append(r)
+        done.append([r['name'], '%.1f' % r['sec'], '%.0f' % r['level'][0], '%.0f' % r['level'][1], r['lang']] + r['text'])
         if len(done) % 25 == 0:
             save(done)
             print(len(done), '本、%.0f 分経過' % ((time.time() - t0) / 60), flush=True)

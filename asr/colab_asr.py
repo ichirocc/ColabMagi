@@ -444,7 +444,9 @@ def check_recordings() -> subprocess.Popen | None:
     """ドライブの録音で日本語のモデルの誤りを調べる（asr/ja_rec.py）。CPU だけ・優先度は最低で裏で動き、失敗しても学習には関係しない。
     始めたら、そのプロセスを返す（終わる前に GPU を返さないように）。"""
     out, env = f'{DRIVE_DIR}/ja_rec.txt', '/content/ja_rec_env'
-    if not os.path.isdir('/content/drive/MyDrive') or os.path.exists(out):
+    if not os.path.isdir('/content/drive/MyDrive'):
+        return None
+    if os.path.exists(out) and 'アプリの判定' in open(out, encoding='utf-8').readline():    # 前の版の結果には、この列だけを足す
         return None
     # 学習の環境（NeMo など）と混ざらないよう、別の置き場に入れる
     cmd = (f'{sys.executable} -m pip install -q --target {env} faster-whisper onnxruntime sherpa-onnx kaldi-native-fbank soundfile scipy onnx && '

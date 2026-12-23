@@ -33,6 +33,6 @@ jobs:
           done
       - name: できたもの
         run: |
-          kaggle kernels output "$KAGGLE_USERNAME/magi-asr-ne-talk" -p /tmp/x -o --file-pattern '(result\.json|talk_report\.json)$' > /dev/null
+          kaggle kernels output "$KAGGLE_USERNAME/magi-asr-ne-talk" -p /tmp/x -o --file-pattern '(\.log|result\.json|talk_report\.json)$' > /dev/null
           cat /tmp/x/result.json | tee -a "$GITHUB_STEP_SUMMARY"
-          python -c "import json; raise SystemExit(0 if json.load(open('/tmp/x/result.json')).get('ok') else 1)"
+          python -c "import json; raise SystemExit(0 if json.load(open('/tmp/x/result.json')).get('ok') else 1)" || { echo; python asr/kaggle_asr.py failure /tmp/x/*.log; exit 1; }

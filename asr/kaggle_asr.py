@@ -16,6 +16,7 @@ import glob
 import inspect
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -1245,6 +1246,14 @@ def kernel_log_text(path: str) -> str:
     return '\n'.join(out)
 
 
+def failure(path: str, lines: int = 30) -> str:
+    """失敗した記録の、最後のエラーの所（無ければ末尾）。公開の記録に出すので、ネパール語の文は「·」にする。"""
+    text = [ln.rstrip() for ln in kernel_log_text(path).split('\n') if ln.strip()]
+    starts = [i for i, ln in enumerate(text) if ln.startswith('Traceback')]
+    part = text[starts[-1]:starts[-1] + lines] if starts else text[-lines:]
+    return '\n'.join(re.sub('[\u0900-\u097F]+', '·', ln)[:300] for ln in part)
+
+
 def bundle(dst: str, gpu_out: str = '', cpu_out: str = '', data_out: str = '', store_pack: str = '', rl_out: str = '') -> list[str]:
     """Claude へ渡すファイルを dst に集める（このあと handoff.py pack で暗号化する）。
     採否の判定専用の発話ごとの中身（FLEURS test・介護重要語の確認側）は入れない。数字だけ入れる。"""
@@ -1356,6 +1365,7 @@ def main():
     a2.add_argument('--with-extra', action='store_true')
     a2.add_argument('--with-talk', action='store_true')
     a10 = sub.add_parser('extra-kernel'); a10.add_argument('dir'); a10.add_argument('--sha', required=True)
+    a13 = sub.add_parser('failure'); a13.add_argument('log')
     a12 = sub.add_parser('talk-kernel'); a12.add_argument('dir'); a12.add_argument('--sha', required=True); a12.add_argument('--args', default='')
     a3 = sub.add_parser('collect'); a3.add_argument('outdir'); a3.add_argument('store_dir')
     a3.add_argument('--current', default=None, help='今の保管場所の塊（無ければ空文字）。指定すると巻き戻りを検査する')
@@ -1411,6 +1421,8 @@ def main():
         gpu_kernel(a.dir, a.sha, a.with_store, a.budget_h, a.with_rl, with_extra=a.with_extra, with_talk=a.with_talk)
     elif a.cmd == 'extra-kernel':
         extra_kernel(a.dir, a.sha)
+    elif a.cmd == 'failure':
+        print(failure(a.log))
     elif a.cmd == 'talk-kernel':
         talk_kernel(a.dir, a.sha, a.args.split())
     else:

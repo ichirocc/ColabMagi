@@ -1,0 +1,117 @@
+# ネパール語の音声モデル（アプリの前のモデル Whisper、いまアプリに入っているモデル、学習する前の IndicConformer）を、公開の本物の声だけで比べる。
+# 読み上げ・ふだんの会話・数。中身は asr/ne_real.py。記録に出すのは数字だけ。音はキャッシュで次のジョブへ渡すだけで、配らない。
+name: ネパール語のモデルを本物の声で比べる（ARM の CPU）
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']
+    paths: ['asr/ne_real.py', '.github/workflows/asr-ne-real.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: asr-ne-real
+  cancel-in-progress: true
+
+env:
+  EV: ne-real-v1        # 試験の音の作り方を変えたら番号を上げる
+  BASE: indic-onnx-v1
+
+jobs:
+  voices:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - id: c
+        uses: actions/cache@v4
+        with:
+          path: ev
+          key: ${{ env.EV }}
+      - if: steps.c.outputs.cache-hit != 'true'
+        run: pip install -q numpy scipy soundfile pyarrow && python3 -u -m asr.ne_real prep --out ev && du -sh ev
+
+  base:      # 学習する前の公開モデル（MIT）を、スマホ用のファイルに直す
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - id: c
+        uses: actions/cache@v4
+        with:
+          path: base
+          key: ${{ env.BASE }}
+      - if: steps.c.outputs.cache-hit != 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - if: steps.c.outputs.cache-hit != 'true'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /usr/share/swift &
+          pip install -q --extra-index-url https://download.pytorch.org/whl/cpu torch==2.9.1+cpu torchaudio==2.9.1+cpu "nemo_toolkit[asr]==3.0.0" onnx==1.24.0 onnxruntime==1.32.0 onnxscript==0.7.2
+          (python3 asr/indic.py --out base.nemo && python3 asr/export_onnx.py --base base.nemo --out base --source 'ai4bharat/indicconformer_stt_ne_hybrid_rnnt_large (MIT)') > export.log 2>&1 || { tail -c 3000 export.log; exit 1; }
+          ls -l base
+
+  run:
+    needs: [voices, base]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/cache/restore@v4
+        with:
+          path: ev
+          key: ${{ env.EV }}
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@v4
+        with:
+          path: base
+          key: ${{ env.BASE }}
+          fail-on-cache-miss: true
+      - name: 準備
+        run: |
+          git clone -q --depth 1 https://github.com/ichirocc/MagiTranslator app && git -C app log --oneline -1 | cut -c1-40
+          cp asr/app_whisper/whisper_ne_clips.rs app/rtranslator-native/examples/
+          (cd app/rtranslator-native && cargo build -q --release --example whisper_ne_clips 2>&1 | grep -E "^error" -A9 || true) &
+          M=https://github.com/ichirocc/MagiTranslator/releases/download/models-v1
+          (curl -sSfL -o w.zip $M/Whisper_ne_v3.zip && unzip -q w.zip -d model; curl -sSfL -o init.onnx $M/Whisper_initializer.onnx
+           curl -sSfL -o tokenizer.json https://huggingface.co/openai/whisper-small/resolve/main/tokenizer.json) &
+          (pip install -q numpy scipy soundfile onnxruntime && python3 -m asr.ne_real shard --ev ev --shard ${{ matrix.shard }}/6 --out d || touch failed) &
+          wait
+          [ ! -f failed ] && [ -s d/list.txt ]
+      - name: 聞かせる
+        run: |
+          export RTRANSLATOR_THREADS=4
+          time python3 -m asr.whisper_app run --data d --bin app/rtranslator-native/target/release/examples/whisper_ne_clips --model model/Whisper_ne --init init.onnx --out d/raw.tsv
+          time python3 -m asr.ne_real hear --data d --raw d/raw.tsv --tokenizer tokenizer.json --base base --out n${{ matrix.shard }}.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: n${{ matrix.shard }}
+          path: n${{ matrix.shard }}.json
+          retention-days: 7
+
+  report:
+    needs: run
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache/restore@v4
+        with:
+          path: ev
+          key: ${{ env.EV }}
+          fail-on-cache-miss: true
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: n*
+          merge-multiple: true
+          path: parts
+      - run: pip install -q numpy && python3 -m asr.ne_real report --ev ev parts/n*.json

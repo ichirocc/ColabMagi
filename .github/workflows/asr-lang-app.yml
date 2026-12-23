@@ -1,7 +1,7 @@
 # 真ん中のマイク（日本語とネパール語を聞き分ける使い方）で、ネパール語の声が新しいモデルまで届くか、日本語の声がネパール語にされないかを、
 # アプリの実行部のまま、スマホと同じ種類の ARM の CPU で測る。中身は asr/lang_app.py。
 # 12-23 の 1 回目（実行 51264744120）は、声だけの音で測った。2 回目は --ends を付け、アプリの切り出しと同じように、声の前後に静かな間がある音で測る。
-# 測るモデル: asr/app_lang/MODEL の 1 行目。release = 公開した parakeet-ne-v1、数字 = その番号の実行（asr-parakeet-app.yml。1 日以内）が作った、まだ公開していない候補。
+# 測るモデル: asr/app_lang/MODEL の 1 行目。release = 公開した parakeet-ne-v1、ほかは、まだ公開していない候補（書き方は asr/app_parakeet/make.sh）。
 # 記録に出すのは数字だけ。試験の音（一部は非公開、一部は配り直せない公開の音声）と、文字にした結果は、機械の外へ出さない。
 name: 日本語とネパール語の聞き分けを測る（ARM の CPU）
 on:
@@ -12,7 +12,6 @@ on:
 
 permissions:
   contents: read
-  actions: read
 
 concurrency:
   group: asr-lang-app
@@ -32,12 +31,40 @@ jobs:
       - if: steps.c.outputs.cache-hit != 'true'
         run: pip install -q numpy soundfile && python3 -u -m asr.ja_compare prep --out ev && du -sh ev
 
+  model:       # まだ公開していない候補を測るときは、スマホ用のファイルを作る（公開したものなら、何もしない）
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    outputs:
+      made: ${{ steps.m.outputs.made }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - id: m
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+        run: |
+          if [ "$(head -1 asr/app_lang/MODEL)" != release ]; then
+            bash asr/app_parakeet/make.sh asr/app_lang/MODEL
+            echo 'made=1' >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.m.outputs.made
+        uses: actions/upload-artifact@v4
+        with:
+          name: sealed
+          path: model.bin
+          retention-days: 1
+          compression-level: 0
+
   run:
-    needs: voices
+    needs: [voices, model]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     strategy:
       fail-fast: false
+      max-parallel: 8      # GitHub の 20 台は翻訳の側と分け合う。音声は、ほかの測定と合わせて 10 台まで
       matrix:
         shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     steps:
@@ -50,14 +77,10 @@ jobs:
           path: ev
           key: ja-ev-v1
           fail-on-cache-miss: true
-      - id: m
-        run: echo "run=$(head -1 asr/app_lang/MODEL | grep -oE '^[0-9]+$' || true)" >> "$GITHUB_OUTPUT"
-      - if: steps.m.outputs.run != ''
+      - if: needs.model.outputs.made
         uses: actions/download-artifact@v4
         with:
           name: sealed
-          run-id: ${{ steps.m.outputs.run }}
-          github-token: ${{ github.token }}
       - name: 準備
         env:
           KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
@@ -94,7 +117,14 @@ jobs:
     needs: run
     if: always()
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: write   # 暗号化した重みを消すため
     steps:
+      - name: 暗号化した重みを消す
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: for i in $(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" -q '.artifacts[] | select(.name=="sealed").id'); do gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$i"; done
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:

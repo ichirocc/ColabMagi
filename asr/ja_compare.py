@@ -190,7 +190,8 @@ class Parakeet:
         a = (c['n_fft'] - len(w)) // 2
         self.win[a:a + len(w)] = w
 
-    def mel(self, x):
+    def mel(self, x, speech=None):
+        """speech=(始め, 終わり) を渡すと、声の大きさをそろえる計算をその間だけで行い、外側の足した無音は 0 にする（アプリの設定 parakeetValidLength）。"""
         c = self.c
         x = np.concatenate([x[:1], x[1:] - c['preemph'] * x[:-1]]).astype(np.float32)
         xp = np.pad(x, c['n_fft'] // 2, mode='reflect' if c['pad_mode'] == 'reflect' else 'constant')
@@ -199,19 +200,26 @@ class Parakeet:
         p = np.abs(np.fft.rfft(xp[i] * self.win[None], axis=1)) ** c['mag_power']
         t = len(x) // c['hop'] + 1
         m = np.log(self.fb @ p.T.astype(np.float32) + c['log_zero_guard'])[:, :t]
-        mu = m.mean(axis=1, keepdims=True)
-        return ((m - mu) / (np.sqrt(((m - mu) ** 2).sum(axis=1, keepdims=True) / max(1, t - 1)) + 1e-5)).astype(np.float32)
+        a, b = (0, t) if speech is None else (speech[0] // c['hop'], min(t, speech[1] // c['hop'] + 1))
+        mu = m[:, a:b].mean(axis=1, keepdims=True)
+        m = (m - mu) / (np.sqrt(((m[:, a:b] - mu) ** 2).sum(axis=1, keepdims=True) / max(1, b - a - 1)) + 1e-5)
+        m[:, :a] = m[:, b:] = 0
+        return m.astype(np.float32)
 
-    def pieces(self, path):
-        """書いた字の番号とフレーム、encoder の出力。self.score = 書いた字の対数確率の平均（アプリが文を使うかどうかを決める数字）。"""
-        x, _ = sf.read(path, dtype='float32')
-        f, c = self.mel(np.concatenate([x, TAIL])), self.c
+    def encode(self, f):
         e, n = self.enc.run(None, {k.name: v for k, v in zip(self.enc.get_inputs(), (f[None], np.array([f.shape[1]], np.int64)))})[:2]
+        return e[:, :, :int(n[0])]
+
+    def decode(self, e, less=0.0):
+        """書いた字の番号とフレーム。self.score = 書いた字の対数確率の平均（アプリが文を使うかどうかを決める数字）。
+        less = 空き（何も書かない）の点数から引く数。アプリは 0。"""
+        c = self.c
         blank, V, h = c['blank'], c['vocab_size'], np.zeros((c['pred_layers'], 1, c['pred_hidden']), np.float32)
         g, h2, c2 = self.dec.run(None, {'targets': np.array([[blank]], np.int32), 'h_in': h, 'c_in': h})
         toks, t, same, logp = [], 0, 0, []
-        while t < int(n[0]):
+        while t < e.shape[2]:
             y = self.joint.run(None, {'encoder_frame': e[:, :, t:t + 1].transpose(0, 2, 1), 'pred': g})[0].reshape(-1)
+            y[blank] -= less
             k, step = int(np.argmax(y[:V + 1])), c['durations'][int(np.argmax(y[V + 1:]))] if c['durations'] else 0
             if k != blank:
                 toks.append((k, t))
@@ -222,7 +230,16 @@ class Parakeet:
                 t += max(1, step)
                 same = 0
         self.score = float(np.mean(logp)) if logp else 0.0
-        return toks, e[0].T[:int(n[0])]
+        return toks
+
+    def pieces(self, path):
+        """書いた字の番号とフレーム、encoder の出力。"""
+        x, _ = sf.read(path, dtype='float32')
+        e = self.encode(self.mel(np.concatenate([x, TAIL])))
+        return self.decode(e), e[0].T
+
+    def text(self, toks):
+        return ''.join(self.vocab[i] for i in toks).replace('▁', ' ').strip()
 
     def ctc(self, h):
         """CTC の対数確率 [フレーム][語彙 + 空き]。"""
@@ -231,7 +248,7 @@ class Parakeet:
         return z - np.log(np.exp(z).sum(axis=1, keepdims=True))
 
     def __call__(self, path):
-        return ''.join(self.vocab[i] for i, _ in self.pieces(path)[0]).replace('▁', ' ').strip()
+        return self.text(i for i, _ in self.pieces(path)[0])
 
 
 class Haas:

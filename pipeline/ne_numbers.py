@@ -1,6 +1,6 @@
 """ネパール語の数詞 -> アラビア数字（アプリと同じ前処理の写し）。
 
-正本は MagiTranslator app/src/main/java/nie/translator/rtranslator/jane/NeNumberNormalizer.java（main ea963a5, 2026-12-24）。
+正本は MagiTranslator app/src/main/java/nie/translator/rtranslator/jane/NeNumberNormalizer.java（main 486068f, PR 150, 2026-12-24）。
 アプリは ne->ja 翻訳の入口（forNeJa）で原文に必ず通す。学習と判定でも同じものを通し、アプリでモデルが見る文にそろえる。
 Java の走査をそのまま写している（音声認識の評価用の asr/ne_numbers.py と同じ中身）。表や規則を変えたら写し直す
 （tests/test_app_preprocess_gate.py がアプリのテストと同じ例で確かめる）。
@@ -133,13 +133,28 @@ SMALL = [
     ('दश', 10),
 ]
 UNITS = ['मिनेट', 'मिनट', 'घण्टा', 'घन्टा', 'घंटा', 'सेकेन्ड', 'दिन', 'हप्ता', 'वर्ष', 'बर्ष', 'साल', 'महिना', 'जना', 'वटा', 'ओटा', 'पटक', 'रुपैयाँ', 'रुपियाँ', 'बजे', 'किलो', 'ग्राम', 'लिटर', 'मिलि', 'मिटर', 'प्रतिशत', 'डिग्री', 'गते']
+# 同じ数のほかの書き方（音声認識と人の文）。_fold がそろえるつづり（पच्चिस, पैतीस）は、書かなくてよい
+FORMS = [
+    ('अठारा', 18), ('उनाइस', 19), ('अठाइस', 28), ('उनतिस', 29), ('उन्तिस', 29), ('उन्चालिस', 39), ('ब्यालिस', 42), ('तिरचालिस', 43),
+    ('चौवालिस', 44), ('सैतालिस', 47), ('उनपचास', 49), ('उनन्पचास', 49), ('एकावन्न', 51), ('बावन्न', 52), ('चौवन्न', 54), ('सन्तावन्न', 57),
+    ('अन्ठावन्न', 58), ('एकसाठी', 61), ('बैसट्ठी', 62), ('छैसट्ठी', 66), ('सतसाठी', 67), ('छ्यासी', 86), ('ब्यानब्बे', 92), ('पञ्चानब्बे', 95),
+    ('पंचानब्बे', 95), ('छ्यानब्बे', 96), ('त्रिपन', 53), ('चवन्न', 54), ('पचपन', 55), ('सत्ताउन्न', 57), ('अट्ठाउन्न', 58), ('उनान्साठी', 59),
+    ('बासट्ठी', 62), ('पैसठी', 65), ('उनान्सत्तरी', 69), ('छिहत्तर', 76), ('त्रियाशी', 83), ('चौराशी', 84), ('उनन्सय', 99),
+    ('तिन', 3), ('दुइ', 2), ('दूई', 2), ('पांच', 5),
+]
+
+
+def _fold(t):
+    """数の言葉のつづりをそろえる: 長い i と短い i、鼻音の印、ट्ठ と ठ्ठ、न्नब्बे と नब्बे（पैंतीस, पैँतिस, पैतिस はどれも 35）。"""
+    return t.replace('ी', 'ि').replace('ई', 'इ').replace('ँ', '').replace('ं', '').replace('ठ्ठ', 'ट्ठ').replace('न्नब्बे', 'नब्बे')
+
+
 NUM = {}
 WORD_11_99 = set()
-for _w, _v in WORDS:
-    NUM[_w] = _v
-    WORD_11_99.add(_w)
-for _w, _v in SMALL:
-    NUM.setdefault(_w, _v)
+for _w, _v in WORDS + FORMS + SMALL:
+    NUM.setdefault(_fold(_w) if _v > 10 else _w, _v)
+    if _v > 10:
+        WORD_11_99.add(_fold(_w))
 SCALE_WORDS = ('करोड', 'लाख', 'हजार', 'सय')
 SCALE_VALUES = (10000000, 100000, 1000, 100)
 HUNDRED, LIMIT = Decimal(100), Decimal('1e15')
@@ -171,9 +186,18 @@ def _all_digits(t):
     return bool(t) and all(_isd(c) for c in t)
 
 
+def _word(t):
+    """数の言葉の値。数の言葉でなければ None。"""
+    if t in NUM or len(t) > 20:
+        return NUM.get(t)
+    f = _fold(t)
+    return NUM[f] if f in WORD_11_99 else None
+
+
 def _number(t):
-    if t in NUM:
-        return Decimal(NUM[t])
+    v = _word(t)
+    if v is not None:
+        return Decimal(v)
     if len(t) > 15:
         return None
     if '.' not in t:
@@ -201,11 +225,11 @@ def _attached_scale(t):
 
 
 def _quarters(t):
-    return {'सवा': 1, 'साढे': 2, 'साढ़े': 2, 'पौने': -1}.get(t, 0)
+    return {'सवा': 1, 'साढे': 2, 'साढ़े': 2, 'साडे': 2, 'पौने': -1}.get(t, 0)
 
 
 def _half(t):
-    return Decimal('1.5') if t == 'डेढ' else Decimal('2.5') if t in ('अढाई', 'अढाइ') else None
+    return Decimal('1.5') if t == 'डेढ' else Decimal('2.5') if t in ('अढाई', 'अढाइ', 'ढाई', 'ढाइ') else None
 
 
 def _unit_or_scale(t):
@@ -313,6 +337,240 @@ def _phrase(tok, joined, k, pressure):
             return None
         return f'{a}/{low}', z
     return None
+
+
+# 数の言葉に付ける語尾（पच्चिसदेखि, बिसभन्दा, दुई हजार पाँचमा）。ほかの残りは別の単語（चालिसा, बाह्रमासे, असिना）
+ENDINGS = ('को', 'का', 'की', 'ले', 'लाई', 'मा', 'बाट', 'देखि', 'सम्म', 'भन्दा', 'भित्र', 'पछि', 'अघि', 'मध्ये', 'तिर', 'जति', 'मै')
+AFTER_ENDING = {'', 'को', 'का', 'की', 'मा', 'बाट', 'नै', 'पनि'}
+ORDINAL = {'ौँ', 'ौं', 'औँ', 'औं'}
+NOW = {'अहिले', 'अब', 'ल', 'लौ', 'ए'}
+BEFORE = {'अगाडि', 'अगाडी', 'अघि', 'पहिले', 'पहिला', 'पछि', 'ढिलो', 'ढिला'}
+MORE = {'बढी', 'बढि', 'कम', 'माथि', 'तल', 'धेरै', 'ज्यादा', 'घटी'}
+TIME_ENDING = {'मा', 'सम्म', 'देखि', 'तिर', 'पछि', 'अघि', 'बाट', 'सम्ममा', 'देखिनै', 'पछिको'}
+WITH_HALF = ('किलो', 'केजी', 'लिटर', 'मिटर', 'ग्राम', 'मिलि', 'सेन्टि', 'प्रतिशत')
+RISES, IS = tuple('झर|झार|पुग|पुर|बढ|घट|ओर्ल|उक्ल|खस|अड'.split('|')), {'छ', 'छन्', 'थियो', 'भयो'}
+MEASURED = tuple('सुगर|चिनी|तौल|वजन|हिमोग्लोबिन|अक्सिजन|दाम|भाउ|मूल्य'.split('|'))
+
+
+def _unsaid(n, q, after, value):
+    """単位を言わない半端: साढे सैंतीसभन्दा माथि（体温）-> 37.5、साढे आठमा（時刻）-> 8:30、सुगर साढे सातमा झर्यो（値）-> 7.5。ほか（साढे तीन जना）は None。"""
+    h = int(n) if n is not None and len(n) <= 2 else 0
+    if h < 1:
+        return None
+    if value:
+        return f'{h}.25' if q == 1 else f'{h}.5' if q == 2 else f'{h - 1}.75'
+    if q == 2 and h > 10 and after is not None and after.startswith(WITH_HALF):
+        return f'{h}.5'
+    if q == 2 and 35 <= h <= 42 and not _unit_or_scale(after):
+        return f'{h}.5'
+    if h > 12 or after is None or not (after in TIME_ENDING or after.startswith('बज्')):
+        return None
+    return f'{h}:15' if q == 1 else f'{h}:30' if q == 2 else f'{12 if h == 1 else h - 1}:45'
+
+
+def _range(tok, joined, k):
+    """डेढदेखि दुई वर्ष（1 年半から 2 年）は時刻ではない。साढे सातदेखि आठ बजेसम्म は時刻。"""
+    if _at(tok, joined, k) != 'देखि':
+        return False
+    to = k + 2 if _quarters(_at(tok, joined, k + 1)) else k + 1
+    t, unit = _at(tok, joined, to), _at(tok, joined, to + 1)
+    return (_number(t) is not None or _half(t) is not None) and _unit_or_scale(unit) and not unit.startswith('बजे')
+
+
+def _valued(tok, k, verb):
+    """語 k の半端は時刻でなく値: सुगर साढे सातमा झर्यो、अक्सिजन साढे दुईमा छ（脈・血圧・体温はそんなに小さくない）。"""
+    return verb < len(tok) and (tok[verb].startswith(RISES) or tok[verb] in IS) and any(t.startswith(MEASURED) for t in tok[:k])
+
+
+
+DIGIT_WORDS = ['शून्य', 'एक', 'दुई', 'तीन', 'चार', 'पाँच', 'छ', 'सात', 'आठ', 'नौ']
+_D = '(?:शून्य|जिरो|एक|दुई|तीन|चार|पाँच|छ|सात|आठ|नौ|[0-9])'
+ONE_BY_ONE = re.compile(f'(?<![\u0900-\u097F0-9.,:/-]){_D}(?:{_S}{_D}){{2,10}}(?=(?:को|मा|लाई|बाट|ले|मै)?(?![{_L}0-9.:/-]))')
+
+
+# 1 けたずつ言った番号と分かる語: 前の कोठा・नम्बर、後ろの फोन・बिरामी
+CALLED = re.compile(r'(?:कोठा|रुम|नम्बर|फोन|बेड|वार्ड)[ \t\n\x0b\f\r]+$')
+CALLS = re.compile(r'^(?:मा|को|बाट|लाई)?[ \t\n\x0b\f\r]*(?:फोन|कल|डायल|नम्बर|कोठा|बिरामी|घण्टी|बेल)')
+
+
+def _one_by_one(s):
+    """1 けたずつ言う番号: एक एक नौमा फोन -> 119मा、कोठा दुई शून्य तीन -> 203。部屋と電話だけ（औषधि एक शून्य एक は薬の量、एक दुई तीन は数えている）。"""
+    out, pos = [], 0
+    for m in ONE_BY_ONE.finditer(s):
+        w = m[0].split()
+        d = ''.join(t if _isd(t[0]) else '0' if t == 'जिरो' else str(DIGIT_WORDS.index(t)) for t in w)
+        end = m.end()
+        if w[-1] == 'छ' and not s[end:].startswith(('को', 'मा', 'लाई', 'बाट', 'ले')):  # 最後の छ は「です」
+            d, end = d[:-1], m.start() + len(m[0][:m[0].rindex('छ')].rstrip())
+        step = {int(b) - int(a) for a, b in zip(d, d[1:])}
+        after = s[end:].strip()
+        known = d == '119' or (step not in ({1}, {-1}) and (CALLED.search(s[:m.start()]) is not None or CALLS.search(after) is not None))
+        if len(d) < 3 or not known or _unit_or_scale(after or None):
+            continue
+        out.append(s[pos:m.start()] + d)
+        pos = end
+    return ''.join(out) + s[pos:]
+
+
+# 朝・昼・夜や食前・食後で言う量
+_TIME_OF_DAY = r'(?<![\u0900-\u097F])(बिहान|दिउँसो|दिउसो|बेलुका|साँझ|राति|अहिले|खाना[ \t\n\x0b\f\r]+(?:अघि|अगाडि|पछि|पछाडि|खाएपछि)|सुत्नुअघि|सुत्ने[ \t\n\x0b\f\r]+बेला(?:मा)?)[ \t\n\x0b\f\r]+'
+_WORD_END = r'(?![\u0900-\u0963\u0970-\u097F0-9.:/-])'
+_TAKEN = '(?:चक्की|गोली|ट्याब्लेट|क्याप्सुल|चम्चा|पुरिया|पोका|थोपा|युनिट|एमएल|एमजी|मिलिलिटर|मिलिग्राम|जना|मान्छे|बिरामी|पटक|चोटि|कप|गिलास|बजे|मिनेट|घण्टा|घन्टा|किलो|लिटर|ग्राम|प्रतिशत|डिग्री|वटा|ओटा)'
+AMOUNT = re.compile(_TIME_OF_DAY + r'([0-9]+(?:\.[0-9]+)?|[\u0900-\u0963\u0970-\u097F]+?)(?:[ \t\n\x0b\f\r]*(' + _TAKEN + r'))?' + _WORD_END)
+AND = re.compile(r'[ \t\n\x0b\f\r]*(?:[,;]|र|अनि)?[ \t\n\x0b\f\r]*')
+MEDICINE_WORD = re.compile(r'औषधि|औषधी|दबाइ|दबाई|ओखती|चक्की|गोली|ट्याब्लेट|क्याप्सुल')
+TAKE = re.compile(r'^[ \t\n\x0b\f\r]*(?:मात्र[ \t\n\x0b\f\r]+|गरेर[ \t\n\x0b\f\r]+|गरी[ \t\n\x0b\f\r]+)?(?:खान|खाने|खाउ|खुवा|लिन|लिने|लिउ|दिनु|दिने)')
+CLOCK, DOSE_UNIT = re.compile('बजे|मिनेट|घण्टा|घन्टा'), re.compile('चक्की|गोली|ट्याब्लेट|क्याप्सुल|चम्चा|पुरिया|पोका|थोपा|युनिट|एमएल|एमजी|मिलिलिटर|मिलिग्राम')
+_PART, _GAP = '(शून्य|जिरो|एक|दुई|दुइ|तीन|तिन|आधा|[0-3])', r'(?:[ \t\n\x0b\f\r]*-[ \t\n\x0b\f\r]*|[ \t\n\x0b\f\r]+)'
+DOSE = re.compile(r'(?<![\u0900-\u097F0-9.,:/-])' + _PART + _GAP + _PART + _GAP + _PART + r'(?:[ \t\n\x0b\f\r]*(चक्की|गोली|ट्याब्लेट|क्याप्सुल|चम्चा))?' + _WORD_END + r'(?![ \t\n\x0b\f\r]*(?:नम्बर|कोठा|पटक|जना|वटा|दिन|बजे))')
+
+
+def _pieces(t):
+    """एउटा・दुईवटा・आधा: いくつ。数でなければ空。एक だけだと 1 時・1 日・1 回と読まれる。"""
+    if t == 'आधा':
+        return t
+    v = int(t) if len(t) == 1 and _isd(t) else _word(t)
+    return '' if v is None or not 1 <= v <= 4 else 'एउटा' if v == 1 else ('दुई', 'तीन', 'चार')[v - 2] + 'वटा'
+
+
+def _amounts(s):
+    """औषधि बिहान 1, बेलुका 1 खानुहोस्（午前1時、夕方1時と訳した）-> बिहान एउटा, बेलुका एउटा。単位を最後にだけ言うときは前にも付ける。एक शून्य एक は朝・昼・夜の数。"""
+    m = DOSE.search(s)
+    if (m and ('-' in m[0] or re.search('शून्य|जिरो|0', m[0])) and not CALLED.search(s[:m.start()])
+            and (MEDICINE_WORD.search(s) or TAKE.search(s[m.end():]))):
+        many = []
+        for i, when in enumerate(('बिहान', 'दिउँसो', 'बेलुका'), 1):
+            p = _pieces(m[i])
+            if p:
+                many.append(f'{when} ' + (p if m[4] is None else f'{m[i]} {m[4]}'))
+        if many:
+            s = s[:m.start()] + ', '.join(many) + s[m.end():]
+    out, pos = [], 0
+    found = list(AMOUNT.finditer(s))
+    i = 0
+    while i < len(found):
+        run, unit, few, end = [], None, True, found[i].start()
+        while i < len(found) and (not run or AND.fullmatch(s[end:found[i].start()])) and (_number(found[i][2]) is not None or found[i][2] == 'आधा'):
+            m = found[i]
+            unit = m[3]
+            run.append(m)
+            few = few and unit is None and _pieces(m[2]) != ''
+            end = m.end()
+            i += 1
+        if not run:
+            i += 1
+            continue
+        medicine = MEDICINE_WORD.search(s) is not None
+        count = few and ((TAKE.search(s[end:]) is not None and (medicine or len(run) > 1)) or (medicine and len(run) > 1))
+        if not count if unit is None else CLOCK.fullmatch(unit) and DOSE_UNIT.search(s[end:]):  # इन्सुलिन बिहान दस, बेलुका आठ बजे छ युनिट: 10 は時刻か分からない
+            continue
+        for m in run:
+            if m[3] is None:
+                out.append(s[pos:m.start(2)] + (_pieces(m[2]) if count else f'{m[2]} {unit}'))
+                pos = m.end(2)
+    return ''.join(out) + s[pos:]
+
+
+# 205मा जानुहोस्（205 年に行って）-> 205 नम्बर कोठामा。उन्नाइस बीसको फरक（ほとんど同じ）を 29 と 22 のちがいと訳した
+ROOM = re.compile(r'(?<![0-9.,:/-])(?<!कोठा[ \t\n\x0b\f\r])(?<!नम्बर[ \t\n\x0b\f\r])(?<!रुम[ \t\n\x0b\f\r])(?<!वार्ड[ \t\n\x0b\f\r])(?<!बेड[ \t\n\x0b\f\r])(?<!सन्[ \t\n\x0b\f\r])(?<!साल[ \t\n\x0b\f\r])(?<!कक्षा[ \t\n\x0b\f\r])(?<!गेट[ \t\n\x0b\f\r])(?<!रुट[ \t\n\x0b\f\r])(?<!हल[ \t\n\x0b\f\r])(?<!ब्लक[ \t\n\x0b\f\r])(?![1-9](?:00|50))([1-9][0-9]{2})[ \t\n\x0b\f\r]*मा[ \t\n\x0b\f\r]+(?=जानु(?!हुन्[छन])|जाउ|जाऊ|हुनुहुन्छ|(?:(?<=लाई[ \t\n\x0b\f\r][0-9]{3}मा[ \t\n\x0b\f\r])|(?<=लाई[ \t\n\x0b\f\r][0-9]{3}[ \t\n\x0b\f\r]मा[ \t\n\x0b\f\r]))(?:लैजा|सार्|सर्))')
+PRICE = re.compile('(?<![\u0900-\u097F])बस(?![\u0900-\u0963\u0970-\u097F])|ट्याक्सी|गाडी|अटो|रिक्सा|भाडा|टिकट|सामान|रुपैयाँ|रुपियाँ|रुपिया|येन|पैसा|दाम|भाउ|मूल्य|मोल|छुट|सस्तो|मह[ँं]गो|किन्|बेच|बिक्री')
+HARDLY = re.compile(r'(?<![\u0900-\u097F0-9])(?:उन्नाइस|उन्नाईस|उनाइस|19)[ \t\n\x0b\f\r]*-?[ \t\n\x0b\f\r]*(?:बीस|बिस|20)[ \t\n\x0b\f\r]*(?:को|का)?[ \t\n\x0b\f\r]+(?=फरक)')
+
+
+def _ending(t):
+    return any(t.startswith(e) and t[len(e):] in AFTER_ENDING for e in ENDINGS)
+
+
+def _apart(s):
+    """数の言葉に何か付いて書かれた語を、細い空白で離す: पच्चिसदेखि -> 25देखि、सत्रजना -> 17 जना、दुई हजार पाँचमा -> 2005मा。"""
+    out, before, first, i, n = [], '', '', 0, len(s)
+    while i < n:
+        if not _word_char(s[i]):
+            if not s[i].isspace():
+                before = ''
+            out.append(s[i])
+            i += 1
+            continue
+        j = i
+        while j < n and _word_char(s[j]):
+            j += 1
+        out.append(_apart_word(s[i:j], before, first, s[j:j + 12]))
+        first, before, i = before, s[i:j], j
+    return ''.join(out)
+
+
+# बिसको असर（毒の影響）、असिको धार（刀の刃）は 20 と 80 ではない
+OTHER_WORD = re.compile(r'^(?:बिसको (?:असर|प्रभाव|औषध|लक्षण|कारण|मात्रा|सेवन)|असिको (?:धार|म्यान)|बिसले(?![\u0900-\u097F]))')
+
+
+def _apart_word(t, before, first, after):
+    if _word(t) is not None or _scale(t) > 0 or OTHER_WORD.search(t + after):
+        return t
+    decade = after.startswith(' दशक')
+    fraction = _quarters(before) != 0 or _half(before) is not None
+    scaled = (_scale(before) > 0 and (_number(first) is not None or _half(first) is not None)) or _attached_number(before) is not None
+    for h in range(len(t) - 2, 0, -1):
+        head, rest = t[:h], t[h:]
+        unit, ending, v = (_unit_or_scale(rest) and _scale(rest) == 0) or rest.startswith('चोटि'), _ending(rest), _word(head)
+        # 前に半端があるとき（अढाई सयभन्दा を 2500 と訳した）と、25 सयको だけ。दुई सयमा、45 हजारको は正しく訳せる
+        if _scale(head) > 0 and (unit or ending) and (fraction or (_quarters(first) != 0 and _number(before) is not None)
+                                                     or (head == 'सय' and _number(before) is not None and (_word(before) is None or _word(before) > 10))):
+            return head + (' ' if unit else HAIR) + rest
+        if _half(head) is not None and ending:
+            return head + HAIR + rest
+        if v is None:
+            continue
+        if rest in ORDINAL:  # सत्रौँ を 70 番目と訳した。बीसौँ と पचासौँ は「何十もの」の意味もある
+            return f'{v}{HAIR}औँ' if not fraction and (scaled or (v > 10 and v not in (20, 50))) else t
+        if not unit and not ending:
+            continue
+        if fraction:
+            return head + (' ' if unit else HAIR) + rest
+        # पाँचजना、दुईलाई は正しく訳せる。सत्रमा は会期に、असीमा は名前、सत्तरीको दशक は 70 年代
+        if not scaled and (v < 11 or (not unit and (head == 'सत्र' or (decade and rest == 'को') or (head.startswith('अस') and not head.startswith('अस्') and rest in ('मा', 'ले'))))):
+            return t
+        return f'{v}{" " if unit else HAIR}{rest}'
+    return t
+
+
+# राति 38.5 थियो を「夜中の1時45分」と訳した: 度を言わない体温 -> 38.5 डिग्री थियो
+BODY = re.compile(r'(?<![0-9.,:/-])((?:3[5-9]|4[0-2])\.[0-9])(?=\s*(?:$|[।,?!;]|(?:को|मा|बाट|सम्म|देखि|भन्दा|मै|मात्र|जति|र|तर|अहिले|छ|छन्|हो)(?![\u0900-\u0963\u0970-\u097F])|थि|भए|भयो|भइ|पुग|आयो|आएको|देखा|देखि|झर|घट|बढ|नाप))')
+NO_BODY = re.compile(r'तौल|वजन|किलो|केजी|सुगर|चिनी|हिमोग्लोबिन|हेमाटोक्रिट|बिएमआई|बीएमआई|प्रतिशत|%|दाम|भाउ|मूल्य|रुपैयाँ|येन|डलर|लाख|उमेर|वर्ष|बर्ष|अंक|अङ्क|नम्बर|साइज|उचाइ|लम्बाइ|मिटर|लिटर|इन्च|घण्टा|मिनेट')
+
+
+NO_FEVER = re.compile(r'(?:अक्सिजन|स्याचुरेसन|पल्स|नाडी|धड्कन|प्रेसर|रक्तचाप|बिपी|बीपी|श्वास)[^।,?!;]*$')
+FEVER = re.compile('ज्वरो|तापक्रम|तापमान')
+
+
+def _degree(t):
+    if '.' not in t or NO_BODY.search(t):
+        return t
+
+    def put(m):
+        other = NO_FEVER.search(t[:m.start()])   # अक्सिजन 40.5 छ
+        return m[0] if other and not FEVER.search(other[0]) else m[0] + ' डिग्री'
+    return BODY.sub(put, t)
+
+
+# बिहान 97 थियो を「午前97時」と訳した: 時刻と読めない測った値。नाप्दा（測ると）を足すと数のまま訳す
+_VALUE_VERB = r'(?:पुग|झर|घट|बढ|ओर्ल|उक्ल|(?:छ|थियो|भयो|भएको)(?![\u0900-\u0963\u0970-\u097F]))'
+_READING = r'([ \t\n\x0b\f\r]+)(?=(?:(?:2[5-9]|[3-9][0-9]|[1-9][0-9]{2})(?:/[0-9]{2,3})?|[0-9]{1,2}\.[0-9])(?![0-9./:%])[ \t\n\x0b\f\r]*(?:$|[।,?!;]|भन्दा(?![\u0900-\u0963\u0970-\u097F])|(?:(?:मा|सम्म|मात्र|जति)[ \t\n\x0b\f\r]*)?' + _VALUE_VERB + r'|भए(?![\u0900-\u0963\u0970-\u097F])|आयो|आएको|देखा|देखि[यएन]|निस्क))'
+READING, READING_NOW = re.compile('(?<![\u0900-\u097F])(बिहान|राति|बेलुका|साँझ|दिउँसो)' + _READING), re.compile('(?<![\u0900-\u097F])(अहिले)' + _READING)
+READ_THING = re.compile('पल्स|नाडी|प्रेसर|रक्तचाप|बिपी|बीपी|सुगर|चिनी|अक्सिजन|स्याचुरेसन|ज्वरो|तापक्रम|तापमान|तौल|वजन|पिसाब|नाप्')
+
+# बिहान 40, बेलुका 50 मान्छे थिए: 1 つを数えていれば、どれも数えている
+COUNTED = re.compile(r'(?<![\u0900-\u097F])(?:बिहान|राति|बेलुका|साँझ|दिउँसो)[ \t\n\x0b\f\r]+[0-9]+[ \t\n\x0b\f\r]+(?!(?:मा|सम्म|भन्दा|मात्र|जति|र|अनि|तर|छ|थियो|भयो|भएको|भए|पनि|नै)(?![\u0900-\u0963\u0970-\u097F])|पुग|झर|घट|बढ|ओर्ल|उक्ल|आयो|आएको|देखा|देखि[यएन]|निस्क|डिग्री)[\u0900-\u0963\u0970-\u097F]')
+
+
+def _reading(t):
+    m = READING.search(t)
+    if m is None or COUNTED.search(t):
+        return t
+    now = READING_NOW.search(t) is not None
+    if READ_THING.search(t[:m.start()]) and not now and len(READING.findall(t)) < 2:  # पल्स राति 98 थियो は正しく訳せる
+        return t
+    t = READING.sub(r'\1 नाप्दा\2', t)
+    return READING_NOW.sub(r'\1 नाप्दा\2', t) if now else t
 
 
 EVERY = {'दिनमा', 'हप्तामा', 'महिनामा', 'घण्टामा', 'घन्टामा', 'घंटामा'}
@@ -441,7 +699,7 @@ def _big(tok, joined, at, first, last):
 
 
 def _normalize(text):
-    s = ENDING_ON.sub(lambda m: m[0] + HAIR, _digits(text))
+    s = ENDING_ON.sub(lambda m: m[0] + HAIR, _apart(_one_by_one(_amounts(HARDLY.sub('थोरै मात्र ', _digits(text))))))
     n = len(s)
     spans = []
     i = 0
@@ -503,6 +761,16 @@ def _normalize(text):
                 repl[k], run_end[k] = part, num_at + 1
                 k = num_at + 2
                 continue
+            n = _whole(v if q else Decimal(int(half)))
+            after2 = _at(tok, joined, num_at + 2)
+            value = (not _unit_or_scale(after) and _valued(tok, k, num_at + 2)) or (after == 'भन्दा' and after2 in MORE)
+            bare = None if _range(tok, joined, num_at + 1) else _unsaid(n, q or 2, 'अघि' if after == 'भन्दा' and after2 in BEFORE else after, value)
+            if bare is None and after is not None and q != 2 and after.startswith(('भयो', 'भइ')) and (k == 0 or not joined[k] or tok[k - 1] in NOW):
+                bare = _unsaid(n, q or 2, 'मा', False)  # पौने नौ भयो を 59 歳と訳した。साढे सात भयो は正しく訳せる
+            if bare is not None:
+                repl[k], run_end[k] = bare, num_at
+                k = num_at + 1
+                continue
             first = v + Decimal(q) / 4 if q else v
             r = _big(tok, joined, num_at, first, last)
             if r is not None:
@@ -526,10 +794,11 @@ def _normalize(text):
         if last[0] >= k:
             k = last[0] + 1
             continue
-        if tok[k] not in WORD_11_99 or (tok[k] == 'सत्र' and not _unit_or_scale(nxt)):
+        v = _word(tok[k])
+        if v is None or v < 11 or (tok[k] == 'सत्र' and not _unit_or_scale(nxt)):
             k += 1
             continue
-        repl[k], run_end[k] = str(NUM[tok[k]]), k
+        repl[k], run_end[k] = str(v), k
         k += 1
     _usual(s, spans, tok, joined, repl, run_end)
     out, pos, k = [], 0, 0
@@ -541,4 +810,5 @@ def _normalize(text):
         pos = spans[run_end[k]][1]
         k = run_end[k] + 1
     out.append(s[pos:])
-    return ''.join(out).replace(HAIR, '')
+    t = ''.join(out).replace(HAIR, '')
+    return _reading(_degree(t if PRICE.search(t) else ROOM.sub(r'\1 नम्बर कोठामा ', t)))

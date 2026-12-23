@@ -5,7 +5,8 @@
 ネパール語の新しいモデルは、日本語の声と雑音には何も書かないように学習してある。そこで、Whisper より先に聞かせ、書いたらネパール語とする決め方と比べる。
 日本語の Parakeet は、ネパール語の声にも日本語の文を書くことがある。点数はほとんどが -0.16 より下なので、そこに届かなければネパール語のモデルにも聞く。
 
-  python -m asr.lang_app prep --shard 0/12 --out d --rl 場所 --ev 場所      試験の音。--rl = Stage 3 用データ（非公開）、--ev = asr/ja_compare.py が作る日本語の音声
+  python -m asr.lang_app prep --shard 0/12 --out d --rl 場所 --ev 場所      試験の音。--rl = Stage 3 用データ（非公開）、--ev = asr/ja_compare.py が作る日本語の音声。
+         --ends = 声の前後に、アプリの切り出しと同じような静かな間を付ける（アプリは、声の前を 1.5 秒まで残し、声が 1.3 秒とぎれたら切る）
   python -m asr.lang_app pieces tokenizer.json pieces.bin                    Whisper の語彙の切れ端を、実行ファイルが読む形に直す
   （実行ファイル asr/app_lang/lang_clips.rs が、3 つのモデルの答えを d/raw.tsv に書く）
   python -m asr.lang_app score --data d --raw d/raw.tsv --tokenizer tokenizer.json --app アプリの場所 --out s0.json
@@ -37,10 +38,11 @@ NO_SETS = {'silence': '無音・作った雑音', 'noise': '本物の環境音',
 SHARE = {'short': 3, 'care': 2, 'foreign': 2, 'silence': 4}       # 多い組は、番号で選んで何分の 1 かにする
 
 
-def prep(shard: str, out: str, rl: str, ev: str):
+def prep(shard: str, out: str, rl: str, ev: str, ends: bool = False):
     import random
     import soundfile as sf
     from asr.ja_compare import fit, mix
+    from asr.ne_input import room
     k, n = map(int, shard.split('/'))
     whisper_app.prep(shard, out, rl)
     rng, pick, rows = np.random.default_rng(100 + k), random.Random(100 + k), []
@@ -67,6 +69,11 @@ def prep(shard: str, out: str, rl: str, ev: str):
             x, f = sf.read(f"{ev}/{e['wav']}", dtype='float32')[0], f"{out}/ja_{e['set']}_{j}.f32"
             np.asarray(x, '<f4').tofile(f)
             rows.append({'files': [f], 'id': str(j), 'set': 'ja_' + e['set'], 'ref': None, 'dur': e['dur']})
+    for r in rows if ends else ():
+        if r['set'] not in (*NO_SETS, 'neloud', 'ja_home0', 'ja_cafe0'):      # 大きな雑音を足した組は、静かな間があるはずがないので、そのまま
+            y = room(np.fromfile(r['files'][0], '<f4'), zlib.crc32(r['id'].encode()))
+            y.astype('<f4').tofile(r['files'][0])
+            r['dur'] = round(len(y) / SR, 3)
     json.dump(rows, open(out + '/list.json', 'w', encoding='utf-8'), ensure_ascii=False)
     open(out + '/list.txt', 'w').write('\n'.join(r['files'][0] for r in rows) + '\n')
     print({s: sum(r['set'] == s for r in rows) for s in (*NE_SETS, *JA_SETS, *NO_SETS)})
@@ -275,6 +282,7 @@ def main():
     p = sub.add_parser('prep')
     for x in ('--shard', '--out', '--rl', '--ev'):
         p.add_argument(x, required=True)
+    p.add_argument('--ends', action='store_true')
     p = sub.add_parser('pieces'); p.add_argument('tokenizer'); p.add_argument('out')
     p = sub.add_parser('score')
     for x in ('--data', '--raw', '--tokenizer', '--app', '--out'):
@@ -282,7 +290,7 @@ def main():
     p = sub.add_parser('report'); p.add_argument('files', nargs='+'); p.add_argument('--out', required=True)
     a = ap.parse_args()
     if a.cmd == 'prep':
-        prep(a.shard, a.out, a.rl, a.ev)
+        prep(a.shard, a.out, a.rl, a.ev, a.ends)
     elif a.cmd == 'pieces':
         pieces(a.tokenizer, a.out)
     elif a.cmd == 'score':

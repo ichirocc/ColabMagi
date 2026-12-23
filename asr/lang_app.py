@@ -3,6 +3,7 @@
 今のアプリは、内蔵の Whisper が 1 つの音を日本語とネパール語の 2 通りに書いて点数で言葉を決め、ネパール語と決まったときだけ、ネパール語のモデルが聞き直す。
 設定 parakeetFirstDual がオンなら、その前に日本語の Parakeet が聞き、確かな日本語ならそれで決める。
 ネパール語の新しいモデルは、日本語の声と雑音には何も書かないように学習してある。そこで、Whisper より先に聞かせ、書いたらネパール語とする決め方と比べる。
+日本語の Parakeet は、ネパール語の声にも日本語の文を書くことがある。点数はほとんどが -0.16 より下なので、そこに届かなければネパール語のモデルにも聞く。
 
   python -m asr.lang_app prep --shard 0/12 --out d --rl 場所 --ev 場所      試験の音。--rl = Stage 3 用データ（非公開）、--ev = asr/ja_compare.py が作る日本語の音声
   python -m asr.lang_app pieces tokenizer.json pieces.bin                    Whisper の語彙の切れ端を、実行ファイルが読む形に直す
@@ -17,6 +18,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import statistics
@@ -195,32 +197,45 @@ def score(data: str, raw: str, tokenizer: str, app: str, out: str):
     json.dump(res, open(out, 'w'))
 
 
-def decide(r: dict, rule: str, line: float = -9.0) -> tuple[str, int]:
-    """決め方 rule での (言葉, かかる時間 ms)。line = ネパール語のモデルの文を、先に採る点数の下限。"""
+SURE = -0.3      # アプリの決まり（ParakeetJa.sure）: 日本語のモデルの点数がこれ以上なら、日本語で確か
+
+
+def decide(r: dict, rule: str) -> tuple[str, int]:
+    """決め方 rule での (言葉, かかる時間 ms)。J(-0.16) = 日本語のモデルの点数が -0.16 に届かなければ、ネパール語のモデルにも聞く。
+    W? = 2 つのモデルがどちらも何も書かなければ、そこで終わる。"""
     ja, ne, w = r['ms']
-    wrote = r['ne_chars'] > 0 and r['ne_score'] >= line
-    first = [x for x in rule.split('+') if x in ('J', 'N')]          # Whisper より先に聞くモデルの順
+    first = [x for x in rule.split('+') if x[0] != 'W']               # Whisper より先に聞くモデルの順
+    asks = 'N' in first
     ms = 0
     for x in first:
-        ms += ja if x == 'J' else ne
-        if x == 'J' and r['ja_sure']:
+        ms += ja if x[0] == 'J' else ne
+        if x[0] == 'J' and r['ja_sure'] and r['ja_score'] >= (float(x[2:-1]) if '(' in x else SURE):
             return 'ja', ms
-        if x == 'N' and wrote:
+        if x == 'N' and r['ne_chars']:
             return 'ne', ms
+    if first and first[0][0] == 'J' and r['ja_sure']:                 # ネパール語のモデルは何も書かなかった: 今までどおり日本語
+        return 'ja', ms
     if 'W' not in rule:
         return 'ja' if r['ja_chars'] else '', ms
-    if 'J' in first and not r['ja_chars'] and r['voiced'] <= 0.84:    # PhraseSplit.emptyShortInDual（声が約 0.12 秒 × 7 回以下）
+    if any(x[0] == 'J' for x in first) and not r['ja_chars'] and r['voiced'] <= 0.84:    # PhraseSplit.emptyShortInDual（声が約 0.12 秒 × 7 回以下）
+        return '', ms
+    if 'W?' in rule and not r['ja_chars'] and not r['ne_chars']:
         return '', ms
     ms += w
-    lang = r['whisper_ja'] if 'N' in first and not r['ne_chars'] else r['whisper']     # 先に聞いて何も書かなければ、ネパール語ではない
+    lang = r['whisper_ja'] if asks and not r['ne_chars'] else r['whisper']     # 先に聞いて何も書かなければ、ネパール語ではない
     if lang == 'ne':
-        return 'ne' if r['ne_chars'] else '', ms + (0 if 'N' in first else ne)
-    return lang, ms + (ja if lang == 'ja' and 'J' not in first else 0)
+        return 'ne' if r['ne_chars'] else '', ms + (0 if asks else ne)
+    return lang, ms + (ja if lang == 'ja' and not any(x[0] == 'J' for x in first) else 0)
 
 
+LINE = -0.16     # half() = 0 の音声で選んだ線。1 の音声で確かめる
 RULES = {'W': '今のアプリ（初めの設定。Whisper が決める）', 'J+W': '今のアプリ（日本語を先に聞く設定）',
-         'J+N+W': '日本語 → 確かでなければネパール語のモデル → Whisper', 'N+J+W': 'ネパール語のモデル → 日本語 → Whisper', 'N+W': 'ネパール語のモデル → Whisper',
-         'J+N': '日本語 → 確かでなければネパール語のモデル（Whisper は使わない）'}
+         'J+N+W': '日本語 → 確かでなければネパール語のモデル → Whisper', f'J({LINE})+N+W': f'同じ順で、日本語が {LINE} に届かなければネパール語のモデルにも聞く',
+         f'J({LINE})+N+W?': 'さらに、どちらも何も書かなければ、そこで終わる（アプリに渡す変更）', f'J({LINE})+N': 'その順で、Whisper は使わない', 'N+J+W': 'ネパール語のモデル → 日本語 → Whisper', 'N+W': 'ネパール語のモデル → Whisper'}
+
+
+def half(r: dict) -> int:
+    return hashlib.md5(f"{r['set']}|{r['id']}".encode()).digest()[0] & 1
 
 
 def report(files: list[str], out: str):
@@ -245,10 +260,12 @@ def report(files: list[str], out: str):
                 print(line, ' ', what)
             both = sum(r['ja_sure'] and r['ne_chars'] > 0 for r in rs)
             print(f'  日本語のモデルが確かとした {pct(sum(r["ja_sure"] for r in rs), len(rs))}、ネパール語のモデルが書いた {pct(sum(r["ne_chars"] > 0 for r in rs), len(rs))}、両方 {both} 本')
-    print('\n######## ネパール語のモデルの文を先に採る点数の下限を変えると（日本語 → ネパール語のモデル → Whisper）########')
-    for line in (-9.0, -1.0, -0.7, -0.5, -0.3, -0.2):
-        c = [100 * sum(decide(r, 'J+N+W', line)[0].startswith('ne') for s in sets for r in by[s]) / max(1, sum(len(by[s]) for s in sets)) for sets in (NE_SETS, JA_SETS, NO_SETS)]
-        print(f'  {line:5.1f}: ネパール語とされたのは、ネパール語の声の {c[0]:.1f}%、日本語の声の {c[1]:.2f}%、声の無い音の {c[2]:.2f}%')
+    print('\n######## 日本語のモデルを確かとする線を変えると（日本語 → 届かなければネパール語のモデル → Whisper）########')
+    for h, name in ((0, '線を選ぶ半分'), (1, '確かめる半分')):
+        print(name)
+        for line in (SURE, -0.25, -0.2, -0.18, LINE, -0.14, -0.12, -0.1, -0.05, 9.0):
+            c = {s: [decide(r, f'J({line})+N+W')[0] == 'ne' for r in by[s] if half(r) == h] for s in (*NE_SETS, *JA_SETS, *NO_SETS)}
+            print(f'  {line:5.2f}: ネパール語とされたのは、' + '、'.join(f'{s} {100 * sum(v) / max(1, len(v)):.1f}%' for s, v in c.items()))
     json.dump(rows, open(out, 'w'))
 
 

@@ -13,10 +13,20 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: pip install -q pytest numpy scipy soundfile   # torch や NeMo が要るテストは、ここでは飛ばす（asr-colab-env.yml などが本物で動かす）
+      - run: pip install -q pytest cryptography numpy scipy soundfile   # torch や NeMo が要るテストは、ここでは飛ばす（asr-colab-env.yml などが本物で動かす）
       - name: 構文チェック
         run: python -m py_compile pipeline/*.py runner/*.py
       - name: rules.json の読込
         run: python -c "import json; [json.load(open(f'pipeline/reboot_{v}_rules.json', encoding='utf-8')) for v in ('v1', 'v2')]"
       - name: テスト（統計関数・ルール正規表現・同期対象の漏れ・本番保護）
         run: pytest -q tests
+  tpu-code:  # TPU 用の学習コード（runner/jax_plamo.py・tpu_train.py）の式と手順を、小さなモデルで確かめる
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -q pytest numpy "jax==0.11.0" sacrebleu
+      - run: pytest -q tests/test_jax_plamo.py tests/test_jax_metricx.py

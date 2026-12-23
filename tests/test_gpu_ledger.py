@@ -1,0 +1,35 @@
+"""Kaggle GPU 枠の共有台帳（ASR スレッドと共通の runner/gpu_ledger.py）。翻訳側で使う計算だけを確認する。"""
+import datetime as dt
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'runner'))
+import gpu_ledger as L  # noqa: E402
+
+UTC = dt.timezone.utc
+
+
+def test_week_starts_saturday_utc():
+    assert L.week_start(dt.datetime(2026, 12, 20, 3, 0, tzinfo=UTC)) == dt.datetime(2026, 12, 19, tzinfo=UTC)
+    assert L.week_start(dt.datetime(2026, 12, 19, 0, 0, tzinfo=UTC)) == dt.datetime(2026, 12, 19, tzinfo=UTC)
+    assert L.week_start(dt.datetime(2026, 12, 25, 23, 59, tzinfo=UTC)) == dt.datetime(2026, 12, 19, tzinfo=UTC)
+
+
+def test_translation_over_its_share_cannot_reserve_this_week():
+    now = dt.datetime(2026, 12, 20, 4, 0, tzinfo=UTC)  # 日曜（借用不可の曜日）
+    doc = {'policy': L.DEFAULT_POLICY, 'entries': [
+        {'owner': 'translation', 'hours': 25.0, 'used': 25.0, 'start': '2026-12-19T00:00:00+00:00', 'expires': '2026-12-19T00:00:00+00:00'}]}
+    can_t, _ = L.allowance(doc, 'translation', now)
+    can_a, _ = L.allowance(doc, 'asr', now)
+    assert can_t == 0.0
+    assert 2.9 <= can_a <= 3.0  # 30 - 2 - 25
+
+
+def test_running_reservation_counts_until_released():
+    now = dt.datetime(2026, 12, 27, 1, 0, tzinfo=UTC)
+    doc = {'policy': L.DEFAULT_POLICY, 'entries': [
+        {'owner': 'asr', 'hours': 10.0, 'used': None, 'start': '2026-12-27T00:30:00+00:00', 'expires': '2026-12-27T11:30:00+00:00'}]}
+    assert L.usage(doc, now) == {'asr': 10.0}
+    assert L._active(doc['entries'][0], now)
+    can_t, _ = L.allowance(doc, 'translation', now)
+    assert can_t == 12.0

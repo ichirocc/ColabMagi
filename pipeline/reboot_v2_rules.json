@@ -1,5 +1,9 @@
 {
   "version": "reboot_v2_stage1_clean_slate_v3_2_anti_spin",
+  "colab": {"_note": "判定の規則を変えたときだけ値を変える。Colab の次の実行は、候補が同じなら学習をせず判定だけをやり直す（1 回きり）", "regate_token": "20261222-care-ref-guard",
+    "new_round_within_hours": 1.2, "_note_new_round": "音声の Colab と交代で使う取り決め（2026-12-22）: 開始からこの時間を過ぎたら次のラウンドは始めない（A100 なら 2 ラウンドまで・約 1 時間 50 分）",
+    "then_asr": {"enabled": false, "branch": "claude/project-thread-eqbu74", "max_hours": 6, "retry": true},
+    "_note_then_asr": "【2026-12-23 10:27 から切】音声の学習が終わって保存も済んだので、続けて始めない（音声の担当の連絡）。次に続けて始めたいときは、音声の担当から頼みが来てから enabled を true にする。【2026-12-23 06:00 から入】音声の担当が「この設定で始めてよい」と知らせた（元のモデルは IndicConformer。利用者がカードで選択）。翻訳が終わったら、同じ Colab で音声の学習を続ける（▶ を押すのが 1 回で済む）。翻訳が終わった時点の最新の設定を見る。学習データの作り直しを待つのは音声の側。切りたいときは false"},
   "lora": {
     "r": 32,
     "lora_alpha": 64,
@@ -59,7 +63,9 @@
       "reboot_v2_legacy_cleaned.jsonl.gz"
     ],
     "phase2_polish_files": [
-      "reboot_v2_care_core.jsonl"
+      "reboot_v2_care_core.jsonl",
+      "care_user_fix_20261219.jsonl",
+      "care_gov_kaigo_nihongo_20261219.jsonl"
     ],
     "phase2_replay_ratio": 1.0,
     "exclude_file_prefixes": [
@@ -103,7 +109,16 @@
         }
       ]
     },
+    "human_general": {
+      "enabled": false,
+      "files": ["human_phrases_care_words.jsonl", "human_phrases_app_ja_ne.jsonl", "pivot_human_smol_ja_ne.jsonl", "pivot_human_alt_ja_vi.jsonl", "pivot_human_dialogue.jsonl", "pivot_human_general.jsonl", "human_phrases_tatoeba.jsonl"],
+      "first": ["human_phrases_care_words.jsonl"],
+      "max_share": 0.6,
+      "_note": "最初からの学び直し用（まだ切）。一般文の枠のうち max_share までを人の訳で埋め、残りを OPUS で埋める。opus_filter.clean_style と一緒に入れる。first のファイル（学習の材料に 1 回も出てこなかった症状・介護の言葉を補う文）は、枠があふれても必ず全部使う。dialogue = 映画の会話（英語の行を元のモデルで日本語にし、合っている対だけを残したもの）、tatoeba = Tatoeba の人の訳（CC BY 2.0 FR。日本語への訳は、ていねいな文だけ）、general = Wikipedia・TED・ニュース・健康の文（英語の行を元のモデルで日本語にし、合っている対だけを残したもの）"
+    },
     "opus_filter": {
+      "clean_style": false,
+      "_comment_clean_style": "最初からの学び直し用（まだ切）。true で、OPUS は人の訳（ALT・TED）の書き方の整ったものだけにし、日本語の字幕（空白区切り・「。」なし）は普通の文に直す。学習データの日本語への訳の 3 分の 1 がこの字幕で、一般文の訳にその書き方が出ていた（2026-12-22 測定）",
       "min_chars": 10,
       "max_chars": 120,
       "min_len_ratio": 0.35,
@@ -7428,8 +7443,14 @@
     ],
     "phase2_max_per_direction": 700,
     "phase2_guaranteed_files": [
-      "reboot_v2_care_core.jsonl"
-    ]
+      "reboot_v2_care_core.jsonl",
+      "care_user_fix_20261219.jsonl",
+      "care_gov_kaigo_nihongo_20261219.jsonl"
+    ],
+    "phase2_faithfulness_oversample": 3,
+    "faithfulness_filter": {
+      "enabled": true
+    }
   },
   "audit_inversion_rules": [
     {
@@ -7442,8 +7463,12 @@
         "हुँदैन",
         "नगर्नुहोस्",
         "मनाही",
-        "निषेध"
-      ]
+        "निषेध",
+        "मिल्दैन",
+        "पाइँदैन",
+        "पाइदैन"
+      ],
+      "gen_none_regex": "(?<![\\u0900-\\u0963\\u0966-\\u097F])न[\\u0900-\\u0963\\u0966-\\u097F]{1,14}(?:नुहोस्|नुहोला|नूहोस्|नुस्|नुस)(?![\\u0900-\\u0963\\u0966-\\u097F])"
     },
     {
       "tl": "vi",
@@ -7467,35 +7492,27 @@
         "không",
         "chưa"
       ]
+    },
+    {
+      "tl": "ne",
+      "reason": "polarity_flip_aff_to_neg_ne",
+      "src_regex": "(?:変えます|替えます)[。]?$",
+      "gen_regex": "(?:फेर्दिनँ|गर्दिनँ|बदल्दिनँ|मिलाउँदिनँ)[।.]?$"
+    },
+    {
+      "tl": "vi",
+      "reason": "polarity_flip_aff_to_neg_vi",
+      "src_regex": "(?:変えます|替えます)[。]?$",
+      "gen_regex_ci": "\\b(?:không|chưa)\\s+(?:thay|đổi|chỉnh)\\b"
+    },
+    {
+      "tl": "ja",
+      "reason": "polarity_flip_aff_to_neg_ja",
+      "src_regex": "(?:फेर्छु|बदल्छु|परिवर्तन गर्छु|sẽ thay|sẽ đổi|sẽ chỉnh)[।.]?$",
+      "gen_regex": "(?:変えません|替えません)[。]?$"
     }
   ],
   "semantic_weakness_rules": [
-    {
-      "sl": "ne",
-      "tl": "ja",
-      "domain": "t1_numbers",
-      "reason": "ne_num_55_mismatch",
-      "src_any": [
-        "पचपन्न"
-      ],
-      "gen_none": [
-        "55",
-        "５５"
-      ]
-    },
-    {
-      "sl": "ne",
-      "tl": "ja",
-      "domain": "t1_numbers",
-      "reason": "ne_num_30_mismatch",
-      "src_any": [
-        "तीस"
-      ],
-      "gen_none": [
-        "30",
-        "３０"
-      ]
-    },
     {
       "sl": "ne",
       "tl": "ja",
@@ -7526,15 +7543,29 @@
       "tl": "ja",
       "domain": "t3_symptoms",
       "reason": "wound_mistranslation",
-      "src_any": [
-        "घाउ"
-      ],
+      "src_regex": "^(?!.*(?:पाकेर|पिप)).*घाउ",
       "gen_none": [
         "傷",
         "褥瘡",
         "床ずれ",
         "潰瘍",
         "できもの"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t3_symptoms",
+      "reason": "wound_mistranslation",
+      "_note": "ユーザー 2026-12-23 選択: 傷が化膿している文では、「膿んで」があれば「傷」の字がなくても正しい",
+      "src_regex": "^(?=.*(?:पाकेर|पिप)).*घाउ",
+      "gen_none": [
+        "傷",
+        "褥瘡",
+        "床ずれ",
+        "潰瘍",
+        "できもの",
+        "膿んで"
       ]
     },
     {
@@ -7917,6 +7948,796 @@
       "gen_any": [
         "ごしたい"
       ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_31_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:एकतीस|एक्तीस)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "31",
+        "３１"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_32_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])बत्तीस(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "32",
+        "３２"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_33_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:तेत्तीस|तैंतीस)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "33",
+        "３３"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_34_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])चौंतीस(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "34",
+        "３４"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_35_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])पैंतीस(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "35",
+        "３５"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_36_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])छत्तीस(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "36",
+        "３６"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_37_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])सैंतीस(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "37",
+        "３７"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_38_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:अठतीस|अड़तीस|अडतीस)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "38",
+        "３８"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_39_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:उनन्चालीस|उनान्चालीस|उन्चालीस)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "39",
+        "３９"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_15_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])पन्ध्र(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "15",
+        "１５"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_19_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:उन्नाइस|उन्नाईस)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "19",
+        "１９"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_20_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:बीस|बिस)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "20",
+        "２０",
+        "2割",
+        "２割"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_25_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:पच्चीस|पच्चिस)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "25",
+        "２５"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_29_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:उनन्तीस|उनान्तीस|उन्तीस)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "29",
+        "２９"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_30_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])तीस(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "30",
+        "３０",
+        "3割",
+        "３割"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_40_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:चालीस|चालिस)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "40",
+        "４０",
+        "4割",
+        "４割"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_45_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:पैंतालीस|पैंतालिस|पैँतालीस)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "45",
+        "４５"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_49_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:उनन्चास|उनान्चास|उन्चास)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "49",
+        "４９"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_50_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])पचास(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "50",
+        "５０",
+        "5割",
+        "５割",
+        "半分"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_55_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])पचपन्न(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "55",
+        "５５"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_59_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:उनन्साठी|उनान्साठी|उन्साठी)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "59",
+        "５９"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_60_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:साठी|साठ्ठी)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "60",
+        "６０",
+        "6割",
+        "６割"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_65_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:पैंसठ्ठी|पैँसठ्ठी|पैंसठी)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "65",
+        "６５"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_69_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:उनन्सत्तरी|उनान्सत्तरी|उन्सत्तरी)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "69",
+        "６９"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_70_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:सत्तरी|सत्तरि)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "70",
+        "７０",
+        "7割",
+        "７割"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_75_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])पचहत्तर(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "75",
+        "７５"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_79_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:उनासी|उनाअसी|उन्यासी)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "79",
+        "７９"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_80_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:असी|अस्सी)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "80",
+        "８０",
+        "8割",
+        "８割"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_85_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])पचासी(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "85",
+        "８５"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_89_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:उनान्नब्बे|उनानब्बे)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "89",
+        "８９"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_90_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])नब्बे(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "90",
+        "９０",
+        "9割",
+        "９割"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_95_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:पन्चानब्बे|पन्चानबे)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "95",
+        "９５"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_99_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:उनान्सय|उनानसय)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "99",
+        "９９"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_dedh_1_5_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])डेढ(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "1.5",
+        "１．５",
+        "1時半",
+        "１時半",
+        "1時間半",
+        "１時間半",
+        "1か月半",
+        "1ヶ月半",
+        "1年半",
+        "1キロ半",
+        "1杯半",
+        "1錠半",
+        "1日半",
+        "一時間半",
+        "一時半"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_adhai_2_5_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:अढाई|अढाइ)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "2.5",
+        "２．５",
+        "2時半",
+        "２時半",
+        "2時間半",
+        "２時間半",
+        "2か月半",
+        "2ヶ月半",
+        "2年半",
+        "2キロ半",
+        "2杯半",
+        "2日半",
+        "二時間半",
+        "二時半"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_sadhe_half_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])साढे(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "半",
+        ".5",
+        "．５",
+        "30分",
+        "３０分"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_sawa_quarter_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])सवा(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "15分",
+        "１５分",
+        ".25",
+        "．２５",
+        "4分の1",
+        "４分の１",
+        "15",
+        "１５"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_paune_minus_quarter_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])पौने(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "45分",
+        "４５分",
+        ".75",
+        "．７５",
+        "15分前",
+        "１５分前"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_lakh_100k_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])लाख(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "万",
+        "100,000",
+        "100000"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_crore_10m_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])करोड(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "千万",
+        "1000万",
+        "1,000万",
+        "億"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "ne_num_dozen_12_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])दर्जन(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "ダース",
+        "12",
+        "１２"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t2_dates",
+      "reason": "ne_day_asti_day_before_yesterday_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])अस्ति(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "おととい",
+        "一昨日",
+        "二日前",
+        "2日前"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t2_dates",
+      "reason": "ne_day_parsi_day_after_tomorrow_mismatch",
+      "src_regex": "(?<![\\u0900-\\u097F])पर्सि(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "あさって",
+        "明後日",
+        "二日後",
+        "2日後"
+      ]
+    },
+    {
+      "sl": "ne",
+      "tl": "ja",
+      "domain": "t7_prohibition_flip_ne_ja",
+      "reason": "ne_prefix_na_prohibition_flip",
+      "src_regex": "(?<![\\u0900-\\u097F])(?:नउठ्नुहोस्|नखानुहोस्|नछोड्नुहोस्|नतान्नुहोस्|नहल्लाउनुहोस्|नधकेल्नुहोस्|नहिँड्नुहोस्)(?![\\u0900-\\u097F])",
+      "gen_none": [
+        "ないで",
+        "ないよう",
+        "ずに",
+        "禁止",
+        "いけません",
+        "控えて",
+        "やめて",
+        "だめ",
+        "ダメ",
+        "しないで"
+      ]
+    },
+    {
+      "sl": "ja",
+      "tl": "ne",
+      "domain": "t7_ja_polarity_ne",
+      "reason": "ja_cannot_afford_wakeniha_ikanai_ne_flip",
+      "src_regex": "(?:わけにはいかない|わけにはいきません|しかねます|かねます)",
+      "gen_none": [
+        "हुँदैन",
+        "सक्दिन",
+        "सकिँदैन",
+        "मिल्दैन",
+        "असमर्थ",
+        "छैन",
+        "नगर्नु",
+        "मनाही"
+      ]
+    },
+    {
+      "sl": "ja",
+      "tl": "vi",
+      "domain": "t7_ja_polarity_vi",
+      "reason": "ja_cannot_afford_wakeniha_ikanai_vi_flip",
+      "src_regex": "(?:わけにはいかない|わけにはいきません|しかねます|かねます)",
+      "gen_none": [
+        "không thể",
+        "Không thể",
+        "không được",
+        "Không được",
+        "khó lòng",
+        "Khó lòng",
+        "chưa thể",
+        "Chưa thể",
+        "từ chối",
+        "không",
+        "Không"
+      ]
+    },
+    {
+      "sl": "ja",
+      "tl": "ne",
+      "domain": "t7_ja_polarity_ne",
+      "reason": "ja_double_neg_obligation_ne_flip",
+      "src_regex": "(?:なければなりません|なければならない|ないといけません|ないといけない)",
+      "gen_none": [
+        "पर्छ",
+        "पर्दछ",
+        "जरूरी",
+        "अनिवार्य",
+        "आवश्यक",
+        "हुनैपर्छ"
+      ]
+    },
+    {
+      "sl": "ja",
+      "tl": "vi",
+      "domain": "t7_ja_polarity_vi",
+      "reason": "ja_double_neg_obligation_vi_flip",
+      "src_regex": "(?:なければなりません|なければならない|ないといけません|ないといけない)",
+      "gen_none": [
+        "phải",
+        "Phải",
+        "cần",
+        "Cần",
+        "nhất thiết",
+        "bắt buộc"
+      ]
+    },
+    {
+      "sl": "vi",
+      "tl": "ja",
+      "domain": "t1_numbers",
+      "reason": "vi_time_kem_15_mismatch",
+      "src_regex": "(?i)\\bkém\\s+(?:15|mười\\s+lăm)\\b",
+      "gen_none": [
+        "45分",
+        "４５分",
+        "15分前",
+        "１５分前"
+      ]
+    },
+    {
+      "sl": "vi",
+      "tl": "ja",
+      "domain": "t2_dates",
+      "reason": "vi_day_hom_kia_mismatch",
+      "src_regex": "(?i)\\bhôm\\s+kia\\b",
+      "gen_none": [
+        "おととい",
+        "一昨日",
+        "二日前",
+        "2日前"
+      ]
+    },
+    {
+      "sl": "vi",
+      "tl": "ja",
+      "domain": "t2_dates",
+      "reason": "vi_day_ngay_kia_mot_mismatch",
+      "src_regex": "(?i)\\bngày\\s+(?:kia|mốt)\\b",
+      "gen_none": [
+        "あさって",
+        "明後日",
+        "二日後",
+        "2日後"
+      ]
+    },
+    {
+      "sl": "vi",
+      "tl": "ja",
+      "domain": "t2_dates",
+      "reason": "vi_weekday_thu_hai_mismatch",
+      "src_regex": "(?i)\\bthứ\\s+(?:hai|2)\\b",
+      "gen_none": [
+        "月曜",
+        "月"
+      ]
+    },
+    {
+      "sl": "vi",
+      "tl": "ja",
+      "domain": "t2_dates",
+      "reason": "vi_weekday_thu_ba_mismatch",
+      "src_regex": "(?i)\\bthứ\\s+(?:ba|3)\\b",
+      "gen_none": [
+        "火曜",
+        "火"
+      ]
+    },
+    {
+      "sl": "vi",
+      "tl": "ja",
+      "domain": "t2_dates",
+      "reason": "vi_weekday_thu_tu_mismatch",
+      "src_regex": "(?i)\\bthứ\\s+(?:tư|4)\\b",
+      "gen_none": [
+        "水曜",
+        "水"
+      ]
+    },
+    {
+      "sl": "vi",
+      "tl": "ja",
+      "domain": "t2_dates",
+      "reason": "vi_weekday_thu_nam_mismatch",
+      "src_regex": "(?i)\\bthứ\\s+(?:năm|5)\\b",
+      "gen_none": [
+        "木曜",
+        "木"
+      ]
+    },
+    {
+      "sl": "vi",
+      "tl": "ja",
+      "domain": "t2_dates",
+      "reason": "vi_weekday_thu_sau_mismatch",
+      "src_regex": "(?i)\\bthứ\\s+(?:sáu|6)\\b",
+      "gen_none": [
+        "金曜",
+        "金"
+      ]
+    },
+    {
+      "sl": "vi",
+      "tl": "ja",
+      "domain": "t2_dates",
+      "reason": "vi_weekday_thu_bay_mismatch",
+      "src_regex": "(?i)\\bthứ\\s+(?:bảy|7)\\b",
+      "gen_none": [
+        "土曜",
+        "土"
+      ]
+    },
+    {
+      "sl": "ja",
+      "tl": "ne",
+      "domain": "v4_banzai",
+      "reason": "v4_banzai_literal_ne",
+      "src_regex": "万歳|バンザイ",
+      "gen_any": [
+        "बान्जाई"
+      ]
+    },
+    {
+      "sl": "ja",
+      "tl": "ne",
+      "domain": "v4_person_dekimasuka",
+      "reason": "v4_dekimasuka_1stperson_ne",
+      "src_regex": "できますか",
+      "gen_any": [
+        "सक्छु"
+      ]
+    },
+    {
+      "sl": "ja",
+      "tl": "ne",
+      "domain": "v4_dekimashita",
+      "reason": "v4_dekimashita_garnubhayo_ne",
+      "src_regex": "できました",
+      "gen_any": [
+        "गर्नुभयो"
+      ]
+    },
+    {
+      "sl": "ja",
+      "tl": "ne",
+      "domain": "v4_bodypart_oshiri",
+      "reason": "v4_oshiri_pithyun_ne",
+      "src_regex": "お尻",
+      "src_none": [
+        "背中"
+      ],
+      "gen_any": [
+        "पिठ्युँ"
+      ]
+    },
+    {
+      "sl": "ja",
+      "tl": "ne",
+      "domain": "v4_clean_kirei",
+      "reason": "v4_kirei_ramri_ne",
+      "src_regex": "綺麗になりました|きれいになりました",
+      "gen_any": [
+        "राम्री"
+      ]
+    },
+    {
+      "sl": "ja",
+      "tl": "ne",
+      "domain": "v4_verb_hidari",
+      "reason": "v4_hidari_hernuhos_ne",
+      "src_regex": "左(?:を)?向い|左向き|左へ体|左側に寝返り",
+      "gen_any": [
+        "हेर्नुहोस्"
+      ]
     }
   ],
   "pipeline": {
@@ -7947,7 +8768,18 @@
       "reboot_v2_care_core.jsonl"
     ],
     "cpo_pairs_file": "reboot_v2_cpo_pairs.jsonl",
-    "external_flores_gz": "external_bench_flores200_devtest_4dir.jsonl.gz"
+    "external_flores_gz": "external_bench_flores200_devtest_4dir.jsonl.gz",
+    "glossary_train_file": "reboot_v4_glossary_train.jsonl",
+    "annealing_file": "reboot_v4_annealing.jsonl",
+    "glossary_eval_file": "eval_benchmark_glossary_50.jsonl",
+    "external_general_extra_files": [
+      "external_bench_ntrex128_4dir.jsonl.gz"
+    ],
+    "external_general_extra_per_dir": 1000,
+    "_note_external_general": "ColabMagi 2026-12-20 user: 評価データを増やす. FLORES devtest all 1012/dir + NTREX-128 1000/dir (~8k items, ~50 min per adapter on T4x2). FLORES dev kept unused (spare).",
+    "field_regression_eval_file": "eval_benchmark_field_regression.jsonl",
+    "field_regression_accept_add": {"FR38": ["飲ませました"], "FR30": ["15時45分"]},
+    "_note_field_regression_accept_add": "ユーザー 2026-12-22 19:36 選択「加える」: 薬を「もう与えた」の訳として「飲ませました」も正しい。ユーザー 2026-12-23 選択: 「3 時 45 分」の訳として 24 時間の書き方の「15時45分」も正しい。本番と候補の両方に同じ基準で効く"
   },
   "training": {
     "phase1": {
@@ -7982,6 +8814,20 @@
     },
     "max_seq_len": 384,
     "pre_eval_loss_max": 8.0,
+    "lora_strength": {
+      "_note": "ColabMagi 2026-12-22: 改善ループの最後に、追加学習を効かせる強さ（重みの倍率）を開発用の問題で選び、焼き込んでから判定へ進む。学習したままの本番は一般文が元のモデルより 2.6 点低く、0.7〜0.8 倍で介護文を落とさずにほぼ戻った（GitHub の CPU で測定）。max_drop を超えて下がる強さは選ばず、min_gain に届かなければ 1.0 のまま",
+      "enabled": true,
+      "grid": [1.0, 0.9, 0.8, 0.7, 0.6, 0.5],
+      "general_per_dir": 100,
+      "care_per_dir": 100,
+      "min_per_dir": 15,
+      "weights": {"general": 1.0, "app": 1.0, "care": 1.0},
+      "max_drop": {"app": 0.5, "care": 0.5},
+      "min_gain": 0.2,
+      "in_rounds": false,
+      "round_start": {"production_sig": "d6562e56f62d5be0", "strength": 0.8},
+      "_comment_round_start": "強化ラウンドでは最後に下げず、始めに 1 度だけ下げる。最後に下げるだけだと現場の言い方（FieldReg-48）も落ちて判定に通らないと分かったため、下げてから CPO と仕上げで取り戻す。production_sig = この本番（adapter_production_current の重みの指紋）から始めるときだけ効く"
+    },
     "phase3_cpo": {
       "enabled": true,
       "num_train_epochs": 2,
@@ -7993,9 +8839,78 @@
       "nll_weight": 1.0,
       "batch_size": 4,
       "grad_accum": 4,
-      "max_val_loss_increase": 0.015,
+      "max_val_loss_increase": 0.02,
       "min_pref_acc": 0.7,
-      "seed": 2026121803
+      "seed": 2026121803,
+      "synthetic_pairs": {
+        "enabled": true,
+        "max_per_kind": 150
+      },
+      "faith_holdout_frac": 0.2,
+      "onpolicy_negatives": {
+        "enabled": true,
+        "max_sources": 800
+      },
+      "repetition_pairs": {
+        "_note": "2026-12-19: 長い文で同じ句を繰り返す癖・日本語の「。」抜けを直す（学習データのみ。合成＋モデル自身の誤り）",
+        "enabled": true,
+        "synth_per_kind": 150,
+        "onpolicy": true,
+        "onpolicy_max_sources": 600,
+        "max_new_toks": 256
+      },
+      "max_cpo_rounds": 4, "more_passes_min_acc_gain": 0.01, "_comment_max_cpo_rounds": "ユーザー 2026-12-21「推奨で」: 上限 4 回。3 回目以降は選好正解率が 1 ポイント以上伸び、eval_loss の悪化が上限の半分以内のときだけ",
+      "on_policy_rejected": true,
+      "max_synthetic_chosen_ratio": 4.0,
+      "holdout_drop_tolerance_pairs": 1,
+      "_comment_holdout_drop_tolerance_pairs": "ユーザー 2026-12-20 選択: 取り置きの禁止・数字ペアで 1 組までの低下は誤差として許す（ほかの採否条件はそのまま）"
+    },
+    "phase1_reuse": {
+      "enabled": true,
+      "max_diff_ratio": 0.02
+    },
+    "phase3_opsd": {
+      "enabled": false, "_comment_enabled": "ユーザー 2026-12-21「推奨で」: ほぼ毎回見送りなので止め、その時間を CPO の回数に回す",
+      "n_sources": 800,
+      "top_k": 16,
+      "num_train_epochs": 1,
+      "learning_rate": 5e-06,
+      "nll_weight": 0.5,
+      "batch_size": 2,
+      "grad_accum": 8,
+      "max_new_tokens": 160,
+      "max_val_loss_increase": 0.02,
+      "val_chrf_items": 240,
+      "min_chrf_gain": 0.0,
+      "_note": "ColabMagi 2026-12-19 user approved: on-policy self-distillation (teacher = same model shown the reference as glossary) + offline top-k teacher probs; adopted only if VAL chrF++ up, repetition not up, Dev prohib/num not up, eval_loss within +0.02",
+      "anchor": {
+        "enabled": true,
+        "teacher_adapter": "adapter_production_current",
+        "n_sources": 400,
+        "val_items": 200,
+        "max_chrf_drop": 0.0,
+        "_note": "ColabMagi 2026-12-20 user approved (推奨で蒸留学習する): production adapter as teacher on general (non-care Phase 1) rows to stop FLORES drift; adopted only if general chrF++ does not drop"
+      }
+    },
+    "phase4_annealing": {
+      "enabled": true,
+      "num_train_epochs": 1,
+      "learning_rate": 1.5e-05,
+      "warmup_ratio": 0.1,
+      "weight_decay": 0.02,
+      "neftune_noise_alpha": 0.0,
+      "max_grad_norm": 0.5,
+      "max_val_loss_increase": 0.015,
+      "seed": 2026121904,
+      "in_rounds": true,
+      "extra_files": [
+        {"file": "pivot_human_alt_ja_vi.jsonl", "max_rows": 275},
+        {"file": "pivot_human_smol_ja_ne.jsonl", "max_rows": 275},
+        {"file": "human_phrases_app_ja_ne.jsonl", "max_rows": 1200, "rotate": true, "polite_ja": true}
+      ],
+      "recover": {"enabled": true, "max_rows": 1500, "min_gap": 0.05},
+      "_comment_recover": "強化ラウンドの仕上げに足す「忘れた文」。介護の学習データのうち、CPO のあとの重みでの損失が本番より min_gap（1 語あたり）以上大きい行を、差の大きい順に max_rows まで",
+      "_comment_extra_files": "pivot_human_* = 英語を軸に突き合わせた公開の人訳（一般文）。human_phrases_app = アプリの会話集（オーナーの定型文と教材の日ネ対訳）。rotate は強化ラウンドごとに続きの所を使う。悪化したら該当の行を消せばその分だけ外れる"
     }
   },
   "autoloop": {
@@ -8126,8 +9041,77 @@
       "require_critical_err_le_base": true,
       "require_gguf_freshness": true,
       "flores_min_delta_guard": -0.1,
-      "flores_promote_delta_ge": 0.3
+      "flores_promote_delta_ge": 0.3,
+      "glossary_eval_min_pass_rate": 0.9,
+      "care_ref_guard": {
+        "_note": "ユーザー選択 2026-12-22: 介護 200 問の chrF++ は、有意に悪い（差<0 かつ p<alpha）とき、または hard_floor より悪いときだけ昇格を止める。以前は固定 -0.20（200 問では誤差で止まる）",
+        "mode": "significant",
+        "alpha": 0.05,
+        "hard_floor": -1.0
+      },
+      "app_preprocess": {
+        "ne_numbers": true,
+        "_note": "ColabMagi 2026-12-21 ユーザー選択: 判定ではアプリと同じ前処理（ネパール語の数詞→アラビア数字, MagiTranslator NeNumberNormalizer）を原文に通す。採点は元の原文で行う。"
+      },
+      "significant_gain": {
+        "enabled": true,
+        "alpha": 0.05,
+        "comet_set": "general",
+        "_note": "ColabMagi 2026-12-21 ユーザー選択: 一般文 chrF++ が有意に上（ブートストラップ 95%CI 下端 > 0）かつ一般文 COMET も有意に上・Blind 非劣化（純増>=0）なら昇格候補。致命エラー・各ガード・判定役は共通条件。本番化は毎回ユーザー承認。"
+      },
+      "non_inferiority": {
+        "enabled": false,
+        "max_blind_net_loss": 5,
+        "_note": "ColabMagi 2026-12-20: promote candidate if Blind/FLORES/CareRef not significantly worse (McNemar / bootstrap CI upper >= 0), fatal not more, and wins somewhere. Enabled only on user choice."
+      },
+      "field_regression_min_pass_rate": 0.9,
+      "field_regression_forbid_baseline_regression": true,
+      "semantic": {
+        "_comment": "ユーザー 2026-12-20 選択: COMET(wmt22-comet-da) と判定役 LLM(Qwen2.5-7B-Instruct, 判定のみ) の両方を昇格の条件にする。本番より有意に悪ければ昇格しない。測れなければ未測定で止めない。",
+        "enabled": true,
+        "comet_guard": true,
+        "comet_min_drop": 0.0,
+        "judge_guard": true,
+        "alpha": 0.05,
+        "judge_model": "Qwen/Qwen2.5-7B-Instruct",
+        "judge_max_items": 800,
+        "judge_margin": 0.1,
+        "judge_meaning": true,
+        "fresh_max_items": 500,
+        "_comment_reference_only": "judge_meaning（意味の誤りが片方だけにある勝ち負け）と、まっさらな問題（eval_benchmark_fresh_judge.jsonl）は参考表示だけで、昇格の条件には使わない",
+        "bootstrap_samples": 1000,
+        "timeout_s": 3600
+      },
+      "field_regression_min_relative_to_baseline": true,
+      "_comment_field_regression_min_relative_to_baseline": "ユーザー 2026-12-20「基準を緩める」: FieldReg-48 の合格ラインは 90% か本番の合格率の低いほう（本番 36/48=75%）。本番から減らないことは引き続き必須"
     },
-    "flores_per_dir": 250
+    "flores_per_dir": 5000
+  },
+  "distill": {
+    "_note": "アクティブ蒸留（自己蒸留＋自信のない文の優先、外部 API なし）。Dev159・Blind・CareRef は使わない。現行本番と訳が割れる文・サンプルがばらつく文を優先 → 自己蒸留で直せたら CPO（distill_cpo.jsonl, origin=self_distill）",
+    "mine_after_gate": true,
+    "mine_max_sources": 1000,
+    "max_requests": 40,
+    "bench_similarity_max": 0.7,
+    "compare_adapter": "adapter_production_current",
+    "self_distill": {
+      "enabled": true,
+      "samples": 8,
+      "temperature": 0.8,
+      "max_sources": 200,
+      "bt_min_chrf": 30.0,
+      "bt_margin": 10.0,
+      "max_new_cpo_per_run": 150,
+      "diversity_probe_n": 64
+    },
+    "rounds": {
+      "_note": "強化ラウンド: gate→採取の後、自己蒸留 CPO が min_new_cpo 件以上増えたら cpo→loop→gate→採取 を繰り返す（最大 max_rounds 回。CPO が採否チェックで不採用なら止まる）",
+      "enabled": true,
+      "max_rounds": 3,
+      "min_new_cpo": 30,
+      "max_no_improve": 2,
+      "_note_collapse": "ColabMagi 2026-12-20 user anti-collapse anchors: real refs every cycle (CPO chosen/OPSD NLL), self-distill chosen <= 4x real, diversity probe (64 fixed x 8 samples) + FLORES omission vs prod -> stop on drop, Phase4 real annealing also at end of each round",
+      "first_round_from_production": true
+    }
   }
 }

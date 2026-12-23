@@ -1,0 +1,120 @@
+# 2 つの訳のどちらが良いかを、昇格の判定と同じ判定役 LLM（Qwen2.5-7B）に GitHub の計算機（CPU）で採点させる。GPU の枠は使わない
+# 起動: tools/judge_run.json を push する（key = 結果を受け取る側の公開鍵、shards = 分割数）
+#   prep がこの実行だけの公開鍵を data-drop に置く → 訳の組（pairs.jsonl）を暗号化して同じブランチに置くと、分けて採点する
+# 公開リポジトリなので文は出さない: 組は暗号文で受け取り、秘密の値で暗号化してキャッシュに置く。結果は確率だけで、これも暗号化して成果物に置く。
+#   集計は手元で tools/judge_cpu.py report で出す
+name: 判定役 LLM の採点（CPU）
+on:
+  push:
+    branches: ['claude/**']
+    paths: ['tools/judge_run.json']
+concurrency:
+  group: judge-cpu-${{ github.sha }}
+  cancel-in-progress: false
+env:
+  LCP: '0.3.38'
+jobs:
+  prep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write  # 受け渡し用ブランチ data-drop（公開鍵と暗号文だけ）
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - id: m
+        run: python -c "import json; print('matrix=' + json.dumps({'i':list(range(json.load(open('tools/judge_run.json'))['shards']))}))" >> "$GITHUB_OUTPUT"
+      - name: この実行だけの鍵の組を作り、公開鍵を置く
+        run: |
+          umask 077
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 -out "$RUNNER_TEMP/drop.key" 2>/dev/null
+          openssl pkey -in "$RUNNER_TEMP/drop.key" -pubout -out "$RUNNER_TEMP/drop.pub"
+          git config user.name magi-drop; git config user.email magi-drop@users.noreply.github.com
+          git checkout -q --orphan data-drop-tmp && git rm -rqf . && mkdir -p drop
+          cp "$RUNNER_TEMP/drop.pub" "drop/${{ github.run_id }}.pub"
+          git add drop && git commit -qm "公開鍵 ${{ github.run_id }}" && git push -qf origin HEAD:data-drop
+          git checkout -q "${{ github.sha }}"
+      - name: 計算エンジン（llama.cpp）を作る
+        run: |
+          CMAKE_BUILD_PARALLEL_LEVEL=4 CMAKE_ARGS="-DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON" \
+            pip wheel -q --no-deps "llama-cpp-python==$LCP" -w /tmp/jg/wheel
+      - name: 暗号文を待って、秘密の値で包み直す
+        run: |
+          F="drop/${{ github.run_id }}.bin"
+          for i in $(seq 1 90); do
+            if git fetch -q --depth 1 origin data-drop 2>/dev/null && git cat-file -e "FETCH_HEAD:$F" 2>/dev/null; then
+              git show "FETCH_HEAD:$F" > "$RUNNER_TEMP/drop.bin"; break
+            fi
+            sleep 20
+          done
+          pip install -q cryptography
+          mkdir -p /tmp/in && python tools/drop_decrypt.py "$RUNNER_TEMP/drop.bin" "$RUNNER_TEMP/drop.key" /tmp/in
+          rm -f "$RUNNER_TEMP/drop.key"
+          wc -l < /tmp/in/pairs.jsonl
+          openssl enc -aes-256-cbc -pbkdf2 -iter 300000 -salt -pass env:KAGGLE_API_TOKEN -in /tmp/in/pairs.jsonl -out /tmp/jg/pairs.enc
+      - uses: actions/cache/save@v4
+        with:
+          path: /tmp/jg
+          key: judge-cpu-${{ github.run_id }}
+      - name: 受け渡し用ブランチから消す
+        if: always()
+        run: git push -q origin --delete data-drop || true
+  judge:
+    needs: prep
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 16
+      matrix: ${{ fromJSON(needs.prep.outputs.matrix) }}
+    name: 採点 ${{ matrix.i }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/cache/restore@v4
+        with:
+          path: /tmp/jg
+          key: judge-cpu-${{ github.run_id }}
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@v4
+        with:
+          path: /tmp/jm
+          key: judge-qwen25-7b-q4km-bb5d59e
+      - name: 採点する（文は表示しない）
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          I: ${{ matrix.i }}
+        run: |
+          set -eo pipefail
+          pip install -q /tmp/jg/wheel/*.whl numpy cryptography
+          bash tools/get_judge_model.sh /tmp/jm
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 300000 -pass env:KAGGLE_API_TOKEN -in /tmp/jg/pairs.enc -out /tmp/pairs.jsonl
+          N=$(python -c "import json; print(json.load(open('tools/judge_run.json'))['shards'])")
+          python tools/judge_cpu.py gen /tmp/pairs.jsonl /tmp/jm/judge-00001-of-00002.gguf /tmp/out.jsonl "$I/$N"
+      - name: 結果を暗号化（時間切れでも、できた分を残す）
+        if: always()
+        env:
+          I: ${{ matrix.i }}
+        run: |
+          python - <<'PY'
+          import json, os, sys
+          sys.path.insert(0, 'tools')
+          from drop_decrypt import encrypt
+          from fetch_drop import key_to_pem
+          pem = key_to_pem(json.load(open('tools/judge_run.json'))['key'])
+          open(f"/tmp/judge.{os.environ['I']}.bin", 'wb').write(encrypt(open('/tmp/out.jsonl', 'rb').read(), pem))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: judge-${{ matrix.i }}
+          path: /tmp/judge.${{ matrix.i }}.bin
+          retention-days: 3

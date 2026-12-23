@@ -42,9 +42,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # 目印（tag）は main に付ける（--target を書かない）。このブランチのコミットに付けると、main に無い workflow が入るため、GitHub が断る（403）
           WANT=$(head -1 asr/PUBLISH); URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$FILE"
           if curl -sSfL -o back.zip "$URL" 2> /dev/null; then echo 'もう公開されています'; else
-            gh release create "$TAG" "$FILE" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest=false --title 'Parakeet_ne v1 (Nepali speech recognition for MagiTranslator)' --notes-file asr/app_parakeet/LICENSE.txt
+            gh release create "$TAG" "$FILE" -R "$GITHUB_REPOSITORY" --latest=false --title 'Parakeet_ne v1 (Nepali speech recognition for MagiTranslator)' --notes-file asr/app_parakeet/LICENSE.txt
             curl -sSfL --retry 5 --retry-delay 5 --retry-all-errors -o back.zip "$URL"
           fi
           echo "$WANT  back.zip" | sha256sum -c -

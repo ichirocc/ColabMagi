@@ -69,24 +69,28 @@ def dialogues() -> list[list[str]]:
     return [out[k] for k in sorted(out)]
 
 
-def voice(out: str, shard: str, url: str = 'http://127.0.0.1:50021'):
+def speak(r: dict, out: str, url: str = 'http://127.0.0.1:50021') -> dict:
+    """1 つの文（text, voice, speed）を VOICEVOX で声にして out/<id>.wav に置き、実際に読んだかなを付けて返す。"""
     def post(path, body=None, **q):
-        r = urllib.request.Request(f'{url}/{path}?{urllib.parse.urlencode(q)}', data=json.dumps(body).encode() if body else b'', headers={'Content-Type': 'application/json'})
-        return urllib.request.urlopen(r, timeout=120).read()
+        c = urllib.request.Request(f'{url}/{path}?{urllib.parse.urlencode(q)}', data=json.dumps(body).encode() if body else b'', headers={'Content-Type': 'application/json'})
+        return urllib.request.urlopen(c, timeout=120).read()
 
+    q = json.loads(post('audio_query', text=r['text'], speaker=r['voice']))
+    r['kana'] = re.sub(r'[^ァ-ヴー]', '', q['kana'])
+    q.update(outputSamplingRate=SR, outputStereo=False, speedScale=r['speed'])
+    with open(f"{out}/{r['id']}.wav", 'wb') as f:
+        f.write(post('synthesis', q, speaker=r['voice']))
+    return r
+
+
+def voice(out: str, shard: str):
     k, n = map(int, shard.split('/'))
     os.makedirs(out, exist_ok=True)
     voices, rows = (*VOICES, *VOICES_B, *VOICES_D), []
     for i, r in enumerate(choose(dialogues())):
-        if i % n != k:
-            continue
-        r['voice'], r['speed'] = voices[i % len(voices)], SPEEDS[i % len(SPEEDS)]
-        q = json.loads(post('audio_query', text=r['text'], speaker=r['voice']))
-        r['kana'] = re.sub(r'[^ァ-ヴー]', '', q['kana'])
-        q.update(outputSamplingRate=SR, outputStereo=False, speedScale=r['speed'])
-        with open(f"{out}/{r['id']}.wav", 'wb') as f:
-            f.write(post('synthesis', q, speaker=r['voice']))
-        rows.append(r)
+        if i % n == k:
+            r['voice'], r['speed'] = voices[i % len(voices)], SPEEDS[i % len(SPEEDS)]
+            rows.append(speak(r, out))
     json.dump(rows, open(out + '/rows.json', 'w', encoding='utf-8'), ensure_ascii=False)
     print(len(rows), '本')
 

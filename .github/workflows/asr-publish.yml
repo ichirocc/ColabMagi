@@ -1,0 +1,51 @@
+# 利用者が公開を承認したスマホ用のモデル（Parakeet_ne_v1.zip）を、このリポジトリの Releases に置く。アプリはここから取る。
+# 中身は、非公開の保管場所で採用中のモデルと、その使用許諾の文だけ（学習の音声・文・記録は入らない）。
+# 起動: 利用者の承認の後に、asr/PUBLISH（1 行目 = 承認されたファイルの SHA-256）を書いて push。
+# 作ったファイルの SHA-256 が 1 文字でも違えば、何も公開しない（測ってから公開するまでに、採用中のモデルが入れ替わっていたときなど）。
+name: 音声のモデルを公開する（利用者の承認の後だけ）
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']
+    paths: ['asr/PUBLISH']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: asr-publish
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      TAG: parakeet-ne-v1
+      FILE: Parakeet_ne_v1.zip
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: 作って、承認されたファイルと同じかを確かめる
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+        run: |
+          WANT=$(head -1 asr/PUBLISH)
+          [[ "$WANT" =~ ^[0-9a-f]{64}$ ]] || { echo '1 行目が SHA-256 ではありません'; exit 1; }
+          pip install -q kaggle six cryptography numpy scipy soundfile
+          python3 -m asr.parakeet_app fetch --out model --work w > /dev/null
+          [ -f model/encoder.int8.onnx ] || { echo 'スマホ用のファイルが保管場所にありません'; exit 1; }
+          python3 -m asr.parakeet_app zip model "$FILE"
+          echo "$WANT  $FILE" | sha256sum -c -
+      - name: 公開して、取り直して確かめる
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          WANT=$(head -1 asr/PUBLISH); URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$FILE"
+          if curl -sSfL -o back.zip "$URL" 2> /dev/null; then echo 'もう公開されています'; else
+            gh release create "$TAG" "$FILE" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest=false --title 'Parakeet_ne v1 (Nepali speech recognition for MagiTranslator)' --notes-file asr/app_parakeet/LICENSE.txt
+            curl -sSfL --retry 5 --retry-delay 5 --retry-all-errors -o back.zip "$URL"
+          fi
+          echo "$WANT  back.zip" | sha256sum -c -
+          echo "RESULT $URL $WANT $(stat -c %s back.zip) バイト"

@@ -120,7 +120,7 @@ def score(data: str, raw: str, out: str, tokenizer: str):
         xs = [got[f] for f in r['files']]
         hyp = textnorm.normalize(' '.join(final_text(tok, x) for x in xs))
         d, n = textnorm.cer_counts(r['ref'], hyp)
-        da, na = textnorm.cer_counts(ne_numbers.normalize(r['ref']), ne_numbers.normalize(hyp))
+        da, na = textnorm.cer_counts(ne_numbers.shown(r['ref']), ne_numbers.shown(hyp))
         hits = [h for _, h in textnorm.term_hits_v2(r['ref'], hyp)] if r['set'] == 'care' else []
         res.append({'id': r['id'], 'set': r['set'], 'side': r.get('side', ''), 'dur': r['dur'], 'd': d, 'n': n, 'da': da, 'na': na, 'chars': len(hyp),
                     'terms': [sum(hits), len(hits)], 'exact': int(hyp == r['ref']),

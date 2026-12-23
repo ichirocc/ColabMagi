@@ -112,6 +112,7 @@ jobs:
           mkdir texts
           time python3 -m asr.ne_real hear --data r --new model --out texts/real${{ matrix.shard }}.json
           time python3 -m asr.ne_count hear --data c --new model --out texts/count${{ matrix.shard }}.json
+          for f in raw.tsv list.json; do cp d/$f texts/${{ matrix.shard }}_$f; done      # 数の決まりが変わったとき、測り直さずに数え直せるように
           python3 -m asr.parakeet_app seal texts texts${{ matrix.shard }}.bin
       - uses: ./.github/actions/keep
         with:

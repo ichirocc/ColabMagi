@@ -13,7 +13,6 @@ ONES = 'không một hai ba bốn năm sáu bảy tám chín'.split()
 SAME = {'ngàn': 'nghìn', 'lẻ': 'linh', 'mốt': 'một', 'lăm': 'năm', 'nhăm': 'năm', 'tư': 'bốn', 'mươi': 'mười', 'tỉ': 'tỷ', 'bẩy': 'bảy', 'zero': 'không'}
 NUM = {*ONES, 'mười', 'trăm', 'nghìn', 'triệu', 'tỷ', 'linh', 'phẩy', 'rưỡi'}
 TONES = '\u0300\u0301\u0303\u0309\u0323'                                                      # huyền sắc ngã hỏi nặng
-OLD = [(a + t, None) for t in TONES for a in ()]
 UNIT = {'%': 'phần trăm', 'km': 'ki lô mét', 'kg': 'ki lô gam', 'cm': 'xăng ti mét', 'mm': 'mi li mét', 'ml': 'mi li lít', 'mg': 'mi li gam', 'm': 'mét', 'g': 'gam', 'h': 'giờ',
         '°c': 'độ xê', '°': 'độ', '$': 'đô la'}
 
@@ -61,7 +60,12 @@ def norm(s: str) -> str:
     d = re.sub(r"[^\W\d_](?:[^\W\d_]|[\u0300-\u036f])*", lambda m: ''.join(c for c in m[0] if c not in TONES) + ''.join(c for c in m[0] if c in TONES), d)
     d = re.sub(r'(?<![^\W\d_])(h|k|l|m|s|t|v|b|n|r|d|đ|qu|gi|ch|th|tr|kh|ph|nh|ng|g|x)y(?=[\u0300-\u036f]*(?![^\W\d_]))', r'\1i', d)
     d = re.sub(r'[^\w\s\u0300-\u036f]|_', ' ', d)
-    return ' '.join(SAME_D.get(w, w) for w in d.split())
+    out: list[str] = []
+    for w in d.split():
+        if w in SHORT_D and out and out[-1] in TENS_D:                                          # hai mốt = hai mươi mốt（mươi を略した言い方）
+            out.append(TEN_D)
+        out.append(SAME_D.get(w, w))
+    return ' '.join(out)
 
 
 def _key(w: str) -> str:
@@ -71,6 +75,7 @@ def _key(w: str) -> str:
 
 SAME_D = {_key(a): _key(b) for a, b in SAME.items()}
 NUM_D = {_key(w) for w in NUM}
+SHORT_D, TENS_D, TEN_D = {_key(w) for w in ('mốt', 'lăm', 'nhăm', 'tư')}, {_key(w) for w in ONES[2:]}, _key('mười')
 
 
 def no_tone(w: str) -> str:

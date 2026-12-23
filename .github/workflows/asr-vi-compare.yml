@@ -1,0 +1,64 @@
+# ベトナム語の音声モデルを、同じ音・同じ数え方で比べる: いまのアプリの Whisper（small、アプリの実行部のまま）と、公開のモデル 5 つ。スマホと同じ種類の ARM の CPU。
+# 音はどれも公開のもので、評価にだけ使い、成果物には入れない（非商用のものがあるため）。記録と成果物に出すのは数字だけ。中身は asr/vi_compare.py。
+name: ベトナム語の音声モデルを比べる（ARM の CPU）
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']
+    paths: ['asr/vi_compare.py', 'asr/vi_text.py', '.github/workflows/asr-vi-compare.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: asr-vi-compare
+  cancel-in-progress: true
+
+jobs:
+  run:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: 準備
+        run: |
+          pip install -q numpy scipy soundfile pyarrow sherpa-onnx
+          git clone -q --depth 1 https://github.com/ichirocc/MagiTranslator app && git -C app log --oneline -1
+          cp asr/app_whisper/whisper_ne_clips.rs app/rtranslator-native/examples/
+          (cd app/rtranslator-native && cargo build -q --release --example whisper_ne_clips 2>&1 | grep -E "^error" -A9 || true) &
+          mkdir model
+          for f in encoder decoder cache_initializer initializer; do
+            curl -sSfL --retry 4 -o model/Whisper_$f.onnx https://github.com/ichirocc/MagiTranslator/releases/download/models-v1/Whisper_$f.onnx &
+          done
+          curl -sSfL --retry 4 -o tokenizer.json https://huggingface.co/openai/whisper-small/resolve/main/tokenizer.json &
+          (python3 -m asr.vi_compare prep --shard ${{ matrix.shard }}/8 --out d || touch failed) &
+          wait
+          [ ! -f failed ] && [ -s d/list.txt ]
+      - name: アプリの Whisper で聞く
+        run: |
+          export RTRANSLATOR_THREADS=4
+          time app/rtranslator-native/target/release/examples/whisper_ne_clips model model/Whisper_initializer.onnx 50278 d/list.txt d/raw.tsv | tail -5
+      - name: 公開のモデルで聞いて数える
+        run: time python3 -m asr.vi_compare hear --data d --raw d/raw.tsv --tokenizer tokenizer.json --out v${{ matrix.shard }}.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v${{ matrix.shard }}
+          path: v${{ matrix.shard }}.json
+
+  report:
+    needs: run
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          path: parts
+      - run: pip install -q numpy && python3 -m asr.vi_compare report parts/v*.json

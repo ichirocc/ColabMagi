@@ -1,3 +1,2 @@
-release
-only talk number
-公開した parakeet-ne-v1 を、足した組（本物のふだんの会話と、1 つだけ言った数）だけで測る。ほかの組は、実行 51278886645 で測ってある
+mix before_s3a trained_s3n 1.0 1
+12-23 の夜に、数と本物の話し声で学び直したモデル（asr/app_parakeet/MODEL と同じもの）。全部の組の音で測る。ネパール語の文を受け取る線（TAKE_FROM）は、この結果の半分で選び、残りの半分で確かめる

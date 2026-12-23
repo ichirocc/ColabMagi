@@ -4,7 +4,7 @@ name: アプリの使用メモリの直しを確かめる（ARM の CPU）
 on:
   push:
     branches: ['claude/project-thread-eqbu74']
-    paths: ['asr/app_patches/**', '.github/workflows/asr-app-memory.yml']
+    paths: ['asr/app_patches/memory.patch', '.github/workflows/asr-app-memory.yml']
   workflow_dispatch:
 
 permissions:

@@ -89,7 +89,8 @@
    "from_best": ["k1", "k2", "n3", "m2"],
    "variants": [
     {"name": "again", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "epochs": 1, "lr": 3e-05, "hard": null, "easy": 0.0, "nll": 0.2, "drop": 0.0, "hold": 1.0, "usual": false, "rank": {"seed": 3}}},
-    {"name": "fast", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "epochs": 1, "lr": 6e-05, "hard": null, "easy": 0.0, "nll": 0.2, "drop": 0.0, "hold": 1.0, "usual": false, "rank": {"seed": 3}}}
+    {"name": "fix", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "epochs": 1, "lr": 3e-05, "hard": 1.0, "easy": 0.0, "nll": 0.2, "drop": 0.0, "hold": 1.0}},
+    {"name": "both", "init": "@best", "p1": null, "p2": null, "cpo": {"passes": 1, "epochs": 1, "lr": 3e-05, "hard": 1.0, "easy": 0.0, "nll": 0.2, "drop": 0.0, "hold": 1.0, "rank": {"seed": 3}}}
    ]
   }
  ]

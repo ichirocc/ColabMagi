@@ -1,14 +1,21 @@
-From 2c55795dfaec9a1165ab23d11a7754d135f4222c Mon Sep 17 00:00:00 2001
+From 8c58477cf53e11f900db2b704b8903181cc007b6 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 12:03:07 +0000
-Subject: [PATCH 2/2] Vietnamese parts by VietASR (setting vietAsr), when it is
- downloaded
+Subject: [PATCH 2/2] Vietnamese parts by VietASR (settings vietAsr,
+ vietAsrFirstDual), when it is downloaded
 
 - VietAsr: the four files of the publisher (Hugging Face, pinned revision and SHA-256) in files/VietASR/, loaded by the
   native library (jni_zipformer.rs) at the first Vietnamese part and released like the other speech models
-- a Vietnamese part is recognised by it instead of the built-in Whisper; in a two-language part Whisper decides the
-  language as before and VietASR's text takes the place of the Vietnamese row it chose
-- one row in the model screen, one switch (on by default, acts only once the model is downloaded)
+- a Vietnamese part is recognised by it instead of the built-in Whisper
+- a Japanese and Vietnamese part the Japanese model is not sure of is heard by it before Whisper (vietAsrFirstDual, with
+  parakeetFirstDual): three or more words scored -0.3 or more are Vietnamese and the result; when neither model writes
+  anything Whisper is not run; otherwise Whisper decides the language as before and VietASR's text takes the place of the
+  Vietnamese row it chose. On the checking half of 2,108 parts (ColabMagi asr/lang_vi.py, app's runtime on ARM), app today
+  -> with this: Vietnamese speech told to be Vietnamese 91 -> 95%, its words wrong 31 -> 11%, time 2.8 -> 1.3 s, Japanese
+  speech taken for Vietnamese 0 of 471 before and after, text on sounds without a voice 10.7 -> 6.7%
+- the rule against more text than was said keeps its text when it fits the part's length, as Parakeet's (magi.426), at a
+  Vietnamese rate (20 letters a second)
+- one row in the model screen, two switches (on by default, they act only once the model is downloaded)
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01RWR1fsRXEzEM3KutrkroTV
@@ -18,17 +25,20 @@ Claude-Session: https://claude.ai/code/session_01RWR1fsRXEzEM3KutrkroTV
  .../rtranslator/downloader/ModelSources.java  |  10 ++
  .../rtranslator/settings/FlagDefaults.java    |   2 +-
  .../settings/ModelManagerFragment.java        |   3 +
- .../neural_networks/voice/Recognizer.java     |  94 +++++++++++++++-
- .../neural_networks/voice/VietAsr.java        | 104 ++++++++++++++++++
+ .../settings/SettingsFragment.java            |   2 +-
+ .../neural_networks/voice/PhraseSplit.java    |   9 +-
+ .../neural_networks/voice/Recognizer.java     | 146 +++++++++++++++++-
+ .../neural_networks/voice/VietAsr.java        | 121 +++++++++++++++
  .../res/layout/fragment_models_manager.xml    |  18 +++
- app/src/main/res/values-ja/strings.xml        |   4 +
- app/src/main/res/values/strings.xml           |   4 +
- app/src/main/res/xml/preferences_advanced.xml |   6 +
+ app/src/main/res/values-ja/strings.xml        |   6 +
+ app/src/main/res/values/strings.xml           |   6 +
+ app/src/main/res/xml/preferences_advanced.xml |  13 ++
+ .../voice/PhraseSplitTest.java                |   4 +
  .../examples/zipformer_check.rs               |   2 +-
- rtranslator-native/src/jni_zipformer.rs       |  42 +++++++
+ rtranslator-native/src/jni_zipformer.rs       |  42 +++++
  rtranslator-native/src/lib.rs                 |   2 +
  rtranslator-native/src/zipformer.rs           |   8 +-
- 15 files changed, 314 insertions(+), 8 deletions(-)
+ 18 files changed, 401 insertions(+), 16 deletions(-)
  create mode 100644 app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/VietAsr.java
  create mode 100644 rtranslator-native/src/jni_zipformer.rs
 
@@ -49,7 +59,7 @@ index 9b017cb..e5e12d3 100644
  The readings of the kanji used to put care terms right by their sound (rtranslator-native/data/kanji_yomi.tsv) are
  taken from KANJIDIC2 (https://www.edrdg.org/wiki/index.php/KANJIDIC_Project), the property of the Electronic
 diff --git a/app/src/main/java/nie/translator/rtranslator/Global.java b/app/src/main/java/nie/translator/rtranslator/Global.java
-index 58ade43..b189000 100644
+index 58ade43..d713d42 100644
 --- a/app/src/main/java/nie/translator/rtranslator/Global.java
 +++ b/app/src/main/java/nie/translator/rtranslator/Global.java
 @@ -185,7 +185,7 @@ public class Global extends Application {
@@ -57,7 +67,7 @@ index 58ade43..b189000 100644
              nie.translator.rtranslator.settings.AdoptedFlags.apply(sp);   //magi.182: A/B-adopted flags always on, retired ones held
              StringBuilder c = new StringBuilder("config");
 -            for (String k : new String[]{"cpuSplitLanes", "cpuAdaptiveShare", "cpuThreadBudget", "countingFix", "numberRepair", "jaBelowZero", "jaPhrases", "fixedTerms", "neRequests", "viWords", "ctcDigitFill", "plamoBusyNoExamples", "plamoOneExample", "parakeetValidLength", "ctcOneCharTail", "capPartJoin", "voiceQueueDropStale", "geluNeon", "npuEncoder", "npuStage1", "micNoiseSuppressor", "micVoiceRecognition", "micBeamform", "markRecognition", "parakeetJa", "parakeetNameBoost", "asrContextTerms", "parakeetTailPad", "parakeetParallel", "parakeetFirstDual", "dualGuard", "latencyGuards", "speculateAsr", "speculateStabilityLog", "parakeetNative", "parakeetShadowJa", "parakeetNe", "parakeetNeFirstDual", "earlySourceBubble", "instantRow", "instantRowText", "plamoViDraft", "whisperReducedRam", "walkieTalkieAutoTTS", "isMicAutomatic",
-+            for (String k : new String[]{"cpuSplitLanes", "cpuAdaptiveShare", "cpuThreadBudget", "countingFix", "numberRepair", "jaBelowZero", "jaPhrases", "fixedTerms", "neRequests", "viWords", "ctcDigitFill", "plamoBusyNoExamples", "plamoOneExample", "parakeetValidLength", "ctcOneCharTail", "capPartJoin", "voiceQueueDropStale", "geluNeon", "npuEncoder", "npuStage1", "micNoiseSuppressor", "micVoiceRecognition", "micBeamform", "markRecognition", "parakeetJa", "parakeetNameBoost", "asrContextTerms", "parakeetTailPad", "parakeetParallel", "parakeetFirstDual", "dualGuard", "latencyGuards", "speculateAsr", "speculateStabilityLog", "parakeetNative", "parakeetShadowJa", "parakeetNe", "parakeetNeFirstDual", "vietAsr", "earlySourceBubble", "instantRow", "instantRowText", "plamoViDraft", "whisperReducedRam", "walkieTalkieAutoTTS", "isMicAutomatic",
++            for (String k : new String[]{"cpuSplitLanes", "cpuAdaptiveShare", "cpuThreadBudget", "countingFix", "numberRepair", "jaBelowZero", "jaPhrases", "fixedTerms", "neRequests", "viWords", "ctcDigitFill", "plamoBusyNoExamples", "plamoOneExample", "parakeetValidLength", "ctcOneCharTail", "capPartJoin", "voiceQueueDropStale", "geluNeon", "npuEncoder", "npuStage1", "micNoiseSuppressor", "micVoiceRecognition", "micBeamform", "markRecognition", "parakeetJa", "parakeetNameBoost", "asrContextTerms", "parakeetTailPad", "parakeetParallel", "parakeetFirstDual", "dualGuard", "latencyGuards", "speculateAsr", "speculateStabilityLog", "parakeetNative", "parakeetShadowJa", "parakeetNe", "parakeetNeFirstDual", "vietAsr", "vietAsrFirstDual", "earlySourceBubble", "instantRow", "instantRowText", "plamoViDraft", "whisperReducedRam", "walkieTalkieAutoTTS", "isMicAutomatic",
                      "saveRecognitionAudio", "sceneLog", "sceneControl", "gateDenoised", "plamoShortHistory", "plamoTightJaCap", "plamoBusyLastTurn", "jaTransferContext", "parakeetSoundTerms", "parakeetCtcCheck", "asrCompareTail", "asrTopicTerms", "logConversationText", "geminiJaAsr", "androidJaAsr", "asrCompareJa", "abCompareAsr", "abCompareTranslation", "abCompareMic", "dualCutInput", "geminiViAsr", "nanoJaNe", "nanoJaVi", "jaFixDraft"}) {
                  Object v = sp.getAll().get(k);
                  c.append(' ').append(k).append('=').append(v == null ? "default" : v);
@@ -106,7 +116,7 @@ index ea831f1..6f80d4f 100644
      }
  
 diff --git a/app/src/main/java/nie/translator/rtranslator/settings/FlagDefaults.java b/app/src/main/java/nie/translator/rtranslator/settings/FlagDefaults.java
-index d4417d7..7031357 100644
+index d4417d7..7f50baa 100644
 --- a/app/src/main/java/nie/translator/rtranslator/settings/FlagDefaults.java
 +++ b/app/src/main/java/nie/translator/rtranslator/settings/FlagDefaults.java
 @@ -42,7 +42,7 @@ public final class FlagDefaults {
@@ -114,7 +124,7 @@ index d4417d7..7031357 100644
              "plamoOneExample", "parakeetValidLength", "ctcOneCharTail", "capPartJoin",   //magi.428
              "jaPhrases", "fixedTerms",   //magi.432: merged on by default (PR #141); the button sets them back to on
 -            "parakeetNe", "parakeetNeFirstDual",
-+            "parakeetNe", "parakeetNeFirstDual", "vietAsr",
++            "parakeetNe", "parakeetNeFirstDual", "vietAsr", "vietAsrFirstDual",
              "neRequests", "viWords",   //magi.435: always-on rewrites given a switch, on by default
      };
  
@@ -146,8 +156,51 @@ index 137b6e2..7b5c724 100644
  
          // initialize GUI based on shared preferences
          restoreGuiPreferenceState();
+diff --git a/app/src/main/java/nie/translator/rtranslator/settings/SettingsFragment.java b/app/src/main/java/nie/translator/rtranslator/settings/SettingsFragment.java
+index 14de6c3..d747b58 100644
+--- a/app/src/main/java/nie/translator/rtranslator/settings/SettingsFragment.java
++++ b/app/src/main/java/nie/translator/rtranslator/settings/SettingsFragment.java
+@@ -505,7 +505,7 @@ public class SettingsFragment extends PreferenceFragmentCompat {
+     //call the base onViewCreated, the only place androidx binds the screen), so the greying is applied by hand.
+     //{dependent, parent}, parents first; both rows of a pair are in the same file
+     static final String[][] DEPENDENCIES = {{"speculateAsr", "parakeetFirstDual"}, {"speculateStabilityLog", "speculateAsr"}, {"instantRowText", "instantRow"},
+-            {"parakeetNeFirstDual", "parakeetFirstDual"}};
++            {"parakeetNeFirstDual", "parakeetFirstDual"}, {"vietAsrFirstDual", "parakeetFirstDual"}};
+ 
+     /** a dependent row is usable only while its parent switch is on and usable (as androidx's dependency does) */
+     private void applyDependencies() {
+diff --git a/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/PhraseSplit.java b/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/PhraseSplit.java
+index 61ba74a..21dfa41 100644
+--- a/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/PhraseSplit.java
++++ b/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/PhraseSplit.java
+@@ -191,9 +191,16 @@ public final class PhraseSplit {
+      *  background of 240-362, where the raised gate counted few speech reads): letters a second of the part that
+      *  real speech still fits under (Japanese ~8 a second, fast ~12) */
+     static final double MAX_LETTERS_PER_SECOND = 12.0;
++    /** the same for Vietnamese, written with more letters: VietASR's texts of 1,017 real parts have 7 to 11 a second, 99%
++     *  under 16 and none over 18.3 (ColabMagi asr/lang_vi.py) */
++    static final double MAX_VI_LETTERS_PER_SECOND = 20.0;
+ 
+     /** magi.426: the text fits the part's whole length at a speaking rate; false when unknown */
+     public static boolean fitsPartLength(String text, int samples, int sampleRate) {
++        return fitsPartLength(text, samples, sampleRate, MAX_LETTERS_PER_SECOND);
++    }
++
++    static boolean fitsPartLength(String text, int samples, int sampleRate, double lettersPerSecond) {
+         if (text == null || samples <= 0 || sampleRate <= 0) return false;
+         int letters = 0;
+         for (int i = 0; i < text.length(); ) {
+@@ -201,7 +208,7 @@ public final class PhraseSplit {
+             if (Character.isLetterOrDigit(c)) letters++;
+             i += Character.charCount(c);
+         }
+-        return letters <= MAX_LETTERS_PER_SECOND * samples / sampleRate;
++        return letters <= lettersPerSecond * samples / sampleRate;
+     }
+ 
+     public static boolean unvoicedPart(int speechReads, int voicedReads) {
 diff --git a/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/Recognizer.java b/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/Recognizer.java
-index 3f471ce..bba6e4e 100644
+index 3f471ce..b558699 100644
 --- a/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/Recognizer.java
 +++ b/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/Recognizer.java
 @@ -775,6 +775,17 @@ public class Recognizer extends NeuralNetworkApi {
@@ -177,7 +230,22 @@ index 3f471ce..bba6e4e 100644
                                  notifyMultiResult(t1, data.languageCode, s1, t2, data.languageCode2, s2);
                              }
                              }
-@@ -2256,6 +2269,83 @@ public class Recognizer extends NeuralNetworkApi {
+@@ -1857,9 +1870,11 @@ public class Recognizer extends NeuralNetworkApi {
+         int reads = audio == null ? -1 : PhraseSplit.partSpeechReads(audio);
+         if (PhraseSplit.tooMuchText(text, reads)) {
+             //magi.426 (BUG-14): Parakeet does not make up long text; in loud noise the gate counts few speech reads,
+-            //so its text is kept when it fits the part's whole length at a speaking rate
+-            if (engine.startsWith("parakeet") && audio != null && PhraseSplit.fitsPartLength(text, audio.length, Recorder.SAMPLE_RATE_CANDIDATES[0])) {
+-                android.util.Log.i("result", "kept (parakeet): " + text.length() + " chars over " + reads
++            //so its text is kept when it fits the part's whole length at a speaking rate. The same for VietASR, a transducer too
++            boolean vi = "vietasr".equals(engine);
++            if ((vi || engine.startsWith("parakeet")) && audio != null && PhraseSplit.fitsPartLength(text, audio.length, Recorder.SAMPLE_RATE_CANDIDATES[0],
++                    vi ? PhraseSplit.MAX_VI_LETTERS_PER_SECOND : PhraseSplit.MAX_LETTERS_PER_SECOND)) {
++                android.util.Log.i("result", "kept (" + engine + "): " + text.length() + " chars over " + reads
+                         + " speech reads, but it fits the part's " + (audio.length * 1000L / Recorder.SAMPLE_RATE_CANDIDATES[0]) + " ms");
+                 return false;
+             }
+@@ -2256,6 +2271,116 @@ public class Recognizer extends NeuralNetworkApi {
          return r;
      }
  
@@ -223,17 +291,50 @@ index 3f471ce..bba6e4e 100644
 +    }
 +
 +    /**
++     * Setting vietAsrFirstDual: VietASR hears a Japanese and Vietnamese part the Japanese model is not sure of, before the
++     * built-in Whisper compares its two rows. It writes Vietnamese for Japanese speech too, but few words or unsure ones:
++     * at least VietAsr.TAKE_WORDS words scored VietAsr.TAKE_FROM or more are Vietnamese speech, and the result. Otherwise all
++     * goes on as before, and the text is used if Whisper says Vietnamese; when it writes nothing and the Japanese model
++     * wrote nothing either, nobody spoke (parakeetFirstInDual). A part of sure Japanese never comes here.
++     * @return whether the part is answered
++     */
++    private boolean vietnameseFirstInDual(DataContainer d) {
++        if (d.vietnameseFirst != null || d.languageCode2 == null || d.gen != generation.get()) return false;
++        String one = bareLanguage(d.languageCode), two = bareLanguage(d.languageCode2);
++        boolean first = "vi".equals(one) && "ja".equals(two);
++        if (!first && !("ja".equals(one) && "vi".equals(two)) || !VietAsr.firstInDual(global) || !ensureVietAsr()) return false;
++        VietAsr.Result r = hearVietnamese(d);
++        if (r == null) return false;
++        d.vietnameseFirst = r;
++        if (r.text.isEmpty()) return false;
++        if (!r.clear() || madeUpAnyEngine("vietasr", r.text, d.data)) {
++            android.util.Log.i(VietAsr.TAG, "first (two languages): unsure, not taken at once");
++            return false;
++        }
++        android.util.Log.i(VietAsr.TAG, "first (two languages): Vietnamese taken, Whisper not run");
++        if (compareData == d) clearCompare();   //Gemini's Japanese of the part is not wanted
++        dualParakeet = null;
++        dumpAudio(d);
++        answerEngine = "vietasr";
++        String text = d.gen != generation.get() ? UNDEFINED_TEXT : r.text;   //stopped meanwhile: still answered, with nothing
++        if (first) notifyMultiResult(text, d.languageCode, r.score, UNDEFINED_TEXT, d.languageCode2, r.score - 1);
++        else notifyMultiResult(UNDEFINED_TEXT, d.languageCode, r.score - 1, text, d.languageCode2, r.score);
++        return true;
++    }
++
++    /**
 +     * The Vietnamese row of a two-language part: when Whisper's scores give the part to it, VietASR's text of the same
 +     * audio takes its place (the score, which decides the language, stays Whisper's). Otherwise, or when the model is not
 +     * there or fails, the row stays as it is.
 +     */
 +    private String vietnameseRow(DataContainer data, String text, double score, String otherText, double otherScore) {
 +        if (nothing(text) || (!nothing(otherText) && otherScore >= score) || data.gen != generation.get()
-+                || !VietAsr.enabled(global) || !ensureVietAsr()) return text;
-+        VietAsr.Result r = hearVietnamese(data);
++                || !VietAsr.enabled(global)) return text;
++        VietAsr.Result r = data.vietnameseFirst;   //heard already
++        if (r == null && ensureVietAsr()) r = hearVietnamese(data);
 +        if (r == null) return text;
 +        answerEngine = "whisper+vietasr";
-+        return r.text.isEmpty() ? UNDEFINED_TEXT : r.text;
++        return r.text.isEmpty() || madeUpAnyEngine("vietasr", r.text, data.data) ? UNDEFINED_TEXT : r.text;
 +    }
 +
 +    /** what VietASR writes for the part, null on an error */
@@ -261,7 +362,7 @@ index 3f471ce..bba6e4e 100644
      private boolean ensureNeModel() {
          if (neDecoderSession != null) return true;
          if (neModelTried && neModelRetryAt > 0 && System.currentTimeMillis() >= neModelRetryAt) { neModelTried = false; neModelRetryAt = 0; }
-@@ -2512,6 +2602,7 @@ public class Recognizer extends NeuralNetworkApi {
+@@ -2512,6 +2637,7 @@ public class Recognizer extends NeuralNetworkApi {
                      neEncoderSession = neCacheInitSession = neDecoderSession = null;
                      if (parakeet != null) { parakeet.close(); parakeet = null; }   //magi.240
                      if (parakeetNe != null) { parakeetNe.close(); parakeetNe = null; }
@@ -269,7 +370,38 @@ index 3f471ce..bba6e4e 100644
                  }
              });
          } catch (java.util.concurrent.RejectedExecutionException alreadyDestroyed) {
-@@ -3361,7 +3452,7 @@ public class Recognizer extends NeuralNetworkApi {
+@@ -2966,15 +3092,17 @@ public class Recognizer extends NeuralNetworkApi {
+         if (ahead != null) logHeardAheadStability(ahead, d, r, sure);   //magi.413
+         //before the rules below: for Nepali the Japanese model writes nothing (a short word) or Japanese it is not very sure of
+         if ((!sure || r.score < ParakeetNe.ASK_BELOW) && nepaliFirstInDual(d)) return true;
++        if (!sure && vietnameseFirstInDual(d)) return true;
+         //neither model wrote anything: nobody spoke, or too unclear for both. Whisper's two rows take the longest of all there and
+         //added little: Japanese for 0.2% of the Japanese parts (all beside loud voices), made-up text for 2% of the parts without
+-        //speech (ColabMagi asr/lang_app.py). In compare mode Gemini's text is still weighed against Whisper's
+-        boolean neither = d.notNepali() && compareData != d;
++        //speech (ColabMagi asr/lang_app.py; beside Vietnamese, asr/lang_vi.py: none of the Japanese and Vietnamese parts, made-up
++        //text for 2%). In compare mode Gemini's text is still weighed against Whisper's
++        boolean neither = (d.notNepali() || d.notVietnamese()) && compareData != d;
+         if (p.isEmpty() && (neither || PhraseSplit.emptyShortInDual(PhraseSplit.partSpeechReads(d.data)))) {
+             if (d.gen != generation.get()) return false;
+             //magi.399 (device 12-19 13:22:13, 13:23:50-58): Parakeet empty and only a few speech reads: Whisper (3.5 s
+             //each) gave only (音)/ん, or a Nepali row (रआज, translated 今日) on Japanese talk
+-            android.util.Log.i("parakeet_ja", "first (two languages): nothing written" + (neither ? ", nor by the Nepali model" : ", short")
++            android.util.Log.i("parakeet_ja", "first (two languages): nothing written" + (neither ? ", nor by the model of the other language" : ", short")
+                     + ": Whisper not run");
+             dualParakeet = null;
+             notifyMultiResult(UNDEFINED_TEXT, d.languageCode, 0, UNDEFINED_TEXT, d.languageCode2, 0);
+@@ -3329,6 +3457,9 @@ public class Recognizer extends NeuralNetworkApi {
+         private ParakeetJa.Result nepaliFirst = null;
+         /** it wrote nothing: no Nepali speech */
+         private boolean notNepali() { return nepaliFirst != null && nepaliFirst.text.isEmpty(); }
++        /** the same of VietASR for a Japanese and Vietnamese part (vietnameseFirstInDual) */
++        private VietAsr.Result vietnameseFirst = null;
++        private boolean notVietnamese() { return vietnameseFirst != null && vietnameseFirst.text.isEmpty(); }
+         /** magi.250: Parakeet wrote nothing for this part (Whisper recognises it) */
+         private boolean parakeetEmpty = false;
+         /** magi.233: the first (prompted) pass's text and score, when it is transcribed again without the prompt */
+@@ -3361,7 +3492,7 @@ public class Recognizer extends NeuralNetworkApi {
       * utterance in progress) and this returns at once: true when the Nepali model is loaded and a release was queued.
       */
      public boolean releaseIdleNeModel() {
@@ -278,7 +410,7 @@ index 3f471ce..bba6e4e 100644
          return enqueue(this::releaseIdleNeModelNow);   //false when destroy() shut the queue down meanwhile
      }
  
-@@ -3375,6 +3466,7 @@ public class Recognizer extends NeuralNetworkApi {
+@@ -3375,6 +3506,7 @@ public class Recognizer extends NeuralNetworkApi {
                  android.util.Log.i("parakeet_ja", "released on memory pressure");
              }
              closeParakeetNe("memory pressure");
@@ -288,10 +420,10 @@ index 3f471ce..bba6e4e 100644
              for (OrtSession sess : new OrtSession[]{neEncoderSession, neCacheInitSession, neDecoderSession}) {
 diff --git a/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/VietAsr.java b/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/VietAsr.java
 new file mode 100644
-index 0000000..21e9654
+index 0000000..80ba89c
 --- /dev/null
 +++ b/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/VietAsr.java
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,121 @@
 +package nie.translator.rtranslator.voice_translation.neural_networks.voice;
 +
 +import android.content.Context;
@@ -308,10 +440,10 @@ index 0000000..21e9654
 + * Word errors on 849 read, 1,145 medical and 633 dialect clips: 8 / 14 / 10%, the built-in Whisper 21 / 39 / 27%
 + * (ColabMagi asr/vi_compare.py).
 + *
-+ * Used for Vietnamese parts in place of the built-in Whisper once it is downloaded and the setting is on. In a
-+ * two-language part Whisper still decides the language, and a part it gives to Vietnamese gets this model's text: the
-+ * model writes Vietnamese for Japanese speech too, so it cannot decide alone. Off, not downloaded or not loadable:
-+ * Whisper as before.
++ * Used for Vietnamese parts in place of the built-in Whisper once it is downloaded and the setting is on. A Japanese and
++ * Vietnamese part the Japanese model is not sure of is heard by this model before Whisper (vietAsrFirstDual); in the other
++ * two-language parts Whisper decides the language as before, and a part it gives to Vietnamese gets this model's text.
++ * Off, not downloaded or not loadable: Whisper as before.
 + *
 + * It writes capitals only, no punctuation, and numbers as words: {@link #written} makes small letters of them, and the
 + * numbers become digits before the translation as those Whisper writes as words do (ViNormalizer).
@@ -320,6 +452,14 @@ index 0000000..21e9654
 +    static final String TAG = "viet_asr";
 +    /** setting (on by default): Vietnamese parts are recognised by this model once it is downloaded */
 +    static final String KEY = "vietAsr";
++    /** setting (on by default, works with the Japanese model first, parakeetFirstDual): it hears a Japanese and Vietnamese
++     *  part that is not clearly Japanese before the built-in Whisper (Recognizer.vietnameseFirstInDual) */
++    static final String KEY_FIRST_DUAL = "vietAsrFirstDual";
++    /** there, a text of at least this many words scored at least TAKE_FROM is Vietnamese speech. Fitted on one half of 2,108
++     *  parts and checked on the other (ColabMagi asr/lang_vi.py), Whisper alone -> with this: Vietnamese speech told to be
++     *  Vietnamese 91 -> 95%, its words wrong 31 -> 11%, Japanese speech taken for Vietnamese 0 of 471 before and after */
++    static final int TAKE_WORDS = 3;
++    static final double TAKE_FROM = -0.3;
 +    static final String DIR = "VietASR";
 +    /** what the names of its files start with (ModelSources knows files by name, whatever folder they are in) */
 +    static final String PREFIX = "VietASR_";
@@ -334,6 +474,11 @@ index 0000000..21e9654
 +
 +        Result(String text, double score, long featMs, long encMs, long decMs, int tokens) {
 +            this.text = text; this.score = score; this.featMs = featMs; this.encMs = encMs; this.decMs = decMs; this.tokens = tokens;
++        }
++
++        /** enough of it, and sure enough, to be Vietnamese speech (it writes some words for Japanese speech too) */
++        boolean clear() {
++            return score >= TAKE_FROM && text.split(" ").length >= TAKE_WORDS;
 +        }
 +    }
 +
@@ -355,6 +500,10 @@ index 0000000..21e9654
 +
 +    static boolean enabled(Context c) {
 +        return androidx.preference.PreferenceManager.getDefaultSharedPreferences(c).getBoolean(KEY, true) && installed(dir(c));
++    }
++
++    static boolean firstInDual(Context c) {
++        return androidx.preference.PreferenceManager.getDefaultSharedPreferences(c).getBoolean(KEY_FIRST_DUAL, true) && enabled(c);
 +    }
 +
 +    /** null when it cannot be loaded (logged) */
@@ -426,10 +575,10 @@ index 9a69553..5f02e0c 100644
                  android:layout_width="match_parent"
                  android:layout_height="wrap_content"
 diff --git a/app/src/main/res/values-ja/strings.xml b/app/src/main/res/values-ja/strings.xml
-index 51cc729..a7f4fc8 100644
+index 51cc729..ad42ef4 100644
 --- a/app/src/main/res/values-ja/strings.xml
 +++ b/app/src/main/res/values-ja/strings.xml
-@@ -243,6 +243,10 @@
+@@ -243,6 +243,12 @@
      <string name="preference_description_parakeet_ne">ダウンロードしてあるときに使います。切ると、これまでのモデル（Whisper）で聞きます</string>
      <string name="preference_title_parakeet_ne_first_dual">ネパール語との聞き分けに新しいモデルを使う</string>
      <string name="preference_description_parakeet_ne_first_dual">日本語とネパール語で聞くとき、日本語とはっきり分からない声は、ネパール語の新しいモデルが先に聞きます。文字が出ればネパール語、出なければ日本語です。切ると、これまでどおりWhisperが決めます</string>
@@ -437,14 +586,16 @@ index 51cc729..a7f4fc8 100644
 +    <string name="description_viet_asr">ベトナム語専用の公開モデルVietASR（zzasdf/viet_iter3_pseudo_label、Apache-2.0）。同じ試験の語の誤りは、読み上げ7.6%・医療の話し言葉13.8%・方言10.0%（内蔵のWhisperは21.2%・38.5%・27.2%）でした。句読点と大文字は書きません。ダウンロード後は、ベトナム語の認識に自動で使います（再起動は不要）。設定の「ベトナム語を新しいモデルで聞く」を切ると、内蔵のWhisperに戻ります。</string>
 +    <string name="preference_title_viet_asr">ベトナム語を新しいモデルで聞く</string>
 +    <string name="preference_description_viet_asr">ダウンロードしてあるときに使います。切ると、内蔵のモデル（Whisper）で聞きます</string>
++    <string name="preference_title_viet_asr_first_dual">ベトナム語との聞き分けに新しいモデルを使う</string>
++    <string name="preference_description_viet_asr_first_dual">日本語とベトナム語で聞くとき、日本語とはっきり分からない声は、ベトナム語の新しいモデルが先に聞きます。3語以上がはっきり聞き取れればベトナム語です。それ以外は、これまでどおりWhisperが決めます。切ると、いつもWhisperが決めます</string>
      <string name="title_whisper_ne">ネパール語の音声認識</string>
      <string name="description_whisper_ne">ネパール語向けに学習したWhisper（devrahulbanjara/whisper-small-nepali、Apache-2.0）。内蔵モデルはネパール語をヒンディー語風の言葉で書き取りがちですが、これを入れると大きく改善します（試験の文字誤り率26.8%、前のネパール語モデルは33.0%）。ダウンロード後はネパール語の認識に自動で使います。</string>
      <string name="plamo_license_title">PLaMoコミュニティライセンス</string>
 diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
-index 60b7140..961f337 100644
+index 60b7140..200ad2a 100644
 --- a/app/src/main/res/values/strings.xml
 +++ b/app/src/main/res/values/strings.xml
-@@ -280,6 +280,10 @@
+@@ -280,6 +280,12 @@
      <string name="preference_description_parakeet_ne">Used once it is downloaded. Off: the previous model (Whisper)</string>
      <string name="preference_title_parakeet_ne_first_dual">Tell Nepali from Japanese with the new model</string>
      <string name="preference_description_parakeet_ne_first_dual">With Japanese and Nepali, a voice that is not clearly Japanese is heard by the new Nepali model first: text means Nepali, no text means Japanese. Off: Whisper decides, as before</string>
@@ -452,14 +603,30 @@ index 60b7140..961f337 100644
 +    <string name="description_viet_asr">VietASR, a public model for Vietnamese only (zzasdf/viet_iter3_pseudo_label, Apache-2.0). In the same test it got 7.6% of the words wrong in read speech, 13.8% in medical talk and 10.0% in dialects (the built-in Whisper 21.2%, 38.5% and 27.2%). It writes no punctuation and no capitals. Used for Vietnamese automatically once downloaded (no restart needed). With the setting "Hear Vietnamese with the new model" off, the built-in Whisper is used again.</string>
 +    <string name="preference_title_viet_asr">Hear Vietnamese with the new model</string>
 +    <string name="preference_description_viet_asr">Used once it is downloaded. Off: the built-in model (Whisper)</string>
++    <string name="preference_title_viet_asr_first_dual">Tell Vietnamese from Japanese with the new model</string>
++    <string name="preference_description_viet_asr_first_dual">With Japanese and Vietnamese, a voice that is not clearly Japanese is heard by the new Vietnamese model first: three or more clear words mean Vietnamese. Otherwise Whisper decides, as before. Off: Whisper always decides</string>
      <string name="title_whisper_ne">Nepali speech recognition</string>
      <string name="description_whisper_ne">Whisper fine-tuned for Nepali (devrahulbanjara/whisper-small-nepali, Apache-2.0). The built-in model often writes Nepali as Hindi-like words; this model fixes that (test character error rate 26.8%, versus 33.0% for the previous Nepali model). Used automatically for Nepali once downloaded.</string>
      <string name="plamo_license_title">PLaMo Community License</string>
 diff --git a/app/src/main/res/xml/preferences_advanced.xml b/app/src/main/res/xml/preferences_advanced.xml
-index 77aa607..edf5b2c 100644
+index 77aa607..dc8dcff 100644
 --- a/app/src/main/res/xml/preferences_advanced.xml
 +++ b/app/src/main/res/xml/preferences_advanced.xml
-@@ -176,6 +176,12 @@
+@@ -51,6 +51,13 @@
+             android:title="@string/preference_title_parakeet_ne_first_dual"
+             android:summary="@string/preference_description_parakeet_ne_first_dual"
+             app:iconSpaceReserved="false" />
++        <androidx.preference.SwitchPreference
++            android:key="vietAsrFirstDual"
++            android:defaultValue="true"
++            android:dependency="parakeetFirstDual"
++            android:title="@string/preference_title_viet_asr_first_dual"
++            android:summary="@string/preference_description_viet_asr_first_dual"
++            app:iconSpaceReserved="false" />
+         <androidx.preference.SwitchPreference
+             android:key="speculateAsr"
+             android:defaultValue="false"
+@@ -176,6 +183,12 @@
          android:title="@string/settings_section_vi"
          android:layout="@layout/preference_category_magi"
          app:iconSpaceReserved="false">
@@ -472,6 +639,21 @@ index 77aa607..edf5b2c 100644
          <androidx.preference.SwitchPreference
              android:key="geminiViAsr"
              android:defaultValue="true"
+diff --git a/app/src/test/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/PhraseSplitTest.java b/app/src/test/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/PhraseSplitTest.java
+index 4ee2fb6..aa4c3d4 100644
+--- a/app/src/test/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/PhraseSplitTest.java
++++ b/app/src/test/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/PhraseSplitTest.java
+@@ -122,6 +122,10 @@ public class PhraseSplitTest {
+         yes(PhraseSplit.fitsPartLength("あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもや", 72000, 16000), "magi.426: 36 letters over 4.5 s fit");
+         yes(!PhraseSplit.fitsPartLength("1987年(昭和62年)4月1日 東京都交通局の駅", 16000, 16000), "magi.426: 25 letters over 1 s do not");
+         yes(!PhraseSplit.fitsPartLength("あいう", 0, 16000), "magi.426: length unknown: not kept");
++        String quick = "Hôm qua bác bị ngã trong nhà tắm nhưng bây giờ thì không đau nữa";   //50 letters, said in 3 s
++        yes(!PhraseSplit.fitsPartLength(quick, 48000, 16000) && PhraseSplit.fitsPartLength(quick, 48000, 16000, PhraseSplit.MAX_VI_LETTERS_PER_SECOND),
++                "Vietnamese spoken quickly (17 letters a second) fits by its own rate");
++        yes(!PhraseSplit.fitsPartLength(quick, 32000, 16000, PhraseSplit.MAX_VI_LETTERS_PER_SECOND), "25 letters a second do not");
+         yes(!PhraseSplit.idleTooLong(t + 5 * 60_000, t, t - 1000), "5 min without speech (pocket): listening goes on");
+         yes(PhraseSplit.idleTooLong(t + PhraseSplit.KEEP_LISTENING_IDLE_MILLIS + 1, t, t - 1000), "10 min without speech: ends");
+         yes(PhraseSplit.idleTooLong(t + PhraseSplit.KEEP_LISTENING_IDLE_MILLIS + 1, 0, t), "nothing said since the start: ends after 10 min");
 diff --git a/rtranslator-native/examples/zipformer_check.rs b/rtranslator-native/examples/zipformer_check.rs
 index 82982dc..33677c6 100644
 --- a/rtranslator-native/examples/zipformer_check.rs

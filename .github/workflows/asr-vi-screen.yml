@@ -46,6 +46,9 @@ jobs:
             c=nie.translator.rtranslator.${t/\//.}; mkdir -p t/$c
             javac -encoding UTF-8 -d t/$c $T/$t.java $([ $t = downloader/ModelSourcesTest ] && echo $M/downloader/ModelSources.java) && java -cp t/$c $c | tail -1
           done
+          V=voice_translation/neural_networks/voice; mkdir -p t/ps
+          javac -encoding UTF-8 -d t/ps $M/$V/PhraseSplit.java $T/$V/PhraseSplitTest.java
+          java -cp t/ps:app/src/main/resources nie.translator.rtranslator.${V//\//.}.PhraseSplitTest | tail -1
           (cd rtranslator-native && cargo check -q --features jni 2>&1 | grep -E "^error" -A9 && exit 1 || echo '実行部とのつなぎも組み立てられる')
           wait
         shell: bash

@@ -56,11 +56,18 @@ def why(text: str) -> str:
     return ' / '.join(dict.fromkeys(got)) or '（詳細は暗号化した記録）'
 
 
-def cell(start: bool) -> int:
+def hourly(text: str) -> float:
+    """「usage」の答えから、1 時間に減るユニット（つながっている Colab 全部の合計）。"""
+    m = re.search(r'Usage rate: ([\d.]+)', text)
+    return float(m[1]) if m else 0.0
+
+
+def cell(start: bool, hours: float = 8.0) -> int:
     e = os.environ
     a = ['exec', '-s', NAME, '-f', os.path.join(HERE, 'colab_cell.py'), '--timeout', '0', '--env', f'MAGI_WATCH_S={WATCH_S}', '--env', f'MAGI_START={int(start)}']
     if start:
-        a += ['--env', f"KAGGLE_API_TOKEN={e['KAGGLE_API_TOKEN']}", '--env', f"KAGGLE_USERNAME={e['KAGGLE_USERNAME']}", '--env', f"MAGI_STAGES={conf().get('stages', 'cpo,loop,gate')}"]
+        a += ['--env', f"KAGGLE_API_TOKEN={e['KAGGLE_API_TOKEN']}", '--env', f"KAGGLE_USERNAME={e['KAGGLE_USERNAME']}", '--env', f"MAGI_STAGES={conf().get('stages', 'cpo,loop,gate')}",
+              '--env', f'MAGI_HOURS={hours:.2f}']
     rc, text = cli(*a, keep='exec.log')
     last = ([ln for ln in text.splitlines() if ln.startswith('WATCH ')] or [''])[-1]
     return output('finished' if last == 'WATCH finished' else 'running' if last else 'lost')
@@ -72,7 +79,7 @@ def first() -> int:
     os.makedirs(DIR, exist_ok=True)
     if colab_permit.main(['restore', f'{DIR}/adc.json']):
         return output('none')
-    rc, _ = cli('usage', keep='usage.txt')
+    rc, text = cli('usage', keep='usage.txt')
     if c['action'] == 'usage' or rc:
         print('✅ 許可は使えます' if not rc else '❌ 許可が使えません')
         return output('none') or rc
@@ -85,8 +92,10 @@ def first() -> int:
         return output('none')
     for kind in c.get('machines') or ['--gpu A100 --high-mem', '--gpu A100']:   # 上から順に、取れたもので動かす
         if cli('new', '-s', NAME, *kind.split(), keep='new.log')[0] == 0:
-            print('✅ Colab を取りました:', kind)
-            return cell(True)
+            mine = hourly(cli('usage', keep='usage.txt')[1]) - hourly(text)   # 利用者がつないだままの分は数えない
+            hours = min(c.get('max_hours', 8), c['max_units'] / mine if c.get('max_units') and mine > 0 else 99)
+            print(f'✅ Colab を取りました: {kind}（長くて {hours:.1f} 時間）')
+            return cell(True, hours)
     return output('none') or 1
 
 
@@ -97,6 +106,7 @@ def main(argv: list) -> int:
         return cell(False)
     if argv[:1] == ['stop']:
         cli('stop', '-s', NAME, keep='stop.log')
+        cli('usage', keep='usage_after.txt')
         rc, text = cli('sessions', keep='stop.log')
         print('残っている Colab:', len(re.findall(r'^\[[^\]]+\] .*Hardware', text, re.M)))
         return rc

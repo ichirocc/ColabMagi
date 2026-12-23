@@ -111,10 +111,10 @@
     },
     "human_general": {
       "enabled": false,
-      "files": ["human_phrases_care_words.jsonl", "human_phrases_app_ja_ne.jsonl", "pivot_human_smol_ja_ne.jsonl", "pivot_human_alt_ja_vi.jsonl"],
+      "files": ["human_phrases_care_words.jsonl", "human_phrases_app_ja_ne.jsonl", "pivot_human_smol_ja_ne.jsonl", "pivot_human_alt_ja_vi.jsonl", "pivot_human_dialogue.jsonl", "human_phrases_tatoeba.jsonl"],
       "first": ["human_phrases_care_words.jsonl"],
       "max_share": 0.6,
-      "_note": "最初からの学び直し用（まだ切）。一般文の枠のうち max_share までを人の訳で埋め、残りを OPUS で埋める。opus_filter.clean_style と一緒に入れる。first のファイル（学習の材料に 1 回も出てこなかった症状・介護の言葉を補う文）は、枠があふれても必ず全部使う"
+      "_note": "最初からの学び直し用（まだ切）。一般文の枠のうち max_share までを人の訳で埋め、残りを OPUS で埋める。opus_filter.clean_style と一緒に入れる。first のファイル（学習の材料に 1 回も出てこなかった症状・介護の言葉を補う文）は、枠があふれても必ず全部使う。dialogue = 映画の会話（英語の行を元のモデルで日本語にし、合っている対だけを残したもの）、tatoeba = Tatoeba の人の訳（CC BY 2.0 FR。日本語への訳は、ていねいな文だけ）"
     },
     "opus_filter": {
       "clean_style": false,

@@ -119,7 +119,7 @@ PROMOTION_PATTERNS = [
 ]
 
 IGNORE_PATTERNS = ['OLD_DELETE_*', '*/OLD_DELETE_*', '*__pycache__*', '.cache/*', '_store/*']
-KEEP_PATTERNS = PULL_PATTERNS + PUSH_PATTERNS + ['reboot_v*_rules.json', 'pending_promotion/*', 'adapter_try_*.safetensors', 'draw_sources.jsonl', 'ask_words.jsonl']
+KEEP_PATTERNS = PULL_PATTERNS + PUSH_PATTERNS + ['reboot_v*_rules.json', 'pending_promotion/*', 'adapter_try_*.safetensors', 'draw_sources.jsonl', 'ask_words.jsonl', 'lab_report.tar.gz']
 
 
 def _match(rel: str, patterns) -> bool:

@@ -73,7 +73,7 @@ def load_items(work: str, sizes: dict) -> list:
             # part = 1 つのファイルに何種類かの文を入れて、別々の条件で訳させるとき（part=名前 か part=名前,名前 の行だけ使う）
             part = [x for x in str(sizes.get('part') or '').split(',') if x]
             # gloss = アプリの規則が付けた用語のヒント（アプリと同じ形で訳させて、まちがいを探すとき）
-            add('draw', [{'sl': r['src_lang'], 'tl': r['tgt_lang'], 'src': r['source'], 'ref': r.get('target'), 'glossary': r.get('gloss'), 'pair': r.get('pair')}
+            add('draw', [{'sl': r['src_lang'], 'tl': r['tgt_lang'], 'src': r['source'], 'ref': r.get('target'), 'glossary': r.get('gloss'), 'pair': r.get('pair'), 'check': r.get('check')}
                          for r in map(json.loads, f) if not part or r.get('part') in part])
     for name, path in (('words', os.path.join(os.path.dirname(P.__file__), 'dev_words_claude.jsonl')), ('ask', os.path.join(work, 'ask_words.jsonl'))):
         if sizes.get(name):
@@ -251,6 +251,7 @@ def mx(argv: list) -> int:
     import numpy as np
     work, path, folder = argv[:3]
     # pair = 英語と人の訳の対を集めるとき（訳は英語 → 日本語）: 人の訳と日本語（mx）、英語と人の訳（mx2）が合っているかを、正解なしの形で採点する
+    # check = 正解の訳が原文に合っているか（mx2）も、正解なしの形で採点する（集めた対に、合っていない物が混ざっているとき）
     items = {x['id']: x for x in load_items(work, _sizes(argv[3:])[0]) if x['row'].get('ref') or x['row'].get('pair')}
     with open(path, encoding='utf-8') as f:
         rows = [json.loads(ln) for ln in f]
@@ -268,7 +269,8 @@ def mx(argv: list) -> int:
         z = x['row'].get('pair')
         return tok.sp.encode(X.text_qe(z, y))[:X.BUCKETS[-1]] if z else tok(x['src'], y, x['row']['ref'])
     todo = [(r, 'mx', words(items[r['id']], r['pred'])) for r in ask]
-    todo += [(r, 'mx2', tok.sp.encode(X.text_qe(items[r['id']]['src'], z))[:X.BUCKETS[-1]]) for r in ask if (z := items[r['id']]['row'].get('pair'))]
+    todo += [(r, 'mx2', tok.sp.encode(X.text_qe(x['src'], z))[:X.BUCKETS[-1]]) for r in ask for x in [items[r['id']]]
+             if (z := x['row'].get('pair') or (x['row']['ref'] if x['row'].get('check') else None))]
     for part, ids, n in X.batches([w for _, _, w in todo], 16):
         s = np.asarray(f(p, ids, n))
         for j, i in enumerate(part):

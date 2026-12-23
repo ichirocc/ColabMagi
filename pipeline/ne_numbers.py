@@ -282,6 +282,7 @@ def _phrase(tok, joined, k, pressure):
 EVERY = {'दिनमा', 'हप्तामा', 'महिनामा', 'घण्टामा', 'घन्टामा', 'घंटामा'}
 NOT_EVERY = {'हरेक', 'प्रत्येक', 'हर', 'गत', 'पछिल्लो', 'बितेको', 'यी', 'यो', 'यति', 'त्यो', 'जम्मा'}
 YOU_ENDING = {'को', 'का', 'की', 'लाई', 'ले', 'सँग', 'संग', 'सँगै', 'संगै', 'बाट', 'मा', 'हरू', 'हरु', 'हरूको', 'हरुको', 'हरूलाई', 'हरुलाई', 'हरूले', 'हरुले'}
+ANSWER = {'ठिक', 'ठीक', 'बुझें', 'बुझेँ', 'हुन्छ', 'हो', 'अँ', 'हजुर'}   # हजुर ठिक छ（句読点の無い返事）: 「はい」で、「あなた」ではない
 FIRST_PERSON = {'म', 'हामी', 'मैले', 'हामीले', 'मलाई', 'हामीलाई', 'मेरो', 'हाम्रो'}   # हुन्छ हजुर म आउँछु: 呼びかけで、「あなた」ではない
 MEDICINE = {'औषधि', 'औषधी', 'दबाइ', 'दबाई', 'ओखती', 'गोली'}
 
@@ -327,7 +328,7 @@ def _usual(s, spans, tok, joined, repl, run_end):
             continue
         t, nxt = tok[k], tok[k + 1] if k + 1 < w and joined[k + 1] else None
         # 敬語の「あなた」（हजुर）は おととい・義理の母 などと読まれる。तपाईं は正しく読む。返事や呼びかけ（हुन्छ हजुर।）はそのまま
-        if t.startswith('हजुर') and (t[4:] in YOU_ENDING or (len(t) == 4 and nxt is not None and nxt not in FIRST_PERSON)):
+        if t.startswith('हजुर') and (t[4:] in YOU_ENDING or (len(t) == 4 and nxt is not None and nxt not in FIRST_PERSON and nxt not in ANSWER and not nxt.startswith(('आमा', 'बुबा')))):
             put(k, 'तपाईं' + t[4:])
         # बिहान बेलुका（朝と晩）は晩が落ちる。र（と）があると両方読む
         elif nxt is not None and ((t == 'बिहान' and (nxt.startswith('बेलुका') or nxt == 'साँझ')) or (t == 'साँझ' and nxt == 'बिहान')):

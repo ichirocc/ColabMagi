@@ -1,0 +1,28 @@
+{
+ "n": 1,
+ "keep": 3,
+ "big_rows": 20000,
+ "idle_min": 15,
+ "fix_min": 15,
+ "run_max_h": 2.0,
+ "note": "Colab の GPU で動かす学習の計画（runner/colab_lab.py）。書き方は tools/tpu_train.json と同じ。keep = 保管場所に置く上位の重みの数、big_rows = general が more・pure のときの方向ごとの行数、refs = 物差しに測る重みの数（1 = 本番、2 = ＋元のモデル）。動いている間に足した run も続けて動く。終わってから idle_min 分たっても足されなければ終わる",
+ "runs": [
+  {
+   "id": "t0",
+   "refs": 1,
+   "rows_max": 3000,
+   "dev_max": 200,
+   "pairs_max": 300,
+   "variants": [
+    {
+     "name": "trial",
+     "init": "adapter_production_current",
+     "general": "more",
+     "p1": {"epochs": 1, "lr": 5e-05, "ratio": 2.0, "neft": 0.0},
+     "p2": null,
+     "cpo": {"passes": 1, "epochs": 1, "lr": 3e-05, "hard": 1.0, "easy": 0.0, "nll": 0.2, "drop": 0.0, "hold": 1.0}
+    }
+   ]
+  }
+ ]
+}

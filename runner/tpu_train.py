@@ -1,4 +1,5 @@
 """Kaggle の TPU（8 チップ）で、条件の違う学習を 8 本同時に走らせる。runner/tpu_boot.py が最新のコードを取ってから呼ぶ。
+Colab の GPU（1 台）でも動く（runner/colab_lab.py が呼ぶ）。そのときは、条件を 1 つずつ順に動かす。
 
 流れ: TPU と部品の確認 → 保管場所（読むだけ）から材料を取り出す → 字幕ふうの悪い対訳を外したデータを作る →
       8 本を 1 歩ずつそろえて学習（Phase 1 → Phase 2）→ 開発用の問題（判定には入れていない）を訳して採点 → 重みと点を残す。
@@ -9,6 +10,8 @@ GitHub の今の計画を読み直し、足された run があれば続ける�
 
   python runner/tpu_train.py             全体（親。JAX は読み込まない）
   python runner/tpu_train.py run <id>    1 つの run（子）
+
+環境変数: TPU_PLAN = 計画のファイル（tools/ の中の名前）、TPU_GPU=1 = GPU を使う、TPU_PACK = 保管場所の store.pack の場所（Kaggle では自動で探す）
 """
 import collections
 import functools
@@ -84,26 +87,30 @@ def pip(*pkgs) -> bool:
 
 
 def tpu_env() -> dict | None:
-    """8 台の TPU が見える環境変数を返す。最初から入っている JAX で見えなければ、合う部品を入れ直して試す。"""
+    """8 台の TPU（TPU_GPU=1 なら GPU）が見える環境変数を返す。最初から入っている JAX で見えなければ、合う部品を入れ直して試す。"""
+    want = 'gpu' if os.environ.get('TPU_GPU') else 'tpu'
     code = 'import jax; d = jax.devices(); print("OK", d[0].platform, len(d), jax.__version__)'
     env = {k: v for k, v in os.environ.items() if k not in ('PJRT_DEVICE', 'JAX_PLATFORMS')}
     clean = {k: v for k, v in env.items() if k != 'TPU_LIBRARY_PATH'}
-    for pkg, e in ((None, env), (None, clean), ('jax[tpu]==0.11.0', clean), ('jax[tpu]', clean)):
+    tries = ((None, env), (None, clean), ('jax[tpu]==0.11.0', clean), ('jax[tpu]', clean))
+    if want == 'gpu':  # Colab に最初から入っている JAX は古いことがあるので、試験したものと同じ版を先に入れる
+        tries = (('jax[cuda12]==0.11.0', env), ('jax[cuda12]', env), (None, env))
+    for pkg, e in tries:
         if pkg and not pip('-U', pkg):
             continue
         try:
             r = subprocess.run([sys.executable, '-c', code], env=e, capture_output=True, text=True, timeout=240)
         except subprocess.TimeoutExpired:
-            log('TPU の確認が時間切れ', pkg)
+            log(f'{want} の確認が時間切れ', pkg)
             continue
-        log('TPU の確認', pkg or 'そのまま', (r.stdout.strip() or r.stderr.strip()[-500:]))
-        if 'OK tpu' in r.stdout:
+        log(f'{want} の確認', pkg or 'そのまま', (r.stdout.strip() or r.stderr.strip()[-500:]))
+        if f'OK {want}' in r.stdout:
             return e
     return None
 
 
 def read_plan(root: str = ROOT) -> dict:
-    with open(os.path.join(root, 'tools', 'tpu_train.json'), encoding='utf-8') as f:
+    with open(os.path.join(root, 'tools', os.environ.get('TPU_PLAN', 'tpu_train.json')), encoding='utf-8') as f:
         return json.load(f)
 
 
@@ -199,20 +206,20 @@ def download(url: str, dst: str) -> str:
     return dst
 
 
-def clean_rules(cfg: dict, big: bool = False) -> dict:
+def clean_rules(cfg: dict, big: int = 0) -> dict:
     """学び直し用のデータの決まり（README「学習データの書き方」）: 人の一般文を混ぜ、字幕ふう・機械翻訳の対訳を使わない。
-    big = 人の訳を（ほぼ）全部使い、方向ごとの行数も増やす。"""
+    big = 人の訳を（ほぼ）全部使うときの、方向ごとの行数。0 ならふつうの量。"""
     prep = cfg['data_prep']
     if big:
         prep['human_general'].update(max_share=0.85, files=prep['human_general']['files'] + [ALT_BACK])
-        prep['target_per_direction'] = {d: 12000 for d in prep['target_per_direction']}
+        prep['target_per_direction'] = {d: big for d in prep['target_per_direction']}
     prep['human_general']['enabled'] = True
     prep['opus_filter']['clean_style'] = True
     prep['opus_sources']['ja-ne'] = [s for s in prep['opus_sources']['ja-ne'] if s['name'].startswith('TED')]
     return cfg
 
 
-def write_rules(big: bool) -> dict:
+def write_rules(big: int) -> dict:
     with open(os.path.join(ROOT, 'pipeline', 'reboot_v2_rules.json'), encoding='utf-8') as f:
         cfg = clean_rules(json.load(f), big)
     with open(os.path.join(WORK, 'reboot_v2_rules.json'), 'w', encoding='utf-8') as f:
@@ -227,7 +234,7 @@ def prepare() -> None:
         return
     t0 = time.time()
     if not os.path.isdir(WORK):
-        packs = glob.glob('/kaggle/input/**/store.pack', recursive=True)
+        packs = [os.environ['TPU_PACK']] if os.environ.get('TPU_PACK') else glob.glob('/kaggle/input/**/store.pack', recursive=True)
         assert packs, '保管場所の store.pack が見つかりません'
         os.makedirs(WORK + '.new', exist_ok=True)
         with tarfile.open(packs[0]) as t:
@@ -245,7 +252,7 @@ def prepare() -> None:
     with open(os.path.join(WORK, 'pivot_human_alt_ja_vi.jsonl'), encoding='utf-8') as f, open(os.path.join(WORK, ALT_BACK), 'w', encoding='utf-8') as g:
         for r in map(json.loads, filter(str.strip, f)):  # 人の訳なので、逆向きにも使える
             g.write(json.dumps({**r, 'src_lang': r['tgt_lang'], 'tgt_lang': r['src_lang'], 'source': r['target'], 'target': r['source']}, ensure_ascii=False) + '\n')
-    for big in (True, False):  # 決まりのファイルは、ふつうの量のものを最後に残す
+    for big in (read_plan().get('big_rows', 12000), 0):  # 決まりのファイルは、ふつうの量のものを最後に残す
         cfg, out = write_rules(big), BIG if big else BUILD
         if os.path.exists(os.path.join(out, cfg['pipeline']['val_jsonl_name'])):
             continue
@@ -553,8 +560,9 @@ def ranking(runs: list) -> list:
         if os.path.exists(p):
             with open(p, encoding='utf-8') as f:
                 x = json.load(f)
-            last = x['result'][list(x['result'])[-1]]
-            cands += [(last[v['name']]['score'], rid, v) for v in x['run']['variants'] if v['name'] in last]
+            for v in x['run']['variants']:
+                last = [r[v['name']] for r in x['result'].values() if v['name'] in r][-1:]  # その条件の、いちばん後の段の点
+                cands += [(r['score'], rid, v) for r in last]
     return sorted(cands, key=lambda c: -c[0])
 
 
@@ -625,15 +633,18 @@ class Session:
         self.max_new = int(run.get('max_new', 256))
         self.c = Chips()
         self.M = self.c.M
-        self.vs = [merged(v) for v in run['variants']]
-        assert len(self.vs) <= self.c.n, '条件の数が TPU の台数を超えています'
-        self.pad = self.vs + [self.vs[0]] * (self.c.n - len(self.vs))  # 台が余るときは 1 つ目と同じものを計算させ、使わない
+        self.all = [merged(v) for v in run['variants']]
+        self.use(self.all[:self.c.n])
         jnp = self.c.jnp
         self.host = {'bf16': self.M.load_base(os.path.join(HF, 'model.safetensors'), jnp.bfloat16)}
-        if any(v['base'] == 'q4' for v in self.vs) or any(b == 'q4' for _, b in VIEWS):
+        if any(v['base'] == 'q4' for v in self.all) or any(b == 'q4' for _, b in VIEWS):
             self.host['q4'] = self.M.load_base_gguf(os.path.join(HF, 'q4km.gguf'), jnp.bfloat16)
         self.base = {k: self.c.put([b] * self.c.n) for k, b in self.host.items()}
         log(f'{self.c.n} 台 | 開発用の問題', dict(collections.Counter(x['set'] for x in self.dev)), '| 学習', {k: len(v) for k, v in self.rows.items()})
+
+    def use(self, vs: list) -> None:
+        """いま動かす条件。台が余るときは 1 つ目と同じものを計算させ、使わない。"""
+        self.vs, self.pad = vs, vs + [vs[0]] * (self.c.n - len(vs))
 
     # ---- 開発用の問題
     def dev_prompts(self, form: str) -> list:
@@ -1049,12 +1060,13 @@ class Session:
 
     def reference(self) -> dict:
         """物差し: 本番・元のモデル・本番を弱めたもの・前回の Phase 1（GPU で学習したもの）の点。1 回だけ測る。"""
-        path, c = os.path.join(TMP, 'ref.json'), self.c
+        path, c = os.path.join(TMP, f'ref_{len(self.dev)}.json'), self.c  # 問題の数を減らした試しの点を、本番の比べに使わない
         if not os.path.exists(path):
             prod, old = (self.M.lora_load(p) if os.path.exists(p) else None for p in (os.path.join(WORK, d, 'adapter_model.safetensors') for d in ('adapter_production_current', 'adapter_reboot_v2_phase1')))
             cand = [('production', prod, 2.0), ('元のモデル', prod, 0.0), ('本番x0.8', prod, 1.6)] + ([('GPUのPhase1', old, 2.0)] if old else [])
-            cand = (cand + [(None, prod, 2.0)] * c.n)[:c.n]
-            ref = self.score(*map(list, zip(*cand)), 'ref')
+            cand, ref = cand[:self.run.get('refs', c.n)], {}
+            for i in range(0, len(cand), c.n):
+                ref.update(self.score(*map(list, zip(*(cand[i:i + c.n] + [(None, prod, 2.0)] * c.n)[:c.n])), f'ref{i or ""}'))
             with open(path, 'w', encoding='utf-8') as f:
                 json.dump(ref, f, ensure_ascii=False)
         with open(path, encoding='utf-8') as f:
@@ -1067,20 +1079,28 @@ class Session:
             json.dump({'run': self.run, 'result': res, 'ref': ref}, f, ensure_ascii=False, indent=1)
 
     def go(self) -> None:
-        c, ref, res = self.c, self.reference(), {}
+        ref, res = self.reference(), {}
         self.show(ref, ref['production'])
+        for i in range(0, len(self.all), self.c.n):  # 条件が台の数より多いときは、順に分けて動かす
+            self.use(self.all[i:i + self.c.n])
+            self.part(ref, res, f'_{i}' if i else '')
+
+    def part(self, ref: dict, res: dict, tag: str) -> None:
+        c = self.c
+
+        def judged(ph):
+            res.setdefault(ph, {}).update(self.show(self.score(names, loras, [2.0] * c.n, ph + tag), ref['production']))
+            self.keep(res, loras, ref)
         names = [v['name'] for v in self.vs] + [None] * (c.n - len(self.vs))
         loras = [self.start_lora(v) for v in self.pad]
         if any(v.get('mix') for v in self.vs):  # 重みの混ぜ合わせだけの run
             loras = [self.mixed(v) for v in self.pad]
-            res['mix'] = self.show(self.score(names, loras, [2.0] * c.n, 'mix'), ref['production'])
-            return self.keep(res, loras, ref)
+            return judged('mix')
         own = self.own_targets() if any(v['general'] in ('self', 'both') and (v['p1'] or v['p2']) for v in self.vs) else {}
         for ph in PHASES:
             if any(v[ph] is not None for v in self.vs):
                 loras = self.cpo(loras) if ph == 'cpo' else self.ann(loras) if ph == 'ann' else self.sft(ph, loras, own)
-                res[ph] = self.show(self.score(names, loras, [2.0] * c.n, ph), ref['production'])
-                self.keep(res, loras, ref)
+                judged(ph)
 
     def mixed(self, v: dict) -> dict:
         """mix = [[アダプターの場所, 割合], ...]。足した結果を大きさ 32 の LoRA に戻す。"""

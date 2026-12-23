@@ -106,8 +106,11 @@ def hear(out: str, ev: str):
         for kind in KINDS if cafe else ('quiet',):
             sf.write(tmp, x if kind == 'quiet' else mix(x, fit(g.choice(cafe), len(x), g), CAFE_DB), SR, subtype='PCM_16')
             toks, h = model.pieces(tmp)
-            text, fixes = terms.repair(model.ctc(h), toks)
-            r[kind] = {'plain': model.text(i for i, _ in toks), 'text': text, 'fixes': [f[:2] for f in fixes]}
+            lp = model.ctc(h)
+            text, fixes = terms.repair(lp, toks)
+            raw, near = terms.candidates(lp, toks, lambda t: -28.0)      # 直さなかった候補も残す（文に合う言葉を選ぶ試しに使う）
+            r[kind] = {'plain': model.text(i for i, _ in toks), 'text': text, 'fixes': [f[:2] for f in fixes], 'raw': raw,
+                       'cands': [[terms.terms[k][0], a, z, round(gap, 2), round(d, 3)] for k, gap, d, a, z in near]}
     json.dump(rows, open(out + '/rows.json', 'w', encoding='utf-8'), ensure_ascii=False)
     print(len(rows), '本、', '静かな所とカフェの音の中' if cafe else 'カフェの音が無いので、静かな所だけ')
 

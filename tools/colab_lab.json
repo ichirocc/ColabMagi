@@ -5,6 +5,7 @@
  "idle_min": 15,
  "fix_min": 15,
  "run_max_h": 2.0,
+ "pull": 1,
  "note": "Colab の GPU で動かす学習の計画（runner/colab_lab.py）。書き方は tools/tpu_train.json と同じ。keep = 保管場所に置く上位の重みの数、big_rows = general が more・pure のときの方向ごとの行数、refs = 物差しに測る重みの数（1 = 本番、2 = ＋元のモデル）。pull = 数を増やすと、保管場所の材料を取り直してから次の run に進む。動いている間に足した run も続けて動く。終わってから idle_min 分たっても足されなければ終わる",
  "runs": [
   {

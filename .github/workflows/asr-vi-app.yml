@@ -38,13 +38,14 @@ jobs:
           cp asr/app_whisper/whisper_ne_clips.rs app/rtranslator-native/examples/
           (cd app/rtranslator-native && (cargo build -q --release --example whisper_ne_clips --example zipformer_check 2>&1 | grep -E "^error" -A9 || true)) &
           mkdir model vi
+          get() { curl -sSfL --retry 5 --retry-all-errors -o "$1" "$2" || touch failed; }      # 公開元が 504 を返し続けることがある（12-23）
           for f in encoder decoder cache_initializer initializer; do
-            curl -sSfL --retry 4 -o model/Whisper_$f.onnx https://github.com/ichirocc/MagiTranslator/releases/download/models-v1/Whisper_$f.onnx &
+            get model/Whisper_$f.onnx https://github.com/ichirocc/MagiTranslator/releases/download/models-v1/Whisper_$f.onnx &
           done
-          curl -sSfL --retry 4 -o tokenizer.json https://huggingface.co/openai/whisper-small/resolve/main/tokenizer.json &
+          get tokenizer.json https://huggingface.co/openai/whisper-small/resolve/main/tokenizer.json &
           Z=https://huggingface.co/zzasdf/viet_iter3_pseudo_label/resolve/main
-          for f in encoder decoder joiner; do curl -sSfL --retry 4 -o vi/$f.int8.onnx $Z/exp/$f-epoch-12-avg-8.int8.onnx & done
-          curl -sSfL --retry 4 -o vi/tokens.txt $Z/data/Vietnam_bpe_2000_new/tokens.txt &
+          for f in encoder decoder joiner; do get vi/$f.int8.onnx $Z/exp/$f-epoch-12-avg-8.int8.onnx & done
+          get vi/tokens.txt $Z/data/Vietnam_bpe_2000_new/tokens.txt &
           (python3 -m asr.vi_compare prep --shard ${{ matrix.shard }}/8 --out d || touch failed) &
           (python3 -m asr.vi_app sounds --shard ${{ matrix.shard }}/4 --out s || touch failed) &
           wait

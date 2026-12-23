@@ -1,7 +1,7 @@
-From 47d4568ba885932605aca65f167b34f57de601a5 Mon Sep 17 00:00:00 2001
+From 572b83f903a155e6624688fef045e4a2dd08b33a Mon Sep 17 00:00:00 2001
 From: ColabMagi <noreply@anthropic.com>
-Date: Wed, 23 Dec 2026 16:58:15 +0000
-Subject: [PATCH] Nepali speech model: second version (Parakeet_ne_v2)
+Date: Wed, 23 Dec 2026 17:51:25 +0000
+Subject: [PATCH 1/2] Nepali speech model: second version (Parakeet_ne_v2)
 
 Trained further on everyday talk and spoken numbers. The first version wrote nothing for one in five clips of real
 conversation. Same file form, code, settings and lines for the two-language mic; the new file name makes the model screen
@@ -19,7 +19,7 @@ Claude-Session: https://claude.ai/code/session_01RWR1fsRXEzEM3KutrkroTV
  6 files changed, 13 insertions(+), 12 deletions(-)
 
 diff --git a/NOTICE.txt b/NOTICE.txt
-index 9b017cb..b02d52c 100644
+index 9b017cbc..b02d52cb 100644
 --- a/NOTICE.txt
 +++ b/NOTICE.txt
 @@ -21,8 +21,9 @@ has accepted that license in the app.
@@ -35,7 +35,7 @@ index 9b017cb..b02d52c 100644
  KANJIDIC2
  The readings of the kanji used to put care terms right by their sound (rtranslator-native/data/kanji_yomi.tsv) are
 diff --git a/app/src/main/java/nie/translator/rtranslator/Global.java b/app/src/main/java/nie/translator/rtranslator/Global.java
-index 58ade43..890623b 100644
+index 58ade438..890623b3 100644
 --- a/app/src/main/java/nie/translator/rtranslator/Global.java
 +++ b/app/src/main/java/nie/translator/rtranslator/Global.java
 @@ -583,10 +583,10 @@ public class Global extends Application {
@@ -53,7 +53,7 @@ index 58ade43..890623b 100644
                          true)
          });
 diff --git a/app/src/main/java/nie/translator/rtranslator/downloader/ModelSources.java b/app/src/main/java/nie/translator/rtranslator/downloader/ModelSources.java
-index ea831f1..e2720c6 100644
+index ea831f16..e2720c69 100644
 --- a/app/src/main/java/nie/translator/rtranslator/downloader/ModelSources.java
 +++ b/app/src/main/java/nie/translator/rtranslator/downloader/ModelSources.java
 @@ -79,9 +79,9 @@ public final class ModelSources {
@@ -70,7 +70,7 @@ index ea831f1..e2720c6 100644
      }
  
 diff --git a/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/ParakeetNe.java b/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/ParakeetNe.java
-index 24b6678..a4617e9 100644
+index 24b6678a..a4617e91 100644
 --- a/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/ParakeetNe.java
 +++ b/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/ParakeetNe.java
 @@ -11,8 +11,8 @@ import ai.onnxruntime.OrtEnvironment;
@@ -85,7 +85,7 @@ index 24b6678..a4617e9 100644
   * Used for Nepali parts in place of the Nepali Whisper (files/Whisper_ne/) once it is downloaded and the setting is on.
   * Off, not downloaded or not loadable: the Nepali Whisper as before. Which language a two-language part is in is decided by
 diff --git a/app/src/main/res/values-ja/strings.xml b/app/src/main/res/values-ja/strings.xml
-index 51cc729..9793ee3 100644
+index 51cc7294..75e238db 100644
 --- a/app/src/main/res/values-ja/strings.xml
 +++ b/app/src/main/res/values-ja/strings.xml
 @@ -238,7 +238,7 @@
@@ -93,12 +93,12 @@ index 51cc729..9793ee3 100644
      <string name="description_parakeet_ja">DeNAが会話向けに追加学習したParakeet（dena-ai/parakeet-tdt_ctc-0.6b-ja-dialogue、CC BY 4.0）。試験で今のWhisperより誤りが約半分でした（難しい20文で10.6%、Whisperは約23%）。雑音だけの音は文字にしません。ダウンロード後は日本語の認識に自動で使います（再起動は不要）。</string>
      <string name="title_parakeet_ne">ネパール語の音声認識（新しいモデル）</string>
 -    <string name="description_parakeet_ne">インドの研究グループAI4Bharatの公開モデル（IndicConformer-120M、MIT）を、介護の言葉と「雑音や日本語の声では何も書かない」ことに向けて学習したものです。同じ試験の文字誤り率は6.9%（上のWhisperは24.8%）で、声の無い音に文字を書いた割合は0%（64%）でした。ダウンロード後は、ネパール語の認識に自動で使います（再起動は不要）。設定の「ネパール語を新しいモデルで聞く」を切ると、上の「ネパール語の音声認識」に戻ります。</string>
-+    <string name="description_parakeet_ne">インドの研究グループAI4Bharatの公開モデル（IndicConformer-120M、MIT）を、介護の言葉、数、ふだんの会話と、「雑音や日本語の声では何も書かない」ことに向けて学習したもの（第2版）です。読み上げの試験の文字誤り率は7.1%（上のWhisperは24.8%）、ふだんの会話の試験の語の誤りは26%（第1版41%、Whisper 88%）で、声の無い音に文字を書いた割合は0%（64%）でした。ダウンロード後は、ネパール語の認識に自動で使います（再起動は不要）。第1版が入っているときは、ダウンロードが終わるまで第1版で聞きます。設定の「ネパール語を新しいモデルで聞く」を切ると、上の「ネパール語の音声認識」に戻ります。</string>
++    <string name="description_parakeet_ne">インドの研究グループAI4Bharatの公開モデル（IndicConformer-120M、MIT）を、介護の言葉、数、ふだんの会話と、「雑音や日本語の声では何も書かない」ことに向けて学習したもの（第2版）です。読み上げの試験の文字誤り率は6.9%（上のWhisperは24.6%）、ふだんの会話の試験の語の誤りは26%（第1版41%、Whisper 88%）で、声の無い音に文字を書いた割合は0%（64%）でした。ダウンロード後は、ネパール語の認識に自動で使います（再起動は不要）。第1版が入っているときは、ダウンロードが終わるまで第1版で聞きます。設定の「ネパール語を新しいモデルで聞く」を切ると、上の「ネパール語の音声認識」に戻ります。</string>
      <string name="preference_title_parakeet_ne">ネパール語を新しいモデルで聞く</string>
      <string name="preference_description_parakeet_ne">ダウンロードしてあるときに使います。切ると、これまでのモデル（Whisper）で聞きます</string>
      <string name="preference_title_parakeet_ne_first_dual">ネパール語との聞き分けに新しいモデルを使う</string>
 diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
-index 60b7140..10b4017 100644
+index 60b7140d..8655023e 100644
 --- a/app/src/main/res/values/strings.xml
 +++ b/app/src/main/res/values/strings.xml
 @@ -275,7 +275,7 @@
@@ -106,7 +106,7 @@ index 60b7140..10b4017 100644
      <string name="description_parakeet_ja">Parakeet fine-tuned by DeNA for spoken dialogue (dena-ai/parakeet-tdt_ctc-0.6b-ja-dialogue, CC BY 4.0). In tests it made about half the errors of the current Whisper (10.6% on 20 hard sentences, Whisper about 23%). It writes nothing for noise alone. Once downloaded, it is used for Japanese recognition automatically (no restart needed).</string>
      <string name="title_parakeet_ne">Nepali speech recognition (new model)</string>
 -    <string name="description_parakeet_ne">The public model of AI4Bharat (IndicConformer-120M, MIT), trained further on care words and on writing nothing for noise and Japanese speech. In the same test its character error rate was 6.9% (the Whisper above 24.8%), and it wrote text for 0% of the clips without speech (64%). Used for Nepali automatically once downloaded (no restart needed). With the setting "Hear Nepali with the new model" off, the model above is used again.</string>
-+    <string name="description_parakeet_ne">The public model of AI4Bharat (IndicConformer-120M, MIT), trained further on care words, numbers, everyday talk and on writing nothing for noise and Japanese speech (second version). Its character error rate on read sentences was 7.1% (the Whisper above 24.8%), its word error rate on everyday conversations 26% (first version 41%, Whisper 88%), and it wrote text for 0% of the clips without speech (64%). Used for Nepali automatically once downloaded (no restart needed); the first version, if you have it, is used until then. With the setting "Hear Nepali with the new model" off, the model above is used again.</string>
++    <string name="description_parakeet_ne">The public model of AI4Bharat (IndicConformer-120M, MIT), trained further on care words, numbers, everyday talk and on writing nothing for noise and Japanese speech (second version). Its character error rate on read sentences was 6.9% (the Whisper above 24.6%), its word error rate on everyday conversations 26% (first version 41%, Whisper 88%), and it wrote text for 0% of the clips without speech (64%). Used for Nepali automatically once downloaded (no restart needed); the first version, if you have it, is used until then. With the setting "Hear Nepali with the new model" off, the model above is used again.</string>
      <string name="preference_title_parakeet_ne">Hear Nepali with the new model</string>
      <string name="preference_description_parakeet_ne">Used once it is downloaded. Off: the previous model (Whisper)</string>
      <string name="preference_title_parakeet_ne_first_dual">Tell Nepali from Japanese with the new model</string>

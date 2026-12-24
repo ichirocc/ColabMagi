@@ -1,0 +1,37 @@
+# 日本語のモデルの写しに学ばせる材料を作る（Kaggle の CPU。GPU 枠は使わない。中身は asr/ja_data.py）。音も文も非公開のノートブックの出力に置き、記録に出すのは本数と時間だけ。
+# 起動: asr/JA_DATA（理由を書く）を書き換えて push、または workflow_dispatch
+name: 日本語の学習の材料を作る（Kaggle CPU）
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']      # main に入れたときに、勝手に始まらないように
+    paths: ['asr/JA_DATA']
+  workflow_dispatch:
+concurrency: magi-asr-ja-data
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+      KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install -q -U kaggle six numpy scipy
+      - name: 起動して、終わるのを待つ
+        run: |
+          K="$KAGGLE_USERNAME/magi-asr-ja-data"
+          python -m asr.ja_train data-kernel /tmp/k --sha "$GITHUB_SHA"
+          kaggle kernels push -p /tmp/k
+          for i in $(seq 1 335); do
+            sleep 60
+            S=$(kaggle kernels status "$K" 2>&1 || true)
+            [ $((i % 5)) = 0 ] && echo "$(date -u +%H:%M) $S"
+            if echo "$S" | grep -qiE 'complete|error|cancel'; then echo "$S"; break; fi
+          done
+      - name: できたもの
+        run: |
+          kaggle kernels output "$KAGGLE_USERNAME/magi-asr-ja-data" -p /tmp/x -o --file-pattern '(\.log|result\.json|prep_report\.json)$' > /dev/null
+          cat /tmp/x/result.json | tee -a "$GITHUB_STEP_SUMMARY"
+          python -c "import json; raise SystemExit(0 if json.load(open('/tmp/x/result.json')).get('ok') else 1)" || { echo; python asr/kaggle_asr.py failure /tmp/x/*.log; exit 1; }

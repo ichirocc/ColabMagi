@@ -38,6 +38,11 @@ NOISY = .5              # 介護の文のうち、強い雑音を重ねる割合
 NOISE_DB = 0, 20
 LONGEST = 20            # 秒。これより長い読み上げは使わない
 LETTERS = re.compile('[A-Za-zＡ-Ｚａ-ｚ]')
+# このモデルの語彙に無い字のうち、介護の用語に出るもの。読みで書かせる（文ごと外すと、褥瘡や嚥下の音をまったく学べない。アプリの用語の直しが、音から元の字に戻す）
+UNWRITABLE = {'臥': 'が', '癬': 'せん', '嚥': 'えん', '痰': 'たん', '褥': 'じょく', '瘡': 'そう', '疥': 'かい', '痺': 'ひ', '徊': 'かい', '徘': 'はい', '粥': 'がゆ',
+              '浣': 'かん', '泄': 'せつ', '膏': 'こう', '喘': 'ぜん', '喀': 'かく', '嘔': 'おう', '嘱': 'しょく', '肛': 'こう'}
+DIGITS = {c: i for i, c in enumerate('一二三四五六七八九', 1)}
+TENS = re.compile('(?<![一二三四五六七八九十百千何数])(?!十分[にな])([二三四五六七八九]?)十([一二三四五六七八九]?)(?=[分度時日回本錠名人歳年個枚番%])')
 
 
 def readings() -> list[tuple[str, str]]:
@@ -60,6 +65,12 @@ def marked(text: str, terms: list[tuple[str, str]]) -> str:
     """用語に読みを付ける（更衣 → [更衣|コウイ]）。機械の声が、用語を別の読みで読まないように。"""
     read = dict(terms)
     return re.sub('|'.join(re.escape(t) for t, _ in terms), lambda m: f'[{m[0]}|{read[m[0]]}]', text)
+
+
+def label(text: str) -> str:
+    """介護の文を、このモデルが今も書く形にする: 語彙に無い字は読みで、10 以上の数は数字で（三十分 → 30分。一桁は今も漢字と数字の両方を書くので、そのまま）。"""
+    text = TENS.sub(lambda m: str(DIGITS.get(m[1], 1) * 10 + DIGITS.get(m[2], 0)), text)
+    return re.sub('お粥', 'おかゆ', text).translate(str.maketrans(UNWRITABLE))
 
 
 def fleurs(part: str, limit: int = 0) -> list[tuple[bytes, str]]:
@@ -130,6 +141,8 @@ def build(out: str, limit: int = 0) -> dict:
         who = g.randrange(SPEAKERS)
         x = voice.say(words, who, g.choice(SPEEDS), g.choice(PITCHES))
         x, text = (x * (.05 / rms(x))).astype(np.float32), MARK.sub(lambda m: m[2], s)
+        if src == 'tts_care':
+            text = label(text)
         held, snr = src == 'tts_care' and h01(s) < HELD, None
         if held or (src == 'tts_care' and g.random() < NOISY):
             snr = 5 if held else g.uniform(*NOISE_DB)
@@ -146,7 +159,7 @@ def build(out: str, limit: int = 0) -> dict:
     write_jsonl(out + '/manifests/eval_explore.jsonl', explore)
     rep = {'finished': time.strftime('%Y-%m-%d %H:%M:%S'), 'real': len(real), 'real_hours': round(sum(r['dur'] for r in real) / 3600, 2),
            'tts': dict(collections.Counter(r['src'] for r in tts)), 'tts_hours': round(sum(r['dur'] for r in tts) / 3600, 2),
-           'explore': dict(collections.Counter(r['src'] for r in explore)), 'with_a_term': sum(any(t in r['text'] for t, _ in terms) for r in tts), **count}
+           'explore': dict(collections.Counter(r['src'] for r in explore)), 'with_a_term': sum(any(label(t) in r['text'] for t, _ in terms) for r in tts), **count}
     json.dump(rep, open(out + '/prep_report.json', 'w'), ensure_ascii=False)
     print('材料:', json.dumps(rep, ensure_ascii=False), flush=True)
     return rep

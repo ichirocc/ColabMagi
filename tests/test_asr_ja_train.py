@@ -49,6 +49,14 @@ def test_terms_are_read_as_they_should_be():
     assert [len(t) for t, _ in terms] == sorted((len(t) for t, _ in terms), reverse=True)
 
 
+def test_care_words_are_written_with_the_letters_the_model_has():
+    from asr.ja_data import UNWRITABLE, label, own_sentences
+    assert label('褥瘡の処置に三十分かかりました。') == 'じょくそうの処置に30分かかりました。'
+    assert label('朝の十時と夜の七時、お粥と全粥。') == '朝の10時と夜の七時、おかゆと全がゆ。'
+    assert label('三百二十回、十分に休んで') == '三百二十回、十分に休んで'
+    assert not any(c in label(s) for s in own_sentences() for c in UNWRITABLE)
+
+
 def test_no_sentence_of_the_check_is_learnt():
     from asr.ja_data import own_sentences
     from asr.ja_terms import HERE, MARK, SETS, sentences

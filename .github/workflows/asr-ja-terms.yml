@@ -28,7 +28,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: voice
-          key: ja-terms-voice-2-${{ matrix.text }}-${{ matrix.k }}-${{ hashFiles(format('asr/app_terms/{0}.txt', matrix.text)) }}
+          key: ja-terms-voice-3-${{ matrix.text }}-${{ matrix.k }}-${{ hashFiles(format('asr/app_terms/{0}.txt', matrix.text)) }}
       - if: steps.c.outputs.cache-hit != 'true'
         run: |
           pip install -q numpy

@@ -64,14 +64,12 @@ def voice(out: str, shard: str):
 
 
 def policies(url: str = 'http://127.0.0.1:50021'):
-    from asr.ja_kana import STYLES
     from asr.ja_terms import VOICES, VOICES_B, VOICES_D
-    uses = {'部品の練習': STYLES, '確かめ': (*VOICES, *VOICES_B, *VOICES_D, *VOICES_E)}
+    used = {*VOICES, *VOICES_B, *VOICES_D, *VOICES_E}
     for who in json.load(urllib.request.urlopen(url + '/speakers')):
-        styles = {s['id'] for s in who['styles']}
-        if used := [name for name, ids in uses.items() if styles & set(ids)]:
+        if styles := sorted(used & {s['id'] for s in who['styles']}):
             info = json.load(urllib.request.urlopen(f"{url}/speaker_info?speaker_uuid={who['speaker_uuid']}"))
-            print(f"### {who['name']}（{'、'.join(used)}: {sorted(styles & set(sum(uses.values(), ())))}）\n{info['policy'].strip()}\n")
+            print(f"### {who['name']}（{styles}）\n{info['policy'].strip()}\n")
 
 
 def hear(voice: str, out: str, reader: str, statistics: str, ev: str, shard: str):

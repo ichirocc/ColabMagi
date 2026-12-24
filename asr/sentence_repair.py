@@ -30,7 +30,8 @@ LOWEST = -28.0           # 字の確からしさの差を見る下の限り。�
 HEARD = -14.0            # 音の部品が用語を見つけたとみなす点
 SUBJECTS, AROUND = 1 << 16, 1 << 12      # まわりの言葉の表の大きさ。2 文字の並びは多すぎるので、番号に直して、同じ番号のものはまとめて数える
 SURE = 30.0              # まわりの言葉の点の限り
-OPPOSITE = {'健側': '患側', '患側': '健側'}      # 音が近くて、意味が反対の用語
+# 音が近くて、意味が反対の用語（健康な側とまひの側、座る・寝る・立つ）
+OPPOSITE = {w: [x for x in group if x != w] for group in (('健側', '患側'), ('座位', '臥位', '立位')) for w in group}
 AGREED = 0.0             # 音だけの直しも同じ用語にするときの線。ふつうの線（決まりの line）より低い。片方だけが迷う所で、書けていた用語を落とさないため
 LEAD = 1.5               # 反対の用語より、これだけ点が高いときだけ直す。逆の側を書くより、直さないほうがよい
 # 「更衣」は、動詞・「その」・漢字のすぐあとには来ない（叩く行為、その行為、不潔行為）。来てもよい言葉は SOON
@@ -276,8 +277,8 @@ class SentenceTerms(SoundTerms):
         """候補（places の答え）に重みを掛け、線以上のものを、点の高い順に直す。"""
         found, judged = [], [(k, a, z, x, float(self.weights @ np.array(x, float) + self.const)) for k, a, z, x in near]
         for k, a, z, x, score in judged:
-            other = OPPOSITE.get(self.terms[k][0])
-            doubted = other and any(self.terms[j][0] == other and p < z and a < q and rival > score - LEAD for j, p, q, _, rival in judged)
+            others = OPPOSITE.get(self.terms[k][0], ())
+            doubted = any(self.terms[j][0] in others and p < z and a < q and rival > score - LEAD for j, p, q, _, rival in judged)
             line = min(AGREED, self.line) if self.total(k, *x[:2], *x[3:5]) >= THETA else self.line
             if score >= line and not doubted and not is_action(plain[:a], self.terms[k][0]):
                 found.append((score, k, a, z, (plain[a:z], self.terms[k][0], score, bool(x[NAMES.index('found_by_reader')]))))

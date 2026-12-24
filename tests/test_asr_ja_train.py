@@ -50,13 +50,13 @@ def test_terms_are_read_as_they_should_be():
 
 
 def test_no_sentence_of_the_check_is_learnt():
-    from asr.ja_context import staff
+    from asr.ja_data import own_sentences
     from asr.ja_terms import HERE, MARK, SETS, sentences
     check = {r[0] for k in SETS for r in sentences(k)}
     for f in ('read_aloud', 'read_aloud_2'):
         check |= {MARK.sub(lambda m: m[2].split('/')[0], l.rstrip('\n').split('\t')[-1]) for l in open(f'{HERE}/app_context/{f}.tsv', encoding='utf-8') if l[0] != '#'}
     assert len(check) > 500 and '朝の更衣は、ご自分でできました。' in check
-    assert not check & set(staff())
+    assert not check & set(own_sentences())
 
 
 def test_japanese_labels_are_left_as_written(tmp_path):

@@ -28,7 +28,7 @@ import numpy as np
 from asr.ja_context import staff
 from asr.ja_compare import get, mix, rms
 from asr.ja_kana import FLEURS, din, open_texts
-from asr.ja_terms import HERE, MARK
+from asr.ja_terms import HERE, MARK, SETS, sentences
 from asr.prep_data import SR, ShardWriter, h01, write_jsonl
 
 CROWD = 200              # 後ろで話す人の声に使う録音の数
@@ -48,6 +48,12 @@ def readings() -> list[tuple[str, str]]:
         if l[0] != '#' and len(c) > 1:
             out.setdefault(c[0], c[1])
     return sorted(out.items(), key=lambda x: -len(x[0]))
+
+
+def own_sentences() -> list[str]:
+    """自作の介護の文。確かめに使う文と、用語のまわりが似ているもの（staff が外す）と、用語の無い文でも同じものは外す。"""
+    exams = {s for name in SETS for s, _, _ in sentences(name)}
+    return [s for s in staff() if s not in exams and not LETTERS.search(s)]
 
 
 def marked(text: str, terms: list[tuple[str, str]]) -> str:
@@ -108,7 +114,7 @@ def build(out: str, limit: int = 0) -> dict:
     print('人の声', len(real), '本', round(time.time() - t0), '秒', flush=True)
 
     voice, terms, tts = OpenVoice(), readings(), []
-    care = [s for s in staff() if not LETTERS.search(s)]
+    care = own_sentences()
     talk = [r['raw'] for r in open_texts() if r['set'] == 'talk' and not LETTERS.search(r['raw'])]
     if limit:
         care, talk = care[:limit], talk[:limit]

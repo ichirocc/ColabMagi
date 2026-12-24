@@ -294,6 +294,7 @@ def prepare() -> None:
         if not os.path.exists(os.path.join(out, 'opus_cache')):
             os.symlink(os.path.join(TMP, 'opus_cache'), os.path.join(out, 'opus_cache'))
         P.prepare_reboot_v1_data(WORK, os.path.join(TMP, 'x'), out)
+        subprocess.run([sys.executable, os.path.join(ROOT, 'runner', 'similar.py'), WORK, out], check=True)
     with open(mark, 'w', encoding='utf-8') as f:
         f.write(turn)
     log(f'学習データを作りました {time.time() - t0:.0f} 秒')

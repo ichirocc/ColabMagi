@@ -1,6 +1,7 @@
 """用語を文と音で直す仕組み（asr/sentence_repair.py）に学ばせる 2 つ、音をかなで読む部品と、手がかりの重みを作る。材料は asr/ja_kana.py。
 
   python -m asr.sentence_learn reader  --out r.npz DIR…                                      部品。材料は learn と open/talk（CPU で 15 分ほど）
+                                                                                             --start 前の.npz なら、できている部品に続けて学ばせる（声を足すとき。数分）
   python -m asr.sentence_learn numbers --out n0.json --reader r.npz --statistics u30.bin --shard 0/4 DIR…
                                                                                              音ごとの、直す候補と手がかり。材料は open/rule と、確かめ用の組
   python -m asr.sentence_learn rule    --out rule.tsv --reader r.npz --statistics u30.bin n*.json     重み（open/rule の手がかりから）
@@ -40,7 +41,8 @@ def material(dirs: list[str]):
         scale = np.load(d + '/scale.npy') if os.path.exists(d + '/scale.npy') else None
         tables.append((np.load(d + '/h.npy', mmap_mode='r'), scale))
         for r in json.load(open(d + '/rows.json', encoding='utf-8')):
-            name = f"{'機械の声' if r['kind'] == 'open' else '人の声'} {'雑音' if r['snr'] else '静か'}"
+            who = {'open': '機械の声', 'own': '利用者の声'}.get(r['kind'], '人の声')
+            name = f"{who} {'雑音' if r['snr'] else '静か'}"
             rows.append((q, r['at'], r['frames'], MORA.findall(r['kana']), name, r['id']))
     return tables, rows
 
@@ -51,7 +53,7 @@ def parts(mora: str) -> tuple[str, str]:
     return (p[:-1], p[-1]) if p[-1:] in tuple('aiɯeo') else (mora, '')
 
 
-def reader(out: str, dirs: list[str], seconds: float, hidden: int = HIDDEN):
+def reader(out: str, dirs: list[str], seconds: float, hidden: int = HIDDEN, start: str | None = None):
     import torch
     import torch.nn.functional as F
     from torch import nn
@@ -59,7 +61,9 @@ def reader(out: str, dirs: list[str], seconds: float, hidden: int = HIDDEN):
     tables, rows = material(dirs)
     count = collections.Counter(m for r in rows for m in r[3])
     needed = {m for line in open(HERE + '/app_terms/sound_terms.tsv', encoding='utf-8') if line.strip() and line[0] != '#' for m in MORA.findall(sound(kata(line.split('\t')[1])))}
-    units = sorted({m for m, n in count.items() if n >= SEEN} | needed)
+    before = np.load(start) if start else None
+    units = before['units'][1:].tolist() if start else sorted({m for m, n in count.items() if n >= SEEN} | needed)
+    hidden = len(before['ab']) if start else hidden
     ids = {m: i + 1 for i, m in enumerate(units)}
     rows = [(*r[:3], [ids.get(m, ids.get(m[0])) for m in r[3] if m in ids or m[0] in ids], *r[4:]) for r in rows]
     rows = [r for r in rows if 0 < len(r[3]) < 1.8 * r[2]]
@@ -73,7 +77,7 @@ def reader(out: str, dirs: list[str], seconds: float, hidden: int = HIDDEN):
         return x if scale is None else x * scale
 
     some = np.concatenate([numbers(r) for r in random.sample(rows, min(800, len(rows)))])
-    mu, sd = torch.tensor(some.mean(0)), torch.tensor(some.std(0) + 1e-4)
+    mu, sd = (torch.tensor(before[k]) for k in ('mu', 'sd')) if start else (torch.tensor(some.mean(0)), torch.tensor(some.std(0) + 1e-4))
     heads, vowels = (sorted({parts(m)[i] for m in units}) for i in (0, 1))
 
     class Net(nn.Module):
@@ -128,14 +132,21 @@ def reader(out: str, dirs: list[str], seconds: float, hidden: int = HIDDEN):
         return '、'.join(f'{k} {100 * wrong[k] / n[k]:.2f}%' for k in sorted(n))
 
     net = Net()
-    opt = torch.optim.AdamW([{'params': [p for n, p in net.named_parameters() if n != 'own'], 'weight_decay': .01}, {'params': [net.own], 'weight_decay': .3}], lr=2e-3)
+    if start:                                                       # 前の部品の拍の重みは、もう 1 つの数にまとまっている。その拍だけの分として受け取る
+        with torch.no_grad():
+            for p, k in ((net.a.weight, 'aw'), (net.a.bias, 'ab'), (net.c.weight, 'cw'), (net.c.bias, 'cb'), (net.bias, 'ob')):
+                p.copy_(torch.tensor(before[k]))
+            net.nothing.copy_(torch.tensor(before['ow'][:, :1])), net.own.copy_(torch.tensor(before['ow'][:, 1:])), net.head.zero_(), net.vowel.zero_()
+        print('始め 拍の読みまちがい', misread(), flush=True)
+    best, own = (3e-4, .01) if start else (3e-3, .3)                 # 学ぶ速さと、その拍だけの分をどれだけ小さく保つか
+    opt = torch.optim.AdamW([{'params': [p for n, p in net.named_parameters() if n != 'own'], 'weight_decay': .01}, {'params': [net.own], 'weight_decay': own}], lr=best)
     begun, step, turn = time.time(), 0, 0
     while time.time() - begun < seconds:
         turn, total, todo = turn + 1, 0.0, batches(rows)
         for b in todo:
             done = min(1, (time.time() - begun) / seconds)
             for g in opt.param_groups:
-                g['lr'] = 3e-3 * min(step / 60, 1) * (.5 + .5 * math.cos(math.pi * done)) + 1e-6
+                g['lr'] = best * min(step / 60, 1) * (.5 + .5 * math.cos(math.pi * done)) + 1e-6
             x, long = load(b)
             loss = F.ctc_loss(net(x).transpose(0, 1), torch.tensor([u for r in b for u in r[3]]), long, torch.tensor([len(r[3]) for r in b]), zero_infinity=True)
             opt.zero_grad()
@@ -248,6 +259,7 @@ def main():
         if cmd == 'reader':
             p.add_argument('--seconds', type=float, default=900)
             p.add_argument('--hidden', type=int, default=HIDDEN)
+            p.add_argument('--start')
         else:
             p.add_argument('--reader', required=True)
             p.add_argument('--statistics', required=True)
@@ -258,7 +270,7 @@ def main():
             p.add_argument('--lines', default=str(LINE))
     a = ap.parse_args()
     if a.cmd == 'reader':
-        reader(a.out, a.paths, a.seconds, a.hidden)
+        reader(a.out, a.paths, a.seconds, a.hidden, a.start)
     elif a.cmd == 'numbers':
         candidates(a.out, a.paths, a.reader, a.statistics, a.shard)
     elif a.cmd == 'rule':

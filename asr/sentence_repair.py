@@ -18,7 +18,7 @@ import unicodedata
 import numpy as np
 
 from asr.ja_terms import kata, sound
-from asr.sound_repair import FAR, SMALL, SoundTerms, is_kana, lengthened, phonemes, rows, skip, swap
+from asr.sound_repair import THETA, FAR, SMALL, SoundTerms, is_kana, lengthened, phonemes, rows, skip, swap
 
 RULE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'app_context', 'sentence_rule.tsv')
 # 手がかりの名前。重みの並びは numbers() の並びと同じ
@@ -31,6 +31,7 @@ HEARD = -14.0            # 音の部品が用語を見つけたとみなす点
 SUBJECTS, AROUND = 1 << 16, 1 << 12      # まわりの言葉の表の大きさ。2 文字の並びは多すぎるので、番号に直して、同じ番号のものはまとめて数える
 SURE = 30.0              # まわりの言葉の点の限り
 OPPOSITE = {'健側': '患側', '患側': '健側'}      # 音が近くて、意味が反対の用語
+AGREED = 0.0             # 音だけの直しも同じ用語にするときの線。ふつうの線（決まりの line）より低い。片方だけが迷う所で、書けていた用語を落とさないため
 LEAD = 1.5               # 反対の用語より、これだけ点が高いときだけ直す。逆の側を書くより、直さないほうがよい
 STOPS = ' 、。?!？！'
 MORA = re.compile('[ァ-ヴー][ャュョァィゥェォヮ]?')
@@ -269,7 +270,8 @@ class SentenceTerms(SoundTerms):
         for k, a, z, x, score in judged:
             other = OPPOSITE.get(self.terms[k][0])
             doubted = other and any(self.terms[j][0] == other and p < z and a < q and rival > score - LEAD for j, p, q, _, rival in judged)
-            if score >= self.line and not doubted:
+            line = min(AGREED, self.line) if self.total(k, *x[:2], *x[3:5]) >= THETA else self.line
+            if score >= line and not doubted:
                 found.append((score, k, a, z, (plain[a:z], self.terms[k][0], score, bool(x[NAMES.index('found_by_reader')]))))
         kept = []
         for w in [*keep, *(t[0] for t in self.terms)] if found else ():

@@ -5,6 +5,7 @@ import pytest
 
 np = pytest.importorskip('numpy')
 
+from asr import sentence_learn      # noqa: E402
 from asr.sentence_learn import fit, letter, material, parts, said      # noqa: E402
 
 
@@ -40,3 +41,22 @@ def test_weights_follow_what_was_said():
     const, w = fit(rows, ['体交'])
     assert said('体交', rows[0]) and not said('体交', rows[1])
     assert w[0] > 1 and abs(w[1]) < .5 and abs(const) < 1
+
+
+def test_a_finished_reader_goes_on_learning(tmp_path, capsys):
+    """続けて学ばせると、前の部品と同じ拍の表で、前の読み方から始まる。"""
+    pytest.importorskip('torch')
+    rows, at = [], 0
+    for i in range(60):
+        rows.append({'id': f's{i}', 'kind': 'own', 'snr': None, 'kana': 'カナ', 'at': at, 'frames': 6})
+        at += 6
+    h = np.random.default_rng(0).standard_normal((at, 1024)).astype(np.float32)
+    np.save(tmp_path / 'h.npy', h)
+    (tmp_path / 'rows.json').write_text(json.dumps(rows), encoding='utf-8')
+    a, b = str(tmp_path / 'a.npz'), str(tmp_path / 'b.npz')
+    sentence_learn.reader(a, [str(tmp_path)], .5, hidden=8)
+    last = capsys.readouterr().out.strip().splitlines()[-1].split('読みまちがい ')[1]
+    sentence_learn.reader(b, [str(tmp_path)], 0, start=a)
+    assert f'始め 拍の読みまちがい {last}' in capsys.readouterr().out
+    a, b = np.load(a), np.load(b)
+    assert a['units'].tolist() == b['units'].tolist() and all(np.allclose(a[k], b[k]) for k in a.files if k != 'units')

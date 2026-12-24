@@ -33,10 +33,10 @@ EVERYDAY = {'a04': '仕様', 'a11': '異常', 'b11': '以上', 'a18': '白線', 
             'a40': '一人', 'b40': '点灯', 'a45': '残業', 'b45': '義理'}
 
 
-def items() -> list[dict]:
-    """[{id, half: tune か check, kind, text: 書いた文, marked: 読みの印つきの文}]"""
+def items(name: str = 'read_aloud.tsv') -> list[dict]:
+    """1 回目の文（2 回目は read_aloud_2.tsv）。[{id, half: tune か check, kind, text: 書いた文, marked: 読みの印つきの文}]"""
     out = []
-    for line in open(f'{HERE}/app_context/read_aloud.tsv', encoding='utf-8'):
+    for line in open(f'{HERE}/app_context/{name}', encoding='utf-8'):
         if line.strip() and line[0] != '#':
             i, half, kind, marked = line.rstrip('\n').split('\t')
             out.append({'id': i, 'half': half, 'kind': kind, 'text': RUBY.sub(r'\1', marked), 'marked': marked})

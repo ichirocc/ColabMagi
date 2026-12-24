@@ -80,12 +80,23 @@ def test_the_sentence_decides(make, name):
 def test_the_opposite_side_needs_a_lead(make):
     """健側と患側は、もう一方よりはっきり点が高いときだけ書く。"""
     terms = make(-8, gap=1)
-    terms.terms = [('健側',), ('患側',)]
+    terms.terms, terms.later = [('健側', None, 4, 0.0), ('患側', None, 4, 0.0)], [True, True]
 
     def sides(healthy, affected):
         return terms.choose('縁側から', [(k, 0, 2, [gap, *[0] * (len(NAMES) - 1)]) for k, gap in enumerate((healthy, affected))])[0]
     assert (sides(-2, -4), sides(-4, -2)) == ('健側から', '患側から')
     assert sides(-2, -3) == sides(-3, -2) == '縁側から'
+
+
+def test_both_ways_agree(make):
+    """音だけの直しも同じ用語にするときは、低い線で直す。"""
+    terms = make(9, letters=.25)                                                          # 「軟便」の点は .5
+    near = [(0, 0, 2, [-6.0, .1, 0, 0, 0, 2, *[0] * (len(NAMES) - 6)])]
+    assert terms.choose('顔面が', near)[0] == '軟便が'
+    near[0][3][0] = -15.0                                                                 # 音だけの直しは、-16 に届かない
+    assert terms.choose('顔面が', near)[0] == '顔面が'
+    near[0][3][0], terms.later[0] = -6.0, True                                            # 音だけの直しが使わない行
+    assert terms.choose('顔面が', near)[0] == '顔面が'
 
 
 def test_words_beside(make):

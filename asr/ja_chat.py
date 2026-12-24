@@ -99,9 +99,9 @@ def hear(out: str, ev: str):
     import soundfile as sf
 
     from asr.ja_compare import Parakeet, fit, mix, rms
-    from asr.sound_repair import SoundTerms
+    from asr.sound_repair import SoundTerms, one_reading
     model, rows = Parakeet(), json.load(open(out + '/rows.json', encoding='utf-8'))
-    terms, tmp = SoundTerms(model.vocab), out + '/heard.wav'
+    terms, tmp = SoundTerms(model.vocab, one_reading()), out + '/heard.wav'
     cafe = [sf.read(p, dtype='float32')[0] for p in sorted(glob.glob(ev + '/wav/noise_cafe_*.wav'))]
     for r in rows:
         x = sf.read(f"{out}/{r['id']}.wav", dtype='float32')[0]

@@ -4,7 +4,7 @@
 name: TPU の学習に並ぶ（Kaggle）
 on:
   push:
-    branches: ['claude/**']
+    branches: ['claude/project-thread-uqmpqm']   # ほかの枝が main を取り込んだときに、勝手に始まらないように
     paths: ['tools/tpu_queue.json']
 concurrency: magi-tpu-queue
 permissions:

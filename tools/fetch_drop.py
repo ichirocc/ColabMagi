@@ -30,7 +30,7 @@ sys.path.insert(0, os.path.join(HERE, '..', 'runner'))
 import colab_lock  # noqa: E402
 import store  # noqa: E402
 
-MAX_TOTAL = 40_000_000  # 暗号文はブランチに一時的に載せるので、大きくしすぎない
+MAX_TOTAL = 62_000_000  # 暗号文はブランチに一時的に載せるので、大きくしすぎない（学習の実験の重み 1 つ = 59 MB が入る大きさ。GitHub の 1 ファイルの上限は 100 MB）
 LISTING = '_listing.tsv'
 
 

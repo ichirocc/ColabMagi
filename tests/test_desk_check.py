@@ -8,6 +8,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'pipeline'))
 sys.path.insert(0, os.path.join(ROOT, 'runner'))
+import hashlib  # noqa: E402
 import importlib  # noqa: E402
 
 import pytest  # noqa: E402
@@ -167,8 +168,13 @@ def test_store_roundtrip_keeps_mtimes_and_guards_production(tmp_path, monkeypatc
     assert m['pending_promotion/personal_lora.gguf'] == b'v2'
     assert m['adapter_reboot_v1/adapter_model.safetensors'] == b'v2'
 
+    # 承認されたファイルと違えば、反映しない
+    with pytest.raises(RuntimeError, match='承認されていない候補'):
+        store.promote(str(tmp_path / 'w3' / 'work'), 'promote', approved='0' * 64)
+    assert _members(remote / store.PACK)['personal_lora.gguf'] == b'v1'
+
     # 承認 → 本番に反映、pending は消える
-    store.promote(str(tmp_path / 'w2' / 'work'), 'promote')
+    store.promote(str(tmp_path / 'w2' / 'work'), 'promote', approved=hashlib.sha256(b'v2').hexdigest())
     m = _members(remote / store.PACK)
     assert m['personal_lora.gguf'] == b'v2'
     assert not any(k.startswith('pending_promotion/') for k in m)

@@ -10,7 +10,7 @@
 name: 昇格の判定（最後のまとめだけやり直す）
 on:
   push:
-    branches: ['claude/**']
+    branches: ['claude/project-thread-uqmpqm']   # ほかの枝が main を取り込んだときに、勝手に始まらないように
     paths: ['tools/gate_again.json']
 permissions:
   contents: read

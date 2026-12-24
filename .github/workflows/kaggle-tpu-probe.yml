@@ -9,7 +9,7 @@ on:
         type: boolean
         default: false
   push:  # 既定ブランチ以外では workflow_dispatch だけだと登録されないため。作業ブランチで tpu_probe.py を変えた push で動く（main に入れただけでは動かない）
-    branches: ['claude/**']
+    branches: ['claude/project-thread-uqmpqm']   # ほかの枝が main を取り込んだときに、勝手に始まらないように
     paths: ['runner/tpu_probe.py']
 concurrency: magi-tpu
 permissions:

@@ -4,13 +4,14 @@
 #   part = 名前 なら、draw_sources.jsonl のうち part がその名前の行だけを訳す（1 度の送りで、条件の違う 2 つの測定ができる）
 #   条件は「モデル-追加学習-プロンプト」: モデル f16（圧縮なし）/ q4km（アプリと同じ）、
 #   追加学習 lora（本番）/ cand（直近のラウンドの候補）/ phase（Phase 1 だけ終えた時点）/ none（なし）/ lora70・cand70（強さ 0.70 倍）/ mix25（候補 25% ＋ 本番 75%）/ try_a1（保管場所の adapter_try_a1.safetensors）、
+#   try_a1x70（try_a1 を 70%、残りを本番）
 #   プロンプト train / app / app_hist
 # 公開リポジトリなので、問題文と訳は出さない: 入力は秘密の値で暗号化してキャッシュに、訳は公開鍵で暗号化して成果物に置く。
 #   点は手元で tools/phone_gap_cpu.py report で出す
 name: スマホの形での精度を測る（CPU）
 on:
   push:
-    branches: ['claude/**']
+    branches: ['claude/project-thread-uqmpqm']   # ほかの枝が main を取り込んだときに、勝手に始まらないように
     paths: ['tools/phone_gap_run.json']
 concurrency:
   group: phone-gap-${{ github.sha }}
@@ -77,7 +78,7 @@ jobs:
           PYTHONPATH="$V/gguf-py" python "$V/convert_hf_to_gguf.py" /tmp/hf --outtype f16 --outfile /tmp/pg/f16.gguf 2>&1 | tail -2
           curl -fsSL --retry 5 -o /tmp/pg/q4km.gguf "https://huggingface.co/$MODEL-GGUF/resolve/$GGUF_REV/plamo-3-translate-0.8b-Q4_K_M.gguf"
           PYTHONPATH="$V/gguf-py" python "$V/convert_lora_to_gguf.py" "$W/adapter_reboot_v2_phase1" --base /tmp/hf --outtype f16 --outfile "$W/phase1.gguf" > /dev/null 2>&1
-          for t in $(python -c "import json; print(*sorted({c.split('-')[1] for c in json.load(open('tools/phone_gap_run.json'))['conds'] if c.split('-')[1].startswith('try_')}))"); do
+          for t in $(python -c "import json, re; print(*sorted({re.sub(r'x\d\d$', '', c.split('-')[1]) for c in json.load(open('tools/phone_gap_run.json'))['conds'] if c.split('-')[1].startswith('try_')}))"); do
             mkdir -p "/tmp/try/$t" && cp "$W/adapter_$t.safetensors" "/tmp/try/$t/adapter_model.safetensors" && cp "$W/adapter_production_current/adapter_config.json" "/tmp/try/$t/"
             PYTHONPATH="$V/gguf-py" python "$V/convert_lora_to_gguf.py" "/tmp/try/$t" --base /tmp/hf --outtype f16 --outfile "$W/$t.gguf" > /dev/null 2>&1; done
           rm -rf "$W/adapter_reboot_v2_phase1" "$W"/adapter_try_* "$W/adapter_production_current"
@@ -95,7 +96,7 @@ jobs:
     timeout-minutes: 300
     strategy:
       fail-fast: false
-      max-parallel: 18
+      max-parallel: 9
       matrix: ${{ fromJSON(needs.prep.outputs.matrix) }}
     name: ${{ matrix.cond }} ${{ matrix.i }}
     steps:
@@ -130,7 +131,7 @@ jobs:
           mkdir -p /tmp/w && openssl enc -d -aes-256-cbc -pbkdf2 -iter 300000 -pass env:KAGGLE_API_TOKEN -in /tmp/pg/in.enc | tar -xz -C /tmp/w
           P=/tmp/w/personal_lora.gguf; C=/tmp/w/personal_lora_reboot_v2.gguf; N="${LORA//[a-z]/}"
           L=none; case "$LORA" in lora*) L=$P;; cand*) L=$C;; phase*) L=/tmp/w/phase1.gguf;; try_*) L="/tmp/w/$LORA.gguf";; esac
-          case "$LORA" in try_*) ;; mix*) L="$P@0.$(printf %02d $((100 - 10#$N)))+$C@0.$N";; *[0-9]) L="$L@0.$N";; esac
+          case "$LORA" in try_*x[0-9][0-9]) M="${LORA: -2}"; L="/tmp/w/${LORA%x*}.gguf@0.$M+$P@0.$(printf %02d $((100 - 10#$M)))";; try_*) ;; mix*) L="$P@0.$(printf %02d $((100 - 10#$N)))+$C@0.$N";; *[0-9]) L="$L@0.$N";; esac
           ARGS=$(python -c "import json; r = json.load(open('tools/phone_gap_run.json')); print(' '.join(f'{k}={v}' for k, v in r['sizes'].items()), f\"n={r['draws']}\" if r.get('draws') else '', f\"part={r['part']}\" if r.get('part') else '', '$I/' + str(r['shards']))")
           grep -m1 'model name' /proc/cpuinfo
           python tools/phone_gap_cpu.py gen /tmp/w "/tmp/pg/$MODEL_FILE.gguf" "$L" "$FORM" "/tmp/out.jsonl" $ARGS

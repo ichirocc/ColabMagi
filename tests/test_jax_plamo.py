@@ -271,11 +271,33 @@ def test_scores_of_finished_runs_are_given_again(tmp_path, monkeypatch):
                 (tmp_path / rid / f"preds_{ph}{f'_{i}' if i else ''}.json").write_text(json.dumps({n: same(y)}))
         (tmp_path / rid / 'result.json').write_text(json.dumps({'run': {'id': rid, 'variants': [{'name': n} for n in list(stages.values())[-1]]}, 'ref': {},
                                                                 'result': {ph: {n: {'score': 9.0} for n in names} for ph, names in stages.items()}}))
+    (tmp_path / 'c').mkdir()   # 問題を増やす前の run: 訳の数が合わないので、点はそのまま
+    (tmp_path / 'c' / 'preds_p1.json').write_text(json.dumps({'w': same(bad[:3])}))
+    (tmp_path / 'c' / 'result.json').write_text(json.dumps({'run': {'id': 'c', 'variants': [{'name': 'w'}]}, 'ref': {}, 'result': {'p1': {'w': {'score': -7.0}}}}))
     s.regrade()
+    assert T.ranking(['c'])[0][0] == -7.0
     got = T.ranking(['a', 'b'])
     assert [(r, v['name']) for _, r, v in got] == [('a', 'x'), ('b', 'z'), ('b', 'y')] and got[0][0] == got[1][0] > 0 > got[2][0]
     x = json.loads((tmp_path / 'a' / 'result.json').read_text())
     assert list(x['result']) == ['p1', 'cpo'] and x['graded'] == 2
+
+
+def test_more_lost_numbers_than_production_cost_points(tmp_path, monkeypatch):
+    """数字落ちが本番より多い条件は、ほかが良くても順位を下げる。前の付け方の点は、問題が同じなら、引くだけで直す（何度直しても同じ）。"""
+    monkeypatch.setattr(T, 'OUT', str(tmp_path))
+    s, ref = T.Session.__new__(T.Session), {f: {'mean': {'app': 50.0}, 'fatal': 20} for f in ('train', 'app')}
+    out = s.show({'a': {f: {'mean': {'app': 52.0}, 'fatal': 34, 'right': 0} for f in ref}, 'b': {f: {'mean': {'app': 51.0}, 'fatal': n, 'right': 0} for f, n in (('train', 10), ('app', 22))}}, ref)
+    assert (out['a']['plain'], out['a']['score']) == (2.0, 0.6) and (out['b']['plain'], out['b']['score']) == (1.0, 0.9)
+    s.clean = [1, 2]
+    for rid, r in out.items():
+        (tmp_path / rid).mkdir()
+        old = {**{k: v for k, v in r.items() if k != 'plain'}, 'score': r['plain']}
+        (tmp_path / rid / 'result.json').write_text(json.dumps({'run': {'id': rid, 'variants': [{'name': 'x'}]}, 'ref': {'production': ref}, 'graded': 2, 'result': {'cpo': {'x': old}}}))
+    assert [r for _, r, _ in T.ranking(['a', 'b'])] == ['a', 'b']
+    for _ in range(2):
+        s.regrade()
+        assert [(p, r) for p, r, _ in T.ranking(['a', 'b'])] == [(0.9, 'b'), (0.6, 'a')] and T.ranking(['a', 'b'], 'plain')[0][:2] == (2.0, 'a')
+    assert T.resolve({'id': 'k', 'by': 'plain', 'from_best': ['a', 'b'], 'variants': [{'name': 'n', 'init': '@best'}]})['variants'][0]['init'] == 'a/x'
 
 
 def test_saving_memory_does_not_change_the_training():
@@ -489,6 +511,105 @@ def test_pairs_with_a_mistake_of_today_come_first():
     got = [(r['source'], r['chosen'], r['rejected']) for r in s.ranked(drawn, how)]
     assert got == [('b', '良', '並'), ('a', '良', '遠')]   # いまの訳の誤りが先。遠い訳は同じ数まで、差の大きいものから
     assert len(s.ranked(drawn, {**how, 'far': 2})) == 3 and len(s.ranked(drawn, {**how, 'most': 1})) == 1
+
+
+def test_numbers_stay_in_digits():
+    w = T.written
+    assert w('ne', '2時間のスピーチ', 'दुई घण्टाको भाषण') == ('2 घण्टाको भाषण', 'दुई घण्टाको भाषण')      # いまの訳が言葉 → 数字に直したものが正
+    assert w('ne', '2時間のスピーチ', '२ घण्टाको भाषण') == ('२ घण्टाको भाषण', 'दुई घण्टाको भाषण')          # いまの訳が数字 → 言葉に変えたものが誤
+    assert w('vi', '史上5回目', 'lần thứ năm trong lịch sử') == ('lần thứ 5 trong lịch sử', 'lần thứ năm trong lịch sử')
+    assert w('vi', '5人いました', 'năm ngoái có người') is None and w('vi', '3人で火曜日に', 'thứ ba') is None  # 去年の năm、火曜日の thứ ba は数字ではない
+    assert w('ja', '2 người lúc 3 giờ', '二人で3時に') == ('2人で3時に', '二人で3時に')
+    assert w('ja', 'lúc 3 giờ', 'おやつの時間に') is None and w('ne', '3時と4時', 'तीन बजे') is None           # 落ちている数があれば使わない
+    assert w('ja', '37.5 độ', '37.5度') is None and w('ja', '1 lần', '一緒に') is None
+
+
+def test_digit_pairs_take_the_mistakes_of_today_first():
+    import reboot_v2_pipeline as P
+    s = T.Session.__new__(T.Session)
+    s.P, s.cfg, s.run = P, {}, {}
+    row = lambda k: {'src_lang': 'ja', 'tgt_lang': 'vi', 'source': k}
+    hy = lambda y: [(y, 50.0, 1.0, False), ('別の訳', 40.0, 2.0, False)]
+    drawn = [(row('2人います'), hy('Có 2 người.')), (row('3人います'), hy('Có ba người.')), (row('人がいます'), hy('Có người.')), (row('4人います'), hy('Có người.')), (row('空'), [])]
+    got = [(r['chosen'], r['rejected'], r['domain']) for r in s.digit_pairs(drawn, 9)]
+    assert got == [('Có 3 người.', 'Có ba người.', 'rank_digits'), ('Có 2 người.', 'Có hai người.', 'rank_digits')]
+    assert len(s.digit_pairs(drawn, 1)) == 1 and len(s.ranked(drawn, {**T.RANK, 'gap': 9, 'digits': 9})) == 2 and s.ranked(drawn, {**T.RANK, 'gap': 9}) == []
+
+
+def test_the_app_path_teaches_the_plain_sentence(tmp_path, monkeypatch):
+    """アプリの言い換えとヒントで良くなった訳は、ヒントを付けた形と、話したままの文の両方の手本になる。"""
+    import reboot_v2_pipeline as P
+    monkeypatch.setattr(T, 'WORK', str(tmp_path))
+    rows = [{'src_lang': 'vi', 'tgt_lang': 'ja', 'source': 'Phụ em với', 'read': 'Giúp em với', 'glossary': [['Giúp em', '私を手伝って']], 'target': '私を手伝ってください。'},
+            {'src_lang': 'vi', 'tgt_lang': 'ja', 'source': 'Bác há miệng ra ạ', 'read': 'Bác hãy há miệng ra ạ', 'glossary': [], 'target': ''},
+            {'src_lang': 'vi', 'tgt_lang': 'ja', 'source': 'Xin chào', 'read': 'Xin chào.', 'glossary': [], 'target': ''}]
+    (tmp_path / T.HINTED).write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in rows), encoding='utf-8')
+    asked = []
+
+    def answer(lora, ps, draw=None):
+        asked.append((draw is not None, ps))
+        return ['こんにちは。' if 'Xin chào' in p else '口を開けてください。' if 'hãy há' in p else '口を開けています。' if 'há miệng' in p else '妹さんと。' if 'Phụ em' in p else
+                ('手伝ってください。' if draw is None else '私を手伝ってください。') for p in ps]
+    s = T.Session.__new__(T.Session)
+    s.P, s.cfg, s.run, s.enc, s.translate_all = P, {}, {}, T.Encoder(P, None, []), answer
+    s.judge = lambda trios: [{'私を手伝ってください。': 0.0, '手伝ってください。': 2.0}.get(y, 9.0) for _, y, _ in trios]
+    got = s.helped({}, 'app', {**T.HELPED, 'n': 2})
+    assert [(r['domain'], r['source'], r['chosen'], r['rejected']) for r in got] == [
+        ('helped_told', 'Giúp em với', '私を手伝ってください。', '手伝ってください。'),
+        ('helped_plain', 'Phụ em với', '私を手伝ってください。', '妹さんと。'),
+        ('helped_plain', 'Bác há miệng ra ạ', '口を開けてください。', '口を開けています。')]
+    assert got[0]['told'] and got[0]['glossary'] and 'told' not in got[1]
+    assert [d for d, _ in asked] == [False, False, True] and not any('glossary' in p for p in asked[0][1]) and 'Giúp em<|plamo:item|>私を手伝って' in ''.join(asked[1][1])
+    assert all('form<|plamo:val|>polite' in p for _, ps in asked for p in ps)
+    assert [r['domain'] for r in s.helped({}, 'app', {**T.HELPED, 'n': 2, 'told': False})] == ['helped_plain'] * 2
+    # 言葉の授業: ヒントを付けると言葉が出て、付けないと出ない文だけ。src の数には入らない
+    sound = {'hinted': {'セミ': 'Con ve sầu đang kêu.', 'カエル': 'Có con ếch.', 'トンボ': 'Có con bọ.'}, 'plain': {'セミ': 'Con sâu bướm đang kêu.', 'カエル': 'Có con ếch ạ.', 'トンボ': 'Có con ong.'}}
+    word = [{'src_lang': 'ja', 'tgt_lang': 'vi', 'source': f'{w}がいます。', 'read': f'{w}がいます。', 'glossary': [[w, v]], 'target': '', 'word': v} for w, v in (('セミ', 'con ve sầu'), ('カエル', 'con ếch'), ('トンボ', 'con chuồn chuồn'))]
+    (tmp_path / T.HINTED).write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in word), encoding='utf-8')
+    s.translate_all = lambda lora, ps, draw=None: [next(v for k, v in sound['hinted' if '<|plamo:item|>' in p else 'plain'].items() if k in p) for p in ps]
+    assert [(r['domain'], r['chosen'], r['rejected']) for r in s.helped({}, 'app', {**T.HELPED, 'src': 0})] == [('helped_word', 'Con ve sầu đang kêu.', 'Con sâu bướm đang kêu.')]
+    assert s.helped({}, 'app', {**T.HELPED, 'words': 0}) == []
+    assert T.shows('रातभर जाग्राम', 'हिजो रातभर जागेर पढेँ।') and T.shows('ब्वाँसो', 'मैले ब्वाँसोलाई देखेँ।') and T.shows('đi làm xa nhà', 'Bố đi làm xa nhà.') and not T.shows('セミ', '虫が鳴いています。')
+    s.enc = types.SimpleNamespace(prefix=lambda r, f, drop, turns=(): f'{f}|{drop}|{r["source"]}', ids=lambda t, special: [t])
+    monkeypatch.setattr(T, 'LENGTH', 9)
+    assert [two[0][0][0] for _, two in s.pair_ids(got, 'train', 0)] == ['app|False|Giúp em với', 'train|True|Phụ em với', 'train|True|Bác há miệng ra ạ']
+
+
+def test_a_reversed_answer_is_never_the_good_one():
+    """「忘れませんでした」が「忘れました」になった訳は、人の訳に字面が近くても手本にしない。"""
+    import reboot_v2_pipeline as P
+    for tl, human, y, bad in (('ja', '薬を忘れませんでした。', '薬を忘れました。', True), ('ja', '薬を飲まなければなりません。', '薬を飲む必要があります。', False), ('ja', '寒くないですか？', '寒いですか？', False),
+                              ('ja', 'すみません、少しお待ちください。', '少し待ってください。', False), ('ne', 'मैले औषधि बिर्सिनँ।', 'मैले औषधि बिर्सेँ।', True), ('ne', 'झ्याल नखोल्नुहोस्।', 'झ्याल खोल्नु हुँदैन।', False),
+                              ('ne', 'नयाँ नर्स नेपालबाट आउनुभयो।', 'ट्रेनबाट आउनुभयो।', False), ('vi', 'Bác không được uống nước.', 'Bác uống nước đi ạ.', True), ('vi', 'Bác có đau không ạ?', 'Bác đau hả?', False)):
+        assert T.turned(tl, human, y) == bad, (human, y)
+    s = T.Session.__new__(T.Session)
+    s.P, s.cfg, s.run = P, {}, {}
+    r = {'src_lang': 'vi', 'tgt_lang': 'ja', 'source': 'Tôi không quên thuốc.', 'target': '薬を忘れませんでした。'}
+    said = [s.scored(P._import_sacrebleu(), r, r['target'], y, 1.0) for y in ('薬を忘れました。', '私はお薬のことを忘れていません。')]
+    assert [x[3] for x in said] == [True, False] and T.best_pair(said, 'both', 0.1)[:3] == ('私はお薬のことを忘れていません。', '薬を忘れました。', 'いまの訳')
+
+
+def test_own_sentences_can_be_kept_too(tmp_path, monkeypatch):
+    monkeypatch.setattr(T, 'WORK', str(tmp_path))
+    row = lambda x, y: {'src_lang': 'vi', 'tgt_lang': 'ja', 'source': x, 'target': y}
+    (tmp_path / T.KEPT).write_text('\n'.join(json.dumps(row(*z), ensure_ascii=False) for z in (('hột gà', '卵'), ('đi tiêu ra máu', '血便'))), encoding='utf-8')
+    s = T.Session.__new__(T.Session)
+    s.rows = {'p1': [row(f'Câu người dịch số {i}', f'人の訳 {i}') for i in range(9)], 'p2': []}
+    s.enc = types.SimpleNamespace(row=lambda r, form, x: r['source'])
+    s.M = types.SimpleNamespace(pack=lambda enc, length, lanes, rnd: enc)
+    assert len(s.held_still(4, 'mix', frozenset())) == 4
+    got = s.held_still(4, 'mix', frozenset({'hột gà'}), True)
+    assert len(got) == 5 and got[-1] == 'đi tiêu ra máu'
+
+
+def test_sentences_with_numbers_can_be_drawn_first():
+    s = T.Session.__new__(T.Session)
+    mk = lambda i, d: {'src_lang': 'ja', 'tgt_lang': 'vi', 'source': f'これは試しに書いた文です{chr(0x3042 + i)}' + ('、2人' if d else ''), 'target': 'câu thử nghiệm', 'domain': 'human_x' if i % 2 else 'care_x'}
+    s.rows = {'big': [mk(i, i % 5 == 0) for i in range(40)], 'p2': []}
+    n = lambda rs: sum('2人' in r['source'] for r in rs)
+    a, b = s.draw_sources(10, 1), s.draw_sources(10, 1, 0.5)
+    assert len(a) == len(b) == 10 and n(b) >= 5 and len({r['source'] for r in b}) == 10
+    assert a == s.draw_sources(10, 1, 0.0)
 
 
 def test_ranked_pairs_are_not_refused_for_being_hard():

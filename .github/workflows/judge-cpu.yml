@@ -6,7 +6,7 @@
 name: 判定役 LLM の採点（CPU）
 on:
   push:
-    branches: ['claude/**']
+    branches: ['claude/project-thread-uqmpqm']   # ほかの枝が main を取り込んだときに、勝手に始まらないように
     paths: ['tools/judge_run.json']
 concurrency:
   group: judge-cpu-${{ github.sha }}

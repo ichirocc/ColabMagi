@@ -6,6 +6,7 @@
   意味の近さの点を足す: python tools/phone_gap_cpu.py mx <作業フォルダ> <出力.jsonl> <採点モデルの置き場> [gen と同じ問題数]
   draw の一部だけ: part=名前 を足すと、draw_sources.jsonl の part がその名前の行だけを使う
   何通りも訳す: gen に n=8 を足すと、1 問につき貪欲 1 つと抽選 8 通りを書き出す（同じ訳は 1 つにまとめる。先頭が貪欲）
+  訳し戻す: draw_sources.jsonl の行に "back": true があれば、訳を元の言語へもう一度訳した文も書き出す（元の言葉が戻らない文 = 知らない言葉の候補）
   比べる: python tools/phone_gap_cpu.py report <作業フォルダ> 基準=<出力.jsonl> 名前=<出力.jsonl> ...   （同じ名前を何度も書くと分割ぶんを合わせる）
 <追加学習.gguf> は「a.gguf@0.7」で強さ、「a.gguf@0.5+b.gguf@0.5」で 2 つの混ぜ合わせ
 プロンプトの形: train = 学習と判定、app = アプリ（会話の履歴なし）、app_hist = アプリ（前の会話 3 組つき。アプリが履歴を付ける日本語↔ネパール語だけ）
@@ -73,7 +74,7 @@ def load_items(work: str, sizes: dict) -> list:
             # part = 1 つのファイルに何種類かの文を入れて、別々の条件で訳させるとき（part=名前 か part=名前,名前 の行だけ使う）
             part = [x for x in str(sizes.get('part') or '').split(',') if x]
             # gloss = アプリの規則が付けた用語のヒント（アプリと同じ形で訳させて、まちがいを探すとき）
-            add('draw', [{'sl': r['src_lang'], 'tl': r['tgt_lang'], 'src': r['source'], 'ref': r.get('target'), 'glossary': r.get('gloss'), 'pair': r.get('pair'), 'check': r.get('check')}
+            add('draw', [{'sl': r['src_lang'], 'tl': r['tgt_lang'], 'src': r['source'], 'ref': r.get('target'), 'glossary': r.get('gloss'), 'pair': r.get('pair'), 'check': r.get('check'), 'back': r.get('back')}
                          for r in map(json.loads, f) if not part or r.get('part') in part])
     for name, path in (('words', os.path.join(os.path.dirname(P.__file__), 'dev_words_claude.jsonl')), ('ask', os.path.join(work, 'ask_words.jsonl'))):
         if sizes.get(name):
@@ -292,18 +293,25 @@ def gen(argv: list) -> int:
     items = items[shard[0]::shard[1]]
     if form == 'train':
         P._PROMPT['form'] = 'train'
-        prompts = [P._build_pfml3_prefix({'source': x['in'], 'src_lang': x['sl'], 'tgt_lang': x['tl'], 'glossary': x['glossary']}) for x in items]
-    else:
-        turns = history_turns(work, items) if form == 'app_hist' else [()] * len(items)
-        prompts = [P._app_prompt(x['sl'], x['tl'], x['in'], x['glossary'], h) for x, h in zip(items, turns)]
+
+    def prompt(sl, tl, text, glossary, turns=()):
+        if form == 'train':
+            return P._build_pfml3_prefix({'source': text, 'src_lang': sl, 'tgt_lang': tl, 'glossary': glossary})
+        return P._app_prompt(sl, tl, text, glossary, turns)
+
+    turns = history_turns(work, items) if form == 'app_hist' else [()] * len(items)
+    prompts = [prompt(x['sl'], x['tl'], x['in'], x['glossary'], h) for x, h in zip(items, turns)]
     t0, n = time.time(), next((int(a[2:]) for a in argv if a.startswith('n=')), 0)
     eng = Llama(model, None if lora == 'none' else lora, **({'seqs': 2 * (1 + n), 'ctx_per_seq': 512, 'shared': True} if n else {}))  # 「ファイル@0.7」= 追加学習を 0.7 倍の強さで効かせる
     scale = '+'.join(x.partition('@')[2] or '1' for x in lora.split('+'))
     preds = eng.translate(prompts, [256 if x['set'] in ('flores', 'care_ref', 'dev', 'care_new', 'field') else 128 for x in items], log=200, draw=n)
+    ps = P._app_preprocess_fn((P._load_rules_cfg(work).get('stat_eval') or {}).get('blind_promotion_gate') or {})
+    again = [i for i, (x, y) in enumerate(zip(items, preds)) if x['row'].get('back') and y and not n]
+    back = dict(zip(again, eng.translate([prompt(items[i]['tl'], items[i]['sl'], ps(items[i]['tl'], preds[i]), []) for i in again], [128] * len(again), log=200))) if again else {}
     with open(out, 'w', encoding='utf-8') as f:
-        for x, p in zip(items, preds):
+        for i, (x, p) in enumerate(zip(items, preds)):
             for y in dict.fromkeys(p) if n else [p]:
-                f.write(json.dumps({'id': x['id'], 'pred': y}, ensure_ascii=False) + '\n')
+                f.write(json.dumps({'id': x['id'], 'pred': y, **({'back': back[i]} if i in back else {})}, ensure_ascii=False) + '\n')
     print(f'✅ {len(items)} 問 {time.time() - t0:.0f} 秒 | {os.path.basename(model)} | 追加学習 {"なし" if lora == "none" else "あり（強さ " + scale + "）"} | プロンプト {form}')
     return 0
 

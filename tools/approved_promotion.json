@@ -1,0 +1,13 @@
+{
+  "sha256": "0d169aaf274052cca1e9a04c8d4c0732cdf05cdec3f214056ea50aaf7c5b78ab",
+  "candidate": "lab_7",
+  "approved": "2026-12-24 07:57 JST、本人の決定カード",
+  "note": "本人が本番への入れ替えを認めた personal_lora.gguf。これと違うファイルは、承認待ち（pending_promotion/）にあっても反映しない。refused = 合格しても入れ替えないと決めた候補（次の保存で承認待ちから消す）",
+  "refused": [
+    {
+      "sha256": "9f5286be0892009779ddf28989025bd8426921bd5074e20d2159b1d4abe4641f",
+      "candidate": "talk_4",
+      "why": "5 回目の判定に合格したが、一般の文が有意に下がったので入れ替えない（2026-12-24）"
+    }
+  ]
+}

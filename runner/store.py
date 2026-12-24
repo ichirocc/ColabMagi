@@ -370,12 +370,17 @@ def push(work: str, message: str, allow_promote: bool = False, pending: bool = F
     print(f'⬆️ {work} → {_dataset()}: {message}')
 
 
-def promote(work: str, message: str) -> None:
-    """pending_promotion/ の中身を本番の位置へ移す（承認後に1回だけ）。"""
+def promote(work: str, message: str, approved: str | None = None) -> None:
+    """pending_promotion/ の中身を本番の位置へ移す（承認後に1回だけ）。
+    approved = 本人が認めた personal_lora.gguf の sha256。違うファイルが待っていたら反映しない（合格しても入れ替えないと決めた候補が残るため）。"""
     pull(work)
     pend = os.path.join(work, 'pending_promotion')
     if not os.path.isdir(pend):
         raise RuntimeError('pending_promotion/ がありません（承認待ちの昇格はありません）')
+    if approved is not None:
+        waiting = _sha(os.path.join(pend, 'personal_lora.gguf'))
+        if waiting != approved:
+            raise RuntimeError(f'承認されていない候補です（待っている {waiting} / 承認された {approved}）。本人の承認のあと tools/approved_promotion.json を書きかえてください')
     for rel, p in list(_walk(pend)):
         dst = os.path.join(work, rel)
         os.makedirs(os.path.dirname(dst), exist_ok=True)
@@ -467,6 +472,7 @@ if __name__ == '__main__':  # Actions から: python runner/store.py promote "ms
     import sys
     cmd = sys.argv[1]
     if cmd == 'promote':
-        promote('/tmp/magi/work', sys.argv[2] if len(sys.argv) > 2 else 'promote')
+        with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'tools', 'approved_promotion.json'), encoding='utf-8') as f:
+            promote('/tmp/magi/work', sys.argv[2] if len(sys.argv) > 2 else 'promote', approved=json.load(f)['sha256'])
     else:
         raise SystemExit(f'不明なコマンド: {cmd}')

@@ -1,6 +1,6 @@
 """ネパール語の数詞 -> アラビア数字（アプリと同じ前処理の写し）。
 
-正本は MagiTranslator app/src/main/java/nie/translator/rtranslator/jane/NeNumberNormalizer.java（main 486068f, PR 150, 2026-12-24）。
+正本は MagiTranslator app/src/main/java/nie/translator/rtranslator/jane/NeNumberNormalizer.java（main 8b5240d, PR 162, 2026-12-24）。
 アプリは ne->ja 翻訳の入口（forNeJa）で原文に必ず通す。学習と判定でも同じものを通し、アプリでモデルが見る文にそろえる。
 Java の走査をそのまま写している（音声認識の評価用の asr/ne_numbers.py と同じ中身）。表や規則を変えたら写し直す
 （tests/test_app_preprocess_gate.py がアプリのテストと同じ例で確かめる）。
@@ -260,7 +260,7 @@ def _at(tok, joined, k):
 
 
 # केही सय 18、करिब सय 18 は「118」ではない
-MANY = {'केही', 'कयौं', 'कैयौं', 'कैयन', 'थुप्रै', 'हरेक', 'प्रति', 'प्रत्येक', 'करिब', 'झन्डै'}
+MANY = {'केही', 'कयौं', 'कैयौं', 'कैयन', 'थुप्रै', 'हरेक', 'प्रति', 'प्रत्येक', 'करिब', 'झन्डै', 'आधा'}
 # 2 हजार 11मा、2 हजार 5 सयको: 位の語のある数の最後に付いた語尾。数を読む間だけ、細い空白で離しておく
 _L = '\u0900-\u0963\u0970-\u097F'
 _S = '[ \t\n\x0b\f\r]+'
@@ -276,11 +276,16 @@ def _counted(tok, joined, k):
 
 
 def _lone_hundred(tok, joined, k):
-    """सय 18 -> 118（音声認識は「एक」を言わないまま書く）。(値, 最後の語の番号)、ちがうものは (-1, -1)（सय 2 सय は 100 か 200）。"""
-    n = _at(tok, joined, k + 1)
-    if k >= len(tok) or tok[k] != 'सय' or not (_all_digits(n) and len(n) <= 2) or _scale(_at(tok, joined, k + 2)) > 0 or _counted(tok, joined, k):
+    """सय 18・सय अठार -> 118（「एक」を言わない形）。(値, 最後の語の番号)、ちがうものは (-1, -1)（सय 2 सय は 100 か 200）。"""
+    t, after = _at(tok, joined, k + 1), _at(tok, joined, k + 2)
+    if k >= len(tok) or tok[k] != 'सय' or not t or _scale(after) > 0 or _counted(tok, joined, k):
         return -1, -1
-    return 100 + int(n), k + 1
+    digits = _all_digits(t)
+    n = (int(t) if len(t) <= 2 else None) if digits else _word(t)
+    # 言葉の数: एक（「ある」）、छ（「です」: सुगर सय छ）、並んだ小さい数（सय दुई तीन）は別の意味
+    if n is None or (not digits and (not 2 <= n <= 99 or t == 'छ' or (n < 10 and after != 'छ' and _number(after) is not None))):
+        return -1, -1
+    return 100 + n, k + 1
 
 
 def _lone_thousand(tok, joined, k):

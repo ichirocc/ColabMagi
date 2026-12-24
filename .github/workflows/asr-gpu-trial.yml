@@ -29,8 +29,6 @@ jobs:
       - run: pip install -q -U kaggle six && echo "READ=$(grep -c '^read' asr/GPU_TRIAL)" >> "$GITHUB_ENV"
       - name: 枠を予約して動かす
         if: env.READ == '0'
-        env:
-          LEDGER_NO_KAGGLE: '1'  # 週の残りが少ないときの短い試しなので、Kaggle の実残りから安全幅（保存の時間ぶん）を引かない。試しは何も保存しない
         run: |
           K="$KAGGLE_USERNAME/magi-asr-ne-trial"
           if kaggle kernels status "$KAGGLE_USERNAME/magi-asr-ne-gpu" 2>&1 | tee /dev/stderr | grep -qiE 'running|queued'; then echo "🛑 本物の学習が動いているので、試しません"; exit 1; fi

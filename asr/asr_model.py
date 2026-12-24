@@ -27,13 +27,16 @@ SR = 16000
 
 # ------------------------------------------------------------------ モデル
 
-def build_model(base_nemo: str, tokenizer_dir: str, spec_aug_strength: float = 1.5):
+def build_model(base_nemo: str, tokenizer_dir: str, spec_aug_strength: float = 1.5, keep_vocab: bool = False):
+    """keep_vocab: 元のモデルの語彙のまま学ぶ（日本語のモデルの写しに、日本語を足して学ばせるとき。asr/ja_data.py）。"""
     import nemo.collections.asr as nemo_asr
     from omegaconf import open_dict
     model = nemo_asr.models.ASRModel.restore_from(base_nemo, map_location='cpu')
     with open_dict(model.cfg):
         model.cfg.use_cer = True  # 指標は文字誤り率（CER）
-    if native(model):  # もとからネパール語のモデル（asr/indic.py）は、自分の語彙のまま使う
+        if keep_vocab:
+            model.cfg.asr_keep_vocab = True
+    if native(model):  # もとからその言語のモデル（asr/indic.py、日本語の写し）は、自分の語彙のまま使う
         model.joint.set_fused_batch_size(64)  # 元の設定は 4 件ずつ。損失の計算は時間の 1 コマごとに回るので、小分けにするほど遅い
         model.ctc_loss.config_reduction = 'mean_volume'  # 損失のまとめ方は Parakeet と同じ（1 文字あたり）にそろえる（学習率の意味が変わらないように）
     else:
@@ -83,7 +86,7 @@ def build_model(base_nemo: str, tokenizer_dir: str, spec_aug_strength: float = 1
 
 
 def native(model) -> bool:
-    """もとからネパール語のモデル（IndicConformer）か。asr/indic.py が付けた印を見る。"""
+    """自分の語彙のまま学ぶモデル（ネパール語の IndicConformer と、日本語の写し）か。asr/indic.py か build_model が付けた印を見る。"""
     return bool(model.cfg.get('asr_keep_vocab', False))
 
 
@@ -312,7 +315,7 @@ def read_manifest(path: str, root: str | None = None) -> list[dict]:
             if not x.strip():
                 continue
             e = json.loads(x)
-            if e.get('text'):
+            if e.get('text') and e.get('lang') != 'ja':      # ネパール語の書き方にそろえる直しは、日本語の数字と句読点を変えてしまう
                 t = textnorm.repair(e['text'])
                 if t != e['text']:  # 元の形も残す（探索 / 確認の振り分けは保存時の文で決めているので、直しても側が変わらないように）
                     e['text0'], e['text'] = e['text'], t

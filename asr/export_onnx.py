@@ -43,14 +43,19 @@ def log(*a):
     print(time.strftime('%H:%M:%S'), *a, flush=True)
 
 
-def load_model(base: str, tok: str | None, ckpt: str | None, n_train_layers: int):
+def load_model(base: str, tok: str | None, ckpt: str | None, n_train_layers: int, keep_vocab: bool = False, share: float = 1.0):
+    """share: 学習した重みの割合。残りは元のモデルの重み（ふだんの会話を守るための混ぜ方）。"""
     import asr_model as am
     if tok or ckpt:  # もとからネパール語のモデルは、トークナイザが要らない（渡された重みを読まずに、元のモデルのまま書き出さないこと）
-        model = am.build_model(base, tok, spec_aug_strength=1.0)
+        model = am.build_model(base, tok, spec_aug_strength=1.0, keep_vocab=keep_vocab)
         if ckpt:
             am.apply_freeze(model, n_train_layers)
             ck = torch.load(ckpt, map_location='cpu', weights_only=False)
-            am.load_trainable(model, am.ckpt_weights(ck))
+            new = am.ckpt_weights(ck)
+            if share != 1:
+                old = model.state_dict()
+                new = {k: old[k] + share * (v.to(old[k].dtype) - old[k]) if v.is_floating_point() else v for k, v in new.items()}
+            am.load_trainable(model, new)
     else:
         import nemo.collections.asr as nemo_asr
         model = nemo_asr.models.ASRModel.restore_from(base, map_location='cpu')
@@ -327,6 +332,8 @@ def main():
     ap.add_argument('--tok', default=None, help='学習時のトークナイザ（ne）。無ければ元モデルのまま')
     ap.add_argument('--ckpt', default=None, help='学習済み（trainable のみ）の ckpt')
     ap.add_argument('--train-layers', type=int, default=int(os.environ.get('ASR_TRAIN_LAYERS', '6')))
+    ap.add_argument('--keep-vocab', action='store_true', help='元のモデルの語彙のまま学んだもの（日本語の写し）')
+    ap.add_argument('--share', type=float, default=1.0, help='学習した重みの割合（残りは元のモデル）')
     ap.add_argument('--out', required=True)
     ap.add_argument('--source', default='nvidia/parakeet-tdt_ctc-0.6b-ja (CC BY 4.0) fine-tuned for Nepali (parakeet_ne)')
     ap.add_argument('--less', type=float, default=0.0, help='「何も書かない」（blank）の点数から引く数（asr/mix_eval.py で選んだもの）。書き出すファイルの中で下げるので、アプリの側は変えない')
@@ -337,7 +344,7 @@ def main():
     ap.add_argument('--verify-n', type=int, default=30)
     a = ap.parse_args()
     torch.set_num_threads(max(1, os.cpu_count() or 1))
-    model = load_model(a.base, a.tok, a.ckpt, a.train_layers)
+    model = load_model(a.base, a.tok, a.ckpt, a.train_layers, a.keep_vocab, a.share)
     if a.less:
         import asr_model as am
         am.lower_blank(model, a.less)

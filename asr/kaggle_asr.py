@@ -226,6 +226,41 @@ finally:
 sys.exit(0)
 '''
 
+NEMO_ON_GPU = r'''    # Kaggle の torch / torchaudio はそのまま（GPU 版。上書きすると CUDA と合わなくなる）。NeMo はそれに合わせて入れる
+    import importlib.metadata as md
+    pins = []
+    for p in ('torch', 'torchaudio', 'torchvision'):
+        try:
+            pins.append(f'{p}=={md.version(p)}')
+        except md.PackageNotFoundError:
+            pass
+    open('/tmp/constraints.txt', 'w').write('\n'.join(pins) + '\n')
+    print('固定:', pins)
+    check = [sys.executable, '-c', 'import nemo.collections.asr, bitsandbytes, torch, lightning; assert torch.cuda.is_available(); '
+             'print("nemo", __import__("nemo").__version__, "torch", torch.__version__, "GPU", torch.cuda.device_count())']
+    def trial():  # GPU の上で、損失と最適化を 1 回だけ試す
+        try:
+            return subprocess.run([sys.executable, '-u', f'{W}/code/asr/gpu_smoke.py'], timeout=900).returncode == 0
+        except subprocess.TimeoutExpired:
+            return False
+
+    try:  # 1) 今の torch のまま NeMo を入れる（速い）
+        sh([sys.executable, '-m', 'pip', 'install', '-q', '-c', '/tmp/constraints.txt',
+            'nemo_toolkit[asr]==__NEMO__', 'bitsandbytes', 'soundfile', 'scipy'], tries=2)
+        subprocess.check_call(check)
+        if not trial():
+            raise RuntimeError('GPU の試運転に失敗')
+    except Exception as e:  # 2) 合わなければ、動いた実績のある組み合わせで入れ直す（1 回の pip で）。2.11 = Kaggle の GPU、2.9 = 手元の CPU
+        proven = (['torch==2.9.*', 'torchaudio==2.9.*', 'torchvision==0.24.*'] if any(p.startswith('torch==2.11.') for p in pins) else
+                  ['--extra-index-url', 'https://download.pytorch.org/whl/cu130', 'torch==2.11.0+cu130', 'torchaudio==2.11.0+cu130', 'torchvision==0.26.0+cu130'])
+        print('⚠️ 今の torch では学習の部品が動かないので入れ直します:', proven[-3:], repr(e)[:200], flush=True)
+        sh([sys.executable, '-m', 'pip', 'install', '-q', *proven,
+            'nemo_toolkit[asr]==__NEMO__', 'bitsandbytes', 'soundfile', 'scipy'], tries=2)
+        subprocess.check_call(check)
+        if not trial():
+            print('⚠️ 入れ直しても GPU の試運転に失敗しました。このまま学習を始めてみます', flush=True)
+'''
+
 GPU_ENTRY = COMMON + r'''
 BUDGET_H = __BUDGET_H__
 EXPECT_STORE = __EXPECT_STORE__     # True: 保管場所に前回の続きがあるはず（無ければ最初からやり直さずに止める）
@@ -301,40 +336,7 @@ try:
     open(f'{STORE_OUT}/STORE_ID', 'w').write('magi-asr-store')
     # トークナイザも保管場所へ（データ準備の出力が失われても、途中のチェックポイントが読めるように。CPU の評価でも使う）
     shutil.copytree(f'{data}/tokenizer', f'{STORE_OUT}/tokenizer', dirs_exist_ok=True)
-    # Kaggle の torch / torchaudio はそのまま（GPU 版。上書きすると CUDA と合わなくなる）。NeMo はそれに合わせて入れる
-    import importlib.metadata as md
-    pins = []
-    for p in ('torch', 'torchaudio', 'torchvision'):
-        try:
-            pins.append(f'{p}=={md.version(p)}')
-        except md.PackageNotFoundError:
-            pass
-    open('/tmp/constraints.txt', 'w').write('\n'.join(pins) + '\n')
-    print('固定:', pins)
-    check = [sys.executable, '-c', 'import nemo.collections.asr, bitsandbytes, torch, lightning; assert torch.cuda.is_available(); '
-             'print("nemo", __import__("nemo").__version__, "torch", torch.__version__, "GPU", torch.cuda.device_count())']
-    def trial():  # GPU の上で、損失と最適化を 1 回だけ試す
-        try:
-            return subprocess.run([sys.executable, '-u', f'{W}/code/asr/gpu_smoke.py'], timeout=900).returncode == 0
-        except subprocess.TimeoutExpired:
-            return False
-
-    try:  # 1) 今の torch のまま NeMo を入れる（速い）
-        sh([sys.executable, '-m', 'pip', 'install', '-q', '-c', '/tmp/constraints.txt',
-            'nemo_toolkit[asr]==__NEMO__', 'bitsandbytes', 'soundfile', 'scipy'], tries=2)
-        subprocess.check_call(check)
-        if not trial():
-            raise RuntimeError('GPU の試運転に失敗')
-    except Exception as e:  # 2) 合わなければ、動いた実績のある組み合わせで入れ直す（1 回の pip で）。2.11 = Kaggle の GPU、2.9 = 手元の CPU
-        proven = (['torch==2.9.*', 'torchaudio==2.9.*', 'torchvision==0.24.*'] if any(p.startswith('torch==2.11.') for p in pins) else
-                  ['--extra-index-url', 'https://download.pytorch.org/whl/cu130', 'torch==2.11.0+cu130', 'torchaudio==2.11.0+cu130', 'torchvision==0.26.0+cu130'])
-        print('⚠️ 今の torch では学習の部品が動かないので入れ直します:', proven[-3:], repr(e)[:200], flush=True)
-        sh([sys.executable, '-m', 'pip', 'install', '-q', *proven,
-            'nemo_toolkit[asr]==__NEMO__', 'bitsandbytes', 'soundfile', 'scipy'], tries=2)
-        subprocess.check_call(check)
-        if not trial():
-            print('⚠️ 入れ直しても GPU の試運転に失敗しました。このまま学習を始めてみます', flush=True)
-    # 保存済みラベルの直し表（語の途中で切れた正解を戻す）。作れなくても規則だけで大半は直る
+''' + NEMO_ON_GPU + r'''    # 保存済みラベルの直し表（語の途中で切れた正解を戻す）。作れなくても規則だけで大半は直る
     try:
         subprocess.call([sys.executable, '-u', f'{W}/code/asr/label_fix.py', '--out', '/tmp/label_fix.json'], timeout=900)
     except Exception as e:

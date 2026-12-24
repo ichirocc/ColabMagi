@@ -195,6 +195,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--data', required=True, help='prep_data.py の出力（shards/ manifests/ tokenizer/）')
     ap.add_argument('--base', required=True, help='parakeet-tdt_ctc-0.6b-ja.nemo')
+    ap.add_argument('--keep-vocab', action='store_true', help='元のモデルの語彙のまま学ぶ（日本語のモデルの写し。--data は asr/ja_data.py の出力）')
     ap.add_argument('--ckpt-dir', required=True)
     ap.add_argument('--deadline', type=float, default=0, help='この UNIX 時刻を過ぎたら保存して止める')
     ap.add_argument('--epochs', type=int, default=6)
@@ -247,7 +248,7 @@ def main():
             os.remove(f)
     cuda = torch.cuda.is_available()
     pl.seed_everything(a.seed, workers=True)
-    model = am.build_model(a.base, f'{a.data}/tokenizer')
+    model = am.build_model(a.base, f'{a.data}/tokenizer', keep_vocab=a.keep_vocab)
     enc_top, head, prefixes = am.apply_freeze(model, a.train_layers)
     # 学習する層の数を変えた（12-21 ユーザー選択: 上 6 層 -> 上 12 層）: 最適化器の状態は層の数が合わず引き継げないので、
     # 重みだけを出発点にして新しい区切りとして学び直す（学習率の予定は最初から。最良の記録は引き継ぎ、それを超えたときだけ更新）

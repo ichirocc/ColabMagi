@@ -1,11 +1,10 @@
 # 日本語のモデルの写しに学ばせる材料を作る（Kaggle の CPU。GPU 枠は使わない。中身は asr/ja_data.py）。音も文も非公開のノートブックの出力に置き、記録に出すのは本数と時間だけ。
-# 起動: asr/JA_DATA（理由を書く）を書き換えて push、または workflow_dispatch
+# 起動: asr/JA_DATA（理由を書く）を書き換えて push。先頭が read なら、作り直さずに、動いているものを待つだけ（Actions の上限は 6 時間、Kaggle は 11 時間かかることがある）
 name: 日本語の学習の材料を作る（Kaggle CPU）
 on:
   push:
     branches: ['claude/project-thread-eqbu74']      # main に入れたときに、勝手に始まらないように
     paths: ['asr/JA_DATA']
-  workflow_dispatch:
 concurrency: magi-asr-ja-data
 permissions:
   contents: read
@@ -22,8 +21,15 @@ jobs:
       - name: 起動して、終わるのを待つ
         run: |
           K="$KAGGLE_USERNAME/magi-asr-ja-data"
-          python -m asr.ja_train data-kernel /tmp/k --sha "$GITHUB_SHA"
-          kaggle kernels push -p /tmp/k
+          if ! grep -q '^read' asr/JA_DATA; then
+            python -m asr.ja_train data-kernel /tmp/k --sha "$GITHUB_SHA"
+            kaggle kernels push -p /tmp/k
+          else      # 進み具合の数字だけ（文は出さない）
+            kaggle kernels status "$K" || true
+            timeout 60 kaggle kernels logs -f "$K" > /tmp/log.txt 2>&1 || true
+            grep -aoE '[0-9]+/[0-9]+' /tmp/log.txt | tail -3 || true
+            S=$(kaggle kernels status "$K" 2>&1 || true); echo "$S" | grep -qiE 'complete|error|cancel' && exit 0
+          fi
           for i in $(seq 1 335); do
             sleep 60
             S=$(kaggle kernels status "$K" 2>&1 || true)

@@ -32,6 +32,7 @@ HF = 'https://huggingface.co/datasets/'
 MINE = {'whisper': 'アプリの前のモデル（Whisper_ne_v3）', 'ne': 'いまアプリに入っているモデル', 'base': '学習する前の IndicConformer', 'new': '候補'}
 OTHERS = {'sravaani_zeroshot': 'SraVaani-1.0（4.5 億）', 'sravaani_finetuned_12ep': 'SraVaani 英語まじり版', 'whisper_zeroshot': 'Whisper large-v3-turbo（8.1 億）',
           'whisper_finetuned': 'Whisper turbo 英語まじり版', 'indicconformer_zeroshot': 'IndicConformer（AI Lab の計測）', 'indicconformer_finetuned': 'IndicConformer 英語まじり版'}
+SHORT = (0, 1), (1, 1.5), (1.5, 2)         # 短い返事を分ける長さ（秒）
 ENGLISH = re.compile(r'([\u0900-\u097f]+)\s*\(\s*([A-Za-z][A-Za-z \'-]*)\)')
 
 
@@ -190,6 +191,9 @@ def report(ev: str, files: list[str]):
                        ('3 秒より短い', lambda r: r['dur'] < 3), ('3〜8 秒', lambda r: 3 <= r['dur'] < 8), ('8 秒以上', lambda r: r['dur'] >= 8)):
         rs = [r for r in talk if pick(r)]
         print(f'会話のうち、{name} {len(rs)} 本: ' + ' / '.join(f"{k} {rate(rs, lambda r: r[k])}" for k in mine))
+    for lo, hi in SHORT:                                          # हो、हजुर などの短い返事。何も書かないことが多い
+        rs = [r for r in talk if lo <= r['dur'] < hi]
+        print(f'短い会話 {lo:g}〜{hi:g} 秒 {len(rs)} 本: ' + ' / '.join(f"{k} 何か書けた {sum(bool(form(r[k])) for r in rs)}、正しい {sum(form(r[k]) == form(r['ref']) for r in rs)}" for k in mine))
     eng = [(w, r) for r in talk for w in map(textnorm.normalize, r['english'])]
     words = sum(len(form(r['ref']).split()) for r in talk)
     print(f'会話の {words} 語のうち、英語から来た言葉は {len(eng)}（{100 * len(eng) / max(1, words):.1f}%）')

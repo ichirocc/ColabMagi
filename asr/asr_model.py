@@ -124,7 +124,10 @@ def fix_tdt_loss(model) -> bool:
         return False
     assert not float(kw.get('fastemit_lambda') or 0) and float(kw.get('clamp', -1)) <= 0, f'未対応の設定: {dict(kw)}'
     n, durs, sigma = model.joint.num_classes_with_blank - 1 - extra, list(kw['durations']), float(kw.get('sigma', 0.0))
-    model.loss = RNNTLoss(num_classes=n, loss_name='tdt_pytorch', loss_kwargs={'durations': durs, 'sigma': sigma})
+    # まとめ方も元のモデルの設定どおりに。書かないと 1 文の合計（mean_batch）になり、CTC の損失（1 文字あたり）の約 10 倍の重みで効いてしまう
+    # （12-25、日本語の写しを GPU で短く試して見つけた。loss 6〜31）
+    model.loss = RNNTLoss(num_classes=n, reduction=model.cfg.get('rnnt_reduction', 'mean_batch'), loss_name='tdt_pytorch',
+                          loss_kwargs={'durations': durs, 'sigma': sigma})
     model.loss._loss = TDTLossTorch(n, durs, sigma, float(kw.get('omega', 0.0)))
     if model.joint.fuse_loss_wer:
         model.joint.set_loss(model.loss)

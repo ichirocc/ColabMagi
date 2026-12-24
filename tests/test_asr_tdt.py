@@ -76,3 +76,15 @@ def test_huge_scores_stay_finite():
     v = TDTLossTorch(V, STEPS, SIGMA)(x, y, T, L)
     v.sum().backward()
     assert torch.isfinite(v).all() and torch.isfinite(x.grad).all() and (v > 0).all()
+
+
+@pytest.mark.parametrize('told', ['mean_volume', 'mean_batch'])
+def test_the_loss_is_averaged_as_the_model_says(told):
+    """12-25: まとめ方を渡していなかったので、日本語の写しの学習で、TDT の損失が 1 文の合計のまま（約 10 倍）になっていた。"""
+    pytest.importorskip('nemo.collections.asr')
+    from types import SimpleNamespace
+    from asr.asr_model import fix_tdt_loss
+    joint = SimpleNamespace(num_classes_with_blank=5 + 1 + 5, num_extra_outputs=5, fuse_loss_wer=False)
+    model = SimpleNamespace(joint=joint, cfg={'rnnt_reduction': told, 'loss': {}},
+                            extract_rnnt_loss_cfg=lambda _: ('tdt', {'durations': [0, 1, 2, 3, 4], 'sigma': 0.02}))
+    assert fix_tdt_loss(model) and model.loss.reduction == told

@@ -20,7 +20,7 @@ import numpy as np
 from asr.sentence_repair import RULE
 
 SPECIAL = ['<unk>', '<s>', '</s>']
-SHARP = .05
+SHARP = .8      # stand-in の、最後の層の重みの大きさ。小さくすると、どの用語も見つかったことになり、本物よりずっと重くなる（.8 で、本物より 2 割ほど重い）
 
 
 def words(*n) -> bytes:
@@ -92,7 +92,7 @@ def pack(reader_path: str, arpa: str, rule: str = RULE) -> bytes:
 
 def stand_in(folder: str) -> bytes:
     """統計は、公開の会話の文（RealPersonaChat。足りない分は逆さに読む）を、並びの数が本物と同じになるまで数えたもの。
-    音の部品は、でたらめな重み（用語を見つけたとみなす数が本物と近くなる大きさ）。"""
+    音の部品は、でたらめな重み。"""
     from asr.ja_context import chat
     from asr.ja_terms import HERE, kata, sound
     from asr.open_voice import KANA

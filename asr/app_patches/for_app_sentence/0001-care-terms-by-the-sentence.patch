@@ -1,0 +1,1365 @@
+From e3cf427e1c9b2b0b54c59ac0a09c6d48e0762050 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 01:07:57 +0000
+Subject: [PATCH] =?UTF-8?q?=E6=97=A5=E6=9C=AC=E8=AA=9E=E3=81=AE=E8=81=9E?=
+ =?UTF-8?q?=E3=81=8D=E5=8F=96=E3=82=8A:=20=E4=BB=8B=E8=AD=B7=E3=81=AE?=
+ =?UTF-8?q?=E7=94=A8=E8=AA=9E=E3=82=92=E3=80=81=E6=96=87=E3=81=A8=E5=AE=9F?=
+ =?UTF-8?q?=E9=9A=9B=E3=81=AE=E9=9F=B3=E3=81=AB=E5=90=88=E3=82=8F=E3=81=9B?=
+ =?UTF-8?q?=E3=81=A6=E9=81=B8=E3=81=B6=EF=BC=88parakeetSentenceTerms?=
+ =?UTF-8?q?=EF=BC=89?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+「介護の用語を音で直す」がオンのとき、似た音の言葉のどちらを書くかを、文字の並びの統計と、音をかなで読む小さな部品も使って決める。
+どちらも resources/jane/asr_sentence_terms.bin の 1 つのファイルに入っていて、初めて使うときに、聞き取りと同じ裏のスレッドで読む。
+メモリの空きが少ないときと、ファイルが読めないときは、いままでどおり音だけで直す。
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01RWR1fsRXEzEM3KutrkroTV
+---
+ NOTICE.txt                                    |  12 +
+ .../nie/translator/rtranslator/Global.java    |   2 +-
+ .../rtranslator/settings/FlagDefaults.java    |   2 +-
+ .../settings/SettingsFragment.java            |   2 +-
+ .../neural_networks/voice/ParakeetJa.java     |  55 +++-
+ .../neural_networks/voice/Recognizer.java     |   1 +
+ app/src/main/res/values-ja/strings.xml        |   2 +
+ app/src/main/res/values/strings.xml           |   2 +
+ app/src/main/res/xml/preferences_advanced.xml |   7 +
+ rtranslator-native/src/char_model.rs          | 233 ++++++++++++++++
+ rtranslator-native/src/jni_parakeet.rs        |  38 ++-
+ rtranslator-native/src/lib.rs                 |   3 +
+ rtranslator-native/src/parakeet.rs            |  20 +-
+ rtranslator-native/src/sentence_repair.rs     | 253 ++++++++++++++++++
+ rtranslator-native/src/sound_reader.rs        | 228 ++++++++++++++++
+ rtranslator-native/src/sound_repair.rs        | 112 +++++---
+ 16 files changed, 921 insertions(+), 51 deletions(-)
+ create mode 100644 rtranslator-native/src/char_model.rs
+ create mode 100644 rtranslator-native/src/sentence_repair.rs
+ create mode 100644 rtranslator-native/src/sound_reader.rs
+
+diff --git a/NOTICE.txt b/NOTICE.txt
+index fe3336bd..1676dc4f 100644
+--- a/NOTICE.txt
++++ b/NOTICE.txt
+@@ -46,3 +46,15 @@ RealPersonaChat
+ Sanae Yamashita, Koji Inoue, Ao Guo, Shota Mochizuki, Tatsuya Kawahara and Ryuichiro Higashinaka
+ (https://github.com/nu-dialogue/real-persona-chat), licensed under
+ CC BY-SA 4.0 (https://creativecommons.org/licenses/by-sa/4.0/).
++
++Care terms chosen by the sentence
++app/src/main/resources/jane/asr_sentence_terms.bin holds neither text nor recordings, only what was counted in them and
++learned from them:
++- how often Japanese characters follow each other, counted with KenLM (https://github.com/kpu/kenlm) in web text of CC-100
++  (https://data.statmt.org/cc-100/, made from Common Crawl), in RealPersonaChat (see above, CC BY-SA 4.0) and in sentences
++  written for MagiTranslator. This part is licensed under CC BY-SA 4.0 as well.
++- a small network that reads the sounds, trained on the Japanese part of FLEURS (Conneau et al., Google,
++  https://arxiv.org/abs/2205.12446), licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/), and on speech
++  made with Kokoro-82M (https://huggingface.co/hexgrad/Kokoro-82M, Apache License 2.0). Four of the five Japanese voices of
++  that model come from the recordings of Koniwa (https://github.com/koniwa/koniwa, CC BY 3.0).
++- the weights of the decision, learned from that speech.
+diff --git a/app/src/main/java/nie/translator/rtranslator/Global.java b/app/src/main/java/nie/translator/rtranslator/Global.java
+index c517f8c7..7e6e6f14 100644
+--- a/app/src/main/java/nie/translator/rtranslator/Global.java
++++ b/app/src/main/java/nie/translator/rtranslator/Global.java
+@@ -186,7 +186,7 @@ public class Global extends Application {
+             nie.translator.rtranslator.settings.AdoptedFlags.apply(sp);   //magi.182: A/B-adopted flags always on, retired ones held
+             StringBuilder c = new StringBuilder("config");
+             for (String k : new String[]{"cpuSplitLanes", "cpuAdaptiveShare", "cpuThreadBudget", "countingFix", "numberRepair", "jaBelowZero", "jaPhrases", "fixedTerms", "neRequests", "viWords", "ctcDigitFill", "plamoBusyNoExamples", "plamoOneExample", "parakeetValidLength", "ctcOneCharTail", "capPartJoin", "voiceQueueDropStale", "geluNeon", "npuEncoder", "npuStage1", "micNoiseSuppressor", "micVoiceRecognition", "micBeamform", "markRecognition", "parakeetJa", "parakeetNameBoost", "asrContextTerms", "parakeetTailPad", "parakeetParallel", "parakeetFirstDual", "dualGuard", "latencyGuards", "speculateAsr", "speculateStabilityLog", "parakeetNative", "parakeetShadowJa", "parakeetNe", "parakeetNeFirstDual", "vietAsr", "vietAsrFirstDual", "earlySourceBubble", "instantRow", "instantRowText", "plamoViDraft", "whisperReducedRam", "walkieTalkieAutoTTS", "isMicAutomatic",
+-                    "saveRecognitionAudio", "sceneLog", "sceneControl", "gateDenoised", "plamoShortHistory", "plamoTightJaCap", "plamoBusyLastTurn", "jaTransferContext", "parakeetSoundTerms", "parakeetCtcCheck", "asrCompareTail", "asrTopicTerms", "logConversationText", "geminiJaAsr", "androidJaAsr", "asrCompareJa", "abCompareAsr", "abCompareTranslation", "abCompareMic", "dualCutInput", "geminiViAsr", "nanoJaNe", "nanoJaVi", "jaFixDraft"}) {
++                    "saveRecognitionAudio", "sceneLog", "sceneControl", "gateDenoised", "plamoShortHistory", "plamoTightJaCap", "plamoBusyLastTurn", "jaTransferContext", "parakeetSoundTerms", "parakeetSentenceTerms", "parakeetCtcCheck", "asrCompareTail", "asrTopicTerms", "logConversationText", "geminiJaAsr", "androidJaAsr", "asrCompareJa", "abCompareAsr", "abCompareTranslation", "abCompareMic", "dualCutInput", "geminiViAsr", "nanoJaNe", "nanoJaVi", "jaFixDraft"}) {
+                 Object v = sp.getAll().get(k);
+                 c.append(' ').append(k).append('=').append(v == null ? "default" : v);
+             }
+diff --git a/app/src/main/java/nie/translator/rtranslator/settings/FlagDefaults.java b/app/src/main/java/nie/translator/rtranslator/settings/FlagDefaults.java
+index 7f50baad..103eab5c 100644
+--- a/app/src/main/java/nie/translator/rtranslator/settings/FlagDefaults.java
++++ b/app/src/main/java/nie/translator/rtranslator/settings/FlagDefaults.java
+@@ -34,7 +34,7 @@ public final class FlagDefaults {
+             //magi.378 (desk check of the A/B): the switches added since magi.221 were not reset, though the button says
+             //the recognition and translation switches go back to their defaults (an evaluation after it kept them on)
+             "asrContextTerms", "jaTransferContext", "plamoBusyLastTurn", "plamoTightJaCap",
+-            "plamoShortHistory", "parakeetSoundTerms", "parakeetCtcCheck", "gateDenoised", "sceneControl", "asrTopicTerms", "parakeetFirstDual", "dualGuard", "latencyGuards", "speculateAsr", "speculateStabilityLog",
++            "plamoShortHistory", "parakeetSoundTerms", "parakeetSentenceTerms", "parakeetCtcCheck", "gateDenoised", "sceneControl", "asrTopicTerms", "parakeetFirstDual", "dualGuard", "latencyGuards", "speculateAsr", "speculateStabilityLog",
+             "micBeamform",
+             "abCompareAsr", "abCompareTranslation", "abCompareMic", "dualCutInput", "geminiViAsr",
+             "nanoJaNe", "jaFixDraft", "nanoJaVi",
+diff --git a/app/src/main/java/nie/translator/rtranslator/settings/SettingsFragment.java b/app/src/main/java/nie/translator/rtranslator/settings/SettingsFragment.java
+index 2504ad75..2a4a3834 100644
+--- a/app/src/main/java/nie/translator/rtranslator/settings/SettingsFragment.java
++++ b/app/src/main/java/nie/translator/rtranslator/settings/SettingsFragment.java
+@@ -504,7 +504,7 @@ public class SettingsFragment extends PreferenceFragmentCompat {
+     //magi.416 review: android:dependency is never registered here (this fragment shows its own list and does not
+     //call the base onViewCreated, the only place androidx binds the screen), so the greying is applied by hand.
+     //{dependent, parent, another parent}, parents first; all rows of a line are in the same file
+-    static final String[][] DEPENDENCIES = {{"speculateAsr", "parakeetFirstDual"}, {"speculateStabilityLog", "speculateAsr"}, {"instantRowText", "instantRow"},
++    static final String[][] DEPENDENCIES = {{"speculateAsr", "parakeetFirstDual"}, {"speculateStabilityLog", "speculateAsr"}, {"instantRowText", "instantRow"}, {"parakeetSentenceTerms", "parakeetSoundTerms"},
+             {"parakeetNeFirstDual", "parakeetNe", "parakeetFirstDual"}, {"vietAsrFirstDual", "vietAsr", "parakeetFirstDual"}};
+ 
+     /** a dependent row is usable only while its parent switches are on and usable (as androidx's dependency does for one) */
+diff --git a/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/ParakeetJa.java b/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/ParakeetJa.java
+index 652d7caf..96ebf224 100644
+--- a/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/ParakeetJa.java
++++ b/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/ParakeetJa.java
+@@ -247,6 +247,49 @@ final class ParakeetJa {
+         } catch (UnsatisfiedLinkError ignored) { }   //a native library of before
+     }
+ 
++    /**
++     * setting parakeetSentenceTerms (native only, with parakeetSoundTerms): the care term is chosen by the sentence
++     * around it and by the sounds that were said as well, and one the model never thought of (顔面 written for 軟便) is
++     * found too (rtranslator-native src/sentence_repair.rs). Its file, resources jane/asr_sentence_terms.bin, holds the
++     * weights, a small network that reads the sounds, and how usual Japanese characters are one after another. Off, not
++     * read or too little free memory: the repair by sound as before. Measured in ColabMagi (asr/app_context).
++     */
++    static final String KEY_SENTENCE_TERMS = "parakeetSentenceTerms";
++    private static final long SENTENCE_TERMS_BYTES = 14L << 20, SENTENCE_TERMS_RETRY_MS = 60_000;
++    private static native int nativeSentenceTerms(long handle, byte[] piece, int n);
++    private boolean sentenceTerms;
++    private long sentenceTermsFailedAt = -SENTENCE_TERMS_RETRY_MS;
++
++    static boolean sentenceTerms(Context c) {
++        return soundTerms(c) && androidx.preference.PreferenceManager.getDefaultSharedPreferences(c).getBoolean(KEY_SENTENCE_TERMS, true);
++    }
++
++    /** as the setting says, for the loaded model; the file is read when it is turned on (on the recognition thread) */
++    void setSentenceTerms(Context c) {
++        long h = nativeHandle, t0 = android.os.SystemClock.elapsedRealtime();
++        boolean on = sentenceTerms(c);
++        if (h == 0 || on == sentenceTerms || on && t0 - sentenceTermsFailedAt < SENTENCE_TERMS_RETRY_MS) return;
++        try {
++            sentenceTerms = on && nie.translator.rtranslator.tools.MemoryGuard.hasRoomFor(c, SENTENCE_TERMS_BYTES) && readSentenceTerms(h);
++            if (!sentenceTerms) nativeSentenceTerms(h, null, 0);
++        } catch (IOException | UnsatisfiedLinkError e) {   //the file cut short, or a native library of before
++            sentenceTerms = false;
++        }
++        if (on && !sentenceTerms) sentenceTermsFailedAt = t0;
++        Log.i(TAG, "terms chosen by the sentence: " + (sentenceTerms ? "ready in " + (android.os.SystemClock.elapsedRealtime() - t0) + " ms" : on ? "not now (memory or file)" : "off"));
++    }
++
++    /** hands the file over in pieces: it is never whole in the Java memory */
++    private static boolean readSentenceTerms(long h) throws IOException {
++        try (java.io.InputStream in = ParakeetJa.class.getResourceAsStream("/jane/asr_sentence_terms.bin")) {
++            if (in == null) return false;
++            nativeSentenceTerms(h, null, 0);
++            byte[] piece = new byte[1 << 16];
++            for (int n; (n = in.read(piece)) > 0; ) nativeSentenceTerms(h, piece, n);
++            return nativeSentenceTerms(h, piece, 0) == 1;
++        }
++    }
++
+     private static String resource(String path) {
+         try (java.io.InputStream in = ParakeetJa.class.getResourceAsStream(path)) {
+             return in == null ? "" : new String(in.readAllBytes(), StandardCharsets.UTF_8);
+@@ -336,6 +379,7 @@ final class ParakeetJa {
+                 }
+                 Log.i(TAG, "loaded in " + (System.currentTimeMillis() - t0) + " ms (native: features, encoder and decoding in one call), " + modelVersion(d));
+                 p.setSoundTerms(soundTerms(c));
++                p.setSentenceTerms(c);
+                 return p;
+             }
+             Log.w(TAG, "native not loaded: the sessions as before");
+@@ -462,7 +506,7 @@ final class ParakeetJa {
+     Result transcribe(float[] pcm, int valid) {
+         long h = nativeHandle;   //magi.272: read once (the idle close could set it to 0 between the check and the call)
+         if (h != 0) {
+-            double[] st = new double[9];
++            double[] st = new double[10];
+             String text = nativeTranscribe(h, pcm, valid, st);
+             if (text == null) { Log.w(TAG, "native decoding failed"); return null; }
+             String ctcText = null, ctcTail = "";
+@@ -474,11 +518,14 @@ final class ParakeetJa {
+                 ctcTail = f.length > 2 ? f[2] : "";
+             }
+             Log.i(TAG, "decoding: " + (long) st[6] + " prediction runs, " + (long) st[7] + " joint runs for " + (long) st[4]
+-                    + " frames (native)" + (st[8] > 0 ? ", " + (long) st[8] + " name(s) by CTC spotting" : ""));
+-            String fixes = soundTerms ? nativeSoundFixes(h) : null;   //written, term, log-probability difference, distance in sound
++                    + " frames (native)" + (st[8] > 0 ? ", " + (long) st[8] + " name(s) by CTC spotting" : "")
++                    + (soundTerms ? ", terms looked for in " + Math.round(st[9]) + " ms" : ""));
++            String fixes = soundTerms ? nativeSoundFixes(h) : null;   //written, term, log-probability difference, distance in sound, "ear"
+             if (fixes != null && !fixes.isEmpty()) {
+                 String[] f = fixes.trim().split("\n");
+-                Log.i(TAG, f.length + " term(s) by sound" + (nie.translator.rtranslator.tools.PrivacyLog.textOn() ? ": " + String.join("; ", f).replace('\t', ' ') : ""));
++                int ear = 0;
++                for (String line : f) if (line.endsWith("\tear")) ear++;
++                Log.i(TAG, f.length + " term(s) by sound" + (sentenceTerms ? " and sentence, " + ear + " found by ear" : "") + (nie.translator.rtranslator.tools.PrivacyLog.textOn() ? ": " + String.join("; ", f).replace('\t', ' ') : ""));
+             }
+             Result res = new Result(text, st[0], (long) st[1], (long) st[2], (long) st[3], (int) st[4], (int) st[5]);
+             res.ctcText = ctcText;
+diff --git a/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/Recognizer.java b/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/Recognizer.java
+index 6d0b22dd..fa579255 100644
+--- a/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/Recognizer.java
++++ b/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/Recognizer.java
+@@ -2034,6 +2034,7 @@ public class Recognizer extends NeuralNetworkApi {
+         boolean pad = ParakeetJa.tailPad(global);
+         ParakeetJa.setCtcCheck(ParakeetJa.ctcCheck(global));   //magi.365
+         parakeet.setSoundTerms(ParakeetJa.soundTerms(global));
++        parakeet.setSentenceTerms(global);
+         //magi.401 (setting cpuThreadBudget): while recognition runs, the translation (also one already generating or one
+         //starting meanwhile) is capped to the other half of the performance cores, at its next forward pass; recognition
+         //itself takes half only when the translation is generating as it starts (alone it keeps every core)
+diff --git a/app/src/main/res/values-ja/strings.xml b/app/src/main/res/values-ja/strings.xml
+index 544b6188..902b6e5c 100644
+--- a/app/src/main/res/values-ja/strings.xml
++++ b/app/src/main/res/values-ja/strings.xml
+@@ -388,6 +388,8 @@
+     <string name="preference_description_ctc_digit_fill">「抜けた2文目を補う」がオンのとき、もう一つの方法だけが聞いた数字が1つ多く、ほかが同じなら、その数字を入れます（一二三五→一二三四五）</string>
+     <string name="preference_title_parakeet_sound_terms">介護の用語を音で直す</string>
+     <string name="preference_description_parakeet_sound_terms">「清拭」が「正式」になるなど、似た音の言葉で書かれた介護の用語を、音と認識の確かさの両方が合うときだけ直します。漢字の読みは KANJIDIC2（EDRDG）、普段の言葉の一覧は wordfreq（Robyn Speer）、どちらも CC BY-SA 4.0</string>
++    <string name="preference_title_parakeet_sentence_terms">介護の用語を文に合わせて選ぶ</string>
++    <string name="preference_description_parakeet_sentence_terms">似た音の言葉のうち、文のほかの部分と、実際に話された音の両方に合うほうを書きます。メモリを約14MB使います。空きが少ないときは、音だけで直します。材料は CC-100、RealPersonaChat（CC BY-SA 4.0）、FLEURS（CC BY 4.0）、Kokoro-82M の声（Apache-2.0）</string>
+     <string name="preference_title_parakeet_ctc_check">抜けた2文目を補う（試）</string>
+     <string name="preference_description_parakeet_ctc_check">もう一つの方法でも聞き取り、間のあとで落ちた文を足します</string>
+     <string name="preference_title_plamo_short_history">渡す会話を短くする（試）</string>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 335e5f04..1bece605 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -437,6 +437,8 @@
+     <string name="preference_description_ctc_digit_fill">With the dropped-sentence check on: when only the second decoding heard one number more and all else is the same, that number is put in</string>
+     <string name="preference_title_parakeet_sound_terms">Put care terms right by their sound</string>
+     <string name="preference_description_parakeet_sound_terms">A care term written as another word that sounds alike (seishiki for bed bath) is put right when both the sound and the recognition agree. Readings: KANJIDIC2 (EDRDG); everyday words: wordfreq (Robyn Speer); both CC BY-SA 4.0</string>
++    <string name="preference_title_parakeet_sentence_terms">Choose care terms by the sentence as well</string>
++    <string name="preference_description_parakeet_sentence_terms">Between words that sound alike, the one that suits the rest of the sentence and the sounds that were really said is written. Uses about 14 MB of memory; when little memory is free, terms are put right by their sound only. Made from CC-100, RealPersonaChat (CC BY-SA 4.0), FLEURS (CC BY 4.0) and the voices of Kokoro-82M (Apache-2.0)</string>
+     <string name="preference_title_parakeet_ctc_check">Recover a dropped sentence (trial)</string>
+     <string name="preference_description_parakeet_ctc_check">A second decoding is run too, and a sentence dropped after a pause is added back</string>
+     <string name="preference_title_plamo_short_history">Shorter context (trial)</string>
+diff --git a/app/src/main/res/xml/preferences_advanced.xml b/app/src/main/res/xml/preferences_advanced.xml
+index 5b9e109e..8ca318df 100644
+--- a/app/src/main/res/xml/preferences_advanced.xml
++++ b/app/src/main/res/xml/preferences_advanced.xml
+@@ -159,6 +159,13 @@
+             android:title="@string/preference_title_parakeet_sound_terms"
+             android:summary="@string/preference_description_parakeet_sound_terms"
+             app:iconSpaceReserved="false" />
++        <androidx.preference.SwitchPreference
++            android:key="parakeetSentenceTerms"
++            android:defaultValue="true"
++            android:dependency="parakeetSoundTerms"
++            android:title="@string/preference_title_parakeet_sentence_terms"
++            android:summary="@string/preference_description_parakeet_sentence_terms"
++            app:iconSpaceReserved="false" />
+         <androidx.preference.SwitchPreference
+             android:key="parakeetCtcCheck"
+             android:defaultValue="false"
+diff --git a/rtranslator-native/src/char_model.rs b/rtranslator-native/src/char_model.rs
+new file mode 100644
+index 00000000..c84e2c58
+--- /dev/null
++++ b/rtranslator-native/src/char_model.rs
+@@ -0,0 +1,233 @@
++//! How usual a run of characters is: Japanese character n-grams of up to four, for choosing between words that sound
++//! alike (清拭 and 正式) by the sentence around them. The file is made by ColabMagi asr/ja_context.py from open web text,
++//! everyday conversation and staff-style sentences; only probabilities are kept, no sentence.
++use std::collections::HashMap;
++
++const MAGIC: &[u8] = b"MJCM1\0\0\0";
++const UNKNOWN: u16 = 0;
++const BEGIN: u16 = 1;
++const END: u16 = 2;
++
++/// increasing numbers, near one another: every sixteenth is kept whole, the others as the way from there (they are a
++/// third of the memory otherwise)
++#[derive(Default)]
++struct Rising { whole: Vec<u32>, beyond: Vec<u16>, last: u32 }
++
++impl Rising {
++    /// None: further from the last whole one than can be kept
++    fn push(&mut self, x: u32) -> Option<()> {
++        if self.beyond.len() % 16 == 0 { self.whole.push(x); }
++        self.beyond.push((x - self.whole[self.whole.len() - 1]).try_into().ok()?);
++        self.last = x;
++        Some(())
++    }
++    fn at(&self, i: usize) -> usize { self.whole[i / 16] as usize + self.beyond[i] as usize }
++}
++
++/// the n-grams of one length, sorted: the children of entry `p` of the length before are `begin[p]..begin[p + 1]`
++struct Level { begin: Rising, last: Vec<u16>, prob: Vec<u8>, back: Vec<u8>, prob_of: Vec<f32>, back_of: Vec<f32> }
++
++impl Level {
++    fn child(&self, parent: usize, c: u16) -> Option<usize> {
++        let (a, z) = (self.begin.at(parent), self.begin.at(parent + 1));
++        self.last[a..z].binary_search(&c).ok().map(|i| a + i)
++    }
++}
++
++pub struct CharModel { ids: HashMap<char, u16>, single: Vec<(f32, f32)>, levels: Vec<Level> }
++
++struct Bytes<'a>(&'a [u8]);
++
++impl<'a> Bytes<'a> {
++    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
++        if n > self.0.len() { return None; }
++        let (a, b) = self.0.split_at(n);
++        self.0 = b;
++        Some(a)
++    }
++    fn u32s(&mut self, n: usize) -> Option<Vec<u32>> { Some(self.take(4 * n)?.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()) }
++    fn f32s(&mut self, n: usize) -> Option<Vec<f32>> { Some(self.u32s(n)?.into_iter().map(f32::from_bits).collect()) }
++}
++
++impl CharModel {
++    pub fn read(data: &[u8]) -> Option<CharModel> {
++        let mut b = Bytes(data);
++        if b.take(MAGIC.len())? != MAGIC { return None; }
++        let count: Vec<usize> = b.u32s(4)?.into_iter().map(|x| x as usize).collect();
++        if count[0] < 3 || count[0] > u16::MAX as usize { return None; }
++        let ids = b.u32s(count[0])?.into_iter().enumerate().skip(3).filter_map(|(i, c)| Some((char::from_u32(c)?, i as u16))).collect();
++        let single = b.f32s(2 * count[0])?.chunks_exact(2).map(|x| (x[0], x[1])).collect();
++        let mut levels = Vec::new();
++        for k in 1..4 {
++            // how many children each entry of the length before has, seven bits a byte
++            let n = b.u32s(1)?[0] as usize;
++            let (mut begin, mut v, mut shift) = (Rising::default(), 0u32, 0);
++            begin.push(0);
++            for &x in b.take(n)? {
++                v |= ((x & 127) as u32).checked_shl(shift)?;
++                shift += 7;
++                if x < 128 { begin.push(begin.last.checked_add(v)?)?; (v, shift) = (0, 0); }
++            }
++            if begin.beyond.len() != count[k - 1] + 1 || begin.last as usize != count[k] { return None; }
++            let last = b.take(2 * count[k])?.chunks_exact(2).map(|x| u16::from_le_bytes([x[0], x[1]])).collect();
++            let (prob_of, prob) = (b.f32s(256)?, b.take(count[k])?.to_vec());
++            let (back_of, back) = if k < 3 { (b.f32s(256)?, b.take(count[k])?.to_vec()) } else { (vec![], vec![]) };
++            levels.push(Level { begin, last, prob, back, prob_of, back_of });
++        }
++        Some(CharModel { ids, single, levels })
++    }
++
++    /// the entry of a run of one to three characters: (length - 1, index)
++    fn entry(&self, run: &[u16]) -> Option<usize> {
++        run[1..].iter().zip(&self.levels).try_fold(run[0] as usize, |at, (&c, l)| l.child(at, c))
++    }
++
++    /// log10 of the probability of `c` after the last characters `before` (at most three)
++    fn next(&self, before: &[u16], c: u16) -> f32 {
++        let mut lost = 0.0;
++        for a in 0..before.len() {
++            let (run, k) = (&before[a..], before.len() - a);
++            let Some(at) = self.entry(run) else { continue };
++            let l = &self.levels[k - 1];
++            if let Some(i) = l.child(at, c) { return lost + l.prob_of[l.prob[i] as usize]; }
++            lost += if k == 1 { self.single[at].1 } else { let l = &self.levels[k - 2]; l.back_of[l.back[at] as usize] };
++        }
++        lost + self.single[c as usize].0
++    }
++
++    /// full-width signs and letters are the same as the narrow ones
++    fn id(&self, c: char) -> u16 {
++        let c = if ('\u{ff01}'..='\u{ff5e}').contains(&c) { char::from_u32(c as u32 - 0xfee0).unwrap_or(c) } else { c };
++        self.ids.get(&c).copied().unwrap_or(UNKNOWN)
++    }
++
++    /// log10 of the probability of the characters from `from` on, each after those before it
++    fn sum(&self, run: &[u16], from: usize) -> f32 { (from..run.len()).map(|i| self.next(&run[i.saturating_sub(3)..i], run[i])).sum() }
++
++    /// natural logarithm of the probability of a whole sentence; spaces are not counted
++    pub fn score(&self, text: impl Iterator<Item = char>) -> f32 {
++        let mut run = vec![BEGIN];
++        run.extend(text.filter(|c| !c.is_whitespace()).map(|c| self.id(c)));
++        run.push(END);
++        self.sum(&run, 1) * std::f32::consts::LN_10
++    }
++
++    /// a sentence, to ask what a change in it would do
++    pub fn sentence(&self, text: &[char]) -> Sentence<'_> {
++        let (mut run, mut at) = (vec![BEGIN], Vec::with_capacity(text.len() + 1));
++        for &c in text {
++            at.push(run.len());
++            if !c.is_whitespace() { run.push(self.id(c)); }
++        }
++        at.push(run.len());
++        run.push(END);
++        Sentence { model: self, run, at }
++    }
++}
++
++pub struct Sentence<'a> { model: &'a CharModel, run: Vec<u16>, at: Vec<usize> }
++
++impl Sentence<'_> {
++    /// how much more probable (natural logarithm) the sentence is with `put` in the place of its characters `a..z`
++    pub fn with(&self, a: usize, z: usize, put: &[char]) -> f32 {
++        // only the characters put in and the three after them stand in a new neighbourhood
++        let (from, to) = (self.at[a], self.at[z]);
++        let (before, after) = (&self.run[from.saturating_sub(3)..from], &self.run[to..(to + 3).min(self.run.len())]);
++        let old = [before, &self.run[from..to], after].concat();
++        let mut new = before.to_vec();
++        new.extend(put.iter().filter(|c| !c.is_whitespace()).map(|&c| self.model.id(c)));
++        new.extend(after);
++        (self.model.sum(&new, before.len()) - self.model.sum(&old, before.len())) * std::f32::consts::LN_10
++    }
++}
++
++#[cfg(test)]
++pub(crate) mod tests {
++    use super::*;
++
++    /// each character by itself with its log10 probability, no runs; any other character -3
++    pub(crate) fn singles(chars: &[(char, f32)]) -> CharModel { CharModel::read(&singles_file(chars)).unwrap() }
++
++    pub(crate) fn singles_file(chars: &[(char, f32)]) -> Vec<u8> {
++        let mut b = MAGIC.to_vec();
++        let n = chars.len() as u32 + 3;
++        for n in [n, 0, 0, 0] { b.extend(n.to_le_bytes()); }
++        for c in [0u32; 3].into_iter().chain(chars.iter().map(|c| c.0 as u32)) { b.extend(c.to_le_bytes()); }
++        for p in [-3.0, 0.0, 0.0].into_iter().chain(chars.iter().map(|c| c.1)) { b.extend(p.to_le_bytes()); b.extend(0f32.to_le_bytes()); }
++        // no children for any of them, and two 256-number tables (one for the longest) that nothing refers to
++        for (parents, tables) in [(n, 2), (0, 2), (0, 1)] {
++            b.extend(parents.to_le_bytes());
++            b.extend(vec![0u8; parents as usize + 1024 * tables]);
++        }
++        b
++    }
++
++    /// 清拭 is usual, 正拭 is not; the runs of three and four characters are empty
++    fn small() -> Vec<u8> {
++        let words = [0u32, 0, 0, '拭' as u32, '正' as u32, '清' as u32];
++        let single: [(f32, f32); 6] = [(-3.0, 0.0), (0.0, -0.5), (-1.0, 0.0), (-2.0, -0.25), (-1.0, -0.125), (-2.0, -0.375)];
++        let mut b = MAGIC.to_vec();
++        for n in [6u32, 3, 0, 0] { b.extend(n.to_le_bytes()); }
++        for w in words { b.extend(w.to_le_bytes()); }
++        for (p, k) in single { b.extend(p.to_le_bytes()); b.extend(k.to_le_bytes()); }
++        let table = |v: &[f32]| -> Vec<u8> { (0..256).flat_map(|i| v.get(i).copied().unwrap_or(0.0).to_le_bytes()).collect() };
++        // <s> 清, 拭 </s>, 清 拭
++        b.extend(6u32.to_le_bytes());
++        b.extend([0u8, 1, 0, 1, 0, 1]);
++        for c in [5u16, 2, 3] { b.extend(c.to_le_bytes()); }
++        b.extend(table(&[-0.5, -0.25]));
++        b.extend([0u8, 1, 1]);
++        b.extend(table(&[0.0]));
++        b.extend([0u8, 0, 0]);
++        // no run of three (three entries before it), none of four
++        b.extend(3u32.to_le_bytes());
++        b.extend([0u8; 3]);
++        b.extend(table(&[]));
++        b.extend(table(&[]));
++        b.extend(0u32.to_le_bytes());
++        b.extend(table(&[]));
++        b
++    }
++
++    #[test]
++    fn scores() {
++        let m = CharModel::read(&small()).unwrap();
++        let s = |t: &str| m.score(t.chars()) / std::f32::consts::LN_10;
++        // <s>→清 -0.5, 清→拭 -0.25, 拭→</s> -0.25
++        assert!((s("清拭") + 1.0).abs() < 1e-5, "{}", s("清拭"));
++        // <s> does not know 正: its back-off -0.5 and -1; 正→拭 -0.125 and -2; 拭→</s> -0.25
++        assert!((s("正拭") + 3.875).abs() < 1e-5, "{}", s("正拭"));
++        // spaces are not counted, an unknown character costs -3
++        assert_eq!(s("清 拭"), s("清拭"));
++        assert!(s("清鼓拭") < s("清拭") - 3.0);
++    }
++
++    #[test]
++    fn a_change_in_a_sentence() {
++        let m = CharModel::read(&small()).unwrap();
++        let t: Vec<char> = "正 拭清拭正清".chars().collect();
++        for (a, z, put) in [(0, 1, "清"), (0, 3, "清拭"), (2, 3, ""), (4, 7, "拭"), (6, 7, "清 拭"), (0, 7, "拭"), (3, 3, "清")] {
++            let whole: String = t[..a].iter().chain(put.chars().collect::<Vec<_>>().iter()).chain(&t[z..]).collect();
++            let want = m.score(whole.chars()) - m.score(t.iter().copied());
++            let got = m.sentence(&t).with(a, z, &put.chars().collect::<Vec<_>>());
++            assert!((want - got).abs() < 1e-4, "{a}..{z} {put}: {want} {got}");
++        }
++    }
++
++    #[test]
++    fn rising_numbers() {
++        let (mut r, all) = (Rising::default(), (0..100u32).map(|i| i * i * 7).collect::<Vec<_>>());
++        for &x in &all { r.push(x).unwrap(); }
++        assert!((0..100).all(|i| r.at(i) == all[i] as usize) && r.last == all[99]);
++        // the 101st goes by the 97th
++        assert!(r.push(all[96] + 65_536).is_none());
++    }
++
++    #[test]
++    fn a_broken_file_is_refused() {
++        let b = small();
++        assert!(CharModel::read(&b[..b.len() - 1]).is_none());
++        assert!(CharModel::read(b"something else").is_none());
++        assert!(CharModel::read(&[]).is_none());
++    }
++}
+diff --git a/rtranslator-native/src/jni_parakeet.rs b/rtranslator-native/src/jni_parakeet.rs
+index 3b3ee6db..defbc1d4 100644
+--- a/rtranslator-native/src/jni_parakeet.rs
++++ b/rtranslator-native/src/jni_parakeet.rs
+@@ -1,7 +1,7 @@
+ //! magi.265: JNI of the native Parakeet (src/parakeet.rs) for ParakeetJa: one call per part instead of one per
+ //! prediction / joint run.
+ 
+-use jni::objects::{JClass, JDoubleArray, JFloatArray, JObjectArray, JString};
++use jni::objects::{JByteArray, JClass, JDoubleArray, JFloatArray, JObjectArray, JString};
+ use jni::sys::{jlong, jstring};
+ use jni::JNIEnv;
+ use std::panic::{catch_unwind, AssertUnwindSafe};
+@@ -13,15 +13,20 @@ pub struct Native {
+     p: Parakeet,
+     hw: Mutex<Option<Hotwords>>,
+     fixes: Mutex<String>,
++    /// the pieces of asr_sentence_terms.bin so far
++    pieces: Mutex<Vec<u8>>,
+ }
+ 
++/// room for that whole file at once, a little more than it takes: growing step by step would need twice as much
++const SENTENCE_TERMS_ROOM: usize = 12 << 20;
++
+ 
+ #[no_mangle]
+ pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural_1networks_voice_ParakeetJa_nativeLoad(mut env: JNIEnv, _: JClass, dir: JString) -> jlong {
+     let Ok(d) = env.get_string(&dir) else { return 0 };
+     let d: String = d.into();
+     match catch_unwind(|| Parakeet::load(&d)) {
+-        Ok(Ok(p)) => crate::handles::insert_shared(Native { p, hw: Mutex::new(None), fixes: Mutex::default() }),
++        Ok(Ok(p)) => crate::handles::insert_shared(Native { p, hw: Mutex::new(None), fixes: Mutex::default(), pieces: Mutex::default() }),
+         Ok(Err(e)) => { crate::log::info("parakeet_ja", &format!("native load: {e}")); 0 }
+         Err(_) => 0,
+     }
+@@ -71,7 +76,28 @@ pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural
+     kept as jni::sys::jint
+ }
+ 
+-/// what the last part's repair changed, one per line: written, term, difference in log probability, distance in sound
++/// the terms chosen by the sentence as well (src/sentence_repair.rs): resources/jane/asr_sentence_terms.bin, handed over
++/// in pieces so that it is never whole in the Java memory. `piece` null: off; `n` > 0: its first `n` bytes are the next
++/// ones; `n` 0: that was all. Returns 1 when the choice is ready to be used, 0 otherwise
++#[no_mangle]
++pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural_1networks_voice_ParakeetJa_nativeSentenceTerms<'l>(env: JNIEnv<'l>, _: JClass, handle: jlong, piece: JByteArray<'l>, n: jni::sys::jint) -> jni::sys::jint {
++    let Ok(p) = crate::handles::get_shared::<Native>(handle) else { return 0 };
++    let mut pieces = p.pieces.lock().unwrap_or_else(|e| e.into_inner());
++    if !piece.is_null() && n > 0 {
++        if pieces.is_empty() { pieces.reserve_exact(SENTENCE_TERMS_ROOM); }
++        let mut next = vec![0i8; n as usize];
++        if env.get_byte_array_region(&piece, 0, &mut next).is_ok() { pieces.extend(next.into_iter().map(|b| b as u8)); }
++        return 0;
++    }
++    let file = std::mem::take(&mut *pieces);
++    let ready = if piece.is_null() { None } else { catch_unwind(|| crate::sentence_repair::SentenceTerms::read(&file)).ok().flatten() };
++    let on = ready.is_some();
++    *p.p.sentence.write().unwrap_or_else(|e| e.into_inner()) = ready.map(std::sync::Arc::new);
++    on as jni::sys::jint
++}
++
++/// what the last part's repair changed, one per line: written, term, difference in log probability, distance in sound,
++/// and "ear" when only the sounds that were said led to the place (src/sentence_repair.rs)
+ #[no_mangle]
+ pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural_1networks_voice_ParakeetJa_nativeSoundFixes<'l>(env: JNIEnv<'l>, _: JClass, handle: jlong) -> jstring {
+     let Ok(n) = crate::handles::get_shared::<Native>(handle) else { return std::ptr::null_mut() };
+@@ -80,7 +106,7 @@ pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural
+ }
+ 
+ /// the text, or null on an error; stats: log prob, feature ms, encoder ms, decoding ms, frames, tokens,
+-/// prediction runs, joint runs
++/// prediction runs, joint runs, names by CTC spotting, ms of the repair by sound
+ #[no_mangle]
+ pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural_1networks_voice_ParakeetJa_nativeTranscribe<'l>(env: JNIEnv<'l>, _: JClass, handle: jlong, pcm: JFloatArray<'l>, valid: jni::sys::jint, stats: JDoubleArray<'l>) -> jstring {
+     let Ok(n) = crate::handles::get_shared::<Native>(handle) else { return std::ptr::null_mut() };
+@@ -93,8 +119,8 @@ pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural
+     }));
+     match r {
+         Ok(Ok(o)) => {
+-            *n.fixes.lock().unwrap_or_else(|e| e.into_inner()) = o.fixes.iter().map(|f| format!("{}\t{}\t{:.1}\t{:.2}\n", f.from, f.to, f.gap, f.distance)).collect();
+-            let s = [o.log_prob, o.feat_ms as f64, o.enc_ms as f64, o.dec_ms as f64, o.frames as f64, o.tokens as f64, o.pred_runs as f64, o.joint_runs as f64, o.spotted as f64];
++            *n.fixes.lock().unwrap_or_else(|e| e.into_inner()) = o.fixes.iter().map(|f| format!("{}\t{}\t{:.1}\t{:.2}{}\n", f.from, f.to, f.gap, f.distance, if f.read { "\tear" } else { "" })).collect();
++            let s = [o.log_prob, o.feat_ms as f64, o.enc_ms as f64, o.dec_ms as f64, o.frames as f64, o.tokens as f64, o.pred_runs as f64, o.joint_runs as f64, o.spotted as f64, o.fix_ms];
+             if !stats.is_null() {
+                 let m = (env.get_array_length(&stats).unwrap_or(0) as usize).min(s.len());
+                 let _ = env.set_double_array_region(&stats, 0, &s[..m]);
+diff --git a/rtranslator-native/src/lib.rs b/rtranslator-native/src/lib.rs
+index 9cb06682..5ec31b61 100644
+--- a/rtranslator-native/src/lib.rs
++++ b/rtranslator-native/src/lib.rs
+@@ -36,6 +36,9 @@ pub mod whisper_decode;
+ pub mod whisper_native;
+ pub mod parakeet;
+ pub mod sound_repair;
++pub mod char_model;
++pub mod sound_reader;
++pub mod sentence_repair;
+ pub mod zipformer;
+ pub mod nnapi;
+ pub mod log;
+diff --git a/rtranslator-native/src/parakeet.rs b/rtranslator-native/src/parakeet.rs
+index c43ce4c5..6c4cbef5 100644
+--- a/rtranslator-native/src/parakeet.rs
++++ b/rtranslator-native/src/parakeet.rs
+@@ -32,6 +32,8 @@ pub struct Parakeet {
+     pub ctc: Option<(Vec<f32>, Vec<f32>)>,
+     /// care terms put right by their sound after the decoding (sound_repair.rs; needs the CTC head), None: off
+     pub sound: std::sync::RwLock<Option<std::sync::Arc<crate::sound_repair::SoundTerms>>>,
++    /// and chosen by the sentence and the sounds heard as well (sentence_repair.rs), None: off
++    pub sentence: std::sync::RwLock<Option<std::sync::Arc<crate::sentence_repair::SentenceTerms>>>,
+ }
+ 
+ #[derive(Debug, Default, Clone)]
+@@ -51,8 +53,9 @@ pub struct Output {
+     /// after the transducer's last written frame (the whole CTC text when the transducer wrote nothing)
+     pub ctc_text: Option<String>,
+     pub ctc_tail: String,
+-    /// the terms put right by their sound
++    /// the terms put right by their sound, and the time it took to look for them
+     pub fixes: Vec<crate::sound_repair::Fix>,
++    pub fix_ms: f64,
+ }
+ 
+ /// magi.365: the CTC head read as a second opinion on every part (setting parakeetCtcCheck, off by default). The
+@@ -133,6 +136,7 @@ impl Parakeet {
+             joint,
+             ctc,
+             sound: Default::default(),
++            sentence: Default::default(),
+         })
+     }
+ 
+@@ -325,10 +329,16 @@ impl Parakeet {
+         let sound = self.sound.read().unwrap_or_else(|e| e.into_inner()).clone();
+         let lp = if self.ctc.is_some() && (CTC_CHECK.load(std::sync::atomic::Ordering::Relaxed)
+             || sound.is_some() || hw.as_deref().is_some_and(|h| h.names() > 0)) { self.ctc_logprobs(&enc, d, len) } else { None };
+-        let mut fixes = vec![];
++        let (mut fixes, mut fix_ms) = (vec![], 0.0);
+         if let (Some(s), Some(lp)) = (&sound, lp.as_ref()) {
+-            let keep = hw.as_deref().map_or(&[][..], |h| &h.words);
+-            (text, fixes) = s.repair(lp, lp.len() / len, len, &written, &self.vocab, keep.iter().map(|w| w.as_str()));
++            let begun = std::time::Instant::now();
++            let keep = hw.as_deref().map_or(&[][..], |h| &h.words).iter().map(|w| w.as_str());
++            let sentence = self.sentence.read().unwrap_or_else(|e| e.into_inner()).clone();
++            (text, fixes) = match sentence {
++                Some(x) => x.repair(s, lp, lp.len() / len, &enc, d, len, &written, &self.vocab, keep),
++                None => s.repair(lp, lp.len() / len, len, &written, &self.vocab, keep),
++            };
++            fix_ms = begun.elapsed().as_secs_f64() * 1e3;
+         }
+         if let (Some(h), Some(lp)) = (hw.as_deref(), lp.as_ref()) { if h.names() > 0 { (text, spotted) = self.spot(lp, len, h, text); } }
+         let (ctc_text, ctc_tail) = match lp.as_ref() {
+@@ -340,7 +350,7 @@ impl Parakeet {
+         };
+         let t3 = std::time::Instant::now();
+         let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_millis() as u64;
+-        Ok(Output { text, log_prob, feat_ms: ms(t0, t1), enc_ms: ms(t1, t2), dec_ms: ms(t2, t3), frames: len, tokens, pred_runs, joint_runs, spotted, ctc_text, ctc_tail, fixes })
++        Ok(Output { text, log_prob, feat_ms: ms(t0, t1), enc_ms: ms(t1, t2), dec_ms: ms(t2, t3), frames: len, tokens, pred_runs, joint_runs, spotted, ctc_text, ctc_tail, fixes, fix_ms })
+     }
+ }
+ 
+diff --git a/rtranslator-native/src/sentence_repair.rs b/rtranslator-native/src/sentence_repair.rs
+new file mode 100644
+index 00000000..36516ade
+--- /dev/null
++++ b/rtranslator-native/src/sentence_repair.rs
+@@ -0,0 +1,253 @@
++//! The care terms of sound_repair.rs, chosen by the sentence as well (setting parakeetSentenceTerms). To its two
++//! witnesses, what the model believed in and the distance in sound, come
++//!  3. the sentence: how much more usual it is with the term in it than as it was written (char_model.rs);
++//!  4. the sounds that were said, heard by a small network that knows no words (sound_reader.rs). It also finds terms
++//!     the model never thought of (顔面 written for 軟便): the characters written where it hears one are a candidate too.
++//! Every witness has a weight, learnt from machine-read care sentences and everyday speech; a term is written when the
++//! sum reaches the line. Weights, network and character statistics were made for one another: one file,
++//! resources/jane/asr_sentence_terms.bin, made by ColabMagi asr/sentence_pack.py. The same calculation in Python, the
++//! pattern for this one: ColabMagi asr/sentence_repair.py.
++
++use std::collections::HashMap;
++
++use crate::char_model::{CharModel, Sentence};
++use crate::sound_reader::SoundReader;
++use crate::sound_repair::{is_small, Candidate, Fix, SoundTerms, Term};
++
++const MAGIC: &[u8] = b"MJST1\0\0\0";
++/// a term whose difference is below has not been noticed by the model at all
++const LOWEST: f32 = -28.0;
++/// how nearly the sounds of a term must have been said to look at a place the model does not name
++const HEARD: f32 = -14.0;
++/// the difference to count with when the model would rather have that term somewhere else, ASIDE frames away or more
++const ELSEWHERE: f32 = -40.0;
++const ASIDE: f32 = 5.0;
++/// the lowest nearness told apart, and the largest change of a sentence
++const FARTHEST: f32 = -20.0;
++const LARGEST: f32 = 12.0;
++/// at most this far in sound per phoneme: the very sound of the term
++const VERY_SAME: f32 = 0.03;
++const STOPS: &str = " 、。?!？！";
++/// the same word spelled otherwise is no mishearing
++const ALSO: [(&str, &[&str]); 5] = [("車椅子", &["車いす", "車イス"]), ("褥瘡", &["じょく瘡", "褥そう"]), ("せん妄", &["譫妄"]), ("胃ろう", &["胃瘻"]), ("麻痺", &["マヒ"])];
++/// the witnesses in the order of `witnesses`, named as in the table of weights
++const NAMES: [&str; 23] = ["gap", "dist", "allow", "cue", "everyday", "letters", "sentence", "word", "read", "read_per_sound", "found_by_reader",
++    "found_by_reader_and_no_gap", "same_sound", "exp(read/2)", "exp(read/6)", "exp(gap/6)", "everyday*exp(read/2)", "found*exp(read/2)", "found*exp(read/6)",
++    "found*dist", "sentence>0", "sentence<-6", "word>0"];
++
++pub struct SentenceTerms { usual: CharModel, reader: SoundReader, line: f32, base: f32, weights: Vec<f32> }
++
++/// a part of speech: what was written, with the frame of each character, and what the small network heard
++struct Part<'a> { text: &'a [(char, usize)], frames: usize, heard: Vec<f32>, sentence: Sentence<'a> }
++
++fn chars(text: &[(char, usize)]) -> Vec<char> { text.iter().map(|c| c.0).collect() }
++
++impl SentenceTerms {
++    /// the file: the weights as text and the small network, each after its length, then the character statistics
++    pub fn read(data: &[u8]) -> Option<SentenceTerms> {
++        let mut rest = data.strip_prefix(MAGIC)?;
++        let mut part = || -> Option<&[u8]> {
++            let n = u32::from_le_bytes(rest.get(..4)?.try_into().ok()?) as usize;
++            let (a, b) = (rest.get(4..)?.get(..n)?, &rest[4 + n..]);
++            rest = b;
++            Some(a)
++        };
++        let (rule, reader) = (part()?, part()?);
++        SentenceTerms::new(CharModel::read(rest)?, SoundReader::read(reader)?, std::str::from_utf8(rule).ok()?)
++    }
++
++    /// `rule`: lines of a name and its value, separated by a tab; None: a weight is missing
++    pub fn new(usual: CharModel, reader: SoundReader, rule: &str) -> Option<SentenceTerms> {
++        let table: HashMap<&str, f32> = rule.lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once('\t')).filter_map(|(k, v)| Some((k, v.trim().parse().ok()?))).collect();
++        let weights = NAMES.iter().map(|n| table.get(n).copied()).collect::<Option<Vec<f32>>>()?;
++        Some(SentenceTerms { usual, reader, line: *table.get("line")?, base: *table.get("const")?, weights })
++    }
++
++    /// as SoundTerms::repair; `enc`: the encoder's output, `d` numbers for each of the `len` frames
++    #[allow(clippy::too_many_arguments)]
++    pub fn repair<'a>(&self, terms: &'a SoundTerms, lp: &[f32], nv: usize, enc: &[f32], d: usize, len: usize, written: &[(usize, usize)], vocab: &[String], keep: impl Iterator<Item = &'a str>) -> (String, Vec<Fix>) {
++        let text = SoundTerms::characters(written, vocab);
++        let part = Part { text: &text, frames: len, heard: self.reader.hear(enc, d, len), sentence: self.usual.sentence(&chars(&text)) };
++        let mut found = vec![];
++        for (c, near, by_ear) in self.places(terms, lp, nv, &part) {
++            let sure = self.base + self.witnesses(terms, &part, &c, near, by_ear).iter().zip(&self.weights).map(|(x, w)| x * w).sum::<f32>();
++            if sure >= self.line { found.push(terms.found(&text, sure, &c, by_ear)); }
++        }
++        terms.settle(&text, found, keep)
++    }
++
++    /// what could be a term: the characters, how nearly its sounds were said there, whether only the ear found the place
++    fn places(&self, terms: &SoundTerms, lp: &[f32], nv: usize, part: &Part) -> Vec<(Candidate, f32, bool)> {
++        let text = part.text;
++        let mut believed = vec![];
++        let near = terms.candidates(lp, nv, part.frames, text, |_| LOWEST, Some(&mut believed));
++        let mut out: Vec<(Candidate, f32, bool)> = near.into_iter().map(|c| {
++            let (from, to) = (2 * text[c.from].1, 2 * text[c.to - 1].1);
++            let sounds = self.sounds(&terms.terms[c.term]);
++            let near = self.reader.nearness(&part.heard, &sounds, from.saturating_sub(12), from.saturating_sub(3), to + 8);
++            (c, near, false)
++        }).collect();
++        let (known, plain) = (out.len(), chars(text).into_iter().collect::<String>());
++        for (term, t) in terms.terms.iter().enumerate().filter(|(_, t)| !plain.contains(t.word.as_str())) {
++            let sounds = self.sounds(t);
++            let Some((near, start, end)) = self.reader.place(&part.heard, &sounds).filter(|p| p.0 > HEARD) else { continue };
++            let (start, end) = (start as f32 / 2.0, end as f32 / 2.0);
++            let Some((from, to)) = cut(terms, t, sounds.len(), part, start, end) else { continue };
++            if out[..known].iter().any(|(c, ..)| (c.term, c.from, c.to) == (term, from, to)) || spelled(&t.word, &plain, from, to) { continue; }
++            // the spelling the model finds likeliest, unless that is in another place
++            let likeliest = believed.iter().filter(|b| b.0 == term).fold(None, |m: Option<&(usize, f32, usize, usize)>, b| if m.is_some_and(|m| m.1 >= b.1) { m } else { Some(b) });
++            let gap = likeliest.filter(|b| (b.2 as f32 - start).abs() < ASIDE && (b.3 as f32 - end).abs() < ASIDE).map_or(ELSEWHERE, |b| b.1);
++            out.push((Candidate { term, from, to, gap, distance: terms.distance(&chars(&text[from..to]), t) }, near, true));
++        }
++        out
++    }
++
++    fn sounds(&self, term: &Term) -> Vec<usize> { self.reader.spell(&term.kana).unwrap_or_default() }
++
++    /// what speaks for the term and against it, in the order of NAMES
++    fn witnesses(&self, terms: &SoundTerms, part: &Part, c: &Candidate, near: f32, by_ear: bool) -> [f32; NAMES.len()] {
++        let (t, dist) = (&terms.terms[c.term], c.distance);
++        let word: Vec<char> = t.word.chars().collect();
++        let yes = |x: bool| if x { 1.0 } else { 0.0 };
++        let (gap, near, ear) = (c.gap.max(LOWEST), near.max(FARTHEST), yes(by_ear));
++        let sentence = part.sentence.with(c.from, c.to, &word).clamp(-LARGEST, LARGEST);
++        let alone = (self.usual.score(t.word.chars()) - self.usual.score(part.text[c.from..c.to].iter().map(|c| c.0))).clamp(-LARGEST, LARGEST);
++        let (cued, everyday) = (yes(terms.cued(part.text, c.from, c.to, t)), yes(terms.everyday(part.text, c.from, c.to)));
++        let (close, wide) = ((near / 2.0).exp(), (near / 6.0).exp());
++        [gap, dist, t.allowance, cued, everyday, word.len() as f32, sentence, alone, near, near / t.sound.len() as f32, ear,
++            yes(by_ear && c.gap < LOWEST), yes(dist <= VERY_SAME), close, wide, (gap / 6.0).exp(), everyday * close, ear * close, ear * wide,
++            ear * dist, sentence.max(0.0), (-sentence - 6.0).max(0.0), alone.max(0.0)]
++    }
++}
++
++/// which of the characters written about the frames `start` to `end` stand for the term heard there: those that suit the
++/// sentence, the sound and the time best
++fn cut(terms: &SoundTerms, term: &Term, sounds: usize, part: &Part, start: f32, end: f32) -> Option<(usize, usize)> {
++    let (text, word) = (part.text, term.word.chars().collect::<Vec<char>>());
++    let stop = |i: usize| STOPS.contains(text[i].0);
++    let small = |i: usize| i < text.len() && is_small(text[i].0);
++    let at = |i: usize| text.get(i).map_or(part.frames, |c| c.1) as f32;
++    let mut best: Option<(f32, usize, usize)> = None;
++    for a in (0..text.len()).filter(|&a| (start - 3.0..=start + 3.5).contains(&at(a)) && !stop(a) && !small(a)) {
++        for z in a + 1..=(a + sounds + 1).min(text.len()) {
++            if stop(z - 1) || at(z - 1) > end + 3.0 { break; }
++            if at(z - 1) < end - 3.5 || small(z) { continue; }
++            let fit = part.sentence.with(a, z, &word) - 30.0 * terms.distance(&chars(&text[a..z]), term) - 4.0 * (at(a) - start - 1.0).abs() - 2.0 * (at(z) - end).abs();
++            if best.is_none_or(|b| fit >= b.0) { best = Some((fit, a, z)); }
++        }
++    }
++    best.map(|b| (b.1, b.2))
++}
++
++/// whether the term already stands at the characters `a..z`, or right beside them, in another spelling
++fn spelled(word: &str, plain: &str, a: usize, z: usize) -> bool {
++    ALSO.iter().filter(|w| w.0 == word).flat_map(|w| w.1).any(|form| plain.match_indices(form).any(|(byte, _)| {
++        let from = plain[..byte].chars().count();
++        from <= z && a <= from + form.chars().count()
++    }))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const PIECES: [&str; 7] = ["顔", "面", "軟", "便", "が", "太", "鼓"];
++    const SOUNDS: [&str; 6] = ["_", "ナ", "ン", "ベ", "ガ", "メ"];
++
++    /// the weights given, all others 0
++    fn rule(line: f32, some: &[(&str, f32)]) -> String {
++        NAMES.iter().map(|n| format!("{n}\t{}\n", some.iter().find(|w| w.0 == *n).map_or(0.0, |w| w.1))).collect::<String>() + &format!("# the sum\nline\t{line}\nconst\t0\n")
++    }
++
++    /// 顔面が is written over four frames, one sound said in each; the model finds 軟便 `gap` less likely
++    fn repair(said: [&str; 4], gap: f32, rule: &str, keep: &[&str]) -> (String, Vec<(String, bool)>) {
++        let vocab: Vec<String> = PIECES.iter().map(|s| s.to_string()).collect();
++        let nv = vocab.len() + 1;
++        let row = |hot: usize, other: usize| { let mut r = vec![-60f32; nv]; r[other] = -0.1 - gap / 2.0; r[hot] = -0.1; r };
++        let lp = [row(0, 2), row(7, 7), row(1, 3), row(4, 4)].concat();
++        let enc: Vec<f32> = said.iter().flat_map(|s| SOUNDS.iter().map(move |u| if u == s { 9.0 } else { 0.0 }).chain([9.0])).collect();
++        let terms = SoundTerms::new("軟便\tナンベン\t\t0\n", "", "", &vocab);
++        let usual = crate::char_model::tests::singles(&[('軟', -1.0), ('便', -1.0), ('顔', -2.0), ('面', -2.0), ('が', -1.0)]);
++        let s = SentenceTerms::new(usual, crate::sound_reader::tests::plain(&SOUNDS), rule).unwrap();
++        let (text, fixes) = s.repair(&terms, &lp, nv, &enc, SOUNDS.len() + 1, 4, &[(0, 0), (1, 2), (4, 3)], &vocab, keep.iter().copied());
++        (text, fixes.into_iter().map(|f| (f.from, f.read)).collect())
++    }
++
++    const NANBEN: [&str; 4] = ["ナ", "ン", "ベ", "ン"];
++
++    /// the model has not thought of the term at all: the ear finds it, and the characters written there
++    #[test]
++    fn found_by_ear() {
++        let r = rule(1.0, &[("found_by_reader", 1.0), ("read", 0.5)]);
++        assert_eq!(repair(NANBEN, 60.0, &r, &[]), ("軟便が".into(), vec![("顔面".into(), true)]));
++        // one sound of four is another one: 9 less near, still looked at but not sure enough; three: not looked at
++        assert_eq!(repair(["ナ", "ン", "メ", "ン"], 60.0, &r, &[]).0, "顔面が");
++        assert_eq!(repair(["ナ", "ン", "メ", "ン"], 60.0, &rule(-4.0, &[("found_by_reader", 1.0), ("read", 0.5)]), &[]).0, "軟便が");
++        assert_eq!(repair(["ガ", "ン", "メ", "ン"], 60.0, &rule(-99.0, &[]), &[]).0, "顔面が");
++        // a name written there stays
++        assert_eq!(repair(NANBEN, 60.0, &r, &["顔面"]).0, "顔面が");
++    }
++
++    /// the model finds it nearly as likely, at the same place: one candidate, not two
++    #[test]
++    fn found_by_the_model() {
++        let r = rule(-7.0, &[("gap", 1.0)]);
++        assert_eq!(repair(NANBEN, 6.0, &r, &[]), ("軟便が".into(), vec![("顔面".into(), false)]));
++        assert_eq!(repair(NANBEN, 8.0, &r, &[]).0, "顔面が");
++    }
++
++    /// two characters ten times as usual each: the sentence is ln 100 = 4.6 more usual, the word alone as well
++    #[test]
++    fn the_sentence_decides() {
++        for name in ["sentence", "word", "sentence>0", "word>0"] {
++            assert_eq!(repair(NANBEN, 6.0, &rule(4.6, &[(name, 1.0)]), &[]).0, "軟便が", "{name}");
++            assert_eq!(repair(NANBEN, 6.0, &rule(4.7, &[(name, 1.0)]), &[]).0, "顔面が", "{name}");
++        }
++    }
++
++    #[test]
++    fn a_rule_without_a_weight_is_refused() {
++        let make = |r: &str| SentenceTerms::new(crate::char_model::tests::singles(&[]), crate::sound_reader::tests::plain(&SOUNDS), r);
++        let whole = rule(0.0, &[]);
++        assert!(make(&whole).is_some());
++        assert!(make(&whole.replace("same_sound\t0\n", "")).is_none());
++        assert!(make(&whole.replace("line\t0\n", "")).is_none());
++        assert!(make("").is_none());
++    }
++
++    #[test]
++    fn one_file() {
++        let part = |b: &[u8]| [&(b.len() as u32).to_le_bytes()[..], b].concat();
++        let (rule, ear, usual) = (rule(0.0, &[]), crate::sound_reader::tests::plain_file(&SOUNDS), crate::char_model::tests::singles_file(&[('軟', -1.0)]));
++        let whole = [MAGIC, &part(rule.as_bytes()), &part(&ear), &usual].concat();
++        assert!(SentenceTerms::read(&whole).is_some());
++        for n in [0, 7, 9, 40, whole.len() - usual.len(), whole.len() - 1] { assert!(SentenceTerms::read(&whole[..n]).is_none(), "{n}"); }
++        assert!(SentenceTerms::read(&[MAGIC, &part(b"line\t0\n"), &part(&ear), &usual].concat()).is_none());
++    }
++
++    /// the file in the app can be read: weights, network and statistics
++    #[test]
++    fn the_file_in_the_app() {
++        let s = SentenceTerms::read(&std::fs::read("../app/src/main/resources/jane/asr_sentence_terms.bin").unwrap()).unwrap();
++        assert!(s.reader.sounds() > 90 && s.line > 0.0);
++        // how much better the first word suits the rest of the sentence than the second one does
++        let suits = |sentence: &str, words: [&str; 2]| {
++            let fit = |w: &str| s.usual.score(sentence.replace('X', w).chars()) - s.usual.score(w.chars());
++            fit(words[0]) - fit(words[1])
++        };
++        assert!(suits("Xのタオルを温めてください", ["清拭", "正式"]) > 0.0);
++        assert!(suits("Xな書類を出してください", ["正式", "清拭"]) > 0.0);
++        for t in include_str!("../../app/src/main/resources/jane/asr_sound_terms.tsv").lines().filter(|l| !l.is_empty() && !l.starts_with('#')) {
++            let kana = t.split('\t').nth(1).unwrap();
++            assert!(s.reader.spell(kana).is_some(), "{kana}");
++        }
++    }
++
++    #[test]
++    fn another_spelling() {
++        assert!(spelled("車椅子", "今日は車いすに乗る", 3, 6));
++        assert!(spelled("車椅子", "今日は車いすに乗る", 6, 7));
++        assert!(!spelled("車椅子", "今日は車いすに乗る", 7, 8));
++        assert!(!spelled("離床", "今日は車いすに乗る", 3, 6));
++    }
++}
+diff --git a/rtranslator-native/src/sound_reader.rs b/rtranslator-native/src/sound_reader.rs
+new file mode 100644
+index 00000000..4a66c506
+--- /dev/null
++++ b/rtranslator-native/src/sound_reader.rs
+@@ -0,0 +1,228 @@
++//! What was said, sound by sound. The recognizer's own numbers show the characters it believes in: once it has taken
++//! 軟便 for 顔面, the sounds that spoke against it are hardly seen there. This small network (two layers, 8 bits) reads
++//! the kana, one sound (mora) at a time and two results per 80 ms frame, from the same encoder output and knows no words.
++//! Trained on people reading aloud (FLEURS) and open machine voices (Kokoro-82M) by ColabMagi asr/sentence_learn.py; see
++//! NOTICE.txt.
++
++use std::collections::HashMap;
++
++const MAGIC: &[u8] = b"MJSR1\0\0\0";
++/// no sound begins here
++const NONE: usize = 0;
++/// frames to each side the second layer looks at
++const AROUND: usize = 2;
++
++/// weights in 8 bits, each result with its own scale
++struct Layer { inputs: usize, w: Vec<i8>, scale: Vec<f32>, bias: Vec<f32> }
++
++impl Layer {
++    fn run(&self, x: &[f32], k: usize) -> f32 {
++        let w = &self.w[k * self.inputs..(k + 1) * self.inputs];
++        // sixteen sums side by side: the compiler may use the wide registers, which one running sum does not let it
++        let mut sums = [0f32; 16];
++        let (a, b) = (w.chunks_exact(16), x.chunks_exact(16));
++        let rest: f32 = a.remainder().iter().zip(b.remainder()).map(|(&w, &x)| w as f32 * x).sum();
++        for (w, x) in a.zip(b) { for i in 0..16 { sums[i] += w[i] as f32 * x[i]; } }
++        self.bias[k] + self.scale[k] * (sums.iter().sum::<f32>() + rest)
++    }
++}
++
++pub struct SoundReader { units: Vec<String>, ids: HashMap<String, usize>, first: Layer, second: Layer, last: Layer }
++
++impl SoundReader {
++    pub fn read(data: &[u8]) -> Option<SoundReader> {
++        let mut rest = data.strip_prefix(MAGIC)?;
++        let mut take = |n: usize| -> Option<&[u8]> { if n > rest.len() { return None; } let (a, b) = rest.split_at(n); rest = b; Some(a) };
++        let words = |b: &[u8]| -> Vec<u32> { b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect() };
++        let n: Vec<usize> = words(take(12)?).into_iter().map(|x| x as usize).collect();
++        let (inputs, hidden, units) = (n[0], n[1], n[2]);
++        let mut layer = |inputs: usize, results: usize| -> Option<Layer> {
++            let w = take(inputs.checked_mul(results)?)?.iter().map(|&x| x as i8).collect();
++            let mut floats = || Some(words(take(4 * results)?).into_iter().map(f32::from_bits).collect::<Vec<f32>>());
++            Some(Layer { inputs, w, scale: floats()?, bias: floats()? })
++        };
++        let (first, second, last) = (layer(inputs, hidden)?, layer(hidden * (2 * AROUND + 1), hidden)?, layer(hidden, 2 * units)?);
++        let n = words(take(4)?)[0] as usize;
++        let names: Vec<String> = std::str::from_utf8(take(n)?).ok()?.split('\n').map(String::from).collect();
++        let ids = names.iter().enumerate().skip(NONE + 1).map(|(i, u)| (u.clone(), i)).collect();
++        (names.len() == units).then_some(SoundReader { units: names, ids, first, second, last })
++    }
++
++    pub fn sounds(&self) -> usize { self.units.len() }
++
++    /// [2 * len][sounds]: how much less likely each sound is than the likeliest one of that half frame (0)
++    pub fn hear(&self, enc: &[f32], d: usize, len: usize) -> Vec<f32> {
++        if d != self.first.inputs || enc.len() < d * len { return vec![]; }
++        let h = self.first.bias.len();
++        let a: Vec<f32> = (0..len).flat_map(|t| (0..h).map(move |k| self.first.run(&enc[t * d..(t + 1) * d], k).max(0.0))).collect();
++        let mut out = Vec::with_capacity(2 * len * self.units.len());
++        let mut near = vec![0f32; h * (2 * AROUND + 1)];
++        for t in 0..len {
++            for (i, x) in near.chunks_mut(h).enumerate() {
++                match (t + i).checked_sub(AROUND).filter(|&s| s < len) { Some(s) => x.copy_from_slice(&a[s * h..(s + 1) * h]), None => x.fill(0.0) }
++            }
++            let y: Vec<f32> = (0..h).map(|k| a[t * h + k] + self.second.run(&near, k).max(0.0)).collect();
++            for half in 0..2 {
++                let from = out.len();
++                out.extend((0..self.units.len()).map(|u| self.last.run(&y, half * self.units.len() + u)));
++                let m = out[from..].iter().copied().fold(f32::MIN, f32::max);
++                out[from..].iter_mut().for_each(|x| *x -= m);
++            }
++        }
++        out
++    }
++
++    /// the sounds of a reading in kana, long vowels written out (タイコウ: タ イ コ オ); None: a sound the reader does not know
++    pub fn spell(&self, kana: &str) -> Option<Vec<usize>> {
++        const ROWS: [(char, &str); 5] = [('ア', "アカサタナハマヤラワガザダバパャァ"), ('イ', "イキシチニヒミリギジヂビピィ"), ('ウ', "ウクスツヌフムユルグズヅブプュゥヴ"),
++            ('エ', "エケセテネヘメレゲゼデベペェ"), ('オ', "オコソトノホモヨロヲゴゾドボポョォ")];
++        let mut all: Vec<char> = vec![];
++        for c in kana.chars() {
++            let c = if ('ぁ'..='ゖ').contains(&c) { char::from_u32(c as u32 + 0x60)? } else { c };
++            let vowel = all.last().and_then(|p| ROWS.iter().find(|r| r.1.contains(*p))).map(|r| r.0);
++            all.push(match (c, vowel) { ('ー', Some(v)) => v, ('イ', Some('エ')) => 'エ', ('ウ', Some('オ')) => 'オ', ('ヅ', _) => 'ズ', ('ヂ', _) => 'ジ', _ => c });
++        }
++        let mut out: Vec<usize> = vec![];
++        let mut i = 0;
++        while i < all.len() {
++            let n = if all.get(i + 1).is_some_and(|c| "ャュョァィゥェォヮ".contains(*c)) { 2 } else { 1 };
++            let s: String = all[i..i + n].iter().collect();
++            out.push(*self.ids.get(&s).or_else(|| self.ids.get(&all[i].to_string()))?);
++            i += n;
++        }
++        Some(out)
++    }
++
++    /// where these sounds fit best in the whole part: (how nearly, as `nearness`; the first half frame; the last one)
++    pub fn place(&self, heard: &[f32], sounds: &[usize]) -> Option<(f32, usize, usize)> {
++        if sounds.is_empty() { return None; }
++        let (states, longest) = (2 * sounds.len() - 1, 8 * sounds.len() + 12);
++        let state = |j: usize| if j % 2 == 0 { sounds[j / 2] } else { NONE };
++        let mut at = vec![(f32::MIN, 0usize); states];
++        let mut best: Option<(f32, usize, usize)> = None;
++        for (t, row) in heard.chunks_exact(self.units.len()).enumerate() {
++            for j in (0..states).rev() {
++                let mut p = at[j];
++                if j > 0 && at[j - 1].0 > p.0 { p = at[j - 1]; }
++                if j > 1 && j % 2 == 0 && state(j) != state(j - 2) && at[j - 2].0 > p.0 { p = at[j - 2]; }
++                let mut s = if p.0 > f32::MIN && t - p.1 < longest { (p.0 + row[state(j)], p.1) } else { (f32::MIN, 0) };
++                if j == 0 && row[state(0)] > s.0 { s = (row[state(0)], t); }
++                at[j] = s;
++            }
++            let e = at[states - 1];
++            if e.0 > best.map_or(f32::MIN, |b| b.0) { best = Some((e.0, e.1, t)); }
++        }
++        best
++    }
++
++    /// how nearly these sounds were what was said, in one place: 0 when the reader itself reads them there. The
++    /// alignment begins at half frame `from` or later and ends between `first` and `last`
++    pub fn nearness(&self, heard: &[f32], sounds: &[usize], from: usize, first: usize, last: usize) -> f32 {
++        let (n, mut best) = (self.units.len(), f32::MIN);
++        if sounds.is_empty() { return best; }
++        let state = |j: usize| if j % 2 == 0 { sounds[j / 2] } else { NONE };
++        let mut score = vec![f32::MIN; 2 * sounds.len() - 1];
++        for (t, row) in heard.chunks_exact(n).enumerate().take(last.saturating_add(1)).skip(from) {
++            for j in (0..score.len()).rev() {
++                let mut s = if j == 0 { score[0].max(0.0) } else { score[j].max(score[j - 1]) };
++                // from sound to sound without a pause, unless it is the same sound twice
++                if j > 1 && j % 2 == 0 && state(j) != state(j - 2) { s = s.max(score[j - 2]); }
++                score[j] = if s > f32::MIN { s + row[state(j)] } else { s };
++            }
++            if t >= first { best = best.max(score[score.len() - 1]); }
++        }
++        best
++    }
++}
++
++#[cfg(test)]
++pub(crate) mod tests {
++    use super::*;
++
++    /// a network that passes its `inputs` numbers on, and hears by them: (half of the frame, sound, input) with weight 1
++    fn file(units: &[&str], inputs: usize, hears: &[(usize, usize, usize)]) -> Vec<u8> {
++        let mut b = MAGIC.to_vec();
++        for n in [inputs, inputs, units.len()] { b.extend((n as u32).to_le_bytes()); }
++        let mut layer = |wide: usize, results: usize, ones: &[(usize, usize)]| {
++            let mut w = vec![0u8; wide * results];
++            for (k, i) in ones { w[k * wide + i] = 1; }
++            b.extend(w);
++            b.extend(1f32.to_le_bytes().repeat(results));
++            b.extend(vec![0u8; 4 * results]);
++        };
++        layer(inputs, inputs, &(0..inputs).map(|i| (i, i)).collect::<Vec<_>>());
++        layer(inputs * (2 * AROUND + 1), inputs, &[]);
++        layer(inputs, 2 * units.len(), &hears.iter().map(|h| (h.0 * units.len() + h.1, h.2)).collect::<Vec<_>>());
++        let names = units.join("\n");
++        b.extend((names.len() as u32).to_le_bytes());
++        b.extend(names.bytes());
++        b
++    }
++
++    /// two inputs: the first is the first sound in the first half of the frame, the second the next one in the second half
++    fn small(units: &[&str]) -> Vec<u8> { file(units, 2, if units.len() > 2 { &[(0, 1, 0), (1, 2, 1)] } else { &[(0, 1, 0)] }) }
++
++    /// an input for each sound, said in the first half of the frame, and one more for the silence in the second
++    pub(crate) fn plain(units: &[&str]) -> SoundReader { SoundReader::read(&plain_file(units)).unwrap() }
++
++    pub(crate) fn plain_file(units: &[&str]) -> Vec<u8> {
++        file(units, units.len() + 1, &(0..units.len()).map(|u| (0, u, u)).chain([(1, NONE, units.len())]).collect::<Vec<_>>())
++    }
++
++    #[test]
++    fn hears_and_finds() {
++        let r = SoundReader::read(&small(&["_", "タ", "イ"])).unwrap();
++        // one frame, both inputs 3: タ in its first half, イ in its second, each 3 above the others
++        let h = r.hear(&[3.0, 3.0], 2, 1);
++        assert_eq!(h, [-3.0, 0.0, -3.0, -3.0, -3.0, 0.0]);
++        let s = |k: &str| r.spell(k).unwrap();
++        assert_eq!(r.nearness(&h, &s("タイ"), 0, 0, 9), 0.0);
++        assert_eq!(r.nearness(&h, &s("イ"), 0, 0, 0), -3.0);
++        assert_eq!(r.nearness(&h, &s("イタ"), 0, 0, 9), -6.0);
++        // nothing left of it to look at
++        assert_eq!(r.nearness(&h, &s("タイ"), 1, 0, 9), f32::MIN);
++        assert!(r.hear(&[3.0, 3.0], 3, 1).is_empty());
++    }
++
++    #[test]
++    fn spells() {
++        let r = SoundReader::read(&small(&["_", "タ", "イ", "コ", "オ", "セ", "エ", "ニョ", "ジ"])).unwrap();
++        assert_eq!(r.spell("タイコウ"), Some(vec![1, 2, 3, 4]));
++        assert_eq!(r.spell("せいたい"), Some(vec![5, 6, 1, 2]));
++        assert_eq!(r.spell("ニョーイヂ"), Some(vec![7, 4, 2, 8]));
++        // a sound it does not know, and one it knows without its small kana
++        assert_eq!(r.spell("ヌ"), None);
++        assert_eq!(r.spell("ジャ"), Some(vec![8]));
++    }
++
++    #[test]
++    fn finds_the_place() {
++        let r = SoundReader::read(&small(&["_", "タ", "イ"])).unwrap();
++        let (n, t, i) = ([0.0, -5.0, -5.0], [-5.0, 0.0, -5.0], [-5.0, -5.0, 0.0]);
++        // タイ after two silent half frames, a worse タイ later
++        let h = [n, n, t, i, n, t, n, n].concat();
++        assert_eq!(r.place(&h, &r.spell("タイ").unwrap()), Some((0.0, 2, 3)));
++        assert_eq!(r.place(&h, &r.spell("イタ").unwrap()), Some((0.0, 3, 5)));
++        assert_eq!(r.place(&h, &r.spell("タイタイ").unwrap()), Some((-5.0, 2, 6)));
++        assert_eq!(r.place(&h, &[]), None);
++        assert_eq!(r.place(&[], &r.spell("タイ").unwrap()), None);
++    }
++
++    /// the same sound twice needs a pause between
++    #[test]
++    fn twice() {
++        let r = SoundReader::read(&small(&["_", "オ"])).unwrap();
++        let (o, n) = ([-9.0, 0.0], [0.0, -9.0]);
++        assert_eq!(r.nearness(&[o, o].concat(), &[1, 1], 0, 0, 9), f32::MIN);
++        assert_eq!(r.nearness(&[o, o, o].concat(), &[1, 1], 0, 0, 9), -9.0);
++        assert_eq!(r.nearness(&[o, n, o].concat(), &[1, 1], 0, 0, 9), 0.0);
++    }
++
++    #[test]
++    fn a_broken_file_is_refused() {
++        let b = small(&["_", "タ"]);
++        assert!(SoundReader::read(&b).is_some());
++        assert!(SoundReader::read(&b[..b.len() - 1]).is_none());
++        assert!(SoundReader::read(&b[1..]).is_none());
++    }
++}
+diff --git a/rtranslator-native/src/sound_repair.rs b/rtranslator-native/src/sound_repair.rs
+index 22704b25..949df424 100644
+--- a/rtranslator-native/src/sound_repair.rs
++++ b/rtranslator-native/src/sound_repair.rs
+@@ -10,7 +10,8 @@
+ //!
+ //! difference + the term's allowance - LAMBDA * distance >= THETA; an everyday word of the guard list, or a piece of one,
+ //! gives way only above STRONG, without the allowance, and anything else of the very sound of the term gets SAME. What follows can tell the two apart (正式します is never said, 清拭します is): the
+-//! cue table lifts the guard and adds CUE. Terms and names already written are never touched.
++//! cue table lifts the guard and adds CUE. Terms and names already written are never touched. With the setting
++//! parakeetSentenceTerms, sentence_repair.rs decides instead of this sum, from more witnesses.
+ 
+ use std::collections::{HashMap, HashSet};
+ 
+@@ -22,7 +23,7 @@ const CUE: f32 = 6.0;
+ const SAME: f32 = 3.0;
+ const VERY_NEAR: f32 = 0.08;
+ /// the farthest sound accepted, per phoneme
+-const FAR: f32 = 0.3;
++pub(crate) const FAR: f32 = 0.3;
+ /// and for a single character (整) or hiragana alone (がす), mostly a piece of another word
+ const ONE: f32 = 0.1;
+ /// frames (80 ms) a character may stand outside the alignment: the transducer writes a piece later than the CTC head
+@@ -30,11 +31,12 @@ const SLACK: usize = 4;
+ /// characters of the longest word of the guard list
+ const LONGEST: usize = 6;
+ 
+-struct Term {
+-    word: String,
+-    sound: Vec<u8>,
+-    kana: usize,
+-    allowance: f32,
++pub(crate) struct Term {
++    pub word: String,
++    /// its reading in kana
++    pub kana: String,
++    pub sound: Vec<u8>,
++    pub allowance: f32,
+     /// spellings to align (a term with a character outside the vocabulary: with kana in its place) and their pieces
+     forms: Vec<(String, Vec<usize>)>,
+ }
+@@ -45,19 +47,24 @@ pub struct Fix {
+     pub to: String,
+     pub gap: f32,
+     pub distance: f32,
++    /// the place was found by the sounds read (sentence_repair.rs), not by the characters the model believed in
++    pub read: bool,
+ }
+ 
+ /// a term that could stand for the written characters `from..to`
+-struct Candidate {
+-    term: usize,
+-    from: usize,
+-    to: usize,
+-    gap: f32,
+-    distance: f32,
++pub(crate) struct Candidate {
++    pub term: usize,
++    pub from: usize,
++    pub to: usize,
++    pub gap: f32,
++    pub distance: f32,
+ }
+ 
++/// a repair to be made: how sure, the term, the characters it takes the place of
++pub(crate) struct Found { pub sure: f32, pub term: usize, pub from: usize, pub to: usize, pub fix: Fix }
++
+ pub struct SoundTerms {
+-    terms: Vec<Term>,
++    pub(crate) terms: Vec<Term>,
+     readings: HashMap<char, Vec<Vec<u8>>>,
+     guard: HashSet<String>,
+     /// (written, term): what stands right after it when the term was said
+@@ -67,7 +74,7 @@ pub struct SoundTerms {
+ /// a character of a piece as it is shown: the word mark is a space
+ fn shown(c: char) -> char { if c == '\u{2581}' { ' ' } else { c } }
+ fn is_kana(c: char) -> bool { ('ぁ'..='ゖ').contains(&c) || ('ァ'..='ー').contains(&c) }
+-fn is_small(c: char) -> bool { matches!(c, 'ゃ' | 'ゅ' | 'ょ' | 'ぁ' | 'ぃ' | 'ぅ' | 'ぇ' | 'ぉ' | 'ャ' | 'ュ' | 'ョ' | 'ァ' | 'ィ' | 'ゥ' | 'ェ' | 'ォ' | 'ー') }
++pub(crate) fn is_small(c: char) -> bool { matches!(c, 'ゃ' | 'ゅ' | 'ょ' | 'ぁ' | 'ぃ' | 'ぅ' | 'ぇ' | 'ぉ' | 'ャ' | 'ュ' | 'ョ' | 'ァ' | 'ィ' | 'ゥ' | 'ェ' | 'ォ' | 'ー') }
+ 
+ /// the phonemes of a kana string: one byte each, the long vowels not yet joined
+ fn phonemes(kana: &str) -> Vec<u8> {
+@@ -122,6 +129,12 @@ fn skip(a: u8) -> f32 { match a { b'H' | b'Q' | b'y' => 0.4, b'N' => 0.8, _ => 1
+ /// the edit distances to every beginning of the term, for each last phoneme the characters so far can end in
+ type Row = Vec<(u8, Vec<f32>)>;
+ 
++fn nothing(term: &[u8]) -> Row {
++    let mut d = vec![0f32];
++    for &y in term { d.push(d[d.len() - 1] + skip(y)); }
++    vec![(0, d)]
++}
++
+ fn extend(rows: &Row, readings: &[Vec<u8>], term: &[u8]) -> Row {
+     let mut out: Row = vec![];
+     for (last, d) in rows {
+@@ -188,7 +201,7 @@ impl SoundTerms {
+             let forms: Vec<(String, Vec<usize>)> = f.get(2).filter(|s| !s.is_empty()).unwrap_or(&f[0]).split('|').filter(|s| !s.is_empty())
+                 .filter_map(|s| crate::parakeet::cut(s, &ids, longest).map(|q| (s.to_string(), q))).collect();
+             if sound.len() < 4 || forms.is_empty() { continue; }
+-            out.terms.push(Term { word: f[0].to_string(), sound, kana: f[1].chars().count(), allowance: f.get(3).and_then(|x| x.parse().ok()).unwrap_or(0.0), forms });
++            out.terms.push(Term { word: f[0].to_string(), kana: f[1].to_string(), sound, allowance: f.get(3).and_then(|x| x.parse().ok()).unwrap_or(0.0), forms });
+         }
+         out
+     }
+@@ -205,11 +218,12 @@ impl SoundTerms {
+             let there = |a: usize| at(a) && at(a + w.len() - 1) && w.iter().zip(&text[a..]).all(|(x, y)| *x == y.0);
+             if let Some(a) = (0..(text.len() + 1).saturating_sub(w.len())).find(|&a| there(a)) { return Some((0.0, a, a + w.len())); }
+         }
++        let longest = term.kana.chars().count();
+         let mut top: Option<(f32, f32, usize, usize)> = None;
+         for a in (0..text.len()).filter(|&a| at(a) && !is_small(text[a].0)) {
+-            let mut rows: Row = vec![(0, { let mut d = vec![0f32]; for &y in &term.sound { d.push(d[d.len() - 1] + skip(y)); } d })];
++            let mut rows = nothing(&term.sound);
+             let (mut z, mut hira, mut other) = (a, false, false);
+-            while z < text.len() && z <= a + term.kana && at(z) {
++            while z < text.len() && z <= a + longest && at(z) {
+                 // a character with the small kana after it is one sound
+                 let mut n = z + 1;
+                 while n < text.len() && is_kana(text[z].0) && is_small(text[n].0) { n += 1; }
+@@ -235,6 +249,30 @@ impl SoundTerms {
+         top.map(|t| (t.0, t.2, t.3))
+     }
+ 
++    /// how far the characters are from the term in sound, per phoneme of the term; 1: a character without a reading
++    pub(crate) fn distance(&self, piece: &[char], term: &Term) -> f32 {
++        let (mut rows, mut z) = (nothing(&term.sound), 0);
++        while z < piece.len() {
++            let mut n = z + 1;
++            while n < piece.len() && is_kana(piece[z]) && is_small(piece[n]) { n += 1; }
++            if is_kana(piece[z]) { rows = extend(&rows, &[phonemes(&piece[z..n].iter().collect::<String>())], &term.sound); }
++            else if let Some(r) = self.readings.get(&piece[z]) { rows = extend(&rows, r, &term.sound); } else { return 1.0; }
++            z = n;
++        }
++        (rows.iter().map(|r| r.1[term.sound.len()]).fold(f32::MAX, f32::min) / term.sound.len() as f32).min(1.0)
++    }
++
++    /// whether what follows the characters `a..z` tells that the term was said (the cue table)
++    pub(crate) fn cued(&self, text: &[(char, usize)], a: usize, z: usize, term: &Term) -> bool {
++        let key = (text[a..z].iter().map(|c| c.0).collect::<String>(), term.word.clone());
++        self.cues.get(&key).is_some_and(|f| { let after: String = text[z..].iter().take(8).map(|c| c.0).collect(); f.iter().any(|x| after.starts_with(x.as_str())) })
++    }
++
++    /// whether the characters `a..z` are an everyday word, or cut through one
++    pub(crate) fn everyday(&self, text: &[(char, usize)], a: usize, z: usize) -> bool {
++        self.guard.contains(&text[a..z].iter().map(|c| c.0).collect::<String>()) || self.fragment(text, a, z)
++    }
++
+     /// whether a word of the guard list reaches over the beginning or the end of `a..z` (賀状 in 年賀状, 日金 in 五日金曜日)
+     fn fragment(&self, text: &[(char, usize)], a: usize, z: usize) -> bool {
+         [a, z].into_iter().any(|b| ((b + 1).saturating_sub(LONGEST)..b).any(|i| (b + 1..=(i + LONGEST).min(text.len()))
+@@ -242,12 +280,13 @@ impl SoundTerms {
+     }
+ 
+     /// the written characters with their frames
+-    fn characters(written: &[(usize, usize)], vocab: &[String]) -> Vec<(char, usize)> {
++    pub(crate) fn characters(written: &[(usize, usize)], vocab: &[String]) -> Vec<(char, usize)> {
+         written.iter().filter(|w| w.0 < vocab.len()).flat_map(|&(p, f)| vocab[p].chars().map(move |c| (shown(c), f))).collect()
+     }
+ 
+-    /// every term not yet written whose difference + allowance reaches `floor`, with the characters nearest to its sound
+-    fn candidates(&self, lp: &[f32], nv: usize, len: usize, text: &[(char, usize)], floor: f32) -> Vec<Candidate> {
++    /// every term not yet written whose difference reaches `floor` (of its allowance), with the characters nearest to its
++    /// sound; `places`: where each term fits best, (term, difference, its first frame, its last one)
++    pub(crate) fn candidates(&self, lp: &[f32], nv: usize, len: usize, text: &[(char, usize)], floor: impl Fn(f32) -> f32, mut places: Option<&mut Vec<(usize, f32, usize, usize)>>) -> Vec<Candidate> {
+         if nv == 0 || len == 0 || lp.len() < len * nv || text.is_empty() { return vec![]; }
+         let plain: String = text.iter().map(|c| c.0).collect();
+         let best: Vec<usize> = (0..len).map(|t| { let r = &lp[t * nv..(t + 1) * nv]; (0..nv).fold(0, |b, i| if r[i] > r[b] { i } else { b }) }).collect();
+@@ -255,7 +294,8 @@ impl SoundTerms {
+         for (k, term) in self.terms.iter().enumerate().filter(|(_, t)| !plain.contains(t.word.as_str())) {
+             for (_, seq) in &term.forms {
+                 let Some((gap, s, e)) = align(lp, nv, &best, seq) else { continue };
+-                if gap + term.allowance < floor { continue; }
++                if let Some(p) = places.as_deref_mut() { p.push((k, gap, s, e)); }
++                if gap < floor(term.allowance) { continue; }
+                 if let Some((distance, from, to)) = self.nearest(text, term, s, e) { out.push(Candidate { term: k, from, to, gap, distance }); }
+             }
+         }
+@@ -266,30 +306,36 @@ impl SoundTerms {
+     /// as they are when written (the favoured names and terms)
+     pub fn repair<'a>(&'a self, lp: &[f32], nv: usize, len: usize, written: &[(usize, usize)], vocab: &[String], keep: impl Iterator<Item = &'a str>) -> (String, Vec<Fix>) {
+         let text = Self::characters(written, vocab);
+-        let plain: String = text.iter().map(|c| c.0).collect();
+-        let mut found: Vec<(f32, usize, usize, usize, Fix)> = vec![];
+-        for c in self.candidates(lp, nv, len, &text, THETA - CUE - SAME) {
++        let mut found = vec![];
++        for c in self.candidates(lp, nv, len, &text, |allowance| THETA - CUE - SAME - allowance, None) {
+             let term = &self.terms[c.term];
+             let score = c.gap - LAMBDA * c.distance;
+-            let key = (text[c.from..c.to].iter().map(|c| c.0).collect::<String>(), term.word.clone());
+-            let after: String = text[c.to..].iter().take(8).map(|c| c.0).collect();
+-            let cued = self.cues.get(&key).is_some_and(|f| f.iter().any(|x| after.starts_with(x.as_str())));
+-            let everyday = self.guard.contains(&key.0) || self.fragment(&text, c.from, c.to);
++            let (cued, everyday) = (self.cued(&text, c.from, c.to, term), self.everyday(&text, c.from, c.to));
+             let total = score + term.allowance + if cued { CUE } else { 0.0 } + if c.distance <= VERY_NEAR && !everyday { SAME } else { 0.0 };
+             if total < THETA || (score < STRONG && !cued && everyday) { continue; }
+-            found.push((total, c.term, c.from, c.to, Fix { from: key.0, to: key.1, gap: c.gap, distance: c.distance }));
++            found.push(self.found(&text, total, &c, false));
+         }
+-        if found.is_empty() { return (plain.trim().to_string(), vec![]); }
++        self.settle(&text, found, keep)
++    }
++
++    pub(crate) fn found(&self, text: &[(char, usize)], sure: f32, c: &Candidate, read: bool) -> Found {
++        let from = text[c.from..c.to].iter().map(|c| c.0).collect();
++        Found { sure, term: c.term, from: c.from, to: c.to, fix: Fix { from, to: self.terms[c.term].word.clone(), gap: c.gap, distance: c.distance, read } }
++    }
++
++    /// makes the repairs, the surest first: one place is changed once, names and terms already written stay
++    pub(crate) fn settle<'a>(&'a self, text: &[(char, usize)], mut found: Vec<Found>, keep: impl Iterator<Item = &'a str>) -> (String, Vec<Fix>) {
+         let chars: Vec<char> = text.iter().map(|c| c.0).collect();
++        if found.is_empty() { return (chars.iter().collect::<String>().trim().to_string(), vec![]); }
+         let mut kept: Vec<(usize, usize, &str)> = vec![];
+         for w in keep.chain(self.terms.iter().map(|t| t.word.as_str())) {
+             let c: Vec<char> = w.chars().collect();
+             if c.len() < 2 { continue; }
+             for a in 0..(chars.len() + 1).saturating_sub(c.len()) { if chars[a..a + c.len()] == c[..] { kept.push((a, a + c.len(), w)); } }
+         }
+-        found.sort_by(|x, y| y.0.total_cmp(&x.0).then(x.1.cmp(&y.1)));
++        found.sort_by(|x, y| y.sure.total_cmp(&x.sure).then(x.term.cmp(&y.term)));
+         let mut done: Vec<(usize, usize, Fix)> = vec![];
+-        for (_, _, a, z, f) in found {
++        for Found { from: a, to: z, fix: f, .. } in found {
+             if kept.iter().any(|&(p, q, w)| a < q && p < z && !f.to.contains(w)) || done.iter().any(|d| (a < d.1 && d.0 < z) || d.2.to == f.to) { continue; }
+             done.push((a, z, f));
+         }
+-- 
+2.43.0
+

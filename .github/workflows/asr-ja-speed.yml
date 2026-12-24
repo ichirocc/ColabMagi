@@ -1,0 +1,88 @@
+# アプリに渡す変更（asr/app_patches/for_app_sentence = 介護の用語を、文と実際の音に合わせて選ぶ）を当てて、スマホと同じ種類の CPU（ARM）での速さとメモリ、
+# 試験、画面側の組み立てを確かめる。アプリのリポジトリは読むだけ。
+# 本物のデータ（asr_sentence_terms.bin）は、利用者が公開を認めるまで、ここには置かない。速さとメモリは、同じ大きさの、役に立たないファイル（asr/sentence_pack.py の stand-in）で測る。
+# 声は公開の会話（ja-ev-v1）。文字にした結果は出さず、時間とメモリだけを出す。
+name: 用語を文で選ぶ仕組みの速さとメモリ（ARM の CPU）
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']
+    paths: ['asr/app_context/parakeet_sentence.rs', 'asr/app_patches/for_app_sentence/*.patch', '.github/workflows/asr-ja-speed.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BASE: 'main'
+
+jobs:
+  speed:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache/restore@v4
+        with:
+          path: ev
+          key: ja-ev-v1       # asr-ja-compare.yml が作った評価の音声
+          fail-on-cache-miss: true
+      - name: 準備
+        run: |
+          git clone -q --filter=blob:none --no-checkout https://github.com/ichirocc/MagiTranslator app
+          (cd app && git sparse-checkout set --no-cone '/*' '!/models/personal/' && git checkout -q $BASE && git apply ../asr/app_patches/for_app_sentence/*.patch && git log --oneline -1 | cut -c1-60)
+          cp asr/app_context/parakeet_sentence.rs app/rtranslator-native/examples/
+          (curl -sL -o m.zip https://github.com/ichirocc/MagiTranslator/releases/download/models-v1/Parakeet_ja_v4.zip; unzip -q m.zip -d model) &
+          (cd app/rtranslator-native && cargo build -q --release --example parakeet_sentence 2>&1 | grep -E "^error" -A9 || true) &
+          pip install -q numpy soundfile
+          python3 -m asr.sentence_pack stand-in stand_in.bin
+          wait
+      - name: 測る
+        run: |
+          M=$(dirname "$(find model -name config.json | head -1)")
+          for n in 4 2; do
+            echo "聞き取りに使うスレッド $n"
+            RTRANSLATOR_THREADS=$n app/rtranslator-native/target/release/examples/parakeet_sentence $M app/app/src/main/resources/jane stand_in.bin $(ls ev/wav/read_*.wav ev/wav/short_*.wav) > /dev/null
+          done
+
+  app:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
+      - uses: actions/cache@v4   # Gradle の部品。毎回取り直すと、Maven Central に「多すぎる」（429）と断られることがある
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-app-${{ env.BASE }}
+          restore-keys: gradle-app-
+      - name: 当てて、試験する
+        run: |
+          (yes | sdkmanager --licenses > /dev/null; sdkmanager "platforms;android-36" "build-tools;36.0.0" > /dev/null) &
+          git clone -q --filter=blob:none --no-checkout https://github.com/ichirocc/MagiTranslator app && cd app
+          git sparse-checkout set --no-cone '/*' '!/models/personal/' && git checkout -q $BASE
+          git -c user.name=t -c user.email=t@t am -q ../asr/app_patches/for_app_sentence/0*.patch
+          for t in FlagDefaultsTest SettingsScreensTest; do
+            mkdir -p t/$t && javac -encoding UTF-8 -d t/$t app/src/test/java/nie/translator/rtranslator/settings/$t.java && java -cp t/$t nie.translator.rtranslator.settings.$t | tail -1
+          done
+          # the_file_in_the_app は本物のデータの試験なので、データのないここでは動かせない（手元と、アプリに入ったあとは動く）
+          (cd rtranslator-native && cargo test -q --release --features jni -- --skip the_file_in_the_app 2>&1 | grep -E "^test result|FAILED|panicked|^error" -A3)
+          wait
+      - name: 画面側の組み立て
+        run: |
+          cd app && chmod +x gradlew
+          for wait in 60 120 240 0; do
+            if ./gradlew -q :app:compileReleaseJavaWithJavac -x cargoBuildRust > build.log 2>&1; then break; fi
+            grep -vE "^(Note|warning)" build.log | tail -40
+            grep -q '429' build.log && [ $wait -gt 0 ] || exit 1   # 混んでいるときだけ、待ってやり直す
+            sleep $wait
+          done
+          ls app/build/intermediates/javac/release/*/classes/nie/translator/rtranslator/voice_translation/neural_networks/voice/ParakeetJa.class
+        shell: bash

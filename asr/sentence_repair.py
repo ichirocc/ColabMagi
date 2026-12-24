@@ -222,14 +222,17 @@ class SentenceTerms(SoundTerms):
 
     def repair(self, lp, h, written, keep=()):
         """lp = CTC の確率、h = モデルの途中の数字、written = [(字の番号, フレーム)]。戻り値 = 直した文、直した所 [(前, 後, 点, 音の部品が見つけたか)]"""
-        plain, near = self.places(lp, h, written)
+        return self.choose(*self.places(lp, h, written), keep)
+
+    def choose(self, plain, near, keep=()):
+        """候補（places の答え）に重みを掛け、線以上のものを、点の高い順に直す。"""
         found = []
         for k, a, z, x in near:
             score = float(self.weights @ np.array(x, float) + self.const)
             if score >= self.line:
-                found.append((score, k, a, z, (plain[a:z], self.terms[k][0], score, bool(x[10]))))
+                found.append((score, k, a, z, (plain[a:z], self.terms[k][0], score, bool(x[NAMES.index('found_by_reader')]))))
         kept = []
-        for w in [*keep, *(t[0] for t in self.terms)]:
+        for w in [*keep, *(t[0] for t in self.terms)] if found else ():
             i = plain.find(w) if len(w) > 1 else -1
             while i >= 0:
                 kept.append((i, i + len(w), w))

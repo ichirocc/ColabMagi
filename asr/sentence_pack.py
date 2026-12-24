@@ -1,6 +1,7 @@
 """用語を文と音で直す仕組み（asr/sentence_repair.py）の材料を、アプリが読む 1 つのファイルにまとめる。
 
   python -m asr.sentence_pack READER.npz STATISTICS.arpa OUT.bin
+  python -m asr.sentence_pack stand-in OUT.bin          同じ大きさの、役に立たないファイル。だれでも見られる計算機で、速さとメモリを測るとき用
 
 中身は順に、印 MJST1、直すかどうかの決まり（asr/app_context/sentence_rule.tsv）、音をかなで読む部品（MJSR1、重みは 8 ビット）、文字の並びの統計（MJCM1、確率は 256 段）。
 重みはこの部品と統計に合わせて決めたものなので、3 つを 1 つのファイルにして、別々に替えられないようにする。数はすべて little endian。
@@ -9,14 +10,17 @@
 """
 from __future__ import annotations
 
+import math
 import struct
 import sys
+import tempfile
 
 import numpy as np
 
 from asr.sentence_repair import RULE
 
 SPECIAL = ['<unk>', '<s>', '</s>']
+SHARP = .05
 
 
 def words(*n) -> bytes:
@@ -86,7 +90,44 @@ def pack(reader_path: str, arpa: str, rule: str = RULE) -> bytes:
     return b''.join([b'MJST1\0\0\0', words(len(text)), text, words(len(sounds)), sounds, statistics(arpa)])
 
 
+def stand_in(folder: str) -> bytes:
+    """統計は、公開の会話の文（RealPersonaChat。足りない分は逆さに読む）を、並びの数が本物と同じになるまで数えたもの。
+    音の部品は、でたらめな重み（用語を見つけたとみなす数が本物と近くなる大きさ）。"""
+    from asr.ja_context import chat
+    from asr.ja_terms import HERE, kata, sound
+    from asr.open_voice import KANA
+    from asr.sentence_repair import MORA
+    sizes, seen = (5459, 319362, 1213599, 1184194), [{}, {}, {}, {}]
+    lines = list(chat())
+    for line in (*lines, *(line[::-1] for line in lines)):
+        run = ['<s>', *line, '</s>']
+        for k, (n, grams) in enumerate(zip(sizes, seen), 1):
+            for i in range(len(run) - k + 1):
+                g = tuple(run[i:i + k])
+                if g in grams or len(grams) < n and (k == 1 or g[:-1] in seen[k - 2]):
+                    grams[g] = grams.get(g, 0) + 1
+    seen[0] = {('<unk>',): 1, **seen[0]}
+    print('並びの数', *map(len, seen))
+    total = sum(seen[0].values())
+    with open(folder + '/stand_in.arpa', 'w', encoding='utf-8') as f:
+        for k, grams in enumerate(seen, 1):
+            f.write(f'\\{k}-grams:\n')
+            for g, n in grams.items():
+                f.write(f"{math.log10(n / (seen[k - 2][g[:-1]] + 1 if k > 1 else total)):.4f}\t{' '.join(g)}" + ('\t-0.4\n' if k < 4 else '\n'))
+    terms = [line.split('\t')[1] for line in open(HERE + '/app_terms/sound_terms.tsv', encoding='utf-8') if line.strip() and line[0] != '#']
+    units = ['_', *sorted({*KANA, *(m for t in terms for m in MORA.findall(sound(kata(t))))})]
+    g, hidden = np.random.default_rng(0), 192
+    w = {'mu': np.zeros(1024), 'sd': np.ones(1024), 'aw': g.normal(0, .05, (hidden, 1024)), 'ab': np.zeros(hidden), 'cw': g.normal(0, .05, (hidden, hidden, 5)),
+         'cb': np.zeros(hidden), 'ow': g.normal(0, SHARP, (2, len(units), hidden)), 'ob': np.zeros((2, len(units)))}
+    np.savez(folder + '/stand_in.npz', units=np.array(units), **{k: v.astype(np.float32) for k, v in w.items()})
+    return pack(folder + '/stand_in.npz', folder + '/stand_in.arpa')
+
+
 if __name__ == '__main__':
-    data = pack(sys.argv[1], sys.argv[2])
-    open(sys.argv[3], 'wb').write(data)
+    if sys.argv[1] == 'stand-in':
+        with tempfile.TemporaryDirectory() as folder:
+            data = stand_in(folder)
+    else:
+        data = pack(sys.argv[1], sys.argv[2])
+    open(sys.argv[-1], 'wb').write(data)
     print(len(data), 'バイト')

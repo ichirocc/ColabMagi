@@ -73,3 +73,28 @@ def test_japanese_labels_are_left_as_written(tmp_path):
     p = tmp_path / 'm.jsonl'
     p.write_text(json.dumps({'text': '10時に、90cc飲みました。', 'lang': 'ja'}, ensure_ascii=False) + '\n', encoding='utf-8')
     assert read_manifest(str(p))[0]['text'] == '10時に、90cc飲みました。'
+
+
+def test_the_judge_adds_the_shards_and_takes_the_best_share(tmp_path):
+    from asr import ja_judge
+
+    def files(share, right, wrote):
+        for k in (0, 1):
+            c = {s: [5, 100, 1, 9, 0, 0] for s in ja_train.WORSE} | {'noise': [0, 0, 10 - wrote * k, wrote * k, 0, 0]}
+            c |= {'terms_quiet': [0, 50, 0, 5, 10, 9], 'terms_noise': [0, 50, 0, 5, 10, right]}
+            p = tmp_path / f'n-{share}-{k}.json'
+            p.write_text(json.dumps({'share': share, 'counts': c}))
+            yield str(p)
+    all_ = ja_judge.total([*files(0.0, 6, 1), *files(.3, 7, 1), *files(.5, 8, 1), *files(.7, 9, 2), *files(1.0, 6, 0)])
+    assert all_[0.0]['cer']['conv'] == 5.0 and all_[.5]['terms'] == {'quiet': 90.0, 'noise': 80.0}
+    assert ja_judge.best(all_) == .5            # 0.7 は声の無い音に 2 本書いた
+    with pytest.raises(AssertionError):
+        ja_judge.total([str(tmp_path / 'n-0.0-0.json'), str(tmp_path / 'n-0.3-0.json'), str(tmp_path / 'n-0.3-1.json')])
+
+
+def test_the_judge_counts_terms_and_silence():
+    pytest.importorskip('jacer')
+    from asr.ja_judge import count
+    rows = [{'wav': 'a', 'set': 'terms_noise', 'text': '褥瘡の処置をします。'}, {'wav': 'b', 'set': 'noise', 'text': ''}, {'wav': 'c', 'set': 'short', 'text': 'はい。'}]
+    c = count(rows, {'a': '褥瘡の処置をします', 'b': 'あ', 'c': ''})
+    assert c['terms_noise'][2:] == [0, 1, 1, 1] and c['noise'] == [0, 0, 0, 1, 0, 0] and c['short'][2:4] == [1, 0] and c['short'][0] > 0

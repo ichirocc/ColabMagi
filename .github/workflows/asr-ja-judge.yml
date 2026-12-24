@@ -1,0 +1,101 @@
+# 学習した日本語の写しを、割合ごとに、いまのアプリのモデルと比べて、採用の決まりにかける（無料の CPU。中身は asr/ja_judge.py と asr/ja_train.py の judge）。
+# 学習したモデルは承認の前なので、成果物にもキャッシュにも置かない（それぞれの計算機が Kaggle の非公開の出力から取り、終わると消える）。記録に出すのは数だけ。
+# 起動: asr/JA_JUDGE（理由を書く）を書き換えて push
+name: 日本語の写しを判定する（CPU）
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']
+    paths: ['asr/JA_JUDGE']
+permissions:
+  contents: read
+concurrency:
+  group: asr-ja-judge
+  cancel-in-progress: true
+env:
+  ENGINE: 06c82cd555d6774c135e1fb1040e6ab57294d961   # MPtranslation: アプリと同じモデルと用語の直しを動かす部品
+jobs:
+  voice:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - id: c
+        uses: actions/cache@v4
+        with:
+          path: v
+          key: ja-read-voice-1-${{ hashFiles('asr/app_context/read_aloud.tsv') }}
+      - if: steps.c.outputs.cache-hit != 'true'
+        run: |
+          pip install -q numpy
+          docker run -d -p 50021:50021 voicevox/voicevox_engine:cpu-latest > /dev/null
+          for i in $(seq 60); do curl -s http://127.0.0.1:50021/version && break; sleep 2; done
+          python3 -m asr.ja_read voice --out v
+  measure:
+    needs: voice
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        share: ['0', '0.3', '0.5', '0.7', '1.0']      # 0 = いまのアプリのモデル、ほかは asr/ja_train.py の SHARES
+        k: [0, 1, 2]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/cache/restore@v4
+        with:
+          path: ev
+          key: ja-ev-v1       # asr-ja-compare.yml が作った評価の音声
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@v4
+        with:
+          path: v
+          key: ja-read-voice-1-${{ hashFiles('asr/app_context/read_aloud.tsv') }}
+          fail-on-cache-miss: true
+      - name: モデル
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+        run: |
+          set -o pipefail
+          mkdir m
+          if [ ${{ matrix.share }} = 0 ]; then
+            curl -sfL -o m/Parakeet_ja_v4.zip https://github.com/ichirocc/MagiTranslator/releases/download/models-v1/Parakeet_ja_v4.zip
+          else
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /usr/share/swift
+            sudo swapoff -a; sudo rm -f /mnt/swapfile /swapfile; sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
+            pip install -q --extra-index-url https://download.pytorch.org/whl/cpu torch==2.9.1+cpu torchaudio==2.9.1+cpu "nemo_toolkit[asr]==3.0.0" soundfile scipy onnx onnxruntime kaggle six
+            kaggle kernels output "$KAGGLE_USERNAME/magi-asr-ja-gpu" -p t -o --file-pattern 'best\.ckpt$' > /dev/null
+            python -c "from asr.ja_compare import get; from asr.kaggle_asr import BASES; get(BASES['dena'], 'base.nemo')"
+            python asr/export_onnx.py --base base.nemo --keep-vocab --ckpt "$(find t -name best.ckpt)" --train-layers "$(python -c 'from asr.ja_train import LAYERS; print(LAYERS)')" --share ${{ matrix.share }} --out app 2>&1 | tail -3
+            python -m asr.ja_judge pack --app app --out m
+            rm -rf t base.nemo app
+          fi
+      - name: 聞かせて、数える
+        run: |
+          pip install -q numpy soundfile scipy "jacer @ git+https://github.com/third-intelligence/jacer@v1.2.0"
+          git init -q e && git -C e fetch -q --depth 1 https://github.com/ichirocc/MPtranslation $ENGINE && git -C e checkout -q FETCH_HEAD
+          (cd e/core-rs && cargo build -q --release --locked --example asr_check)
+          python -m asr.ja_judge list --ev ev --voice v --out x --shard ${{ matrix.k }}/3
+          e/core-rs/target/release/examples/asr_check m ja 0 x/list > h.tsv
+          python -m asr.ja_judge count --rows x/rows.json --heard h.tsv --share ${{ matrix.share }} --out n-${{ matrix.share }}-${{ matrix.k }}.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: n-${{ matrix.share }}-${{ matrix.k }}
+          path: n-*.json       # 組ごとの数だけ
+          retention-days: 7
+  judge:
+    needs: measure
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: n-*
+          merge-multiple: true
+      - run: |
+          pip install -q numpy soundfile
+          set -o pipefail
+          python -m asr.ja_judge sum n-*.json | tee -a "$GITHUB_STEP_SUMMARY"

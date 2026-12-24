@@ -1089,11 +1089,11 @@ class Session:
         return out
 
     def pair_ids(self, rows: list, form: str, ep: int) -> list:
-        """[(組, (正しい訳の文, 誤った訳の文)), ...]。長すぎる組は外す。told の組は、いつもアプリの形で、ヒントを付けて見せる。"""
+        """[(組, (正しい訳の文, 誤った訳の文)), ...]。長すぎる組は外す。told の組は、いつもアプリの形で、ヒントを付けて見せる。turns = 前のやり取り（自作の会話）。"""
         out = []
         for r in rows:
             f = form if form != 'mix' else ('app', 'train')[(int(hashlib.md5(r['source'].encode('utf-8')).hexdigest()[:8], 16) + ep) % 2]
-            p = self.enc.ids(self.enc.prefix({**r, 'target': r['chosen']}, 'app' if r.get('told') else f, not r.get('told')), True)
+            p = self.enc.ids(self.enc.prefix({**r, 'target': r['chosen']}, 'app' if r.get('told') else f, not r.get('told'), r.get('turns', ())), True)
             two = [(p + self.enc.ids(r[k].strip() + '<|plamo:tag|>', False), len(p)) for k in ('chosen', 'rejected')]
             if max(len(x) for x, _ in two) <= LENGTH:
                 out.append((r, two))

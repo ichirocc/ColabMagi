@@ -21,7 +21,7 @@
     "words": 0,
     "ask": 0
   },
-  "run": "gdev-base",
+  "run": "gdev-base2",
   "metricx": false,
   "part": "gdev"
 }

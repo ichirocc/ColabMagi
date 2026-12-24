@@ -35,9 +35,6 @@ jobs:
           echo "KERNEL=$KAGGLE_USERNAME/magi-asr-$L-trial" >> "$GITHUB_ENV"
       - name: 枠を予約して動かす
         if: env.READ == '0'
-        env:                     # 今回だけ（2026-12-25、本人の「残り時間の有効活用する」と、翻訳側の同意）: 週の最後の 23 分を使うので、予備と安全幅を引かない
-          LEDGER_NO_KAGGLE: '1'
-          LEDGER_NO_MARGIN: '1'
         run: |
           for n in ne-gpu ja-gpu; do
             if kaggle kernels status "$KAGGLE_USERNAME/magi-asr-$n" 2>&1 | tee /dev/stderr | grep -qiE 'running|queued'; then echo "🛑 本物の学習が動いているので、試しません"; exit 1; fi

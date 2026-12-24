@@ -1,11 +1,11 @@
-# 音をかなで読む小さな部品（asr/ja_kana.py）の材料を作る。アプリの日本語のモデルに音を聞かせて、内側の数字を残す。無料の CPU だけ。
-# 学習用は公開の素材だけ（FLEURS は CC BY 4.0、会話の文は RealPersonaChat で CC BY-SA 4.0、声は VOICEVOX）。確かめ用は非商用の公開コーパスの音を含むので、
-# 暗号化した塊だけを置く（開けるのは Claude の手元の鍵だけ）。
+# 用語を文と音で直す仕組みに学ばせる材料を作る（asr/ja_kana.py）。アプリの日本語のモデルに音を聞かせて、内側の数字を残す。無料の CPU だけ。
+# 学ばせるのは、使用許諾がそれを許す素材だけ: FLEURS（実際の人の読み上げ、CC BY 4.0）、Kokoro-82M の声（Apache-2.0）、文は自作と RealPersonaChat（CC BY-SA 4.0）。
+# コミットの題に「確かめ用も」と書くと、確かめ用の数字も作る。VOICEVOX の声と、非商用の公開コーパスの音を含むので、暗号化した塊だけを置く（開けるのは Claude の手元の鍵だけ）。
 name: 音をかなで読む部品の材料
 on:
   push:
     branches: ['claude/project-thread-eqbu74']
-    paths: ['asr/ja_kana.py', '.github/workflows/asr-ja-kana.yml']
+    paths: ['asr/ja_kana.py', 'asr/open_voice.py', '.github/workflows/asr-ja-kana.yml']
   workflow_dispatch:
 
 permissions:
@@ -16,8 +16,31 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # 学習用の会話の声と、確かめ用のふだんの会話 1,000 文の声
+  learn:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        what: [learn, open]
+        k: [0, 1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          pip install -q numpy scipy soundfile onnxruntime pyopenjtalk-plus
+          time python3 -m asr.ja_kana ${{ matrix.what }} --out e --shard ${{ matrix.k }}/9
+      - uses: ./.github/actions/keep
+        with:
+          name: ${{ matrix.what }}-${{ matrix.k }}
+          path: e
+          days: '2'
+
+  # 確かめ用のふだんの会話 1,000 文の声
   talk:
+    if: contains(github.event.head_commit.message, '確かめ用も')
     runs-on: ubuntu-latest
     timeout-minutes: 40
     strategy:
@@ -29,7 +52,6 @@ jobs:
           pip install -q numpy soundfile
           docker run -d -p 50021:50021 voicevox/voicevox_engine:cpu-latest > /dev/null
           for i in $(seq 60); do curl -s http://127.0.0.1:50021/version && break; sleep 2; done
-          python3 -m asr.ja_kana voice --out talk/learn${{ matrix.k }} --shard ${{ matrix.k }}/8
           python3 -m asr.ja_chat voice --out talk/chat${{ matrix.k }} --shard ${{ matrix.k }}/8
       - uses: ./.github/actions/keep
         with:
@@ -39,6 +61,7 @@ jobs:
 
   # 用語の文の声。asr-ja-terms.yml が残したものを使い、無ければ作る
   terms:
+    if: contains(github.event.head_commit.message, '確かめ用も')
     runs-on: ubuntu-latest
     timeout-minutes: 40
     strategy:
@@ -52,17 +75,17 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: voice
-          key: ja-terms-voice-2-${{ matrix.text }}-0-${{ hashFiles(format('asr/app_terms/{0}.txt', matrix.text)) }}
+          key: ja-terms-voice-3-${{ matrix.text }}-0-${{ hashFiles(format('asr/app_terms/{0}.txt', matrix.text)) }}
       - id: c1
         uses: actions/cache/restore@v4
         with:
           path: voice
-          key: ja-terms-voice-2-${{ matrix.text }}-1-${{ hashFiles(format('asr/app_terms/{0}.txt', matrix.text)) }}
+          key: ja-terms-voice-3-${{ matrix.text }}-1-${{ hashFiles(format('asr/app_terms/{0}.txt', matrix.text)) }}
       - id: c2
         uses: actions/cache/restore@v4
         with:
           path: voice
-          key: ja-terms-voice-2-${{ matrix.text }}-2-${{ hashFiles(format('asr/app_terms/{0}.txt', matrix.text)) }}
+          key: ja-terms-voice-3-${{ matrix.text }}-2-${{ hashFiles(format('asr/app_terms/{0}.txt', matrix.text)) }}
       - run: |
           hits="${{ steps.c0.outputs.cache-hit }} ${{ steps.c1.outputs.cache-hit }} ${{ steps.c2.outputs.cache-hit }}"
           if [ "$hits" != "true true true" ]; then
@@ -77,33 +100,6 @@ jobs:
           name: voice-${{ matrix.text }}
           path: voice
           days: '1'
-
-  learn:
-    needs: talk
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    strategy:
-      matrix:
-        k: [0, 1, 2, 3, 4, 5, 6, 7]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: talk-*
-          path: talk
-          merge-multiple: true
-      - run: |
-          pip install -q numpy soundfile onnxruntime pyopenjtalk-plus
-          rm -r talk/chat*
-          python3 -m asr.ja_kana learn --voice talk --out e --shard ${{ matrix.k }}/8
-      - uses: ./.github/actions/keep
-        with:
-          name: learn-${{ matrix.k }}
-          path: e
-          days: '2'
 
   tests:
     needs: [talk, terms]

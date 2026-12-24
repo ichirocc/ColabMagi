@@ -1,23 +1,24 @@
 """用語を文と音で直す仕組み（asr/sentence_repair.py）の材料を、アプリが読む 1 つのファイルにまとめる。
 
-  python -m asr.sentence_pack READER.npz STATISTICS.arpa OUT.bin
+  python -m asr.sentence_pack READER.npz STATISTICS.arpa OUT.bin      まわりの言葉の表は、統計と同じ名前の .npz（asr/ja_context.py が、いっしょに作る）
   python -m asr.sentence_pack stand-in OUT.bin          同じ大きさの、役に立たないファイル。だれでも見られる計算機で、速さとメモリを測るとき用
 
-中身は順に、印 MJST1、直すかどうかの決まり（asr/app_context/sentence_rule.tsv）、音をかなで読む部品（MJSR1、重みは 8 ビット）、文字の並びの統計（MJCM1、確率は 256 段）。
-重みはこの部品と統計に合わせて決めたものなので、3 つを 1 つのファイルにして、別々に替えられないようにする。数はすべて little endian。
+中身は順に、印 MJST1、直すかどうかの決まり（asr/app_context/sentence_rule.tsv）、音をかなで読む部品（MJSR1、重みは 8 ビット）、まわりの言葉の表、
+文字の並びの統計（MJCM1、確率は 256 段）。決まりは、この部品と表と統計に合わせて作ったものなので、1 つのファイルにして、別々に替えられないようにする。数はすべて little endian。
 読むのは、アプリの rtranslator-native の sentence_repair.rs、sound_reader.rs、char_model.rs。
 できたファイルはモデルにあたるので、公開のリポジトリには置かない（利用者が認めるまで）。
 """
 from __future__ import annotations
 
 import math
+import os
 import struct
 import sys
 import tempfile
 
 import numpy as np
 
-from asr.sentence_repair import RULE
+from asr.sentence_repair import AROUND, RULE, SUBJECTS
 
 SPECIAL = ['<unk>', '<s>', '</s>']
 SHARP = .8      # stand-in の、最後の層の重みの大きさ。小さくすると、どの用語も見つかったことになり、本物よりずっと重くなる（.8 で、本物より 2 割ほど重い）
@@ -85,15 +86,21 @@ def statistics(path: str) -> bytes:
     return b''.join(out)
 
 
+def beside(path: str) -> bytes:
+    """用語の数、介護の話らしさの表、用語ごとの表、用語を 1 行ずつ。"""
+    z = np.load(path)
+    return words(len(z['words'])) + z['subject'].tobytes() + z['around'].tobytes() + '\n'.join(z['words'].tolist()).encode()
+
+
 def pack(reader_path: str, arpa: str, rule: str = RULE) -> bytes:
-    text, sounds = open(rule, 'rb').read(), reader(reader_path)
-    return b''.join([b'MJST1\0\0\0', words(len(text)), text, words(len(sounds)), sounds, statistics(arpa)])
+    parts = open(rule, 'rb').read(), reader(reader_path), beside(os.path.splitext(arpa)[0] + '.npz')
+    return b''.join([b'MJST1\0\0\0', *(x for part in parts for x in (words(len(part)), part)), statistics(arpa)])
 
 
 def stand_in(folder: str) -> bytes:
     """統計は、公開の会話の文（RealPersonaChat。足りない分は逆さに読む）を、並びの数が本物と同じになるまで数えたもの。
-    音の部品は、でたらめな重み。"""
-    from asr.ja_context import chat
+    音の部品は、でたらめな重み。まわりの言葉の表は、すべて 0。"""
+    from asr.ja_context import chat, terms as names
     from asr.ja_terms import HERE, kata, sound
     from asr.open_voice import KANA
     from asr.sentence_repair import MORA
@@ -119,8 +126,9 @@ def stand_in(folder: str) -> bytes:
     g, hidden = np.random.default_rng(0), 192
     w = {'mu': np.zeros(1024), 'sd': np.ones(1024), 'aw': g.normal(0, .05, (hidden, 1024)), 'ab': np.zeros(hidden), 'cw': g.normal(0, .05, (hidden, hidden, 5)),
          'cb': np.zeros(hidden), 'ow': g.normal(0, SHARP, (2, len(units), hidden)), 'ob': np.zeros((2, len(units)))}
-    np.savez(folder + '/stand_in.npz', units=np.array(units), **{k: v.astype(np.float32) for k, v in w.items()})
-    return pack(folder + '/stand_in.npz', folder + '/stand_in.arpa')
+    np.savez(folder + '/reader.npz', units=np.array(units), **{k: v.astype(np.float32) for k, v in w.items()})
+    np.savez(folder + '/stand_in.npz', words=np.array(names()), subject=np.zeros(SUBJECTS, np.int8), around=np.zeros((len(names()), AROUND), np.int8))
+    return pack(folder + '/reader.npz', folder + '/stand_in.arpa')
 
 
 if __name__ == '__main__':

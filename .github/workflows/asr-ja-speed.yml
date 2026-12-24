@@ -1,7 +1,7 @@
 # アプリに渡す変更（asr/app_patches/for_app_sentence = 介護の用語を、文と実際の音に合わせて選ぶ）を当てて、スマホと同じ種類の CPU（ARM）での速さとメモリ、
 # 試験、画面側の組み立てを確かめる。アプリのリポジトリは読むだけ。
 # 本物のデータ（asr_sentence_terms.bin）は、利用者が公開を認めるまで、ここには置かない。速さとメモリは、同じ大きさの、役に立たないファイル（asr/sentence_pack.py の stand-in）で測る。
-# 声は公開の会話（ja-ev-v1）。文字にした結果は出さず、時間とメモリだけを出す。
+# 声は公開の会話（ja-ev-v1）から 6 本に 1 本。文字にした結果は出さず、時間とメモリだけを出す。
 name: 用語を文で選ぶ仕組みの速さとメモリ（ARM の CPU）
 on:
   push:
@@ -41,7 +41,7 @@ jobs:
           M=$(dirname "$(find model -name config.json | head -1)")
           for n in 4 2; do
             echo "聞き取りに使うスレッド $n"
-            RTRANSLATOR_THREADS=$n app/rtranslator-native/target/release/examples/parakeet_sentence $M app/app/src/main/resources/jane stand_in.bin $(ls ev/wav/read_*.wav ev/wav/short_*.wav) > /dev/null
+            RTRANSLATOR_THREADS=$n app/rtranslator-native/target/release/examples/parakeet_sentence $M app/app/src/main/resources/jane stand_in.bin $(ls ev/wav/read_*.wav ev/wav/short_*.wav | awk 'NR % 6 == 1') > /dev/null
           done
 
   app:

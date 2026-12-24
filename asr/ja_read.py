@@ -78,10 +78,10 @@ def hear(voice: str, out: str, reader: str, statistics: str, ev: str, shard: str
 
     from asr.ja_compare import TAIL, Parakeet, fit, mix, rms
     from asr.sentence_repair import SentenceTerms
-    from asr.sound_repair import SoundTerms
+    from asr.sound_repair import SoundTerms, one_reading
     k, n = map(int, shard.split('/'))
     model = Parakeet()
-    today, new = SoundTerms(model.vocab), SentenceTerms(model.vocab, reader, statistics)
+    today, new = SoundTerms(model.vocab, one_reading()), SentenceTerms(model.vocab, reader, statistics)
     noise = [sf.read(p, dtype='float32')[0] for kind in ('cafe', 'home') for p in sorted(glob.glob(f'{ev}/wav/noise_{kind}_*.wav'))]
     rows = sorted((r for f in glob.glob(voice + '/rows*.json') for r in json.load(open(f, encoding='utf-8'))), key=lambda r: r['id'])[k::n]
     for r in rows:
@@ -119,7 +119,9 @@ def terms_in(text: str, terms: list[str]) -> list[str]:
 
 def report(files: list[str]):
     import jacer
-    terms = [line.split('\t')[0] for line in open(HERE + '/app_terms/sound_terms.tsv', encoding='utf-8') if line.strip() and line[0] != '#']
+
+    from asr.ja_context import terms as words
+    terms = words()
     rows = [r for f in files for r in json.load(open(f, encoding='utf-8'))]
     for kind, title in (('quiet', '静か'), ('noise', '雑音')):
         for half in ('全部', 'tune', 'check'):

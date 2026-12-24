@@ -1,4 +1,4 @@
-From e3cf427e1c9b2b0b54c59ac0a09c6d48e0762050 Mon Sep 17 00:00:00 2001
+From 4f3acf8078314898f1b08c7b128144ac9e5d9231 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Thu, 24 Dec 2026 01:07:57 +0000
 Subject: [PATCH] =?UTF-8?q?=E6=97=A5=E6=9C=AC=E8=AA=9E=E3=81=AE=E8=81=9E?=
@@ -18,32 +18,33 @@ Content-Transfer-Encoding: 8bit
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01RWR1fsRXEzEM3KutrkroTV
 ---
- NOTICE.txt                                    |  12 +
+ NOTICE.txt                                    |  13 +
  .../nie/translator/rtranslator/Global.java    |   2 +-
  .../rtranslator/settings/FlagDefaults.java    |   2 +-
  .../settings/SettingsFragment.java            |   2 +-
- .../neural_networks/voice/ParakeetJa.java     |  55 +++-
+ .../neural_networks/voice/ParakeetJa.java     |  55 ++-
  .../neural_networks/voice/Recognizer.java     |   1 +
  app/src/main/res/values-ja/strings.xml        |   2 +
  app/src/main/res/values/strings.xml           |   2 +
  app/src/main/res/xml/preferences_advanced.xml |   7 +
- rtranslator-native/src/char_model.rs          | 233 ++++++++++++++++
- rtranslator-native/src/jni_parakeet.rs        |  38 ++-
+ .../main/resources/jane/asr_sound_terms.tsv   |   8 +
+ rtranslator-native/src/char_model.rs          | 232 ++++++++++++
+ rtranslator-native/src/jni_parakeet.rs        |  38 +-
  rtranslator-native/src/lib.rs                 |   3 +
  rtranslator-native/src/parakeet.rs            |  20 +-
- rtranslator-native/src/sentence_repair.rs     | 253 ++++++++++++++++++
- rtranslator-native/src/sound_reader.rs        | 228 ++++++++++++++++
- rtranslator-native/src/sound_repair.rs        | 112 +++++---
- 16 files changed, 921 insertions(+), 51 deletions(-)
+ rtranslator-native/src/sentence_repair.rs     | 336 ++++++++++++++++++
+ rtranslator-native/src/sound_reader.rs        | 228 ++++++++++++
+ rtranslator-native/src/sound_repair.rs        | 112 ++++--
+ 17 files changed, 1012 insertions(+), 51 deletions(-)
  create mode 100644 rtranslator-native/src/char_model.rs
  create mode 100644 rtranslator-native/src/sentence_repair.rs
  create mode 100644 rtranslator-native/src/sound_reader.rs
 
 diff --git a/NOTICE.txt b/NOTICE.txt
-index fe3336bd..1676dc4f 100644
+index 530321ca..622b3a05 100644
 --- a/NOTICE.txt
 +++ b/NOTICE.txt
-@@ -46,3 +46,15 @@ RealPersonaChat
+@@ -49,3 +49,16 @@ RealPersonaChat
  Sanae Yamashita, Koji Inoue, Ao Guo, Shota Mochizuki, Tatsuya Kawahara and Ryuichiro Higashinaka
  (https://github.com/nu-dialogue/real-persona-chat), licensed under
  CC BY-SA 4.0 (https://creativecommons.org/licenses/by-sa/4.0/).
@@ -53,7 +54,8 @@ index fe3336bd..1676dc4f 100644
 +learned from them:
 +- how often Japanese characters follow each other, counted with KenLM (https://github.com/kpu/kenlm) in web text of CC-100
 +  (https://data.statmt.org/cc-100/, made from Common Crawl), in RealPersonaChat (see above, CC BY-SA 4.0) and in sentences
-+  written for MagiTranslator. This part is licensed under CC BY-SA 4.0 as well.
++  written for MagiTranslator, and which characters are found in the sentences with a care term, learned from the same
++  texts. These parts are licensed under CC BY-SA 4.0 as well.
 +- a small network that reads the sounds, trained on the Japanese part of FLEURS (Conneau et al., Google,
 +  https://arxiv.org/abs/2205.12446), licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/), and on speech
 +  made with Kokoro-82M (https://huggingface.co/hexgrad/Kokoro-82M, Apache License 2.0). Four of the five Japanese voices of
@@ -243,12 +245,28 @@ index 5b9e109e..8ca318df 100644
          <androidx.preference.SwitchPreference
              android:key="parakeetCtcCheck"
              android:defaultValue="false"
+diff --git a/app/src/main/resources/jane/asr_sound_terms.tsv b/app/src/main/resources/jane/asr_sound_terms.tsv
+index 5d16120f..20338bd0 100644
+--- a/app/src/main/resources/jane/asr_sound_terms.tsv
++++ b/app/src/main/resources/jane/asr_sound_terms.tsv
+@@ -214,3 +214,11 @@
+ 口腔内	コウクウナイ	口腔内	0
+ 食事摂取	ショクジセッシュ	食事摂取	0
+ 排泄	ハイセツ	排せつ	0
++# 2 つ目の読み。現場で、上とは別の読み方もされる用語
++喘鳴	ゼイメイ	ぜん鳴	0
++頓服	トンフク	頓服	0
++発赤	ハッセキ	発赤	0
++健側	ケンガワ	健側	0
++患側	カンガワ	患側	3.75
++片麻痺	ヘンマヒ	片まひ|へんまひ	0
++食札	ショクフダ	食札	0
 diff --git a/rtranslator-native/src/char_model.rs b/rtranslator-native/src/char_model.rs
 new file mode 100644
-index 00000000..c84e2c58
+index 00000000..b6c10cc4
 --- /dev/null
 +++ b/rtranslator-native/src/char_model.rs
-@@ -0,0 +1,233 @@
+@@ -0,0 +1,232 @@
 +//! How usual a run of characters is: Japanese character n-grams of up to four, for choosing between words that sound
 +//! alike (清拭 and 正式) by the sentence around them. The file is made by ColabMagi asr/ja_context.py from open web text,
 +//! everyday conversation and staff-style sentences; only probabilities are kept, no sentence.
@@ -284,6 +302,9 @@ index 00000000..c84e2c58
 +        self.last[a..z].binary_search(&c).ok().map(|i| a + i)
 +    }
 +}
++
++/// full-width signs and letters are the same as the narrow ones
++pub(crate) fn narrow(c: char) -> char { if ('\u{ff01}'..='\u{ff5e}').contains(&c) { char::from_u32(c as u32 - 0xfee0).unwrap_or(c) } else { c } }
 +
 +pub struct CharModel { ids: HashMap<char, u16>, single: Vec<(f32, f32)>, levels: Vec<Level> }
 +
@@ -346,11 +367,7 @@ index 00000000..c84e2c58
 +        lost + self.single[c as usize].0
 +    }
 +
-+    /// full-width signs and letters are the same as the narrow ones
-+    fn id(&self, c: char) -> u16 {
-+        let c = if ('\u{ff01}'..='\u{ff5e}').contains(&c) { char::from_u32(c as u32 - 0xfee0).unwrap_or(c) } else { c };
-+        self.ids.get(&c).copied().unwrap_or(UNKNOWN)
-+    }
++    fn id(&self, c: char) -> u16 { self.ids.get(&narrow(c)).copied().unwrap_or(UNKNOWN) }
 +
 +    /// log10 of the probability of the characters from `from` on, each after those before it
 +    fn sum(&self, run: &[u16], from: usize) -> f32 { (from..run.len()).map(|i| self.next(&run[i.saturating_sub(3)..i], run[i])).sum() }
@@ -644,23 +661,25 @@ index c43ce4c5..6c4cbef5 100644
  
 diff --git a/rtranslator-native/src/sentence_repair.rs b/rtranslator-native/src/sentence_repair.rs
 new file mode 100644
-index 00000000..36516ade
+index 00000000..17c3604d
 --- /dev/null
 +++ b/rtranslator-native/src/sentence_repair.rs
-@@ -0,0 +1,253 @@
+@@ -0,0 +1,336 @@
 +//! The care terms of sound_repair.rs, chosen by the sentence as well (setting parakeetSentenceTerms). To its two
 +//! witnesses, what the model believed in and the distance in sound, come
 +//!  3. the sentence: how much more usual it is with the term in it than as it was written (char_model.rs);
-+//!  4. the sounds that were said, heard by a small network that knows no words (sound_reader.rs). It also finds terms
++//!  4. the other words in it: whether they are care talk or everyday talk, and whether they are often found beside this
++//!     very term (foot, nail and ointment beside 白癬);
++//!  5. the sounds that were said, heard by a small network that knows no words (sound_reader.rs). It also finds terms
 +//!     the model never thought of (顔面 written for 軟便): the characters written where it hears one are a candidate too.
 +//! Every witness has a weight, learnt from machine-read care sentences and everyday speech; a term is written when the
-+//! sum reaches the line. Weights, network and character statistics were made for one another: one file,
++//! sum reaches the line. Weights, network, statistics and the words beside were made for one another: one file,
 +//! resources/jane/asr_sentence_terms.bin, made by ColabMagi asr/sentence_pack.py. The same calculation in Python, the
 +//! pattern for this one: ColabMagi asr/sentence_repair.py.
 +
-+use std::collections::HashMap;
++use std::collections::{HashMap, HashSet};
 +
-+use crate::char_model::{CharModel, Sentence};
++use crate::char_model::{narrow, CharModel, Sentence};
 +use crate::sound_reader::SoundReader;
 +use crate::sound_repair::{is_small, Candidate, Fix, SoundTerms, Term};
 +
@@ -672,20 +691,71 @@ index 00000000..36516ade
 +/// the difference to count with when the model would rather have that term somewhere else, ASIDE frames away or more
 +const ELSEWHERE: f32 = -40.0;
 +const ASIDE: f32 = 5.0;
-+/// the lowest nearness told apart, and the largest change of a sentence
++/// the lowest nearness told apart, the largest change of a sentence, the most the words beside can say
 +const FARTHEST: f32 = -20.0;
 +const LARGEST: f32 = 12.0;
++const SUREST: f32 = 30.0;
 +/// at most this far in sound per phoneme: the very sound of the term
 +const VERY_SAME: f32 = 0.03;
 +const STOPS: &str = " 、。?!？！";
 +/// the same word spelled otherwise is no mishearing
 +const ALSO: [(&str, &[&str]); 5] = [("車椅子", &["車いす", "車イス"]), ("褥瘡", &["じょく瘡", "褥そう"]), ("せん妄", &["譫妄"]), ("胃ろう", &["胃瘻"]), ("麻痺", &["マヒ"])];
 +/// the witnesses in the order of `witnesses`, named as in the table of weights
-+const NAMES: [&str; 23] = ["gap", "dist", "allow", "cue", "everyday", "letters", "sentence", "word", "read", "read_per_sound", "found_by_reader",
++const NAMES: [&str; 31] = ["gap", "dist", "allow", "cue", "everyday", "letters", "sentence", "word", "read", "read_per_sound", "found_by_reader",
 +    "found_by_reader_and_no_gap", "same_sound", "exp(read/2)", "exp(read/6)", "exp(gap/6)", "everyday*exp(read/2)", "found*exp(read/2)", "found*exp(read/6)",
-+    "found*dist", "sentence>0", "sentence<-6", "word>0"];
++    "found*dist", "sentence>0", "sentence<-6", "word>0", "subject", "around", "same*gap", "same*sentence", "same*subject", "same*around", "same*everyday",
++    "everyday*around"];
 +
-+pub struct SentenceTerms { usual: CharModel, reader: SoundReader, line: f32, base: f32, weights: Vec<f32> }
++/// what the other words of the sentence say, in twentieths. care: how much oftener two characters stand side by side in
++/// care talk than in everyday talk (natural logarithm). terms: what tells the sentences with one term from all others.
++/// There are too many pairs for a table: each has a number of 16 bits, and those that share it a value; for the terms
++/// the first 12 bits count.
++struct Beside { care: Vec<i8>, terms: HashMap<String, Vec<i8>> }
++
++const PAIRS: usize = 1 << 16;
++const SIGNS: usize = 1 << 12;
++
++/// the numbers of what stands beside a place, each once: pairs for the table of care talk, signs for that of a term
++struct Around { pairs: Vec<usize>, signs: HashSet<usize> }
++
++impl Beside {
++    /// how many terms, the table of care talk, theirs, their names line by line
++    fn read(data: &[u8]) -> Option<Beside> {
++        let n = u32::from_le_bytes(data.get(..4)?.try_into().ok()?) as usize;
++        let (tables, names) = data[4..].split_at_checked(PAIRS + n.checked_mul(SIGNS)?)?;
++        let (care, terms) = tables.split_at(PAIRS);
++        let signed = |b: &[u8]| b.iter().map(|&b| b as i8).collect::<Vec<_>>();
++        let names: Vec<&str> = std::str::from_utf8(names).ok()?.lines().collect();
++        (names.len() == n).then(|| Beside { care: signed(care), terms: names.iter().map(|w| w.to_string()).zip(terms.chunks_exact(SIGNS).map(signed)).collect() })
++    }
++
++    fn number(a: char, b: char) -> usize { ((a as u32) << 16 | b as u32).wrapping_mul(2_654_435_761) as usize >> 16 }
++
++    /// what stands before the character `a` and from `z` on. Signs are kanji, katakana and digits, alone and in a pair:
++    /// hiragana alone tell the manner of speaking, not what is spoken of. Number 0, where every term starts from, is
++    /// always there.
++    fn around(text: &[(char, usize)], a: usize, z: usize) -> Around {
++        let (mut pairs, mut signs) = (HashSet::new(), HashSet::from([0]));
++        let full = |c: char| c.is_alphanumeric() && !matches!(c, 'ぁ'..='ゖ' | 'ー');
++        let sign = |a: char, b: char| Beside::number(a, b) / (PAIRS / SIGNS);
++        for side in [&text[..a], &text[z..]] {
++            let side: Vec<char> = side.iter().filter(|c| !c.0.is_whitespace()).map(|c| narrow(c.0)).collect();
++            signs.extend(side.iter().filter(|&&c| full(c)).map(|&c| sign('\0', c)));
++            signs.extend(side.windows(2).filter(|p| full(p[0]) || full(p[1])).map(|p| sign(p[0], p[1])));
++            pairs.extend(side.windows(2).map(|p| (p[0], p[1])));
++        }
++        Around { pairs: pairs.into_iter().map(|p| Beside::number(p.0, p.1)).collect(), signs }
++    }
++
++    /// above 0: they speak for care talk, and for a sentence with that term
++    fn say(&self, word: &str, around: &Around) -> (f32, f32) {
++        let sum = |values: &mut dyn Iterator<Item = i8>| (values.map(|v| v as i32).sum::<i32>() as f32 / 20.0).clamp(-SUREST, SUREST);
++        let term = self.terms.get(word).map_or(0.0, |t| sum(&mut around.signs.iter().map(|&s| t[s])));
++        (sum(&mut around.pairs.iter().map(|&p| self.care[p])), term)
++    }
++}
++
++pub struct SentenceTerms { usual: CharModel, reader: SoundReader, beside: Beside, line: f32, base: f32, weights: Vec<f32> }
 +
 +/// a part of speech: what was written, with the frame of each character, and what the small network heard
 +struct Part<'a> { text: &'a [(char, usize)], frames: usize, heard: Vec<f32>, sentence: Sentence<'a> }
@@ -693,7 +763,8 @@ index 00000000..36516ade
 +fn chars(text: &[(char, usize)]) -> Vec<char> { text.iter().map(|c| c.0).collect() }
 +
 +impl SentenceTerms {
-+    /// the file: the weights as text and the small network, each after its length, then the character statistics
++    /// the file: the weights as text, the small network and the words beside, each after its length, then the character
++    /// statistics
 +    pub fn read(data: &[u8]) -> Option<SentenceTerms> {
 +        let mut rest = data.strip_prefix(MAGIC)?;
 +        let mut part = || -> Option<&[u8]> {
@@ -702,15 +773,15 @@ index 00000000..36516ade
 +            rest = b;
 +            Some(a)
 +        };
-+        let (rule, reader) = (part()?, part()?);
-+        SentenceTerms::new(CharModel::read(rest)?, SoundReader::read(reader)?, std::str::from_utf8(rule).ok()?)
++        let (rule, reader, beside) = (part()?, part()?, part()?);
++        SentenceTerms::new(CharModel::read(rest)?, SoundReader::read(reader)?, beside, std::str::from_utf8(rule).ok()?)
 +    }
 +
-+    /// `rule`: lines of a name and its value, separated by a tab; None: a weight is missing
-+    pub fn new(usual: CharModel, reader: SoundReader, rule: &str) -> Option<SentenceTerms> {
++    /// `rule`: lines of a name and its value, separated by a tab; None: a weight is missing, or a table of `beside`
++    pub fn new(usual: CharModel, reader: SoundReader, beside: &[u8], rule: &str) -> Option<SentenceTerms> {
 +        let table: HashMap<&str, f32> = rule.lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once('\t')).filter_map(|(k, v)| Some((k, v.trim().parse().ok()?))).collect();
 +        let weights = NAMES.iter().map(|n| table.get(n).copied()).collect::<Option<Vec<f32>>>()?;
-+        Some(SentenceTerms { usual, reader, line: *table.get("line")?, base: *table.get("const")?, weights })
++        Some(SentenceTerms { usual, reader, beside: Beside::read(beside)?, line: *table.get("line")?, base: *table.get("const")?, weights })
 +    }
 +
 +    /// as SoundTerms::repair; `enc`: the encoder's output, `d` numbers for each of the `len` frames
@@ -763,10 +834,12 @@ index 00000000..36516ade
 +        let sentence = part.sentence.with(c.from, c.to, &word).clamp(-LARGEST, LARGEST);
 +        let alone = (self.usual.score(t.word.chars()) - self.usual.score(part.text[c.from..c.to].iter().map(|c| c.0))).clamp(-LARGEST, LARGEST);
 +        let (cued, everyday) = (yes(terms.cued(part.text, c.from, c.to, t)), yes(terms.everyday(part.text, c.from, c.to)));
-+        let (close, wide) = ((near / 2.0).exp(), (near / 6.0).exp());
++        let (close, wide, same) = ((near / 2.0).exp(), (near / 6.0).exp(), yes(dist <= VERY_SAME));
++        let (subject, around) = self.beside.say(&t.word, &Beside::around(part.text, c.from, c.to));
 +        [gap, dist, t.allowance, cued, everyday, word.len() as f32, sentence, alone, near, near / t.sound.len() as f32, ear,
-+            yes(by_ear && c.gap < LOWEST), yes(dist <= VERY_SAME), close, wide, (gap / 6.0).exp(), everyday * close, ear * close, ear * wide,
-+            ear * dist, sentence.max(0.0), (-sentence - 6.0).max(0.0), alone.max(0.0)]
++            yes(by_ear && c.gap < LOWEST), same, close, wide, (gap / 6.0).exp(), everyday * close, ear * close, ear * wide,
++            ear * dist, sentence.max(0.0), (-sentence - 6.0).max(0.0), alone.max(0.0), subject, around, same * gap, same * sentence, same * subject,
++            same * around, same * everyday, everyday * around]
 +    }
 +}
 +
@@ -818,7 +891,7 @@ index 00000000..36516ade
 +        let enc: Vec<f32> = said.iter().flat_map(|s| SOUNDS.iter().map(move |u| if u == s { 9.0 } else { 0.0 }).chain([9.0])).collect();
 +        let terms = SoundTerms::new("軟便\tナンベン\t\t0\n", "", "", &vocab);
 +        let usual = crate::char_model::tests::singles(&[('軟', -1.0), ('便', -1.0), ('顔', -2.0), ('面', -2.0), ('が', -1.0)]);
-+        let s = SentenceTerms::new(usual, crate::sound_reader::tests::plain(&SOUNDS), rule).unwrap();
++        let s = SentenceTerms::new(usual, crate::sound_reader::tests::plain(&SOUNDS), &beside(&[], &[]), rule).unwrap();
 +        let (text, fixes) = s.repair(&terms, &lp, nv, &enc, SOUNDS.len() + 1, 4, &[(0, 0), (1, 2), (4, 3)], &vocab, keep.iter().copied());
 +        (text, fixes.into_iter().map(|f| (f.from, f.read)).collect())
 +    }
@@ -857,7 +930,7 @@ index 00000000..36516ade
 +
 +    #[test]
 +    fn a_rule_without_a_weight_is_refused() {
-+        let make = |r: &str| SentenceTerms::new(crate::char_model::tests::singles(&[]), crate::sound_reader::tests::plain(&SOUNDS), r);
++        let make = |r: &str| SentenceTerms::new(crate::char_model::tests::singles(&[]), crate::sound_reader::tests::plain(&SOUNDS), &beside(&[], &[]), r);
 +        let whole = rule(0.0, &[]);
 +        assert!(make(&whole).is_some());
 +        assert!(make(&whole.replace("same_sound\t0\n", "")).is_none());
@@ -869,10 +942,12 @@ index 00000000..36516ade
 +    fn one_file() {
 +        let part = |b: &[u8]| [&(b.len() as u32).to_le_bytes()[..], b].concat();
 +        let (rule, ear, usual) = (rule(0.0, &[]), crate::sound_reader::tests::plain_file(&SOUNDS), crate::char_model::tests::singles_file(&[('軟', -1.0)]));
-+        let whole = [MAGIC, &part(rule.as_bytes()), &part(&ear), &usual].concat();
++        let words = part(&beside(&[], &[]));
++        let whole = [MAGIC, &part(rule.as_bytes()), &part(&ear), &words, &usual].concat();
 +        assert!(SentenceTerms::read(&whole).is_some());
 +        for n in [0, 7, 9, 40, whole.len() - usual.len(), whole.len() - 1] { assert!(SentenceTerms::read(&whole[..n]).is_none(), "{n}"); }
-+        assert!(SentenceTerms::read(&[MAGIC, &part(b"line\t0\n"), &part(&ear), &usual].concat()).is_none());
++        assert!(SentenceTerms::read(&[MAGIC, &part(b"line\t0\n"), &part(&ear), &words, &usual].concat()).is_none());
++        assert!(SentenceTerms::read(&[MAGIC, &part(rule.as_bytes()), &part(&ear), &part(&[0; 99]), &usual].concat()).is_none());
 +    }
 +
 +    /// the file in the app can be read: weights, network and statistics
@@ -891,6 +966,31 @@ index 00000000..36516ade
 +            let kana = t.split('\t').nth(1).unwrap();
 +            assert!(s.reader.spell(kana).is_some(), "{kana}");
 +        }
++    }
++
++    /// the tables with these values, all others 0; the term 軟便. A sign alone is a pair with '\0'
++    fn beside(care: &[(char, char, i8)], term: &[(char, char, i8)]) -> Vec<u8> {
++        let table = |n: usize, some: &[(char, char, i8)]| {
++            let mut t = vec![0u8; n];
++            for &(a, b, v) in some { t[Beside::number(a, b) / (PAIRS / n)] = v as u8; }
++            t
++        };
++        [&1u32.to_le_bytes()[..], &table(PAIRS, care), &table(SIGNS, term), "軟便\n".as_bytes()].concat()
++    }
++
++    #[test]
++    fn words_beside() {
++        assert_eq!((Beside::number('清', '拭'), Beside::number('部', '屋'), Beside::number('\0', '部') / 16), (9318, 8804, 2411));      // as in ColabMagi tests/test_asr_ja_sentence.py
++        let text = |s: &str| s.chars().map(|c| (c, 0)).collect::<Vec<_>>();
++        let around = |s: &str| Beside::around(&text(s), 0, 0);
++        let b = Beside::read(&beside(&[('部', '屋', 30), ('屋', 'で', -10), ('で', '清', 100)], &[('\0', '\0', 10), ('\0', '部', 20), ('部', '屋', 60), ('で', 'す', 100)])).unwrap();
++        // each pair once, and none that has a part of what may change
++        let there = Beside::around(&text("部屋で 清拭、部屋で"), 4, 6);
++        assert_eq!((there.pairs.len(), b.say("軟便", &there), b.say("清拭", &there)), (3, (1.0, 4.5), (1.0, 0.0)));
++        // hiragana alone say nothing about the term
++        assert_eq!((around("してください。").signs, b.say("軟便", &around("です")).1), (HashSet::from([0]), 0.5));
++        assert_eq!(b.say("軟便", &Around { pairs: vec![Beside::number('部', '屋'); 40], signs: HashSet::new() }).0, SUREST);
++        assert!(Beside::read(&beside(&[], &[])[..PAIRS]).is_none());
 +    }
 +
 +    #[test]

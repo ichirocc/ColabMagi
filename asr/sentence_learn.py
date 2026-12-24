@@ -28,7 +28,7 @@ from asr.ja_terms import HERE, distance, kata, norm, sound
 from asr.open_voice import phonemes
 from asr.sentence_repair import MORA, NAMES
 
-LINE = 1.2                  # 直す線（12-24 に、余計な書きかえの数を見て決めた）
+LINE = .8                   # 直す線（12-24 に、余計な書きかえの数を見て決めた）
 HIDDEN, BATCH = 192, 1500   # 中の数の個数、一度に見るフレーム数（大きくすると、同じ時間ではあまり学べない）
 SEEN = 8                    # 学ばせる文にこの数より少ない拍は、用語に出てくるときだけ扱う
 
@@ -154,10 +154,10 @@ def reader(out: str, dirs: list[str], seconds: float, hidden: int = HIDDEN):
 def candidates(out: str, dirs: list[str], reader: str, statistics: str, shard: str):
     from asr.ja_compare import Parakeet
     from asr.sentence_repair import SentenceTerms
-    from asr.sound_repair import SoundTerms
+    from asr.sound_repair import SoundTerms, one_reading
     k, n = map(int, shard.split('/'))
     model, rows = Parakeet(), []
-    today, new = SoundTerms(model.vocab), SentenceTerms(model.vocab, reader, statistics)
+    today, new = SoundTerms(model.vocab, one_reading()), SentenceTerms(model.vocab, reader, statistics)
     for d in dirs:
         h = np.load(d + '/h.npy', mmap_mode='r')
         for r in json.load(open(d + '/rows.json', encoding='utf-8'))[k::n]:
@@ -202,10 +202,11 @@ def rule(out: str, files: list[str], reader: str, statistics: str):
     vocab = [line.rstrip('\n') for line in open(glob.glob('app_model/**/vocab.txt', recursive=True)[0], encoding='utf-8')]
     names, rows = [t[0] for t in SentenceTerms(vocab, reader, statistics).terms], load_rows(files)
     const, w = fit(rows, names)
-    sha = {k: hashlib.sha256(open(p, 'rb').read()).hexdigest() for k, p in (('reader', reader), ('statistics', statistics))}
+    used = {'reader': reader, 'statistics': statistics, 'beside': os.path.splitext(statistics)[0] + '.npz'}
+    sha = {k: hashlib.sha256(open(p, 'rb').read()).hexdigest() for k, p in used.items()}
     with open(out, 'w', encoding='utf-8') as f:
         f.write('# 介護の用語を文と音で直す決まり（asr/sentence_repair.py）。手がかりの名前と重み。line 以上の合計で直す\n'
-                '# asr/sentence_learn.py が、学習に使ってよい声だけから作った。reader と statistics は、いっしょに使うファイルの SHA-256\n')
+                '# asr/sentence_learn.py が、学習に使ってよい声だけから作った。reader、statistics、beside は、いっしょに使うファイルの SHA-256\n')
         f.write(f'line\t{LINE}\nconst\t{const}\n' + ''.join(f'{k}\t{v}\n' for k, v in zip(NAMES, w.tolist())) + ''.join(f'#{k}\t{v}\n' for k, v in sha.items()))
     print(open(out, encoding='utf-8').read())
 

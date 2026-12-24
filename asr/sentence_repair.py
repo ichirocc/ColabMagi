@@ -1,8 +1,9 @@
 """介護の用語を、文と音の両方を手がかりに直す（asr/sound_repair.py の次の形。アプリに入れる版は Rust で、これは同じ計算の手本）。
 
-いまの直し方は、モデルが出した字の確からしさ（CTC）と読みの近さだけを見る。ここでは手がかりを 2 つ足す。
+いまの直し方は、モデルが出した字の確からしさ（CTC）と読みの近さだけを見る。ここでは手がかりを 3 つ足す。
 1. 文字の並びの統計（KenLM、4 文字続き。作り方は asr/ja_context.py）: 用語に置きかえた文と、もとの文の、どちらが出やすいか。
-2. 音をかなで読む小さな部品（Reader。材料は asr/ja_kana.py）: 日本語のモデルの途中の数字（1 フレーム 80 ms に 1024 個）から、音だけを 1 拍ずつ読む。
+2. まわりの言葉の表（同じ文から作る）: 文のほかの所が、介護の話らしいか。その用語のそばに、よく出る言葉か（白癬なら、足、爪、塗る）。
+3. 音をかなで読む小さな部品（Reader。材料は asr/ja_kana.py）: 日本語のモデルの途中の数字（1 フレーム 80 ms に 1024 個）から、音だけを 1 拍ずつ読む。
    どの用語の音がどこにあるかも分かるので、モデルが用語の字に気づいていない所（顔面と書かれた軟便）も候補になる。
 候補ごとの手がかりに重み（asr/app_context/sentence_rule.tsv）を掛けて足し、線以上のものを点の高い順に直す。
 統計と部品のファイルはモデルにあたるので、公開のリポジトリには置かない（利用者が認めるまで）。
@@ -23,13 +24,37 @@ RULE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'app_context', '
 # 手がかりの名前。重みの並びは numbers() の並びと同じ
 NAMES = ('gap', 'dist', 'allow', 'cue', 'everyday', 'letters', 'sentence', 'word', 'read', 'read_per_sound', 'found_by_reader', 'found_by_reader_and_no_gap',
          'same_sound', 'exp(read/2)', 'exp(read/6)', 'exp(gap/6)', 'everyday*exp(read/2)', 'found*exp(read/2)', 'found*exp(read/6)', 'found*dist',
-         'sentence>0', 'sentence<-6', 'word>0')
+         'sentence>0', 'sentence<-6', 'word>0', 'subject', 'around',
+         'same*gap', 'same*sentence', 'same*subject', 'same*around', 'same*everyday', 'everyday*around')
 LOWEST = -28.0           # 字の確からしさの差を見る下の限り。これより下は「気づいていない」と同じに扱う
 HEARD = -14.0            # 音の部品が用語を見つけたとみなす点
+SUBJECTS, AROUND = 1 << 16, 1 << 12      # まわりの言葉の表の大きさ。2 文字の並びは多すぎるので、番号に直して、同じ番号のものはまとめて数える
+SURE = 30.0              # まわりの言葉の点の限り
 STOPS = ' 、。?!？！'
 MORA = re.compile('[ァ-ヴー][ャュョァィゥェォヮ]?')
 # 同じ言葉の別の書き方。用語の音がそこにあっても、聞きまちがいではないので書きかえない
 ALSO = {'車椅子': ('車いす', '車イス'), '褥瘡': ('じょく瘡', '褥そう'), 'せん妄': ('譫妄',), '胃ろう': ('胃瘻',), '麻痺': ('マヒ',)}
+
+
+def compact(text: str) -> str:
+    return unicodedata.normalize('NFKC', text).replace(' ', '')
+
+
+def number(a: str, b: str, size: int) -> int:
+    return ((ord(a) << 16 | ord(b)) * 2654435761 & 0xFFFFFFFF) * size >> 32
+
+
+def pairs(text: str) -> list[int]:
+    """文にある 2 文字の並び（くり返しは 1 回）の、介護の話らしさの表での番号。# = 用語のある所で、それにかかる並びは数えない。"""
+    return [number(a, b, SUBJECTS) for a, b in {*zip(text, text[1:])} if '#' not in (a, b)]
+
+
+def signs(text: str) -> list[int]:
+    """文にある漢字・カタカナ・数字と、それを含む 2 文字の並びの、用語ごとの表での番号（同じ番号は 1 回）。0 番は、用語ごとの始めの点で、いつも入れる。
+    ひらがなだけの並びは、話の中身ではなく話し方（してください、である）を表すので、数えない。"""
+    full = [c.isalnum() and not ('ぁ' <= c <= 'ゖ' or c == 'ー') for c in text]
+    return sorted({0, *(number('\0', c, AROUND) for c, f in zip(text, full) if f),
+                   *(number(a, b, AROUND) for a, b, f, g in zip(text, text[1:], full, full[1:]) if (f or g) and '#' not in (a, b))})
 
 
 def log_softmax(z):
@@ -112,12 +137,23 @@ class SentenceTerms(SoundTerms):
         self.line, self.const, self.weights = table['line'], table['const'], np.array([table[k] for k in NAMES])
         self.reader = Reader(reader, self.kana)
         self.statistics, self.seen = kenlm.Model(statistics), {}
+        table, self.near = np.load(os.path.splitext(statistics)[0] + '.npz'), {}
+        self.care, words = table['subject'] / 20, table['words'].tolist()                    # 並びの番号ごとの点。around は用語ごと
+        self.around = table['around'][[words.index(t[0]) for t in self.terms]] / 20
 
     def likely(self, s: str) -> float:
         """文字の並びの出やすさ（自然対数）。"""
         if s not in self.seen:
-            self.seen[s] = self.statistics.score(' '.join(unicodedata.normalize('NFKC', s).replace(' ', ''))) * math.log(10)
+            self.seen[s] = self.statistics.score(' '.join(compact(s))) * math.log(10)
         return self.seen[s]
+
+    def beside(self, k: int, before: str, after: str) -> list[float]:
+        """直す所の前と後ろが、介護の話らしいか、その用語のある文らしいか（らしくなければマイナス）。"""
+        s = compact(before) + '#' + compact(after)
+        if s not in self.near:
+            self.near[s] = np.array(pairs(s), int), np.array(signs(s), int)
+        i, j = self.near[s]
+        return [float(np.clip(x.sum(), -SURE, SURE)) for x in (self.care[i], self.around[k][j])]
 
     def distance(self, piece: str, term: int) -> float:
         """書かれた字の読みと、用語の読みとの違い（nearest と同じ数え方）。読めない字があれば 1。"""
@@ -215,9 +251,11 @@ class SentenceTerms(SoundTerms):
         sentence, word = np.clip(sentence, -12, 12), np.clip(word, -12, 12)
         cue = plain[z:].startswith(self.cues.get((piece, term[0]), ('\0',)))
         everyday = piece in self.guard or self.fragment(plain, a, z)
-        near, wide = math.exp(read / 2), math.exp(read / 6)
-        return [seen, dist, term[3], cue, everyday, len(term[0]), sentence, word, read, read / len(term[1]), found, found and gap < LOWEST, dist <= .03,
-                near, wide, math.exp(seen / 6), everyday * near, found * near, found * wide, found * dist, max(sentence, 0), max(-sentence - 6, 0), max(word, 0)]
+        near, wide, same = math.exp(read / 2), math.exp(read / 6), dist <= .03
+        subject, around = self.beside(k, plain[:a], plain[z:])
+        return [seen, dist, term[3], cue, everyday, len(term[0]), sentence, word, read, read / len(term[1]), found, found and gap < LOWEST, same,
+                near, wide, math.exp(seen / 6), everyday * near, found * near, found * wide, found * dist, max(sentence, 0), max(-sentence - 6, 0), max(word, 0),
+                subject, around, same * seen, same * sentence, same * subject, same * around, same * everyday, everyday * around]
 
     def repair(self, lp, h, written, keep=()):
         """lp = CTC の確率、h = モデルの途中の数字、written = [(字の番号, フレーム)]。戻り値 = 直した文、直した所 [(前, 後, 点, 音の部品が見つけたか)]"""

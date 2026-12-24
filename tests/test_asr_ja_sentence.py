@@ -7,8 +7,8 @@ import types
 import numpy as np
 import pytest
 
-from asr import ja_read, sentence_pack
-from asr.sentence_repair import NAMES, RULE, SentenceTerms
+from asr import ja_context, ja_read, sentence_pack
+from asr.sentence_repair import AROUND, NAMES, RULE, SUBJECTS, SentenceTerms, pairs, signs
 
 UNITS = ['', 'ナ', 'ン', 'ベ', 'ガ', 'メ']
 VOCAB = ['顔', '面', '軟', '便', 'が']
@@ -30,13 +30,14 @@ def make(tmp_path, monkeypatch):
     out[0, range(len(UNITS)), range(len(UNITS))] = 1          # フレームの前半は、その音
     out[1, 0, len(UNITS)] = 1                                 # 後半は、いつも「何もない」
     zero = np.zeros(n, np.float32)
+    np.savez(tmp_path / 'a.npz', words=np.array(['軟便']), subject=np.zeros(SUBJECTS, np.int8), around=np.zeros((1, AROUND), np.int8))
     np.savez(tmp_path / 'reader.npz', units=UNITS, mu=zero, sd=zero + 1, aw=np.eye(n, dtype=np.float32), ab=zero, cw=np.zeros((n, n, 5), np.float32), cb=zero,
              ow=out, ob=np.zeros((2, len(UNITS)), np.float32))
 
     def build(line, **weights):
         with open(tmp_path / 'rule.tsv', 'w', encoding='utf-8') as f:
             f.write(f'line\t{line}\nconst\t0\n' + ''.join(f"{name}\t{weights.get(name, 0)}\n" for name in NAMES))
-        return SentenceTerms(VOCAB, str(tmp_path / 'reader.npz'), 'none', str(tmp_path / 'rule.tsv'))
+        return SentenceTerms(VOCAB, str(tmp_path / 'reader.npz'), str(tmp_path / 'a.bin'), str(tmp_path / 'rule.tsv'))
     return build
 
 
@@ -74,6 +75,33 @@ def test_the_sentence_decides(make, name):
     """2 文字とも 10 倍出やすい: 自然対数で 4.6。"""
     assert repair(make(4.6, **{name: 1}), NANBEN, gap=6)[0] == '軟便が'
     assert repair(make(4.7, **{name: 1}), NANBEN, gap=6)[0] == '顔面が'
+
+
+def test_words_beside(make):
+    assert pairs('清拭') == [9318] and pairs('部屋') == [8804]                            # アプリの sentence_repair.rs の試験と同じ番号
+    terms = make(0)
+    terms.care = np.zeros(SUBJECTS)
+    terms.care[pairs('部屋') + pairs('屋で') + pairs('で清')] = 1.5, -.5, 5
+    terms.around[0][signs('部屋')] = 3
+    assert terms.beside(0, '部屋で ', '、部屋で') == [1.0, 12.0]                          # 同じ並びは 1 回。直す所にかかる並びは数えない
+
+
+def test_signs_of_substance():
+    assert signs('してください。') == [0] and signs('部') == [0, 2411]                    # 話し方だけの文は、始めの点だけ
+    assert len(signs('部屋')) == 4 and {*signs('部#屋')} == {*signs('部屋')} - {pairs('部屋')[0] * AROUND // SUBJECTS}
+
+
+def test_tables_of_words_beside(monkeypatch):
+    pytest.importorskip('sklearn')
+    monkeypatch.setattr(ja_context, 'terms', lambda: ['白癬', '疥癬'])
+    web = ['足の爪の白癬に薬を塗ります'] * 30 + ['疥癬の人は最後に入ります'] * 30
+    t = ja_context.tables(web, ['白癬の薬を塗ります'], ['今日は電車で映画を見ます'] * 60)
+
+    def points(word, text):
+        return t['around'][t['words'].tolist().index(word)][signs(text)].sum() / 20
+    assert points('白癬', '足の爪の#に薬を塗ります') > 1 > -1 > points('疥癬', '足の爪の#に薬を塗ります')
+    assert points('疥癬', '#の人は最後に入ります') > 1 > -1 > points('白癬', '#の人は最後に入ります') and points('白癬', '電車で映画を見ます') < -1
+    assert t['subject'][pairs('薬を')[0]] > 20 > t['subject'][pairs('映画')[0]] and t['subject'][pairs('白癬')[0]] < 10
 
 
 def test_the_table_has_every_weight():
@@ -128,11 +156,13 @@ def test_one_file_for_the_app(tmp_path, make):
     n, = struct.unpack('<I', b[8:12])
     assert b[12:12 + n] == (tmp_path / 'rule.tsv').read_bytes()
     m, = struct.unpack('<I', b[12 + n:16 + n])
-    reader = b[16 + n:16 + n + m]
+    reader, rest = b[16 + n:16 + n + m], b[16 + n + m:]
     assert reader[:8] == b'MJSR1\0\0\0' and struct.unpack('<3I', reader[8:20]) == (7, 7, 6)
     assert np.frombuffer(reader[20:69], np.int8).reshape(7, 7).tolist() == (127 * np.eye(7)).tolist()
     assert reader.endswith('\n'.join(UNITS).encode())
-    assert b[16 + n + m:] == sentence_pack.statistics(str(tmp_path / 'a.arpa'))
+    size = 4 + SUBJECTS + AROUND + len('軟便'.encode())
+    assert struct.unpack('<2I', rest[:8]) == (size, 1) and rest[4:4 + size].endswith('軟便'.encode())
+    assert rest[4 + size:] == sentence_pack.statistics(str(tmp_path / 'a.arpa'))
 
 
 def test_sentences_to_read():

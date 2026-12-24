@@ -73,6 +73,12 @@ def rows(name):
     return [r.split('\t') for r in open(os.path.join(HERE, name), encoding='utf-8').read().split('\n') if r and r[0] != '#']
 
 
+def one_reading() -> list[list[str]]:
+    """用語の表から、1 つ目の読みだけ（読みを 2 つにする前のアプリと同じ表）。比べるとき用"""
+    seen = set()
+    return [r for r in rows('sound_terms.tsv') if not (r[0] in seen or seen.add(r[0]))]
+
+
 class SoundTerms:
     def __init__(self, vocab, terms=None, guard=None, cues=None):
         self.vocab = vocab
@@ -96,7 +102,7 @@ class SoundTerms:
         self.guard = {r[0] for r in (guard or rows('sound_guard.txt'))}
         self.cues = {(x, r[1]): tuple(r[2].split('|')) for r in (cues or rows('sound_context.tsv')) for x in r[0].split('|')}
         self.terms, self.forms, self.kana = [], [], []
-        for word, kana, spell, allow in terms or rows('sound_terms.tsv'):           # 読みが 2 つある用語（喘鳴 = ゼンメイ、ゼイメイ）は 2 行ある
+        for word, kana, spell, allow in terms or rows('sound_terms.tsv'):           # 読みが 2 つある用語（喘鳴 = ゼンメイ、ゼイメイ）は、2 行ある
             seqs = [(s, q) for s, q in ((s, cut(s)) for s in (spell or word).split('|')) if q]
             snd = joined(phonemes(kana))
             if len(snd) >= 4 and seqs:

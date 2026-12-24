@@ -33,6 +33,9 @@ SURE = 30.0              # まわりの言葉の点の限り
 OPPOSITE = {'健側': '患側', '患側': '健側'}      # 音が近くて、意味が反対の用語
 AGREED = 0.0             # 音だけの直しも同じ用語にするときの線。ふつうの線（決まりの line）より低い。片方だけが迷う所で、書けていた用語を落とさないため
 LEAD = 1.5               # 反対の用語より、これだけ点が高いときだけ直す。逆の側を書くより、直さないほうがよい
+# 「更衣」は、動詞・「その」・漢字のすぐあとには来ない（叩く行為、その行為、不潔行為）。来てもよい言葉は SOON
+ACTION, BEFORE_ACTION = '更衣', re.compile('([一-龯]|[たるくうすなむぐぶ]|[こそあど]の)$')
+SOON = re.compile('([朝昼夕夜晩日前後中回度時分々]|また|もう|よく|早く|はやく|なるべく|しばらく)$')
 STOPS = ' 、。?!？！'
 MORA = re.compile('[ァ-ヴー][ャュョァィゥェォヮ]?')
 # 同じ言葉の別の書き方。用語の音がそこにあっても、聞きまちがいではないので書きかえない
@@ -41,6 +44,11 @@ ALSO = {'車椅子': ('車いす', '車イス'), '褥瘡': ('じょく瘡', '褥
 
 def compact(text: str) -> str:
     return unicodedata.normalize('NFKC', text).replace(' ', '')
+
+
+def is_action(before: str, term: str) -> bool:
+    """ここにあるのは「更衣」ではなく「行為」だと、すぐ前の字から分かるか。"""
+    return term == ACTION and bool(BEFORE_ACTION.search(before)) and not SOON.search(before)
 
 
 def number(a: str, b: str, size: int) -> int:
@@ -271,7 +279,7 @@ class SentenceTerms(SoundTerms):
             other = OPPOSITE.get(self.terms[k][0])
             doubted = other and any(self.terms[j][0] == other and p < z and a < q and rival > score - LEAD for j, p, q, _, rival in judged)
             line = min(AGREED, self.line) if self.total(k, *x[:2], *x[3:5]) >= THETA else self.line
-            if score >= line and not doubted:
+            if score >= line and not doubted and not is_action(plain[:a], self.terms[k][0]):
                 found.append((score, k, a, z, (plain[a:z], self.terms[k][0], score, bool(x[NAMES.index('found_by_reader')]))))
         kept = []
         for w in [*keep, *(t[0] for t in self.terms)] if found else ():

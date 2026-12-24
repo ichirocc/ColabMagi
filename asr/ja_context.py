@@ -31,6 +31,7 @@ WEB = 'https://data.statmt.org/cc-100/ja.txt.xz'
 WEB_BYTES = 34_882_878_209          # ほどいた文の、始めからこの長さまでを使う（全体の半分ほど）
 CARE_CAP, DAILY = 20_000, 1_200_000  # 用語 1 つあたりの文の数の上限（よくある言葉ばかりにしない）、ふだんの文の数
 CHAT_TIMES, STAFF_TIMES = 3, 30     # 会話と現場の文は少ないので、くり返して数える
+OTHER = re.compile('更衣室')             # 用語の字があっても、現場の話ではないことが多い言葉。その用語の、まわりの言葉の例にしない
 MOST, OTHERS, USUAL = 4_000, 10_000, 30_000      # 用語ごとの表に使う文の数: その用語の文は多くてもこれだけ、ほかの用語の文、ふだんの文
 BESIDE_TIMES, STRENGTH = 10, .05    # 用語ごとの表では、自作の 1 文を 10 文と数える。重みを大きくしすぎない強さ（小さいほど控えめ）
 ORDER, PRUNE, NEAR = 4, (0, 2, 4, 8), 3
@@ -106,7 +107,7 @@ def staff(everything: bool = False) -> list[str]:
     """現場の話し方の文。everything = 確かめの文に近いものも入れる（確かめが終わったあと、アプリに入れる版を作るとき）。"""
     from asr.ja_read import items
     out = [l.strip() for l in open(f'{HERE}/app_context/staff.txt', encoding='utf-8') if l.strip() and l[0] != '#']
-    words, exams = terms(), [s for name in SETS for s, _, _ in sentences(name)] + [r['text'] for r in items()]
+    words, exams = terms(), [s for name in SETS for s, _, _ in sentences(name)] + [r['text'] for name in ('read_aloud.tsv', 'read_aloud_2.tsv') for r in items(name)]
     tested = set() if everything else {p for s in exams for p in places(s, words)}
     return [s for s in out if not places(s, words) & tested]
 
@@ -122,7 +123,7 @@ def tables(web, own, daily) -> dict[str, np.ndarray]:
         for s in map(compact, lines):
             care[pairs(words.sub('#', s))] += times
             n['care'] += times
-            for w in sorted({*words.findall(s)}):
+            for w in sorted({*words.findall(OTHER.sub('', s))}):
                 n[w] += 1
                 row = signs(s.replace(w, '#')), beside_times
                 if beside_times > 1 or len(near[w]) < MOST:

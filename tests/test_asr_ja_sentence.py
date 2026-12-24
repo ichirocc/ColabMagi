@@ -203,3 +203,11 @@ def test_sentences_to_read():
 def test_numbers_and_longest_terms():
     assert ja_read.plain('三十八度二分') == ja_read.plain('38度2分') and ja_read.plain('百三十八') == '138'
     assert ja_read.terms_in('側臥位と座位', ['臥位', '側臥位', '座位']) == ['側臥位', '座位']
+
+
+def test_an_act_is_not_changing_clothes():
+    """「叩く行為」「不潔行為」の行為を、同じ音の更衣にしない。アプリの同じ試験と同じ文。"""
+    from asr.sentence_repair import is_action
+    assert all(is_action(s, '更衣') for s in ('着替えのときに、叩く', 'その', 'トイレで不潔', '服を破る'))
+    assert not any(is_action(s, '更衣') for s in ('', '今朝の', '汗をかいたので、', 'もう一度', 'もう', 'まず', 'お風呂の前に', '早く'))
+    assert not is_action('不潔', '清拭')

@@ -34,7 +34,7 @@ EVERYDAY = {'a04': '仕様', 'a11': '異常', 'b11': '以上', 'a18': '白線', 
 
 
 def items(name: str = 'read_aloud.tsv') -> list[dict]:
-    """1 回目の文（2 回目は read_aloud_2.tsv）。[{id, half: tune か check, kind, text: 書いた文, marked: 読みの印つきの文}]"""
+    """1 回目の文（2 回目は read_aloud_2.tsv、用語の表にまだ無い言葉は read_aloud_words.tsv）。[{id, half: tune か check, kind, text: 書いた文, marked: 読みの印つきの文}]"""
     out = []
     for line in open(f'{HERE}/app_context/{name}', encoding='utf-8'):
         if line.strip() and line[0] != '#':
@@ -43,12 +43,12 @@ def items(name: str = 'read_aloud.tsv') -> list[dict]:
     return out
 
 
-def voice(out: str, shard: str):
+def voice(out: str, shard: str, name: str = 'read_aloud.tsv'):
     from asr.ja_chat import speak
     k, n = map(int, shard.split('/'))
     os.makedirs(out, exist_ok=True)
     rows = []
-    for i, r in enumerate(items()):
+    for i, r in enumerate(items(name)):
         for j in range(PER_SENTENCE):
             if (i * PER_SENTENCE + j) % n != k:
                 continue
@@ -159,6 +159,7 @@ def main():
     p = sub.add_parser('voice')
     p.add_argument('--out', required=True)
     p.add_argument('--shard', default='0/1')
+    p.add_argument('--items', default='read_aloud.tsv')
     p = sub.add_parser('hear')
     for name in ('voice', 'out', 'reader', 'statistics', 'ev'):
         p.add_argument('--' + name, required=True)
@@ -168,7 +169,7 @@ def main():
     p.add_argument('files', nargs='+')
     a = ap.parse_args()
     if a.cmd == 'voice':
-        voice(a.out, a.shard)
+        voice(a.out, a.shard, a.items)
     elif a.cmd == 'hear':
         hear(a.voice, a.out, a.reader, a.statistics, a.ev, a.shard)
     elif a.cmd == 'policies':

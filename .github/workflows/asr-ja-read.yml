@@ -3,7 +3,7 @@ name: 読み上げの文を機械の声にする
 on:
   push:
     branches: ['claude/project-thread-eqbu74']
-    paths: ['asr/ja_read.py', 'asr/app_context/read_aloud.tsv', '.github/workflows/asr-ja-read.yml']
+    paths: ['asr/ja_read.py', 'asr/app_context/read_aloud.tsv', 'asr/app_context/read_aloud_words.tsv', '.github/workflows/asr-ja-read.yml']
   workflow_dispatch:
 
 permissions:
@@ -33,11 +33,15 @@ jobs:
           for i in $(seq 60); do curl -s http://127.0.0.1:50021/version && break; sleep 2; done
           python3 -m asr.ja_read voice --out v --shard ${{ matrix.k }}/3
           mv v/rows.json v/rows${{ matrix.k }}.json
+          python3 -m asr.ja_read voice --out w --shard ${{ matrix.k }}/3 --items read_aloud_words.tsv
+          mv w/rows.json w/rows${{ matrix.k }}.json
       - name: 声の利用規約
         if: matrix.k == 0
         run: python3 -m asr.ja_read policies
       - uses: actions/upload-artifact@v4
         with:
           name: read-voice-${{ matrix.k }}
-          path: v
+          path: |
+            v
+            w
           retention-days: 1

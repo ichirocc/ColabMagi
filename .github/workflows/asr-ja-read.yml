@@ -3,7 +3,7 @@ name: 読み上げの文を機械の声にする
 on:
   push:
     branches: ['claude/project-thread-eqbu74']
-    paths: ['asr/ja_read.py', 'asr/app_context/read_aloud.tsv', 'asr/app_context/read_aloud_words.tsv', 'asr/app_context/read_aloud_before.tsv', '.github/workflows/asr-ja-read.yml']
+    paths: ['asr/ja_read.py', 'asr/app_context/read_aloud.tsv', 'asr/app_context/read_aloud_words.tsv', 'asr/app_context/read_aloud_before.tsv', 'asr/app_context/read_aloud_record.tsv', '.github/workflows/asr-ja-read.yml']
   workflow_dispatch:
 
 permissions:
@@ -35,7 +35,7 @@ jobs:
           for i in $(seq 60); do curl -s http://127.0.0.1:50021/version && break; sleep 2; done
           # 変えた一覧だけを声にする（一覧が変わっていなければ全部）
           CHANGED=$(git diff --name-only HEAD~1 -- asr/app_context | xargs -rn1 basename)
-          for x in v:read_aloud.tsv w:read_aloud_words.tsv x:read_aloud_before.tsv; do
+          for x in v:read_aloud.tsv w:read_aloud_words.tsv x:read_aloud_before.tsv y:read_aloud_record.tsv; do
             if echo "$CHANGED" | grep -q '^read_aloud' && ! echo "$CHANGED" | grep -qx "${x#*:}"; then continue; fi
             python3 -m asr.ja_read voice --out "${x%%:*}" --shard ${{ matrix.k }}/3 --items "${x#*:}"
             mv "${x%%:*}/rows.json" "${x%%:*}/rows${{ matrix.k }}.json"
@@ -50,4 +50,5 @@ jobs:
             v
             w
             x
+            y
           retention-days: 1

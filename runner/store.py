@@ -318,7 +318,8 @@ def _build_pack(work: str, prev_pack: str | None, out_pack: str, allow_promote: 
     added = []
     with tarfile.open(out_pack, 'w') as out:
         names = sorted(set(prev_names) | {r for r in work_files if _match(r, KEEP_PATTERNS)})
-        _drop_pend = (not pending) and os.path.isfile(os.path.join(_side(work), 'drop_pending'))
+        # pending のときは、下で今回の候補を置くので前の候補は写さない（[2026-12-25] 同じ名前が 2 つ入り、読み方によっては前の候補が出てきた）
+        _drop_pend = pending or os.path.isfile(os.path.join(_side(work), 'drop_pending'))
         for rel in names:
             if any(rel.startswith(p) for p in drop_prefixes):
                 continue

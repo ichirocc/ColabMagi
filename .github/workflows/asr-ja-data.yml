@@ -27,7 +27,7 @@ jobs:
           else      # 進み具合の数字だけ（文は出さない）
             kaggle kernels status "$K" || true
             timeout 60 kaggle kernels logs -f "$K" > /tmp/log.txt 2>&1 || true
-            grep -aoE '[0-9]+/[0-9]+' /tmp/log.txt | tail -3 || true
+            grep -aoE '[0-9]+ / [0-9]+ [0-9]+' /tmp/log.txt | tail -3 || true
             S=$(kaggle kernels status "$K" 2>&1 || true); echo "$S" | grep -qiE 'complete|error|cancel' && exit 0
           fi
           for i in $(seq 1 335); do

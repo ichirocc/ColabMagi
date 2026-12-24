@@ -237,6 +237,11 @@ def test_stale_pending_promotion_is_dropped(tmp_path):
     with tarfile.open(out) as t:
         names = t.getnames()
     assert 'personal_lora.gguf' in names and not any(n.startswith('pending_promotion/') for n in names)
+    # 入れ替えないと決めた候補も、反映済みの残りと同じように消す対象になる
+    (tmp_path / 'r' / 'pending_promotion').mkdir(parents=True)
+    (tmp_path / 'r' / 'pending_promotion' / 'personal_lora.gguf').write_bytes(b'NO')
+    assert store._stale_pending(str(tmp_path / 'r'), [store._sha(str(tmp_path / 'r' / 'pending_promotion' / 'personal_lora.gguf'))])
+    assert not store._stale_pending(str(tmp_path / 'r'), [])
     # 本番と違う候補（本物の承認待ち）は消さない
     work2 = tmp_path / 'w2'
     (work2 / 'pending_promotion').mkdir(parents=True)

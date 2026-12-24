@@ -261,10 +261,20 @@ def pull(work: str, sleep=None) -> None:
     _drop_stale_pending(work)
 
 
-def _stale_pending(work: str) -> bool:
-    """承認待ちの候補が、いまの本番と同じ中身か（= すでに反映済みの残り）。"""
+def _approval() -> dict:
+    """tools/approved_promotion.json: 本人が認めたファイルの sha256 と、入れ替えないと決めた候補（refused）。"""
+    with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'tools', 'approved_promotion.json'), encoding='utf-8') as f:
+        return json.load(f)
+
+
+def _stale_pending(work: str, refused: list | None = None) -> bool:
+    """承認待ちの候補が、いまの本番と同じ中身（= すでに反映済みの残り）か、入れ替えないと決めた候補か。"""
     a, b = os.path.join(work, 'pending_promotion', 'personal_lora.gguf'), os.path.join(work, 'personal_lora.gguf')
-    return os.path.isfile(a) and os.path.isfile(b) and os.path.getsize(a) == os.path.getsize(b) and _sha(a) == _sha(b)
+    if not os.path.isfile(a):
+        return False
+    if refused is None:
+        refused = [x['sha256'] for x in _approval().get('refused', [])]
+    return _sha(a) in refused or (os.path.isfile(b) and os.path.getsize(a) == os.path.getsize(b) and _sha(a) == _sha(b))
 
 
 def _drop_stale_pending(work: str) -> None:
@@ -275,7 +285,7 @@ def _drop_stale_pending(work: str) -> None:
     if _stale_pending(work):
         shutil.rmtree(os.path.join(work, 'pending_promotion'), ignore_errors=True)
         open(flag, 'w').close()
-        print('🧹 反映済みの承認待ち（pending_promotion/）が残っていたので消しました', flush=True)
+        print('🧹 反映済み、または入れ替えないと決めた承認待ち（pending_promotion/）が残っていたので消しました', flush=True)
 
 
 def _download_pack(work: str) -> str:
@@ -472,7 +482,6 @@ if __name__ == '__main__':  # Actions から: python runner/store.py promote "ms
     import sys
     cmd = sys.argv[1]
     if cmd == 'promote':
-        with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'tools', 'approved_promotion.json'), encoding='utf-8') as f:
-            promote('/tmp/magi/work', sys.argv[2] if len(sys.argv) > 2 else 'promote', approved=json.load(f)['sha256'])
+        promote('/tmp/magi/work', sys.argv[2] if len(sys.argv) > 2 else 'promote', approved=_approval()['sha256'])
     else:
         raise SystemExit(f'不明なコマンド: {cmd}')

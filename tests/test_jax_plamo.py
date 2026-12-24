@@ -570,7 +570,7 @@ def test_the_app_path_teaches_the_plain_sentence(tmp_path, monkeypatch):
     assert [(r['domain'], r['chosen'], r['rejected']) for r in s.helped({}, 'app', {**T.HELPED, 'src': 0})] == [('helped_word', 'Con ve sầu đang kêu.', 'Con sâu bướm đang kêu.')]
     assert s.helped({}, 'app', {**T.HELPED, 'words': 0}) == []
     assert T.shows('रातभर जाग्राम', 'हिजो रातभर जागेर पढेँ।') and T.shows('ब्वाँसो', 'मैले ब्वाँसोलाई देखेँ।') and T.shows('đi làm xa nhà', 'Bố đi làm xa nhà.') and not T.shows('セミ', '虫が鳴いています。')
-    s.enc = types.SimpleNamespace(prefix=lambda r, f, drop: f'{f}|{drop}|{r["source"]}', ids=lambda t, special: [t])
+    s.enc = types.SimpleNamespace(prefix=lambda r, f, drop, turns=(): f'{f}|{drop}|{r["source"]}', ids=lambda t, special: [t])
     monkeypatch.setattr(T, 'LENGTH', 9)
     assert [two[0][0][0] for _, two in s.pair_ids(got, 'train', 0)] == ['app|False|Giúp em với', 'train|True|Phụ em với', 'train|True|Bác há miệng ra ạ']
 

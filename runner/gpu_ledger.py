@@ -114,7 +114,8 @@ def allowance(doc: dict, owner: str, now: dt.datetime) -> tuple[float, str]:
     pol = {**DEFAULT_POLICY, **doc.get('policy', {})}
     per = usage(doc, now)
     total = sum(per.values())
-    left_week = pol['week_hours'] - pol['margin_hours'] - total
+    margin = 0.0 if os.environ.get('LEDGER_NO_MARGIN') else pol['margin_hours']   # 週の最後の短い試しだけ（両方のスレッドが同意したとき）
+    left_week = pol['week_hours'] - margin - total
     caps = pol['caps']
     mine = caps.get(owner, 0.0) - per.get(owner, 0.0)
     why = f'今週 合計 {total:.1f}h / {pol["week_hours"]}h（{", ".join(f"{k} {v:.1f}h" for k, v in sorted(per.items()))}）'

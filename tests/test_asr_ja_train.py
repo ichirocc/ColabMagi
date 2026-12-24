@@ -42,6 +42,17 @@ def test_the_notebooks_are_programs_and_touch_nothing_of_the_others(tmp_path, mo
         assert meta['is_private'] and meta['id'] == 'u/' + slug
 
 
+def test_the_short_trial_runs_the_same_training_and_keeps_nothing(tmp_path, monkeypatch):
+    from asr import gpu_trial
+    monkeypatch.setenv('KAGGLE_USERNAME', 'u')
+    gpu_trial.kernel(str(tmp_path), 'abc', ja=True)
+    code, meta = (tmp_path / 'entry.py').read_text(encoding='utf-8'), json.load(open(tmp_path / 'kernel-metadata.json'))
+    assert meta['id'] == 'u/magi-asr-ja-trial' and meta['kernel_sources'] == ['u/magi-asr-ja-data'] and meta['is_private']
+    assert code.count(repr(ja_train.TRAIN_ARGS + gpu_trial.JA_SHORT)) == 2 and repr(ja_train.TRAIN_ARGS) + ', wall_ts' not in code
+    assert f'threading.Timer({gpu_trial.JA_LIMIT_S}, _late)' in code and '__LIMIT_S__' not in code
+    assert code.rstrip().endswith("shutil.rmtree(f'{OUT}/ck', ignore_errors=True)\nsys.exit(0)")
+
+
 def test_terms_are_read_as_they_should_be():
     from asr.ja_data import marked, readings
     terms = readings()

@@ -110,8 +110,7 @@ class SentenceTerms(SoundTerms):
         super().__init__(vocab)
         table = {k: float(v) for k, v in (r.rstrip('\n').split('\t') for r in open(rule, encoding='utf-8') if r[0] != '#')}
         self.line, self.const, self.weights = table['line'], table['const'], np.array([table[k] for k in NAMES])
-        kana = {r[0]: r[1] for r in rows('sound_terms.tsv')}
-        self.reader = Reader(reader, [kana[t[0]] for t in self.terms])
+        self.reader = Reader(reader, self.kana)
         self.statistics, self.seen = kenlm.Model(statistics), {}
 
     def likely(self, s: str) -> float:

@@ -95,13 +95,14 @@ class SoundTerms:
         self.readings = {r[0]: [phonemes(x) for x in r[1].split(' ')] for r in rows('kanji_yomi.tsv')}
         self.guard = {r[0] for r in (guard or rows('sound_guard.txt'))}
         self.cues = {(x, r[1]): tuple(r[2].split('|')) for r in (cues or rows('sound_context.tsv')) for x in r[0].split('|')}
-        self.terms, self.forms = [], []
-        for word, kana, spell, allow in terms or rows('sound_terms.tsv'):
+        self.terms, self.forms, self.kana = [], [], []
+        for word, kana, spell, allow in terms or rows('sound_terms.tsv'):           # 読みが 2 つある用語（喘鳴 = ゼンメイ、ゼイメイ）は 2 行ある
             seqs = [(s, q) for s, q in ((s, cut(s)) for s in (spell or word).split('|')) if q]
             snd = joined(phonemes(kana))
             if len(snd) >= 4 and seqs:
                 self.forms += [(len(self.terms), q) for _, q in seqs]
                 self.terms.append((word, snd, len(kana), float(allow or 0), tuple(s for s, _ in seqs)))
+                self.kana.append(kana)
         self.n = np.array([2 * len(q) - 1 for _, q in self.forms])
         self.tok = np.full((len(self.forms), self.n.max()), len(vocab))        # 偶数番目 = 字、奇数番目 = 字の間の空き
         self.jump = np.zeros_like(self.tok, bool)                               # 空きを飛ばして次の字へ進めるか（同じ字が続くときは進めない）

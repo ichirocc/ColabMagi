@@ -51,7 +51,7 @@ def parts(mora: str) -> tuple[str, str]:
     return (p[:-1], p[-1]) if p[-1:] in tuple('aiɯeo') else (mora, '')
 
 
-def reader(out: str, dirs: list[str], seconds: float):
+def reader(out: str, dirs: list[str], seconds: float, hidden: int = HIDDEN):
     import torch
     import torch.nn.functional as F
     from torch import nn
@@ -77,13 +77,13 @@ def reader(out: str, dirs: list[str], seconds: float):
     heads, vowels = (sorted({parts(m)[i] for m in units}) for i in (0, 1))
 
     class Net(nn.Module):
-        """1024 個の数字 → HIDDEN 個 → 前後 2 フレームと合わせる → 1 フレームから 2 つの答え。拍の重み = 始めの音 + 母音 + その拍だけの分"""
+        """1024 個の数字 → hidden 個 → 前後 2 フレームと合わせる → 1 フレームから 2 つの答え。拍の重み = 始めの音 + 母音 + その拍だけの分"""
 
         def __init__(self):
             super().__init__()
-            self.a, self.c, self.drop = nn.Linear(1024, HIDDEN), nn.Conv1d(HIDDEN, HIDDEN, 5, padding=2), nn.Dropout(.15)
-            self.head, self.vowel, self.own = (nn.Parameter(torch.randn(2, n, HIDDEN) * .02) for n in (len(heads), len(vowels), len(units)))
-            self.nothing, self.bias = nn.Parameter(torch.zeros(2, 1, HIDDEN)), nn.Parameter(torch.zeros(2, len(units) + 1))
+            self.a, self.c, self.drop = nn.Linear(1024, hidden), nn.Conv1d(hidden, hidden, 5, padding=2), nn.Dropout(.15)
+            self.head, self.vowel, self.own = (nn.Parameter(torch.randn(2, n, hidden) * .02) for n in (len(heads), len(vowels), len(units)))
+            self.nothing, self.bias = nn.Parameter(torch.zeros(2, 1, hidden)), nn.Parameter(torch.zeros(2, len(units) + 1))
             self.register_buffer('h', torch.tensor([heads.index(parts(m)[0]) for m in units]))
             self.register_buffer('v', torch.tensor([vowels.index(parts(m)[1]) for m in units]))
 
@@ -246,6 +246,7 @@ def main():
             p.add_argument('--out', required=True)
         if cmd == 'reader':
             p.add_argument('--seconds', type=float, default=900)
+            p.add_argument('--hidden', type=int, default=HIDDEN)
         else:
             p.add_argument('--reader', required=True)
             p.add_argument('--statistics', required=True)
@@ -256,7 +257,7 @@ def main():
             p.add_argument('--lines', default=str(LINE))
     a = ap.parse_args()
     if a.cmd == 'reader':
-        reader(a.out, a.paths, a.seconds)
+        reader(a.out, a.paths, a.seconds, a.hidden)
     elif a.cmd == 'numbers':
         candidates(a.out, a.paths, a.reader, a.statistics, a.shard)
     elif a.cmd == 'rule':

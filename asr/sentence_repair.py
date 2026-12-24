@@ -1,0 +1,244 @@
+"""介護の用語を、文と音の両方を手がかりに直す（asr/sound_repair.py の次の形。アプリに入れる版は Rust で、これは同じ計算の手本）。
+
+いまの直し方は、モデルが出した字の確からしさ（CTC）と読みの近さだけを見る。ここでは手がかりを 2 つ足す。
+1. 文字の並びの統計（KenLM、4 文字続き。作り方は asr/ja_context.py）: 用語に置きかえた文と、もとの文の、どちらが出やすいか。
+2. 音をかなで読む小さな部品（Reader。材料は asr/ja_kana.py）: 日本語のモデルの途中の数字（1 フレーム 80 ms に 1024 個）から、音だけを 1 拍ずつ読む。
+   どの用語の音がどこにあるかも分かるので、モデルが用語の字に気づいていない所（顔面と書かれた軟便）も候補になる。
+候補ごとの手がかりに重み（asr/app_context/sentence_rule.tsv）を掛けて足し、線以上のものを点の高い順に直す。
+統計と部品のファイルはモデルにあたるので、公開のリポジトリには置かない（利用者が認めるまで）。
+"""
+from __future__ import annotations
+
+import math
+import os
+import re
+import unicodedata
+
+import numpy as np
+
+from asr.ja_terms import kata, sound
+from asr.sound_repair import FAR, SMALL, SoundTerms, is_kana, lengthened, phonemes, rows, skip, swap
+
+RULE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'app_context', 'sentence_rule.tsv')
+# 手がかりの名前。重みの並びは numbers() の並びと同じ
+NAMES = ('gap', 'dist', 'allow', 'cue', 'everyday', 'letters', 'sentence', 'word', 'read', 'read_per_sound', 'found_by_reader', 'found_by_reader_and_no_gap',
+         'same_sound', 'exp(read/2)', 'exp(read/6)', 'exp(gap/6)', 'everyday*exp(read/2)', 'found*exp(read/2)', 'found*exp(read/6)', 'found*dist',
+         'sentence>0', 'sentence<-6', 'word>0')
+LOWEST = -28.0           # 字の確からしさの差を見る下の限り。これより下は「気づいていない」と同じに扱う
+HEARD = -14.0            # 音の部品が用語を見つけたとみなす点
+STOPS = ' 、。?!？！'
+MORA = re.compile('[ァ-ヴー][ャュョァィゥェォヮ]?')
+# 同じ言葉の別の書き方。用語の音がそこにあっても、聞きまちがいではないので書きかえない
+ALSO = {'車椅子': ('車いす', '車イス'), '褥瘡': ('じょく瘡', '褥そう'), 'せん妄': ('譫妄',), '胃ろう': ('胃瘻',), '麻痺': ('マヒ',)}
+
+
+def log_softmax(z):
+    z = z - z.max(1, keepdims=True)
+    return z - np.log(np.exp(z).sum(1, keepdims=True))
+
+
+class Reader:
+    """音をかなで読む部品。1 フレームから 2 つ（40 ms ごと）の、拍ごとの確からしさを出す。"""
+
+    def __init__(self, path: str, terms):
+        z = np.load(path)
+        self.w = {k: z[k] for k in z.files}
+        self.units = [str(u) for u in self.w['units']]          # 0 番は「何もない」
+        ids = {u: i for i, u in enumerate(self.units)}
+        self.moras = [MORA.findall(sound(kata(kana))) for kana in terms]
+        self.seqs = [[ids.get(m, ids.get(m[0])) for m in q] for q in self.moras]
+        self.n = np.array([2 * len(q) - 1 for q in self.seqs])
+        self.tok = np.zeros((len(self.seqs), self.n.max()), int)
+        self.jump = np.zeros_like(self.tok, bool)
+        for k, q in enumerate(self.seqs):
+            self.tok[k, 0:2 * len(q):2] = q
+            self.jump[k, 2:2 * len(q):2] = [a != b for a, b in zip(q, q[1:])]
+
+    def read(self, h):
+        w = self.w
+        a = np.maximum((h.astype(np.float32) - w['mu']) / w['sd'] @ w['aw'].T + w['ab'], 0)
+        wide = np.pad(a, ((2, 2), (0, 0)))
+        y = a + np.maximum(sum(wide[i:i + len(a)] @ w['cw'][:, :, i].T for i in range(5)) + w['cb'], 0)
+        return log_softmax(np.stack([y @ w['ow'][k].T + w['ob'][k] for k in (0, 1)], 1).reshape(-1, len(self.units)))
+
+    def text(self, lp) -> str:
+        best = lp.argmax(1)
+        return ''.join(self.units[k] for i, k in enumerate(best) if k and (i == 0 or best[i - 1] != k))
+
+    def ends(self, lp):
+        """用語ごとに、いちばん良く当てはまる所の（点、始まり、終わり）。時間の単位は 40 ms。"""
+        f, w = self.tok.shape
+        limit, last, every = (4 * (self.n + 1) + 12)[:, None], self.n - 1, np.arange(f)
+        dp, st = np.full((f, w), -1e9), np.zeros((f, w), int)
+        best, start, end = np.full(f, -1e9), np.zeros(f, int), np.zeros(f, int)
+        for t, row in enumerate(lp - lp.max(1, keepdims=True)):
+            a, b = dp.copy(), st.copy()
+            up = dp[:, :-1] > a[:, 1:]
+            a[:, 1:][up], b[:, 1:][up] = dp[:, :-1][up], st[:, :-1][up]
+            up = self.jump[:, 2:] & (dp[:, :-2] > a[:, 2:])
+            a[:, 2:][up], b[:, 2:][up] = dp[:, :-2][up], st[:, :-2][up]
+            a[t - b >= limit] = -1e9
+            dp, st = a + row[self.tok], b
+            new = row[self.tok[:, 0]] > dp[:, 0]
+            dp[new, 0], st[new, 0] = row[self.tok[new, 0]], t
+            up = dp[every, last] > best
+            best[up], start[up], end[up] = dp[every, last][up], st[every, last][up], t
+        return best, start, end
+
+    def inside(self, lp, term: int, start: int, first: int, last: int) -> float:
+        """1 つの用語が start 以降に始まり first〜last に終わるとしたときの、いちばん良い点。"""
+        seq = self.seqs[term]
+        states = [0] * (2 * len(seq) - 1)
+        states[::2] = seq
+        dp, best = [-1e9] * len(states), -1e9
+        for t in range(max(0, start), min(last + 1, len(lp))):
+            row, new = lp[t] - lp[t].max(), []
+            for j, u in enumerate(states):
+                p = max(dp[j], dp[j - 1]) if j else max(dp[0], 0.0)
+                if j > 1 and j % 2 == 0 and u != states[j - 2]:
+                    p = max(p, dp[j - 2])
+                new.append(p + float(row[u]) if p > -1e8 else -1e9)
+            dp = new
+            if t >= first:
+                best = max(best, dp[-1])
+        return best
+
+
+class SentenceTerms(SoundTerms):
+    def __init__(self, vocab, reader: str, statistics: str, rule: str = RULE):
+        import kenlm
+        super().__init__(vocab)
+        table = {k: float(v) for k, v in (r.rstrip('\n').split('\t') for r in open(rule, encoding='utf-8') if r[0] != '#')}
+        self.line, self.const, self.weights = table['line'], table['const'], np.array([table[k] for k in NAMES])
+        kana = {r[0]: r[1] for r in rows('sound_terms.tsv')}
+        self.reader = Reader(reader, [kana[t[0]] for t in self.terms])
+        self.statistics, self.seen = kenlm.Model(statistics), {}
+
+    def likely(self, s: str) -> float:
+        """文字の並びの出やすさ（自然対数）。"""
+        if s not in self.seen:
+            self.seen[s] = self.statistics.score(' '.join(unicodedata.normalize('NFKC', s).replace(' ', ''))) * math.log(10)
+        return self.seen[s]
+
+    def distance(self, piece: str, term: int) -> float:
+        """書かれた字の読みと、用語の読みとの違い（nearest と同じ数え方）。読めない字があれば 1。"""
+        snd = self.terms[term][1]
+        d = [0.0]
+        for y in snd:
+            d.append(d[-1] + skip(y))
+        state, z = {'': d}, 0
+        while z < len(piece):
+            n = z + 1
+            while n < len(piece) and is_kana(piece[z]) and piece[n] in SMALL:
+                n += 1
+            options = [phonemes(piece[z:n])] if is_kana(piece[z]) else self.readings.get(piece[z])
+            if options is None:
+                return 1.0
+            new = {}
+            for before, d0 in state.items():
+                for r in options:
+                    last, d = before, d0
+                    for x in r:
+                        last = lengthened(last, x)
+                        m = [d[0] + skip(last)]
+                        for j, y in enumerate(snd):
+                            m.append(min(d[j] + swap(last, y), d[j + 1] + skip(last), m[j] + skip(y)))
+                        d = m
+                    new[last] = [min(p, q) for p, q in zip(new[last], d)] if last in new else d
+            state, z = new, n
+        return min(1.0, min(d[-1] for d in state.values()) / len(snd))
+
+    def places(self, lp, h, written):
+        """直す候補: 書かれた文と、[(用語の番号, 始まり, 終わり, 手がかり)]"""
+        plain, near = self.candidates(lp, written, lambda t: LOWEST)
+        if not plain:
+            return plain, []
+        frame = [f for p, f in written for _ in self.vocab[p]]
+        sounds, whole, out = self.reader.read(h), self.likely(plain.strip()), []
+
+        def add(k, a, z, gap, dist, read, found):
+            t = self.terms[k][0]
+            piece = plain[a:z]
+            out.append((k, a, z, self.numbers(k, plain, a, z, gap, dist, read, found,
+                                              self.likely((plain[:a] + t + plain[z:]).strip()) - whole, self.likely(t) - self.likely(piece or ' '))))
+
+        for k, gap, dist, a, z in near:
+            if gap >= LOWEST and dist <= FAR and self.terms[k][0] not in plain:
+                add(k, a, z, gap, dist, self.reader.inside(sounds, k, 2 * frame[a] - 12, 2 * frame[a] - 3, 2 * frame[z - 1] + 8), False)
+        known = {(k, a, z) for k, a, z, _ in out}
+        gaps = {}
+        for (k, _), gap, s, e in zip(self.forms, *self.align(lp)):
+            if gap > gaps.get(k, (-1e9,))[0]:
+                gaps[k] = (float(gap), int(s), int(e))
+        for k, (read, start, end) in enumerate(zip(*self.reader.ends(sounds))):
+            if read <= HEARD or self.terms[k][0] in plain:
+                continue
+            cut = self.cut(k, plain, frame, start / 2, end / 2, len(h), whole)
+            if not cut or (k, *cut) in known or self.spelt(k, plain, *cut):
+                continue
+            gap, s, e = gaps[k]
+            if abs(s - start / 2) >= 5 or abs(e - end / 2) >= 5:             # 字の確からしさが、別の所を指している
+                gap = -40.0
+            add(k, *cut, gap, self.distance(plain[cut[0]:cut[1]], k), read, True)
+        return plain, out
+
+    def cut(self, k, plain, frame, start, end, frames, whole):
+        """音の部品が見つけた所（フレーム start〜end）に書かれた字の、切り出し方。文に合い、読みが近く、時間の合うものを選ぶ。"""
+        t, best = self.terms[k][0], None
+        for a in range(len(plain)):
+            if not start - 3 <= frame[a] <= start + 3.5 or plain[a] in STOPS or plain[a] in SMALL:
+                continue
+            for z in range(a + 1, min(len(plain), a + len(self.reader.moras[k]) + 1) + 1):
+                if plain[z - 1] in STOPS or frame[z - 1] > end + 3:
+                    break
+                if frame[z - 1] < end - 3.5 or z < len(plain) and plain[z] in SMALL:
+                    continue
+                after = frame[z] if z < len(plain) else frames
+                fit = (self.likely((plain[:a] + t + plain[z:]).strip()) - whole - 30 * self.distance(plain[a:z], k)
+                       - 4 * abs(frame[a] - start - 1) - 2 * abs(after - end), a, z)
+                best = max(best, fit) if best else fit
+        return best and best[1:]
+
+    def spelt(self, k, plain, a, z):
+        """同じ用語が、別の書き方ですでにそこにあるか。"""
+        for form in ALSO.get(self.terms[k][0], ()):
+            q = plain.find(form)
+            while q >= 0:
+                if q < z + 1 and a - 1 < q + len(form):
+                    return True
+                q = plain.find(form, q + 1)
+        return False
+
+    def numbers(self, k, plain, a, z, gap, dist, read, found, sentence, word):
+        """手がかりを、NAMES の順に並べる。"""
+        term = self.terms[k]
+        piece, read, seen = plain[a:z], max(-20.0, read), max(LOWEST, gap)
+        sentence, word = np.clip(sentence, -12, 12), np.clip(word, -12, 12)
+        cue = plain[z:].startswith(self.cues.get((piece, term[0]), ('\0',)))
+        everyday = piece in self.guard or self.fragment(plain, a, z)
+        near, wide = math.exp(read / 2), math.exp(read / 6)
+        return [seen, dist, term[3], cue, everyday, len(term[0]), sentence, word, read, read / len(term[1]), found, found and gap < LOWEST, dist <= .03,
+                near, wide, math.exp(seen / 6), everyday * near, found * near, found * wide, found * dist, max(sentence, 0), max(-sentence - 6, 0), max(word, 0)]
+
+    def repair(self, lp, h, written, keep=()):
+        """lp = CTC の確率、h = モデルの途中の数字、written = [(字の番号, フレーム)]。戻り値 = 直した文、直した所 [(前, 後, 点, 音の部品が見つけたか)]"""
+        plain, near = self.places(lp, h, written)
+        found = []
+        for k, a, z, x in near:
+            score = float(self.weights @ np.array(x, float) + self.const)
+            if score >= self.line:
+                found.append((score, k, a, z, (plain[a:z], self.terms[k][0], score, bool(x[10]))))
+        kept = []
+        for w in [*keep, *(t[0] for t in self.terms)]:
+            i = plain.find(w) if len(w) > 1 else -1
+            while i >= 0:
+                kept.append((i, i + len(w), w))
+                i = plain.find(w, i + 1)
+        done = []
+        for _, _, a, z, fix in sorted(found, key=lambda x: (-x[0], x[1])):
+            if any(a < q and p < z and w not in fix[1] for p, q, w in kept) or any((a < q and p < z) or f[1] == fix[1] for p, q, f in done):
+                continue
+            done.append((a, z, fix))
+        for a, z, fix in sorted(done, reverse=True):
+            plain = plain[:a] + fix[1] + plain[z:]
+        return plain.strip(), [f for _, _, f in sorted(done)]

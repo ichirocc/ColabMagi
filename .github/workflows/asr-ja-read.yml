@@ -33,6 +33,9 @@ jobs:
           for i in $(seq 60); do curl -s http://127.0.0.1:50021/version && break; sleep 2; done
           python3 -m asr.ja_read voice --out v --shard ${{ matrix.k }}/3
           mv v/rows.json v/rows${{ matrix.k }}.json
+      - name: 声の利用規約
+        if: matrix.k == 0
+        run: python3 -m asr.ja_read policies
       - uses: actions/upload-artifact@v4
         with:
           name: read-voice-${{ matrix.k }}

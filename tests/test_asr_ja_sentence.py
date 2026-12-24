@@ -77,6 +77,17 @@ def test_the_sentence_decides(make, name):
     assert repair(make(4.7, **{name: 1}), NANBEN, gap=6)[0] == '顔面が'
 
 
+def test_the_opposite_side_needs_a_lead(make):
+    """健側と患側は、もう一方よりはっきり点が高いときだけ書く。"""
+    terms = make(-8, gap=1)
+    terms.terms = [('健側',), ('患側',)]
+
+    def sides(healthy, affected):
+        return terms.choose('縁側から', [(k, 0, 2, [gap, *[0] * (len(NAMES) - 1)]) for k, gap in enumerate((healthy, affected))])[0]
+    assert (sides(-2, -4), sides(-4, -2)) == ('健側から', '患側から')
+    assert sides(-2, -3) == sides(-3, -2) == '縁側から'
+
+
 def test_words_beside(make):
     assert pairs('清拭') == [9318] and pairs('部屋') == [8804]                            # アプリの sentence_repair.rs の試験と同じ番号
     terms = make(0)

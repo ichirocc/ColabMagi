@@ -30,6 +30,8 @@ LOWEST = -28.0           # 字の確からしさの差を見る下の限り。�
 HEARD = -14.0            # 音の部品が用語を見つけたとみなす点
 SUBJECTS, AROUND = 1 << 16, 1 << 12      # まわりの言葉の表の大きさ。2 文字の並びは多すぎるので、番号に直して、同じ番号のものはまとめて数える
 SURE = 30.0              # まわりの言葉の点の限り
+OPPOSITE = {'健側': '患側', '患側': '健側'}      # 音が近くて、意味が反対の用語
+LEAD = 1.5               # 反対の用語より、これだけ点が高いときだけ直す。逆の側を書くより、直さないほうがよい
 STOPS = ' 、。?!？！'
 MORA = re.compile('[ァ-ヴー][ャュョァィゥェォヮ]?')
 # 同じ言葉の別の書き方。用語の音がそこにあっても、聞きまちがいではないので書きかえない
@@ -263,10 +265,11 @@ class SentenceTerms(SoundTerms):
 
     def choose(self, plain, near, keep=()):
         """候補（places の答え）に重みを掛け、線以上のものを、点の高い順に直す。"""
-        found = []
-        for k, a, z, x in near:
-            score = float(self.weights @ np.array(x, float) + self.const)
-            if score >= self.line:
+        found, judged = [], [(k, a, z, x, float(self.weights @ np.array(x, float) + self.const)) for k, a, z, x in near]
+        for k, a, z, x, score in judged:
+            other = OPPOSITE.get(self.terms[k][0])
+            doubted = other and any(self.terms[j][0] == other and p < z and a < q and rival > score - LEAD for j, p, q, _, rival in judged)
+            if score >= self.line and not doubted:
                 found.append((score, k, a, z, (plain[a:z], self.terms[k][0], score, bool(x[NAMES.index('found_by_reader')]))))
         kept = []
         for w in [*keep, *(t[0] for t in self.terms)] if found else ():

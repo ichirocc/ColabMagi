@@ -1,9 +1,9 @@
 {
-  "note": "7 回目の判定（try:colab2_2）。6 回目に合格した mix_3 から、Colab の TPU で「自分の訳を並べる」学習と「ヒントで訳せた文を手本にする」学習を 1 回ずつ続けたもの（変えたくない文を押さえる強さ 3）。判定の前の測定（端末と同じ形、本番との差）: 言葉 1,516 問で 557（本番 450、mix_3 482）、FLORES の開発用 2,991 文で +0.33 [+0.13, +0.54]、下がった方向なし、数字の間違い 0。6 回目で見つけた取り違え 10 件のうち 6 件が直っている。基準は同じ。カードを出す条件も 6 回目と同じ。本番の訳は、前の判定（51417331692 の候補 = いまの本番）のものを使い回す。",
+  "note": "8 回目の判定（try:fix_1）。Colab で続けて学ばせた候補（colab2_1）から、自作の 207 文で CPU の短い学習をして、訳を読んで見つけた取り違え（「まだ〜ていません」の打ち消しが消える など）を直したもの。7 回目（colab2_2）は、取り違えが見つかったため途中で止め、出力は開いていない。判定の前の測定（端末と同じ形、本番との差）: 言葉 1,516 問で 535（本番 450）、FLORES の開発用 2,991 文で +0.37 [+0.17, +0.57]、下がった方向なし、数字の間違い 0。基準も、カードを出す条件も 6 回目と同じ。「〜てはいけません」などの形は FieldReg にもあるので、FieldReg の合格だけを証拠にしない。本番の訳は、前の判定（51417331692 の候補 = いまの本番）のものを使い回す。",
   "key": "MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAqbmU6fUzdqeQbRTzPlj3k_MPo68Ur-kzxOwNsB5zdwmzAfvydOmA1kMuIoeouQaYkh4jMRXnclGU-odRyWETMXZmgUHdT4THo7Og4W83oIO6Ptc9AOF9thKrQArXMdSVIiIEV4QqAXHExAHFuCd8rtAqbiYWOMokJWY7xbxg9HJo0z90FtrZER03BLYbFUYeXJd-a8RX74gAliBIQ_STfmPsnyKcrPphtDgwbxqP5f-TidgijVHkZGZigji5DVRLsrvihwaLaUFR47ste-RfIHydaTlCV27q1YzQ4HTlYD-MVXse6ZEvbLXsORhZR7ohMeeiYW1lIjbQBobGJjeuZaBWtCsQYFCgUcFC-0MRxSR-KTAnLhopVajNxsVNUsMR4EHJcF8hNFt5vytlexbd7I9keFAWdc_Pb0_7NKmyzdEW-5jJwuBctKm6KkHwLsGKaJug-1HewjTsl_Z0OgUsoXrSFwSd5US9KGluxyxRl3iOAjoizpqXtFred9gsPkMxAgMBAAE",
   "strength": 1.0,
   "mix": null,
-  "from": "try:colab2_2",
+  "from": "try:fix_1",
   "shards": 14,
   "judge_shards": 14,
   "save": true,

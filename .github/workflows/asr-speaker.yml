@@ -49,7 +49,7 @@ jobs:
           python3 - <<'P'
           import numpy as np, wave, time, onnxruntime as o, kaldi_native_fbank as k
           w = wave.open('one.wav'); x = np.frombuffer(w.readframes(w.getnframes()), '<i2') / 32768
-          p = k.FbankOptions(); p.frame_opts.dither = 0; p.mel_opts.num_bins = 80; p.mel_opts.high_freq = -400; p.frame_opts.snip_edges = False
+          p = k.FbankOptions(); p.frame_opts.dither = 0; p.mel_opts.num_bins = 80; p.mel_opts.high_freq = 8000; p.frame_opts.snip_edges = False
           f = k.OnlineFbank(p); f.accept_waveform(16000, x.tolist()); f.input_finished()
           a = np.array([f.get_frame(i) for i in range(f.num_frames_ready)], 'f4'); a -= a.mean(0)
           for n in (1, 4):

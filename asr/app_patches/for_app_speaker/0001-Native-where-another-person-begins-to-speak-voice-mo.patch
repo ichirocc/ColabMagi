@@ -1,4 +1,4 @@
-From 1db612539369e9bd6f2e1a04c05f605c07c876a5 Mon Sep 17 00:00:00 2001
+From be1806319986cd8d14a04dbe252d6cea09da5e23 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Fri, 25 Dec 2026 10:37:41 +0000
 Subject: [PATCH] Native: where another person begins to speak (voice model
@@ -12,29 +12,32 @@ zipformer.rs are shared.
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01RWR1fsRXEzEM3KutrkroTV
 ---
- rtranslator-native/examples/speaker_check.rs |  29 +++
- rtranslator-native/src/lib.rs                |   1 +
- rtranslator-native/src/onnx/ops2.rs          |  80 ++++++++
- rtranslator-native/src/speaker.rs            | 198 +++++++++++++++++++
- rtranslator-native/src/zipformer.rs          |  52 +++--
- 5 files changed, 341 insertions(+), 19 deletions(-)
+ rtranslator-native/examples/speaker_check.rs |  32 +++
+ rtranslator-native/src/jni_speaker.rs        |  44 ++++
+ rtranslator-native/src/lib.rs                |   3 +
+ rtranslator-native/src/onnx/ops2.rs          |  80 +++++++
+ rtranslator-native/src/speaker.rs            | 225 +++++++++++++++++++
+ rtranslator-native/src/zipformer.rs          |  58 +++--
+ 6 files changed, 420 insertions(+), 22 deletions(-)
  create mode 100644 rtranslator-native/examples/speaker_check.rs
+ create mode 100644 rtranslator-native/src/jni_speaker.rs
  create mode 100644 rtranslator-native/src/speaker.rs
 
 diff --git a/rtranslator-native/examples/speaker_check.rs b/rtranslator-native/examples/speaker_check.rs
 new file mode 100644
-index 00000000..ad5ef511
+index 00000000..c6102f14
 --- /dev/null
 +++ b/rtranslator-native/examples/speaker_check.rs
-@@ -0,0 +1,29 @@
+@@ -0,0 +1,32 @@
 +//! Developer check of the voice comparison (src/speaker.rs).
 +//!
 +//! speaker_check cuts MODEL LIST
-+//!     The places where another voice begins in each WAV (16 kHz mono) named in LIST. Prints per file: FILE TAB LENGTH_MS
++//!     The places where another voice begins in each WAV (16 kHz mono) named in LIST. Beside it stands WAV.speech, a
++//!     1 or 0 for every 32 ms (somebody speaks); without that file all of it counts as speech. Prints per file: FILE TAB LENGTH_MS
 +//!     TAB the cuts in ms, commas between TAB MILLISECONDS.
 +//! speaker_check voice MODEL WAV
 +//!     The voice vector of the whole file, one number per line (to compare with ONNX Runtime).
-+use rtranslator_native::speaker::Speaker;
++use rtranslator_native::speaker::{Speaker, FRAME};
 +
 +fn read_wav(path: &str) -> Vec<f32> {
 +    let b = std::fs::read(path).expect(path);
@@ -50,17 +53,78 @@ index 00000000..ad5ef511
 +    }
 +    for f in std::fs::read_to_string(&a[3]).expect("the list").lines() {
 +        let x = read_wav(f);
++        let speech = std::fs::read_to_string(format!("{f}.speech")).map(|s| s.trim().bytes().map(|b| b == b'1').collect())
++            .unwrap_or_else(|_| vec![true; x.len() / FRAME]);
 +        let t = std::time::Instant::now();
-+        let cuts = s.cuts(&x).expect("the cuts");
++        let cuts = s.cuts(&x, &speech).expect("the cuts");
 +        let ms: Vec<String> = cuts.iter().map(|c| (c / 16).to_string()).collect();
 +        println!("{f}\t{}\t{}\t{}", x.len() / 16, ms.join(","), t.elapsed().as_millis());
 +    }
 +}
+diff --git a/rtranslator-native/src/jni_speaker.rs b/rtranslator-native/src/jni_speaker.rs
+new file mode 100644
+index 00000000..8fbdffe3
+--- /dev/null
++++ b/rtranslator-native/src/jni_speaker.rs
+@@ -0,0 +1,44 @@
++//! JNI of the voice comparison (src/speaker.rs) for SpeakerSplit: one call per recording.
++
++use jni::objects::{JBooleanArray, JClass, JFloatArray, JString};
++use jni::sys::{jintArray, jlong};
++use jni::JNIEnv;
++use std::panic::{catch_unwind, AssertUnwindSafe};
++
++use crate::speaker::Speaker;
++
++#[no_mangle]
++pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural_1networks_voice_SpeakerSplit_nativeLoad(mut env: JNIEnv, _: JClass, path: JString) -> jlong {
++    let Ok(p) = env.get_string(&path).map(String::from) else { return 0 };
++    match catch_unwind(|| Speaker::load(&p)) {
++        Ok(Ok(s)) => crate::handles::insert_shared(s),
++        Ok(Err(e)) => { crate::log::info("speaker_split", &format!("native load: {e}")); 0 }
++        Err(_) => 0,
++    }
++}
++
++/// the samples where another voice begins (none: an empty array), or null on an error
++#[no_mangle]
++pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural_1networks_voice_SpeakerSplit_nativeCuts<'l>(env: JNIEnv<'l>, _: JClass, handle: jlong, pcm: JFloatArray<'l>, speech: JBooleanArray<'l>) -> jintArray {
++    let null = std::ptr::null_mut();
++    let Ok(s) = crate::handles::get_shared::<Speaker>(handle) else { return null };
++    let mut a = vec![0f32; env.get_array_length(&pcm).unwrap_or(0) as usize];
++    let mut b = vec![0u8; env.get_array_length(&speech).unwrap_or(0) as usize];
++    if env.get_float_array_region(&pcm, 0, &mut a).is_err() || env.get_boolean_array_region(&speech, 0, &mut b).is_err() { return null; }
++    let b: Vec<bool> = b.iter().map(|&v| v != 0).collect();
++    match catch_unwind(AssertUnwindSafe(|| s.cuts(&a, &b))) {
++        Ok(Ok(c)) => {
++            let c: Vec<i32> = c.iter().map(|&v| v as i32).collect();
++            let Ok(out) = env.new_int_array(c.len() as i32) else { return null };
++            if env.set_int_array_region(&out, 0, &c).is_err() { return null; }
++            out.into_raw()
++        }
++        Ok(Err(e)) => { crate::log::info("speaker_split", &format!("native cuts: {e}")); null }
++        Err(_) => null,
++    }
++}
++
++#[no_mangle]
++pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural_1networks_voice_SpeakerSplit_nativeFree(_: JNIEnv, _: JClass, handle: jlong) {
++    crate::handles::remove(handle);
++}
 diff --git a/rtranslator-native/src/lib.rs b/rtranslator-native/src/lib.rs
-index 5ec31b61..6de69aa0 100644
+index 5ec31b61..6f53b415 100644
 --- a/rtranslator-native/src/lib.rs
 +++ b/rtranslator-native/src/lib.rs
-@@ -40,5 +40,6 @@ pub mod char_model;
+@@ -27,6 +27,8 @@ pub mod jni_npu;
+ pub mod jni_parakeet;
+ #[cfg(feature = "jni")]
+ pub mod jni_zipformer;
++#[cfg(feature = "jni")]
++pub mod jni_speaker;
+ pub mod marian;
+ pub mod bergamot;
+ pub mod onnx;
+@@ -40,5 +42,6 @@ pub mod char_model;
  pub mod sound_reader;
  pub mod sentence_repair;
  pub mod zipformer;
@@ -172,10 +236,10 @@ index 6a451741..63a25b84 100644
  }
 diff --git a/rtranslator-native/src/speaker.rs b/rtranslator-native/src/speaker.rs
 new file mode 100644
-index 00000000..2f74ac57
+index 00000000..8e3b8408
 --- /dev/null
 +++ b/rtranslator-native/src/speaker.rs
-@@ -0,0 +1,198 @@
+@@ -0,0 +1,225 @@
 +//! Where another person begins to speak in a recording. A group's talk comes as one recording when the next person
 +//! answers before the microphone has heard its end of silence; cut here, each person's words are recognised (and
 +//! translated, and their language told) on their own.
@@ -184,20 +248,24 @@ index 00000000..2f74ac57
 +//! numbers for a stretch of sound, near to each other for the same voice. The vectors live only while one recording is
 +//! looked at: nothing about a voice is kept, compared with an earlier recording or given a name.
 +//!
-+//! 1. The voice of every 1.5 s, twice a second. Where the voice before a place and the one after it differ, a cut.
++//! 1. The voice of every 1.5 s, twice a second, on all threads. Where the voice before a place and the one after it differ, a cut.
 +//! 2. Neighbouring pieces of a like voice are joined again, and pieces too short to tell.
 +//! 3. Each cut left moves to the quiet place near it where the voices right before and right after differ most.
 +//!
 +//! Two people at once are not told apart, and answers under 1.5 s stay with their neighbour. The numbers below were
 +//! chosen on six real meetings (AMI, one far microphone) and checked on six others: docs/CONSULT.md.
++//!
++//! Which frames are speech comes from the caller (the app's voice detector): by loudness alone the hiss after the last
++//! word counted as a second person, in 17 of 120 recordings of one voice (with the detector in none).
 +
++use crate::onnx::par;
 +use crate::onnx::tensor::Tensor;
 +use crate::onnx::Session;
 +use crate::zipformer::Fbank;
 +use std::collections::HashMap;
 +
 +/// all lengths are counted in frames of 32 ms
-+const FRAME: usize = 512;
++pub const FRAME: usize = 512;
 +/// a voice window (1.5 s) and the step to the next one (0.5 s)
 +const WINDOW: usize = 47;
 +const STEP: usize = 16;
@@ -214,6 +282,8 @@ index 00000000..2f74ac57
 +const BESIDE: usize = 62;
 +/// a voice needs this much sound to be told (0.5 s)
 +const LEAST_VOICE: usize = 16;
++/// the upper end of the features this model was trained with (Kaldi's default: half the sampling rate)
++const HIGH: f64 = 8000.0;
 +/// a quiet place: this many frames under QUIET times the usual level of the speech
 +const QUIET_FRAMES: usize = 3;
 +const QUIET: f32 = 0.12;
@@ -287,7 +357,7 @@ index 00000000..2f74ac57
 +}
 +
 +impl Speaker {
-+    pub fn load(path: &str) -> Result<Speaker, String> { Ok(Speaker { model: Session::load(path)?, fbank: Fbank::default() }) }
++    pub fn load(path: &str) -> Result<Speaker, String> { Ok(Speaker { model: Session::load(path)?, fbank: Fbank::new(HIGH) }) }
 +
 +    /// the voice in the sound, as a vector of length 1
 +    pub fn voice(&self, pcm: &[f32]) -> Result<Voice, String> {
@@ -303,42 +373,63 @@ index 00000000..2f74ac57
 +        Ok(unit(out.first().ok_or("the model has no output")?.as_f32()?.to_vec()))
 +    }
 +
++    /// the voices of several stretches (frames from..to), each worked out by one thread
++    fn voices(&self, pcm: &[f32], stretches: &[(usize, usize)]) -> Result<Vec<Voice>, String> {
++        let mut out: Vec<Result<Voice, String>> = vec![Ok(Voice::new()); stretches.len()];
++        par::chunks(&mut out, 1, par::threads(), |i, o| {
++            let (from, to) = stretches[i];
++            o[0] = par::serial(|| self.voice(&pcm[from * FRAME..to * FRAME]));
++        });
++        out.into_iter().collect()
++    }
++
 +    /// The places (samples) where another voice begins; empty for one voice, and for sound too short for two.
-+    pub fn cuts(&self, pcm: &[f32]) -> Result<Vec<usize>, String> {
-+        let frames = pcm.len() / FRAME;
-+        if frames < 2 * WINDOW { return Ok(vec![]); }
-+        let level: Vec<f32> = pcm.chunks_exact(FRAME).map(|f| (dot(f, f) / FRAME as f32).sqrt()).collect();
++    /// `speech`: for every whole FRAME of the sound, whether somebody speaks in it.
++    pub fn cuts(&self, pcm: &[f32], speech: &[bool]) -> Result<Vec<usize>, String> {
++        let frames = (pcm.len() / FRAME).min(speech.len());
++        let speech = &speech[..frames];
++        // two people who say enough to stand alone, or nothing to look for
++        if frames < 2 * WINDOW || speech.iter().filter(|&&s| s).count() < 2 * LEAST_SPEECH { return Ok(vec![]); }
++        let stretches: Vec<(usize, usize)> = (0..=frames - WINDOW).step_by(STEP).map(|k| (k, k + WINDOW)).collect();
++        let windows = self.voices(pcm, &stretches)?;
++        let found = joined(&windows, changes(&windows), speech);
++        if found.is_empty() { return Ok(vec![]); }
++        let level: Vec<f32> = pcm.chunks_exact(FRAME).take(frames).map(|f| (dot(f, f) / FRAME as f32).sqrt()).collect();
 +        let mut sorted = level.clone();
 +        sorted.sort_by(f32::total_cmp);
-+        let quiet = sorted[frames * 7 / 10] * QUIET; // the middle of the louder 60% = the usual level of the speech
-+        let speech: Vec<bool> = level.iter().map(|&l| l >= quiet).collect();
-+        let windows = (0..=frames - WINDOW).step_by(STEP).map(|k| self.voice(&pcm[k * FRAME..(k + WINDOW) * FRAME])).collect::<Result<Vec<_>, _>>()?;
++        let least = sorted[frames * 7 / 10] * QUIET; // the middle of the louder 60% = the usual level of the speech
++        let quiet: Vec<bool> = level.iter().map(|&l| l < least).collect();
 +        let mut at = vec![0];
-+        at.extend(joined(&windows, changes(&windows), &speech));
++        at.extend(found);
 +        at.push(frames);
-+        for i in 1..at.len() - 1 { at[i] = self.place(pcm, &windows, &speech, at[i - 1], at[i], at[i + 1])?; }
++        for i in 1..at.len() - 1 { at[i] = self.place(pcm, &windows, &quiet, at[i - 1], at[i], at[i + 1])?; }
 +        Ok(at[1..at.len() - 1].iter().map(|f| f * FRAME).collect())
 +    }
 +
 +    /// step 3: the cut `b` between the voices of a..b and b..c, moved to the middle of a quiet place
-+    fn place(&self, pcm: &[f32], windows: &[Voice], speech: &[bool], a: usize, b: usize, c: usize) -> Result<usize, String> {
++    fn place(&self, pcm: &[f32], windows: &[Voice], quiet: &[bool], a: usize, b: usize, c: usize) -> Result<usize, String> {
 +        let (low, high) = ((a + EDGE).max(b.saturating_sub(REACH)), c.saturating_sub(EDGE).min(b + REACH));
 +        // the two voices, away from the doubtful place
 +        let first = voice_of(windows, a, (a + WINDOW).max(b.saturating_sub(25)));
 +        let second = voice_of(windows, if c - b > WINDOW + 25 { b + 25 } else { b }, c);
-+        let mut best: Option<(f32, usize)> = None;
++        // the sound right before and right after each quiet place, two stretches per place
++        let (mut places, mut beside) = (vec![], vec![]);
 +        let mut t = low;
 +        while t < high {
-+            if speech[t] { t += 1; continue; }
++            if !quiet[t] { t += 1; continue; }
 +            let from = t;
-+            while t < high && !speech[t] { t += 1; }
++            while t < high && quiet[t] { t += 1; }
 +            let (before, after) = (from.saturating_sub(BESIDE).max(a), (t + BESIDE).min(c));
 +            if t - from < QUIET_FRAMES || from - before < LEAST_VOICE || after - t < LEAST_VOICE { continue; }
-+            let (l, r) = (self.voice(&pcm[before * FRAME..from * FRAME])?, self.voice(&pcm[t * FRAME..after * FRAME])?);
-+            let score = dot(&l, &r) + 0.5 * (dot(&l, &second) + dot(&r, &first) - dot(&l, &first) - dot(&r, &second));
-+            if best.is_none_or(|(s, _)| score < s) { best = Some((score, (from + t) / 2)); }
++            places.push((from + t) / 2);
++            beside.extend([(before, from), (t, after)]);
 +        }
-+        Ok(best.map_or(b, |(_, p)| p))
++        let voices = self.voices(pcm, &beside)?;
++        let alike = voices.chunks_exact(2).map(|p| {
++            let (l, r) = (&p[0], &p[1]);
++            dot(l, r) + 0.5 * (dot(l, &second) + dot(r, &first) - dot(l, &first) - dot(r, &second))
++        });
++        Ok(alike.zip(places).min_by(|x, y| x.0.total_cmp(&y.0)).map_or(b, |(_, p)| p))
 +    }
 +}
 +
@@ -375,22 +466,42 @@ index 00000000..2f74ac57
 +    }
 +}
 diff --git a/rtranslator-native/src/zipformer.rs b/rtranslator-native/src/zipformer.rs
-index e9506981..bb14b444 100644
+index e9506981..f1109f74 100644
 --- a/rtranslator-native/src/zipformer.rs
 +++ b/rtranslator-native/src/zipformer.rs
-@@ -29,6 +29,11 @@ pub struct Zipformer {
+@@ -13,6 +13,7 @@ const WINDOW: usize = 400; // 25 ms
+ const FFT: usize = 512;
+ const BINS: usize = 80;
+ const LOW: f64 = 20.0;
++/// the upper end sherpa-onnx uses for its recognition models
+ const HIGH: f64 = 7600.0;
+ const PREEMPH: f64 = 0.97;
+ /// the encoder's first layers need 9 frames for one output frame
+@@ -29,6 +30,11 @@ pub struct Zipformer {
      pub decoder: Session,
      pub joiner: Session,
      pub vocab: Vec<String>,
 +    fbank: Fbank,
 +}
 +
-+/// Kaldi's log-mel features (povey window, snip_edges = false), as sherpa-onnx computes them for its models
++/// Kaldi's log-mel features (povey window, snip_edges = false)
 +pub struct Fbank {
      window: Vec<f64>,
      /// per mel band: the first FFT bin and the weights from there
      mel: Vec<(usize, Vec<f64>)>,
-@@ -112,27 +117,13 @@ pub fn voice(pcm: &[f32]) -> f64 {
+@@ -48,9 +54,9 @@ pub struct Output {
+ }
+ 
+ /// Kaldi's mel bands: triangles in mel over the bins below the Nyquist one.
+-fn mel_bands() -> Vec<(usize, Vec<f64>)> {
++fn mel_bands(high: f64) -> Vec<(usize, Vec<f64>)> {
+     let mel = |f: f64| 1127.0 * (1.0 + f / 700.0).ln();
+-    let (lo, step) = (mel(LOW), (mel(HIGH) - mel(LOW)) / (BINS + 1) as f64);
++    let (lo, step) = (mel(LOW), (mel(high) - mel(LOW)) / (BINS + 1) as f64);
+     (0..BINS).map(|b| {
+         let (left, center, right) = (lo + b as f64 * step, lo + (b + 1) as f64 * step, lo + (b + 2) as f64 * step);
+         let w: Vec<f64> = (0..FFT / 2).map(|i| {
+@@ -112,25 +118,10 @@ pub fn voice(pcm: &[f32]) -> f64 {
      13.5 * clear + 0.05 * above - 2.4 * pitch - 5.7 * mean(&|f| f[3]) - if best.len() > 25 { 5.7 } else { 0.0 } - 8.2
  }
  
@@ -413,16 +524,13 @@ index e9506981..bb14b444 100644
 -            window: (0..WINDOW).map(|i| (0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / (WINDOW - 1) as f64).cos()).powf(0.85)).collect(),
 -            mel: mel_bands(),
 -        })
-+impl Default for Fbank {
-+    fn default() -> Fbank {
-+        Fbank { window: (0..WINDOW).map(|i| (0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / (WINDOW - 1) as f64).cos()).powf(0.85)).collect(), mel: mel_bands() }
-     }
-+}
- 
 +impl Fbank {
++    /// `high`: the upper end of the highest band in Hz, as the model was trained with
++    pub fn new(high: f64) -> Fbank {
++        Fbank { window: (0..WINDOW).map(|i| (0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / (WINDOW - 1) as f64).cos()).powf(0.85)).collect(), mel: mel_bands(high) }
+     }
+ 
      /// log-mel features [frames][80] flat: one frame per 10 ms, the sound mirrored at both ends (Kaldi's snip_edges = false)
-     pub fn features(&self, pcm: &[f32]) -> (Vec<f32>, usize) {
-         let n = pcm.len();
 @@ -157,6 +148,29 @@ impl Zipformer {
          });
          (out, frames)
@@ -445,7 +553,7 @@ index e9506981..bb14b444 100644
 +            decoder: Session::load_with_level(&path("decoder.int8.onnx"), 1)?,
 +            joiner: Session::load_with_level(&path("joiner.int8.onnx"), 1)?,
 +            vocab,
-+            fbank: Fbank::default(),
++            fbank: Fbank::new(HIGH),
 +        })
 +    }
 +
@@ -453,6 +561,15 @@ index e9506981..bb14b444 100644
  
      /// the encoder output [frames][d] flat, and d
      pub fn encode(&self, feats: Vec<f32>, frames: usize) -> Result<(Vec<f32>, usize), String> {
+@@ -227,7 +241,7 @@ mod tests {
+ 
+     #[test]
+     fn mel_bands_cover_the_range_once() {
+-        let m = mel_bands();
++        let m = mel_bands(HIGH);
+         assert_eq!(m.len(), BINS);
+         // inside the range the falling side of one triangle and the rising side of the next add up to 1
+         let mut sum = vec![0.0; FFT / 2];
 -- 
 2.43.0
 

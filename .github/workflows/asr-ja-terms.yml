@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 env:
-  BASE: 3677f6496c1196aabe3f01d853bc63cadabe3b30   # magi.428
+  BASE: 3f9e49735424eba663bdf6afb6e557cb23876280   # MagiTranslator PR 214（magi.490）
   SETS: "F 静か,F 雑音,F 普通の言葉,F 普通の言葉+雑音,E 静か,E 普通の言葉,会話"      # 測る組。空なら全部（そのときは、下の声の組も全部にする）
 
 jobs:
@@ -79,69 +79,38 @@ jobs:
           fail-on-cache-miss: true
       - name: 準備
         run: |
-          # app.patch = アプリに入れる版、terms.patch = その上に足す測定用の切り替え
-          git clone -q https://github.com/ichirocc/MagiTranslator app && git -C app checkout -q $BASE && git -C app apply ../asr/app_terms/app.patch && git -C app apply ../asr/app_terms/terms.patch
-          cp asr/app_terms/parakeet_terms.rs app/rtranslator-native/examples/; mkdir app/rtranslator-native/data; cp asr/app_terms/kanji_yomi.tsv app/rtranslator-native/data/
+          # my_words.patch = アプリに入れる前の、足した言葉の直し
+          git clone -q https://github.com/ichirocc/MagiTranslator app && git -C app checkout -q $BASE && git -C app apply ../asr/app_terms/my_words.patch
+          cp asr/app_terms/my_words.rs app/rtranslator-native/examples/
           (curl -sL -o m.zip https://github.com/ichirocc/MagiTranslator/releases/download/models-v1/Parakeet_ja_v4.zip; unzip -q m.zip -d model) &
-          (cd app/rtranslator-native && cargo build -q --release --example parakeet_terms 2>&1 | grep -E "^error" -A9 || true) &
+          (cd app/rtranslator-native && cargo build -q --release --example my_words 2>&1 | grep -E "^error" -A9 || true) &
           pip install -q numpy soundfile cryptography
           python3 -m asr.ja_terms list --ev ev --voice voice --out x --shard ${{ matrix.k }}/4 --sets "$SETS"
           mkdir cls && javac -nowarn -d cls -sourcepath app/app/src/main/java asr/app_terms/AppText.java
           J="java -cp cls:app/app/src/main/resources nie.translator.rtranslator.voice_translation.neural_networks.voice.AppText"
           $J terms app/app/src/main/assets > x/terms.txt; $J names > x/names.txt
           python3 - <<'PY'
-          from asr.ja_terms import sound_lines, words
+          from asr.ja_terms import words
           app = open('x/terms.txt', encoding='utf-8').read().split('\n')
           mine = words('sentences_f')
-          open('x/both.txt', 'w', encoding='utf-8').write('\n'.join(dict.fromkeys([w for w, _ in mine] + app)))
-          table = open('asr/app_terms/sound_terms.tsv', encoding='utf-8').read().rstrip('\n')
-          open('x/sound.tsv', 'w', encoding='utf-8').write('\n'.join([table, *sound_lines(mine)]) + '\n')
+          open('x/first.txt', 'w', encoding='utf-8').write('\n'.join(dict.fromkeys([w for w, _ in mine] + app)))
+          open('x/mine.tsv', 'w', encoding='utf-8').write(''.join(f'{w}\t{r}\n' for w, r in mine))
           print('アプリの一覧', len(app), '足した言葉', len(mine))
           PY
           wait
       - name: 文字にする
         run: |
+          # now = 今のアプリ、first = 足した言葉を一覧の先頭に置く、mine = さらに読みを使って音でも直す
           M=$(dirname "$(find model -name config.json | head -1)")
-          T=asr/app_terms
-          # 今のアプリ、足した言葉を一覧の先頭に置く（asr-priority と同じ）、さらに読みを使って音でも直す
-          run() { mkdir -p $1 && cp x/list.json $1/ && RTRANSLATOR_THREADS=2 app/rtranslator-native/target/release/examples/parakeet_terms $M $2 x/names.txt ship x/files.tsv $3 $T/sound_guard.txt $T/sound_context.tsv > $1/out.jsonl; }
-          run x/now x/terms.txt $T/sound_terms.tsv & run x/first x/both.txt $T/sound_terms.tsv & wait
-          run x/sound x/both.txt x/sound.tsv
-          for d in now first sound; do echo "== $d"; python3 -m asr.ja_terms report --out x/$d; done
+          for i in 0 1; do
+            awk "NR%2==$i" x/files.tsv > x/files$i.tsv
+            RTRANSLATOR_THREADS=2 app/rtranslator-native/target/release/examples/my_words $M app/app/src/main/resources/jane x/names.txt x/terms.txt x/first.txt x/mine.tsv x/files$i.tsv > x/out$i.jsonl &
+          done; wait
+          cat x/out0.jsonl x/out1.jsonl > x/out.jsonl; rm x/out[01].jsonl
+          python3 -m asr.ja_terms report --out x
           rm x/*.f32 && python3 asr/handoff.py pack x terms-${{ matrix.k }}.bin --pub asr/HANDOFF_PUB.pem
       - uses: actions/upload-artifact@v4
         with:
           name: terms-${{ matrix.k }}
           path: terms-${{ matrix.k }}.bin
           retention-days: 3
-
-  # アプリに入れる版が、画面側（Java と設定画面）も含めて組み立てられるか
-  app:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '21'
-      - uses: android-actions/setup-android@v3
-        with:
-          packages: 'platform-tools'
-      - name: 差分を当てて試験する
-        run: |
-          git clone -q --filter=blob:none --no-checkout https://github.com/ichirocc/MagiTranslator app && cd app
-          git sparse-checkout set --no-cone '/*' '!/models/personal/' && git checkout -q $BASE && git apply ../asr/app_terms/app.patch
-          mkdir rtranslator-native/data && cp ../asr/app_terms/kanji_yomi.tsv rtranslator-native/data/
-          for f in terms.tsv guard.txt context.tsv; do cp ../asr/app_terms/sound_$f app/src/main/resources/jane/asr_sound_$f; done
-          (cd rtranslator-native && cargo test --release --features jni 2>&1 | grep -E "^test result|FAILED|panicked|^error" -A3) &
-          for t in FlagDefaultsTest SettingsScreensTest; do
-            mkdir -p t/$t && javac -encoding UTF-8 -d t/$t app/src/test/java/nie/translator/rtranslator/settings/$t.java && java -cp t/$t nie.translator.rtranslator.settings.$t | tail -1
-          done
-          wait
-      - name: 画面側を組み立てる
-        run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "platforms;android-36" "build-tools;36.0.0" > /dev/null
-          cd app && chmod +x gradlew && ./gradlew -q :app:compileReleaseJavaWithJavac -x cargoBuildRust 2>&1 | grep -vE "^(Note|warning)" | tail -40; test ${PIPESTATUS[0]} = 0 && ls app/build/intermediates/javac/release/*/classes/nie/translator/rtranslator/voice_translation/neural_networks/voice/ParakeetJa.class
-        shell: bash

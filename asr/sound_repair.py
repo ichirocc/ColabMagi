@@ -13,6 +13,7 @@ from __future__ import annotations
 import functools
 import math
 import os
+import re
 
 import numpy as np
 
@@ -20,6 +21,7 @@ HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'app_terms')
 THETA, LAMBDA, STRONG, CUE, FAR, ONE, SLACK = -16.0, 20.0, -6.0, 6.0, 0.3, 0.1, 4
 SAME, VERY_NEAR, LONGEST = 3.0, 0.08, 6
 SMALL = 'ゃゅょぁぃぅぇぉャュョァィゥェォー'
+KATAKANA = re.compile('[ァ-ヺー]+')
 MORA = {'シ': 'Si', 'ジ': 'Ji', 'ヂ': 'Ji', 'チ': 'Ci', 'ツ': 'cu', 'ヅ': 'zu', 'フ': 'fu', 'ヤ': 'ya', 'ユ': 'yu', 'ヨ': 'yo', 'ワ': 'wa', 'ヲ': 'o',
         'ン': 'N', 'ッ': 'Q', 'ー': 'H', 'ヴ': 'bu'}
 for _row, _c in (('カキクケコ', 'k'), ('ガギグゲゴ', 'g'), ('サシスセソ', 's'), ('ザジズゼゾ', 'z'), ('タチツテト', 't'), ('ダヂヅデド', 'd'), ('ナニヌネノ', 'n'),
@@ -34,6 +36,11 @@ def is_kana(c):
 
 
 @functools.lru_cache(None)
+def cuts_katakana(plain, a, z):
+    """a〜z の始まりか終わりが、片仮名の続きの途中にあるか（サツマイモ の マイ）。片仮名の言葉は、途中だけを用語に直さない。"""
+    return any(0 < b < len(plain) and KATAKANA.fullmatch(plain[b - 1:b + 1]) for b in (a, z))
+
+
 def phonemes(kana):
     o = []
     for c in kana:
@@ -225,7 +232,7 @@ class SoundTerms:
             term = self.terms[k]
             cued = plain[z:].startswith(self.cues.get((plain[a:z], term[0]), ('\0',)))
             total = self.total(k, gap, d, cued, plain[a:z] in self.guard or self.fragment(plain, a, z))
-            if total >= theta:
+            if total >= theta and not cuts_katakana(plain, a, z):
                 found.append((total, k, a, z, (plain[a:z], term[0], gap, d)))
         kept = []
         for w in [*keep, *(t[0] for t in self.terms)]:

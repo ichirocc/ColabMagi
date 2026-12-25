@@ -18,7 +18,7 @@ import unicodedata
 import numpy as np
 
 from asr.ja_terms import kata, sound
-from asr.sound_repair import THETA, FAR, SMALL, SoundTerms, is_kana, lengthened, phonemes, rows, skip, swap
+from asr.sound_repair import THETA, FAR, SMALL, SoundTerms, cuts_katakana, is_kana, lengthened, phonemes, rows, skip, swap
 
 RULE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'app_context', 'sentence_rule.tsv')
 # 手がかりの名前。重みの並びは numbers() の並びと同じ
@@ -280,7 +280,7 @@ class SentenceTerms(SoundTerms):
             others = OPPOSITE.get(self.terms[k][0], ())
             doubted = any(self.terms[j][0] in others and p < z and a < q and rival > score - LEAD for j, p, q, _, rival in judged)
             line = min(AGREED, self.line) if self.total(k, *x[:2], *x[3:5]) >= THETA else self.line
-            if score >= line and not doubted and not is_action(plain[:a], self.terms[k][0]):
+            if score >= line and not doubted and not cuts_katakana(plain, a, z) and not is_action(plain[:a], self.terms[k][0]):
                 found.append((score, k, a, z, (plain[a:z], self.terms[k][0], score, bool(x[NAMES.index('found_by_reader')]))))
         kept = []
         for w in [*keep, *(t[0] for t in self.terms)] if found else ():

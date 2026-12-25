@@ -125,7 +125,7 @@ def train_texts(paths: list) -> dict:
     for p in paths:
         with (gzip.open if p.endswith('.gz') else open)(p, 'rt', encoding='utf-8') as f:
             for r in map(json.loads, filter(str.strip, f)):
-                for l, t in (('src_lang', 'source'), ('tgt_lang', 'target')):
+                for l, t in (('src_lang', 'source'), ('tgt_lang', 'target'), ('tgt_lang', 'chosen')):
                     if r.get(l) and r.get(t):
                         out[r[l]].add(P._distill_norm(r[t]))
     return out
@@ -226,7 +226,7 @@ def main(argv=None):
         good, bad = check(rows, a.work, a.train)
         print(f'{len(rows)} 問 → 残り {len(good)} 問')
         for k, ids in bad.items():
-            print(f'  {k}: {len(ids)} 問 {ids[:10]}')
+            print(f'  {k}: {len(ids)} 問 {ids[:200]}')
         if a.out:
             write(a.out, good)
         return

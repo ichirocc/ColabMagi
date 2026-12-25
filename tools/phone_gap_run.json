@@ -22,6 +22,6 @@
     "ask": 0,
     "newq": 100000
   },
-  "run": "newq-kn",
+  "run": "newq-os",
   "metricx": false
 }

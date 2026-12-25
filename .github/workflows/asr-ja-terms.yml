@@ -15,6 +15,22 @@ env:
   SETS: "F 静か,F 雑音,F 普通の言葉,F 普通の言葉+雑音,E 静か,E 普通の言葉,会話"      # 測る組。空なら全部（そのときは、下の声の組も全部にする）
 
 jobs:
+  # 評価の音声。使わないと 7 日で消えるので、無ければ作り直す（asr-ja-compare.yml と同じ手順）
+  ev:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - id: c
+        uses: actions/cache@v4      # 公開コーパスの音声（非商用の条件つき）。次のジョブへ渡すだけで、成果物として配らない
+        with:
+          path: ev
+          key: ja-ev-v1
+      - if: steps.c.outputs.cache-hit != 'true'
+        run: |
+          pip install -q numpy soundfile
+          python3 -u -m asr.ja_compare prep --out ev
+
   voice:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -43,7 +59,7 @@ jobs:
           retention-days: 1
 
   measure:
-    needs: voice
+    needs: [voice, ev]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 40
     strategy:

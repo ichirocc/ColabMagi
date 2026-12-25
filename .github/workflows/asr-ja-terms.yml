@@ -12,7 +12,7 @@ permissions:
 
 env:
   BASE: 3f9e49735424eba663bdf6afb6e557cb23876280   # MagiTranslator PR 214（magi.490）
-  SETS: "F 静か,F 雑音,F 普通の言葉,F 普通の言葉+雑音,E 静か,E 普通の言葉,会話"      # 測る組。空なら全部（そのときは、下の声の組も全部にする）
+  SETS: "F 静か,F 雑音,F 普通の言葉,F 普通の言葉+雑音,G 静か,G 雑音,G 普通の言葉,G 普通の言葉+雑音,E 静か,E 普通の言葉,会話"      # 測る組。空なら全部（そのときは、下の声の組も全部にする）
 
 jobs:
   # 評価の音声。使わないと 7 日で消えるので、無ければ作り直す（asr-ja-compare.yml と同じ手順）
@@ -36,7 +36,7 @@ jobs:
     timeout-minutes: 30
     strategy:
       matrix:
-        text: [sentences_f, everyday_f, sentences_e, everyday_e]      # 12-25: 利用者が足す言葉（_f）と、もとの用語が悪くならないか（_e）。全部 = sentences, everyday と、それぞれの _b, _c, _d, _e
+        text: [sentences_f, everyday_f, sentences_g, everyday_g, sentences_e, everyday_e]      # 12-25: 利用者が足す言葉（_f、_g）と、もとの用語が悪くならないか（_e）。全部 = sentences, everyday と、それぞれの _b, _c, _d, _e
         k: [0, 1, 2]
     steps:
       - uses: actions/checkout@v4
@@ -92,7 +92,7 @@ jobs:
           python3 - <<'PY'
           from asr.ja_terms import words
           app = open('x/terms.txt', encoding='utf-8').read().split('\n')
-          mine = words('sentences_f')
+          mine = words('sentences_f') + words('sentences_g')
           open('x/first.txt', 'w', encoding='utf-8').write('\n'.join(dict.fromkeys([w for w, _ in mine] + app)))
           open('x/mine.tsv', 'w', encoding='utf-8').write(''.join(f'{w}\t{r}\n' for w, r in mine))
           print('アプリの一覧', len(app), '足した言葉', len(mine))

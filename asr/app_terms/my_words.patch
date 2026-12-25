@@ -9762,6 +9762,76 @@ index 00000000..f873c61e
 +レジュメ
 +ロンダリング
 +ヴァリス
+diff --git a/rtranslator-native/examples/plamo_vocab_ab.rs b/rtranslator-native/examples/plamo_vocab_ab.rs
+new file mode 100644
+index 00000000..93f25fa8
+--- /dev/null
++++ b/rtranslator-native/examples/plamo_vocab_ab.rs
+@@ -0,0 +1,18 @@
++//! What Engine::set_vocab changes: translates prompts (slot<TAB>prompt per line, slot 0 ja->ne, 1 ne->ja) through the
++//! app's engine with the output vocabularies the app sets (VOCAB=1) or with the whole one, one answer per line.
++//! Usage: [VOCAB=1] plamo_vocab_ab model.gguf adapter.gguf|- prompts.tsv [threads]
++use std::io::BufRead;
++fn main() {
++    let a: Vec<String> = std::env::args().collect();
++    let threads: usize = a.get(4).map_or(4, |s| s.parse().unwrap());
++    rtranslator_native::onnx::par::set_threads(threads);
++    let mut e = rtranslator_native::plamo::engine::Engine::open(&a[1], threads, 1024).expect("model");
++    if a[2] != "-" { assert!(e.set_adapter(Some(&a[2]), 1.0), "adapter"); }
++    if std::env::var_os("VOCAB").is_some() { e.restrict_outputs(); }
++    for line in std::io::BufReader::new(std::fs::File::open(&a[3]).unwrap()).lines() {
++        let line = line.unwrap();
++        let Some((slot, prompt)) = line.split_once('\t') else { continue };
++        let out = e.complete(slot.parse().unwrap(), prompt, 96, &["<|plamo:tag|>", "<|plamo:bos|>"], None, None).unwrap_or_default();
++        println!("{}", String::from_utf8_lossy(&out).replace(['\t', '\n'], " ").trim());
++    }
++}
+diff --git a/rtranslator-native/src/jni_parakeet.rs b/rtranslator-native/src/jni_parakeet.rs
+index aaf26c24..b58db6db 100644
+--- a/rtranslator-native/src/jni_parakeet.rs
++++ b/rtranslator-native/src/jni_parakeet.rs
+@@ -72,6 +72,22 @@ pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural
+     kept as jni::sys::jint
+ }
+ 
++/// the user's own words, put right by their readings (src/my_words.rs); `rows` null or empty: off. Returns the number of
++/// words kept, -1 on an error
++#[no_mangle]
++pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural_1networks_voice_ParakeetJa_nativeSetMyWords<'l>(mut env: JNIEnv<'l>, _: JClass, handle: jlong, rows: JString<'l>, guard: JString<'l>) -> jni::sys::jint {
++    let Ok(n) = crate::handles::get_shared::<Native>(handle) else { return -1 };
++    let mut read = |s: &JString| -> String { if s.is_null() { String::new() } else { env.get_string(s).map(|x| x.into()).unwrap_or_default() } };
++    let (rows, guard) = (read(&rows), read(&guard));
++    let words = if rows.is_empty() { None } else {
++        let Ok(m) = catch_unwind(AssertUnwindSafe(|| crate::my_words::MyWords::new(&rows, &guard, &n.p.vocab))) else { return -1 };
++        Some(m).filter(|m| !m.is_empty())
++    };
++    let kept = words.as_ref().map_or(0, |m| m.len());
++    *n.p.mine.write().unwrap_or_else(|e| e.into_inner()) = words.map(std::sync::Arc::new);
++    kept as jni::sys::jint
++}
++
+ /// the terms chosen by the sentence as well (src/sentence_repair.rs): resources/jane/asr_sentence_terms.bin, handed over
+ /// in pieces so that it is never whole in the Java memory. `piece` null: off; `n` > 0: its first `n` bytes are the next
+ /// ones; `n` 0: that was all. Returns 1 when the choice is ready to be used, 0 otherwise
+diff --git a/rtranslator-native/src/jni_plamo.rs b/rtranslator-native/src/jni_plamo.rs
+index 39ffecda..ad6427d8 100644
+--- a/rtranslator-native/src/jni_plamo.rs
++++ b/rtranslator-native/src/jni_plamo.rs
+@@ -22,11 +22,9 @@ pub extern "system" fn Java_nie_translator_rtranslator_plamo_PlamoEngine_nativeL
+             // drafts of up to 3 tokens (prompt lookup, the datastore set by nativeSetDatastore); the engine keeps
+             // them only while they make generation faster on this device
+             e.draft = 3;
+-            // each slot generates its target language's tokens only (slot 0 ja->ne: Nepali, slot 1 ne->ja: Japanese):
+-            // the vocabulary projection reads 1,101 / 50,327 of 107,520 rows; the test set's 40 translations were
+-            // identical, ja->ne generation 23% faster (examples/plamo_pld_check.rs with VOCAB=1)
+-            e.set_vocab(0, Some("ne"));
+-            e.set_vocab(1, Some("ja"));
++            // slot 0 (ja->ne) generates Nepali tokens, units and abbreviations only: the vocabulary projection reads a
++            // part of the rows (Engine::restrict_outputs; examples/plamo_vocab_ab.rs compares the translations)
++            e.restrict_outputs();
+             crate::handles::insert(e)
+         }
+         _ => 0,
 diff --git a/rtranslator-native/src/lib.rs b/rtranslator-native/src/lib.rs
 index 6f53b415..d5948ea9 100644
 --- a/rtranslator-native/src/lib.rs
@@ -9776,16 +9846,17 @@ index 6f53b415..d5948ea9 100644
  pub mod sound_reader;
 diff --git a/rtranslator-native/src/my_words.rs b/rtranslator-native/src/my_words.rs
 new file mode 100644
-index 00000000..64d01e59
+index 00000000..28993381
 --- /dev/null
 +++ b/rtranslator-native/src/my_words.rs
-@@ -0,0 +1,74 @@
+@@ -0,0 +1,120 @@
 +//! The words the user added (UserGlossary, with their readings), written the user's way whenever they are said: 斉藤 for
 +//! 斎藤, カロナール for 軽ナール. Found as the care terms are (sound_repair.rs): what the model believed in and the
 +//! distance in sound have to agree. The care terms were chosen and measured one by one, these are not, so a word that
 +//! is easily a piece of something else has to show more:
-+//!  - a short word in kanji, mostly a person's name (伊東 in ～したいと, 河合 in かわいい): a title follows it (さん, 様), or
-+//!    it has the very sound of what was written, and that is neither hiragana alone nor an everyday word;
++//!  - a short word in kanji, mostly a person's name: only in place of the very sound (佐藤さん is somebody else than
++//!    斉藤さん), with a title after it (さん, 様), or where neither hiragana alone (河合 in かわいい) nor an everyday word
++//!    was written;
 +//!  - any other word: as a care term.
 +
 +use crate::sound_repair::{Fix, SoundTerms, CUE, LAMBDA, SAME, STRONG, THETA, VERY_NEAR};
@@ -9839,7 +9910,7 @@ index 00000000..64d01e59
 +            let name = word.word.chars().all(is_kanji) && word.word.chars().count() <= NAME && word.sound.len() <= NAME_SOUNDS;
 +            let near = c.distance <= VERY_NEAR;
 +            let score = c.gap - LAMBDA * c.distance;
-+            let (allowed, more) = if name && titled { (true, CUE) }
++            let (allowed, more) = if name && titled { (near, CUE) }
 +                else if name { (near && !everyday && !piece.iter().all(|&c| is_hiragana(c)), 0.0) }
 +                else { (score >= STRONG || !everyday, 0.0) };
 +            let total = score + more + if near && !everyday { SAME } else { 0.0 };
@@ -9852,6 +9923,51 @@ index 00000000..64d01e59
 +            text.splice(*a..*z, word);
 +        }
 +        done.into_iter().map(|d| d.2).collect()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// what stands in the text after the repair: `said` is written one character a frame, and the model believes in
++    /// `also` at the same frames, `gap` less in all
++    fn after(rows: &str, guard: &str, said: &str, at: usize, also: &str, gap: f32) -> String {
++        let mut vocab: Vec<String> = vec![];
++        for c in said.chars().chain(also.chars()) { if !vocab.contains(&c.to_string()) { vocab.push(c.to_string()); } }
++        let id = |c: char| vocab.iter().position(|v| *v == c.to_string()).unwrap();
++        let (nv, n) = (vocab.len() + 1, also.chars().count());
++        let mut lp = vec![-40f32; nv * said.chars().count()];
++        for (t, c) in said.chars().enumerate() { lp[t * nv + id(c)] = 0.0; }
++        for (i, c) in also.chars().enumerate() { let x = &mut lp[(at + i) * nv + id(c)]; *x = x.max(-gap / n as f32); }
++        let mut text: Vec<(char, usize)> = said.chars().enumerate().map(|(i, c)| (c, i)).collect();
++        MyWords::new(rows, guard, &vocab).repair(&lp, nv, said.chars().count(), &mut text, std::iter::empty());
++        assert!(text.windows(2).all(|w| w[0].1 <= w[1].1), "{text:?}");
++        text.into_iter().map(|c| c.0).collect()
++    }
++
++    #[test]
++    fn a_name_needs_a_title_or_the_very_sound() {
++        let (kawai, ito) = ("河合\tかわい\n", "伊東\tイトウ\n");
++        assert_eq!(after(kawai, "", "川井さんです", 0, "河合", 6.0), "河合さんです");
++        assert_eq!(after(kawai, "", "かわいい犬", 0, "河合", 3.0), "かわいい犬");
++        assert_eq!(after(ito, "伊藤\n", "伊藤さんです", 0, "伊東", 6.0), "伊東さんです");
++        assert_eq!(after(ito, "", "したいとき", 2, "伊東", 6.0), "したいとき");
++        assert_eq!(after("斉藤\tさいとう\n", "", "佐藤さんは", 0, "斉藤", 3.0), "佐藤さんは");
++        assert_eq!(after(ito, "", "愛という", 0, "伊東", 6.0), "愛という");
++    }
++
++    #[test]
++    fn a_word_in_katakana_does_not_take_the_place_of_an_everyday_one() {
++        let row = "メマリー\tメマリー\n";
++        assert_eq!(after(row, "メモリー\n", "メモリーを", 0, "メマリー", 32.0), "メモリーを");
++        assert_eq!(after(row, "", "メモリーを", 0, "メマリー", 32.0), "メマリーを");
++    }
++
++    /// kanji with hiragana of the very sound, and rows that cannot be used
++    #[test]
++    fn mixed_spelling() {
++        assert_eq!(after("ひだまり荘\tひだまりそう\n個浴\t\n\tあ\n#\n", "", "日だまり荘に", 0, "ひだまり荘", 8.0), "ひだまり荘に");
 +    }
 +}
 diff --git a/rtranslator-native/src/parakeet.rs b/rtranslator-native/src/parakeet.rs
@@ -9916,6 +10032,52 @@ index 6c4cbef5..2ec5e973 100644
              fix_ms = begun.elapsed().as_secs_f64() * 1e3;
          }
          if let (Some(h), Some(lp)) = (hw.as_deref(), lp.as_ref()) { if h.names() > 0 { (text, spotted) = self.spot(lp, len, h, text); } }
+diff --git a/rtranslator-native/src/plamo/engine.rs b/rtranslator-native/src/plamo/engine.rs
+index 551aa74c..6bd58632 100644
+--- a/rtranslator-native/src/plamo/engine.rs
++++ b/rtranslator-native/src/plamo/engine.rs
+@@ -215,6 +215,13 @@ impl Engine {
+         n
+     }
+ 
++    /// The output vocabularies the app uses (nativeLoad): only Nepali is restricted. Japanese is not: without CT, mg or
++    /// SpO2 the model wrote something else in their place (5 mg -> 500グラム), and with half of the vocabulary left it was
++    /// no faster.
++    pub fn restrict_outputs(&mut self) {
++        self.set_vocab(0, Some("ne"));
++    }
++
+     /// Engine::complete: greedy continuation of `prompt` in `slot`. None on error (the slot is dropped).
+     pub fn complete(&mut self, slot: usize, prompt: &str, max_tokens: usize, stops: &[&str], mut on_text: Option<&mut dyn FnMut(&[u8])>, should_stop: Option<&dyn Fn() -> bool>) -> Option<Vec<u8>> {
+         if slot >= SLOTS { return None; }
+@@ -415,8 +422,9 @@ pub fn lookup(ctx: &[i32], t: i32, k: usize) -> Vec<i32> {
+ /// English words that make up most of the vocabulary. A piece that is not whole UTF-8 (part of a character) is kept.
+ pub fn piece_in_script(piece: &[u8], lang: &str) -> bool {
+     let Ok(s) = std::str::from_utf8(piece) else { return true };
++    // units and abbreviations stay (mg, mL, CT, AED, SpO2): a model that cannot write them writes something else
+     let letters = s.chars().filter(|c| c.is_ascii_alphabetic()).count();
+-    if letters > 1 { return false; }
++    if letters > 2 && s.chars().any(|c| c.is_ascii_lowercase()) { return false; }
+     s.chars().all(|c| {
+         let u = c as u32;
+         u < 0x80 || c == '\u{2581}' || (0x2000..=0x206F).contains(&u) || (0xA0..=0xBF).contains(&u) || match lang {
+@@ -481,3 +489,16 @@ mod shift_tests {
+         assert_eq!(find_shift(&cached, &toks3, 10), None);
+     }
+ }
++
++#[cfg(test)]
++mod script_tests {
++    use super::piece_in_script;
++
++    /// Units and abbreviations can be written in Nepali; English words, the bulk of the vocabulary, cannot.
++    #[test]
++    fn units_and_abbreviations_stay() {
++        for p in ["mg", "mL", "ml", "kg", "dL", " mg", "mg/", "CT", "PCR", "AED", "BMI", "Sp", "O", "5", "/", "औषधि", "।"] { assert!(piece_in_script(p.as_bytes(), "ne"), "{p}"); }
++        for p in ["the", " medicine", "gram", "Pro", "薬", "グラム"] { assert!(!piece_in_script(p.as_bytes(), "ne"), "{p}"); }
++        assert!(piece_in_script(&[0xE0, 0xA4], "ne"));   // part of a character
++    }
++}
 diff --git a/rtranslator-native/src/sentence_repair.rs b/rtranslator-native/src/sentence_repair.rs
 index 8b57fedf..960485d1 100644
 --- a/rtranslator-native/src/sentence_repair.rs

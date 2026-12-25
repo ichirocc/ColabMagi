@@ -1,4 +1,4 @@
-From ec25411cdfc4898800597d3f0e42163fa899c338 Mon Sep 17 00:00:00 2001
+From 1db612539369e9bd6f2e1a04c05f605c07c876a5 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Fri, 25 Dec 2026 10:37:41 +0000
 Subject: [PATCH] Native: where another person begins to speak (voice model

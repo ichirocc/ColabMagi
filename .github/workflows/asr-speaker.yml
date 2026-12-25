@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 env:
-  BASE: BASEREF
+  BASE: d59de516d9ad8088bd9bbc517013e83cfd7248e5
   MODEL: https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx
 
 jobs:

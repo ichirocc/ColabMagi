@@ -12,7 +12,7 @@ permissions:
 
 env:
   BASE: 3677f6496c1196aabe3f01d853bc63cadabe3b30   # magi.428
-  SETS: "E 静か,E 雑音,E 普通の言葉,E 普通の言葉+雑音"      # 測る組。空なら全部（そのときは、下の声の組も全部にする）
+  SETS: "F 静か,F 雑音,F 普通の言葉,F 普通の言葉+雑音,E 静か,E 普通の言葉,会話"      # 測る組。空なら全部（そのときは、下の声の組も全部にする）
 
 jobs:
   voice:
@@ -20,7 +20,7 @@ jobs:
     timeout-minutes: 30
     strategy:
       matrix:
-        text: [sentences_e, everyday_e]      # 12-24: 新しい文と声だけを測る。全部 = sentences, everyday と、それぞれの _b, _c, _d, _e
+        text: [sentences_f, everyday_f, sentences_e, everyday_e]      # 12-25: 利用者が足す言葉（_f）と、もとの用語が悪くならないか（_e）。全部 = sentences, everyday と、それぞれの _b, _c, _d, _e
         k: [0, 1, 2]
     steps:
       - uses: actions/checkout@v4
@@ -74,21 +74,24 @@ jobs:
           J="java -cp cls:app/app/src/main/resources nie.translator.rtranslator.voice_translation.neural_networks.voice.AppText"
           $J terms app/app/src/main/assets > x/terms.txt; $J names > x/names.txt
           python3 - <<'PY'
-          from asr.ja_terms import sentences
+          from asr.ja_terms import sound_lines, words
           app = open('x/terms.txt', encoding='utf-8').read().split('\n')
-          mine = list(dict.fromkeys(f for _, t, _ in sentences() for w in t for f in w))
-          open('x/both.txt', 'w', encoding='utf-8').write('\n'.join(dict.fromkeys(mine + app)))
-          print('アプリの一覧', len(app), '測る用語を足した一覧', len(dict.fromkeys(mine + app)))
+          mine = words('sentences_f')
+          open('x/both.txt', 'w', encoding='utf-8').write('\n'.join(dict.fromkeys([w for w, _ in mine] + app)))
+          table = open('asr/app_terms/sound_terms.tsv', encoding='utf-8').read().rstrip('\n')
+          open('x/sound.tsv', 'w', encoding='utf-8').write('\n'.join([table, *sound_lines(mine)]) + '\n')
+          print('アプリの一覧', len(app), '足した言葉', len(mine))
           PY
           wait
       - name: 文字にする
         run: |
           M=$(dirname "$(find model -name config.json | head -1)")
-          V=app:0:0:2.5:0,ship      # 今のアプリと、直しを入れたアプリ（アプリと同じ呼び出し方）
           T=asr/app_terms
-          RTRANSLATOR_THREADS=4 app/rtranslator-native/target/release/examples/parakeet_terms $M x/terms.txt,x/both.txt x/names.txt $V x/files.tsv $T/sound_terms.tsv $T/sound_guard.txt $T/sound_context.tsv > x/out.jsonl
-          wc -l < x/out.jsonl
-          python3 -m asr.ja_terms report --out x
+          # 今のアプリ、足した言葉を一覧の先頭に置く（asr-priority と同じ）、さらに読みを使って音でも直す
+          run() { mkdir -p $1 && cp x/list.json $1/ && RTRANSLATOR_THREADS=2 app/rtranslator-native/target/release/examples/parakeet_terms $M $2 x/names.txt ship x/files.tsv $3 $T/sound_guard.txt $T/sound_context.tsv > $1/out.jsonl; }
+          run x/now x/terms.txt $T/sound_terms.tsv & run x/first x/both.txt $T/sound_terms.tsv & wait
+          run x/sound x/both.txt x/sound.tsv
+          for d in now first sound; do echo "== $d"; python3 -m asr.ja_terms report --out x/$d; done
           rm x/*.f32 && python3 asr/handoff.py pack x terms-${{ matrix.k }}.bin --pub asr/HANDOFF_PUB.pem
       - uses: actions/upload-artifact@v4
         with:

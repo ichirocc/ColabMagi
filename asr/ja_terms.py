@@ -33,12 +33,13 @@ VOICES_D = (9, 23, 27, 43, 51, 54, 55, 58, 61, 68, 69, 74)
 VOICES_E = (42, 56, 59, 89, 90, 94, 99, 100, 102, 107, 108, 109)
 PER_SENTENCE = 3
 # 印を付けた言葉がそのまま出たかを数える組。_b は、直し方を決めたあとに確かめるための別の文と声。_c は、表に足した用語。_d は、全部を決めたあとに 1 回だけ測る文と声。
-# _e は、文に合う言葉を選ぶ仕組みを決めたあとに 1 回だけ測る文と声
+# _e は、文に合う言葉を選ぶ仕組みを決めたあとに 1 回だけ測る文と声。_f は、利用者が自分で足す言葉（名前、施設、薬）
 SETS = {'sentences': ('静か', '雑音'), 'everyday': ('普通の言葉', '普通の言葉+雑音'),
         'sentences_b': ('B 静か', 'B 雑音'), 'everyday_b': ('B 普通の言葉', 'B 普通の言葉+雑音'),
         'sentences_c': ('C 静か', 'C 雑音'), 'everyday_c': ('C 普通の言葉', 'C 普通の言葉+雑音'),
         'sentences_d': ('D 静か', 'D 雑音'), 'everyday_d': ('D 普通の言葉', 'D 普通の言葉+雑音'),
-        'sentences_e': ('E 静か', 'E 雑音'), 'everyday_e': ('E 普通の言葉', 'E 普通の言葉+雑音')}
+        'sentences_e': ('E 静か', 'E 雑音'), 'everyday_e': ('E 普通の言葉', 'E 普通の言葉+雑音'),
+        'sentences_f': ('F 静か', 'F 雑音'), 'everyday_f': ('F 普通の言葉', 'F 普通の言葉+雑音')}
 MARK = re.compile(r'([\[{])([^|\]}]+)\|([^\]}]+)[\]}]')
 # 実際の人の会話と読み上げ（公開の音声。asr/ja_compare.py が作る）。用語は出てこないので、余計な書き換えを数える
 SPEECH = {'conv': '会話', 'short': '短い返事', 'home0': '会話+雑音', 'read': '読み上げ', 'cafe0': '会話+人の声', 'cafe10': '会話+人の声 10 dB', 'home10': '会話+雑音 10 dB'}
@@ -176,6 +177,17 @@ def report(dirs, fix=None):
         table[v] = {**{f'{s} 言葉': 100 * c[s, 'hit'] / c[s, 'n'] for s in marked if c[s, 'n']},
                     **{f'{s} 文字の誤り': 100 * c[s, 'err'] / c[s, 'len'] for s in (*marked, '会話', '短い返事', '会話+雑音') if c[s, 'len']}}
     return table
+
+
+def words(name):
+    """利用者が足す言葉として渡す形。[(言葉, 読み)]"""
+    return list(dict.fromkeys((m[2].split('/')[0], kata(m[3])) for _, _, raw in sentences(name) for m in MARK.finditer(raw)))
+
+
+def sound_lines(pairs):
+    """音で直す表（sound_terms.tsv）の行。漢字がモデルに無い言葉もあるので、読みの書き方でも確率を見る"""
+    hira = lambda s: ''.join(chr(ord(c) - 96) if 'ァ' <= c <= 'ヶ' else c for c in s)
+    return [f"{w}\t{r}\t{'|'.join(dict.fromkeys((w, hira(r), r)))}\t0" for w, r in pairs]
 
 
 def main():

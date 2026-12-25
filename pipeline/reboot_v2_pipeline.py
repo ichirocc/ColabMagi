@@ -1587,7 +1587,7 @@ def prepare_reboot_v1_data(
     for _cr in _care_ref_rows(work_dir):  # [Drive 12-19 夜 準拠] CareRef-200 の原文・正解訳も学習から隔離
         leak_block_set.add((_cr['sl'], _cr['tl'], _norm_leak(_cr['src'])))
         leak_block_set.add((_cr['tl'], _cr['sl'], _norm_leak(_cr['ref'])))
-    for _gr in _glossary50_rows(work_dir, pipe) + _field_reg_rows(work_dir, pipe) + _weak_area_rows(work_dir, pipe):  # [Drive v4 準拠] Glossary-50・FieldReg-48 も学習から隔離
+    for _gr in _glossary50_rows(work_dir, pipe) + _field_reg_rows(work_dir, pipe) + _weak_area_rows(work_dir, pipe) + _new_main_rows(work_dir):  # [Drive v4 準拠] Glossary-50・FieldReg-48 も学習から隔離
         leak_block_set.add((_gr['sl'], _gr['tl'], _norm_leak(_gr['src'])))
         leak_block_set.add((_gr['tl'], _gr['sl'], _norm_leak(_gr['ref'])))
     print(f'🛡️ ベンチマーク完全隔離キー数: {len(leak_block_set)} 件（NFKC+空白正規化・訓練混入 0件を強制）')
@@ -3136,7 +3136,7 @@ def leak_keys_for_annealing(work_dir: str, pipe: dict) -> set:
         for sl, tl, s_ in b1.get('std_tests', []) + b1.get('unseen_tests', []):
             keys.add((sl, tl, _n(s_)))
     for r in (_care_ref_rows(work_dir) + _glossary50_rows(work_dir, pipe) + _field_reg_rows(work_dir, pipe) + _weak_area_rows(work_dir, pipe)
-              + _fresh_judge_rows(work_dir)):
+              + _fresh_judge_rows(work_dir) + _new_main_rows(work_dir)):
         keys.add((r['sl'], r['tl'], _n(r['src'])))
         if r.get('ref'):
             keys.add((r['tl'], r['sl'], _n(r['ref'])))
@@ -5716,6 +5716,7 @@ def plan_next_distill_round(work_dir: str = DEFAULT_WORK_DIR, rep: dict = None) 
 
 SEMANTIC_CACHE_FILE = 'semantic_cache.json'
 FRESH_JUDGE_FILE = 'eval_benchmark_fresh_judge.jsonl'
+NEW_MAIN_FILE = 'eval_benchmark_new_main.jsonl'
 FRESH_JUDGE_CACHE_FILE = 'fresh_judge_cache.json'
 
 
@@ -5730,6 +5731,16 @@ def _fresh_judge_rows(work_dir: str) -> list:
     with open(path, encoding='utf-8') as f:
         rows = [json.loads(ln) for ln in f if ln.strip()]
     return [r for r in rows if r.get('sl') and r.get('tl') and (r.get('src') or '').strip()]
+
+
+def _new_main_rows(work_dir: str) -> list:
+    """主な判定の新しい問題（tools/new_gate_questions.py）。学習から隔離し、対訳を作る側は中身を読まない。無ければ空。"""
+    import json, os
+    path = os.path.join(work_dir, NEW_MAIN_FILE)
+    if not os.path.isfile(path):
+        return []
+    with open(path, encoding='utf-8') as f:
+        return [json.loads(ln) for ln in f if ln.strip()]
 
 
 def _import_semantic():
@@ -7126,7 +7137,7 @@ def _distill_bench_index(work_dir: str, pipe: dict):
         except Exception as e:
             print(f'⚠️ [蒸留] 追加ベンチを読めません {os.path.basename(p)}: {e}')
     for it in (_care_ref_rows(work_dir) + _glossary50_rows(work_dir, pipe) + _field_reg_rows(work_dir, pipe) + _weak_area_rows(work_dir, pipe)
-               + _fresh_judge_rows(work_dir)):  # CareRef-200・Glossary-50・FieldReg-48・まっさらな問題と似た文は採取・自己蒸留に使わない
+               + _fresh_judge_rows(work_dir) + _new_main_rows(work_dir)):  # CareRef-200・Glossary-50・FieldReg-48・まっさらな問題と似た文は採取・自己蒸留に使わない
         _add(it.get('sl'), it.get('src'))
         _add(it.get('tl'), it.get('ref'))
     return {k: sorted(v) for k, v in texts.items()}

@@ -5,7 +5,7 @@
   python tools/new_gate_questions.py score   q.jsonl --hyp prod.jsonl [--show 20]
   python tools/new_gate_questions.py split   q.jsonl --hyp prod.jsonl --fail 1841 --out-dir DIR
   python tools/new_gate_questions.py compare DIR --base prod.jsonl --cand cand.jsonl
-訳のファイルは 1 行に {"id": …, "hyp": …}。
+訳のファイルは 1 行に {"id": …, "hyp": …}（tools/phone_gap_cpu.py gen の newq の出力もそのまま読める）。
 """
 import argparse
 import collections
@@ -156,7 +156,7 @@ def check(rows: list, work: str = '', train: list = ()) -> tuple:
 
 
 def outputs(path: str, rows: list) -> dict:
-    h = {r['id']: r['hyp'] for r in read(path)}
+    h = {r['id']: r.get('hyp', r.get('pred')) for r in read(path)}
     miss = [q['id'] for q in rows if q['id'] not in h]
     assert not miss, f'訳のない問題が {len(miss)} 問あります（例 {miss[:3]}）'
     return h

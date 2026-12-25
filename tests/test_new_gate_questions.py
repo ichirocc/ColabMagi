@@ -61,3 +61,22 @@ def test_split_and_compare():
 
 def test_sign_p():
     assert N.sign_p(0, 0) == 1.0 and N.sign_p(5, 0) == 0.0625 and N.sign_p(30, 10) < 0.01
+
+
+def test_questions_go_to_the_measuring_job_and_stay_out_of_training(tmp_path):
+    import shutil
+    import reboot_v2_pipeline as P
+    import store
+    import phone_gap_cpu as Q
+    shutil.copy(os.path.join(os.path.dirname(P.__file__), 'reboot_v2_rules.json'), tmp_path)
+    N.write(str(tmp_path / P.NEW_MAIN_FILE), [q('nb1'), q('nb2', src='夕方から雨になるそうです。')])
+    zero = {k: 0 for k in Q.SETS}
+    assert Q.load_items(str(tmp_path), zero) == []
+    items = Q.load_items(str(tmp_path), {**zero, 'newq': 10})
+    assert [x['id'] for x in items] == ['nb1', 'nb2']
+    out = tmp_path / 'o.jsonl'
+    N.write(str(out), [{'id': x['id'], 'pred': x['row']['ref']} for x in items])
+    assert N.outputs(str(out), [x['row'] for x in items])['nb1'] == q('a')['ref']
+    assert P._distill_too_similar('ja', '夕方から雨になるそうですね。', P._distill_bench_index(str(tmp_path), {}))
+    assert ('ja', 'ne', '夕方から雨になるそうです。') in P.leak_keys_for_annealing(str(tmp_path), {})
+    assert all(store._match(P.NEW_MAIN_FILE, p) for p in (store.PULL_PATTERNS, store.SIDE_PATTERNS, store.KEEP_PATTERNS))

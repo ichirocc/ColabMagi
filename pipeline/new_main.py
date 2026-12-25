@@ -28,7 +28,9 @@ def errors(q: dict, hyp: str) -> list:
         out.append('special_tok')
     if re.search(FOREIGN[q['tl']], h) or not re.search(SCRIPT[q['tl']], h):
         out.append('script')
-    if re.search(r'(.{4,20})\1{2,}', h):
+    m = re.search(r'(.{4,20}?)\1{2,}', h)
+    # 原文も同じ言葉を 3 回以上続けるときは、6 回までの繰り返しを正しい訳とみなす
+    if m and not (re.search(r'(.{1,20}?)\1{2,}', norm(q['src'])) and len(m[0]) <= 6 * len(m[1])):
         out.append('repetition')
     out += [f'must{i}' for i, p in enumerate(q['must']) if not re.search(pattern(p), h, re.I)]
     out += [f'never{i}' for i, p in enumerate(q.get('never') or []) if re.search(pattern(p), h, re.I)]

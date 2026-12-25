@@ -22,6 +22,13 @@ def test_errors_accept_other_digits_and_find_the_reverse():
     assert 'script' in N.errors(q('a'), '窓 झ्याल 2')
 
 
+def test_repeating_is_a_fault_only_when_the_source_does_not_repeat():
+    k = dict(must=['धन्यवाद'], never=[])
+    assert N.errors(q('a', src='どうもどうもどうも。', **k), 'धन्यवाद ' * 4) == []
+    assert N.errors(q('a', src='どうも。', **k), 'धन्यवाद ' * 4) == ['repetition']
+    assert N.errors(q('a', src='どうもどうもどうも。', **k), 'धन्यवाद ' * 30) == ['repetition']
+
+
 def test_faults():
     assert N.faults(q('a')) == []
     assert N.faults(q('a', must=['(']))[0] == '正規表現が読めない'

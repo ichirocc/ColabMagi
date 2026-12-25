@@ -5743,12 +5743,17 @@ def _new_main_rows(work_dir: str) -> list:
         return [json.loads(ln) for ln in f if ln.strip()]
 
 
-def _import_semantic():
+def _import_beside(name: str):
+    """このファイルの隣の部品を読み込む（どこから呼ばれても同じ場所を見る）。"""
     import importlib, os, sys
     d = os.path.dirname(os.path.abspath(__file__))
     if d not in sys.path:
         sys.path.insert(0, d)
-    return importlib.import_module('semantic_eval')
+    return importlib.import_module(name)
+
+
+def _import_semantic():
+    return _import_beside('semantic_eval')
 
 
 def _semantic_spec(gate: dict, flores=None, care_ref=None, blind=None, fresh=None) -> dict:
@@ -6698,6 +6703,40 @@ def run_blind_statistical_gate_2000(
             except Exception as _wae:
                 print(f'⚠️ 弱点評価を省略: {type(_wae).__name__}: {_wae}')
 
+            # --- [ColabMagi 2026-12-25 ユーザー指示] 主な判定の新しい問題: 本番が間違える問題をいくつ直し、正解した問題をいくつ壊したか ---
+            # 規則 new_main.enabled が true のとき、合否はこれで決め、今までの Blind は致命エラーの確認だけに使う。文と訳は表示しない
+            new_main_summary, _nm_cfg = None, gate.get('new_main') or {}
+            try:
+                _nm_items = _new_main_rows(work_dir)
+                if _nm_items and (_nm_cfg.get('enabled') or _nm_cfg.get('show')):
+                    _NM = _import_beside('new_main')
+                    _nm_cache_path = os.path.join(work_dir, 'new_main_cache.json')
+                    _nm_cache = _read_json_safe(_nm_cache_path)
+                    _nm_prompts = [_build_pfml3_prefix({'src_lang': x['sl'], 'tgt_lang': x['tl'], 'source': _ps(x['sl'], x['src'])}) for x in _nm_items]
+                    _nm_sig = _flores_items_sig([{'sl': x['sl'], 'tl': x['tl'], 'src': _ps(x['sl'], x['src']), 'ref': ''} for x in _nm_items])
+
+                    def _eval_nm(adp_name: str):
+                        _key = f"{adp_name}|{_adapter_sig(work_dir, adp_name)}|{_nm_sig}|{MODEL_ID}|{eval_dtype}"
+                        if _key in _nm_cache and _nm_cache[_key].get('preds'):
+                            return _nm_cache[_key]['preds']
+                        _bm = AutoModelForCausalLM.from_pretrained(MODEL_ID, trust_remote_code=True, dtype=eval_dtype, device_map=({'': 0} if has_cuda else 'cpu'))
+                        _md = PeftModel.from_pretrained(_bm, _stage_adapter_from_drive(work_dir, out_dir, adp_name, local_prefix='stat_stage_', force_sync=False))
+                        _md.eval()
+                        _pr = list(_translate_batched_safe(_md, tokenizer, _nm_prompts, STOP_IDS, init_bs=init_bs, max_new_toks=192, label=f'NewMain:{adp_name}'))
+                        del _md, _bm
+                        gc.collect()
+                        if has_cuda:
+                            torch.cuda.empty_cache()
+                        _nm_cache[_key] = {'preds': _pr}
+                        _write_json_safe(_nm_cache_path, _nm_cache)
+                        return _pr
+                    new_main_summary = _NM.verdict(_nm_items, _eval_nm(cand_name), _eval_nm(base_name), float(gate['require_p_lt']))
+                    print(f"🎯 [新しい主な問題 {new_main_summary['n']} 問] 直した {new_main_summary['fixed']} / 本番の誤り {new_main_summary['base_wrong']}、"
+                          f"壊した {new_main_summary['broken']} / 本番の正解 {new_main_summary['base_right']}、差 {new_main_summary['net']:+d} (p={new_main_summary['p']}, ok={new_main_summary['ok']})")
+            except Exception as _nme:
+                new_main_summary = None
+                print(f'⚠️ 新しい主な問題の評価ができません: {type(_nme).__name__}: {_nme}')
+
             # --- [ColabMagi 2026-12-22] まっさらな問題（参考表示だけ・昇格の条件に入れない）: 対訳を作る側が読んでいない文での候補と本番の差 ---
             # 文と訳は表示しない。結果のファイルにも集計だけを残す
             fresh_summary, _fj_part = None, None
@@ -6787,6 +6826,15 @@ def run_blind_statistical_gate_2000(
             sg_ok = sg_info['ok']
             if sg_info.get('enabled'):
                 print(f"📈 [有意な改善の道] ok={sg_ok} | {sg_info['why']}")
+            _nm_text = ''
+            if _nm_cfg.get('enabled'):  # 新しい問題だけで合否を決める（測れなければ不合格）。ほかの検査は「悪くなっていないか」の条件として残る
+                stat_ok = bool(new_main_summary and new_main_summary['ok'])
+                dir_ok, sig_reg_dirs = True, []
+                flores_promote_ok = care_ref_promote_ok = ni_ok = False
+                sg_ok, sg_info, ni_info = False, {'ok': False, 'why': '', 'enabled': False}, None
+                _nm_text = ('新しい主な問題を測れていない' if not new_main_summary else
+                            f"新しい主な問題 直した{new_main_summary['fixed']}−壊した{new_main_summary['broken']}={new_main_summary['net']:+d}, p={new_main_summary['p']}"
+                            + (f", 有意に悪い方向{new_main_summary['worse_dirs']}" if new_main_summary['worse_dirs'] else ''))
             if (stat_ok or flores_promote_ok or care_ref_promote_ok or ni_ok or sg_ok) and dir_ok and crit_ok and fresh_ok and flores_guard_ok and care_ref_guard_ok and glossary_guard_ok and field_reg_guard_ok and semantic_ok:
                 if os.path.exists(latest_gguf):
                     if not os.path.exists(backup_gguf):
@@ -6809,13 +6857,15 @@ def run_blind_statistical_gate_2000(
                 _via = "Blind統計有意改善" if stat_ok else ("Dual-Gate(Blind非劣化+FLORES改善)" if flores_promote_ok else (
                     "Triple-Gate(Blind非劣化+CareRef200改善)" if care_ref_promote_ok else (
                         f"有意な改善({sg_info['why']})" if sg_ok else f"非劣性ゲート({ni_info['why']})")))
-                promo_reason = (
+                promo_reason = (f"{_nm_text}, 致命エラー{cand_blind['critical_errs']}<=base{base_blind['critical_errs']}{_fl_tag} → personal_lora.gguf 本番昇格" if _nm_text else
                     f"{_via} (p={mcnemar_blind['p_exact']}, 純増{mcnemar_blind['net_gain']:+d}, "
                     f"退行率{reg_rate*100:.2f}%, 致命エラー{cand_blind['critical_errs']}<=base{base_blind['critical_errs']}{_fl_tag}) → personal_lora.gguf 本番昇格"
                 )
             else:
                 fails = []
-                if not (stat_ok or flores_promote_ok or care_ref_promote_ok or sg_ok):
+                if _nm_text and not stat_ok:
+                    fails.append(_nm_text)
+                elif not (stat_ok or flores_promote_ok or care_ref_promote_ok or sg_ok):
                     fails.append(f"統計基準未達(p={mcnemar_blind['p_exact']}, 純増{mcnemar_blind['net_gain']:+d}, 退行率{reg_rate*100:.2f}%)" + (f" / 非劣性も不可({ni_info['why']})" if ni_info else '')
                                  + (f" / 有意な改善も不可({sg_info['why']})" if sg_info.get('enabled') else ''))
                 if not dir_ok:
@@ -6877,6 +6927,7 @@ def run_blind_statistical_gate_2000(
         'mcnemar_blind_by_direction': mcnemar_blind_by_dir,
         'promoted': promoted,
         'promotion_reason': promo_reason,
+        'new_main': new_main_summary if compare_baseline and base_name else None,
         'flores_200_devtest': flores_summary if compare_baseline and base_name else None,
         'care_ref_200': care_ref_summary if compare_baseline and base_name else None,
         'glossary_50': locals().get('glossary_summary'),

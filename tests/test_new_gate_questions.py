@@ -7,6 +7,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'tools'))
 import new_gate_questions as N  # noqa: E402
+import new_main as M  # noqa: E402
 
 
 def q(i, src='窓を 2 つ閉めました。', ref='दुईवटा झ्याल बन्द गरें।', must=('झ्याल', '2|दुई'), never=('खोल',), **k):
@@ -50,17 +51,26 @@ def test_split_and_compare():
     assert len(f) == 10 and len(p) == 10 and all(base[r['id']] == ng for r in f)
     assert N.split(list(reversed(rows)), base, 10)[0] == list(reversed(f))   # 並び順で選ばれる問題は変わらない
     cand = dict(base, **{f[0]['id']: ok, f[1]['id']: ok, p[0]['id']: ng})
-    r = N.compare(f, p, base, cand)
-    assert (r['fixed'], r['broken'], r['net'], r['p']) == (2, 1, 1, 1.0)
-    assert N.compare(f, p, base, base)['net'] == 0
+    rows10 = f + p
+    r = N.compare(rows10, base, cand)
+    assert (r['fixed'], r['broken'], r['net'], r['p'], r['ok']) == (2, 1, 1, 1.0, False) and (r['base_wrong'], r['base_right']) == (10, 10)
+    assert N.compare(rows10, base, base)['net'] == 0 and not N.compare(rows10, base, base)['ok']
+    assert N.compare(rows10, base, {k: ok for k in base})['ok']
     with pytest.raises(AssertionError):
         N.split(rows, base, 21)
-    with pytest.raises(AssertionError):
-        N.compare(f, p, cand, cand)
+
+
+def test_a_direction_that_gets_worse_fails():
+    a = [q(f'a{i}') for i in range(30)]
+    b = [q(f'b{i}', sl='vi') for i in range(10)]
+    ok, ng = 'दुईवटा झ्याल', 'ढोका'
+    v = N.verdict(a + b, [ok] * 30 + [ng] * 10, [ng] * 30 + [ok] * 10)
+    assert v['net'] == 20 and v['p'] < 0.05 and v['worse_dirs'] == ['vi->ne'] and not v['ok']
+    assert N.verdict(a, ['दुईवटा झ्याल खोलें'] * 30, [ng] * 30)['reversed'] == {'candidate': 30, 'baseline': 0}
 
 
 def test_sign_p():
-    assert N.sign_p(0, 0) == 1.0 and N.sign_p(5, 0) == 0.0625 and N.sign_p(30, 10) < 0.01
+    assert M.sign_p(0, 0) == 1.0 and M.sign_p(5, 0) == 0.0625 and M.sign_p(30, 10) < 0.01
 
 
 def test_questions_go_to_the_measuring_job_and_stay_out_of_training(tmp_path):

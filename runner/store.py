@@ -40,6 +40,7 @@ PULL_PATTERNS = [
     'eval_benchmark_fresh_judge.jsonl',  # まっさらな問題（参考表示だけ。学習・採取から隔離）
     'eval_benchmark_new_main.jsonl',  # 主な判定の新しい問題（学習・採取から隔離）
     'fresh_judge_cache.json',
+    'new_main_cache.json',
     'eval_benchmark_glossary_*.jsonl',  # Drive v4: 用語集つき 50 問（Quad-Gate・学習から隔離）
     'glossary50_cache.json',         # Glossary-50 の訳（同じアダプターなら再利用）
     'eval_benchmark_field_regression*.jsonl',  # Drive v4: 現場回帰 FieldReg-48（Penta-Gate・学習から隔離）
@@ -107,6 +108,7 @@ PUSH_PATTERNS = [
     'weak_area_cache.json',
     'stat_eval_fresh_*.json',       # まっさらな問題の集計（文と訳は入れない）
     'fresh_judge_cache.json',
+    'new_main_cache.json',
     'stat_eval_rescore*',
     'logs/*',                        # Kaggle の実行ログ全体（Actions には末尾しか出ないため）
 ]

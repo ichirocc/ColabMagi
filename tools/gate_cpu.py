@@ -350,6 +350,10 @@ def public_summary(rep: dict) -> list:
     out = [f"合格: {rep.get('promoted')}", f"理由: {rep.get('promotion_reason')}",
            f"Blind 候補 {b('candidate_blind').get('pass')}/{b('candidate_blind').get('n')} 本番 {b('baseline_blind').get('pass')} "
            f"改善 {b('mcnemar_blind').get('c_improved')} 退行 {b('mcnemar_blind').get('b_regressed')} | 致命 {b('candidate_blind').get('critical_errs')} 対 {b('baseline_blind').get('critical_errs')}"]
+    nm = b('new_main')
+    if nm:
+        out.append(f"新しい主な問題 {nm.get('n')} 問: 直した {nm.get('fixed')}/{nm.get('base_wrong')} 壊した {nm.get('broken')}/{nm.get('base_right')} "
+                   f"差 {nm.get('net')} p={nm.get('p')} 方向別 {nm.get('by_dir')} | 意味が逆 {nm.get('reversed')}")
     for k, n in (('flores_200_devtest', '一般文'), ('care_ref_200', '介護 200 問')):
         o = (b(k).get('bootstrap') or {}).get('overall') or {}
         out.append(f"{n} chrF++ 差 {b(k).get('delta_overall')} CI {o.get('ci95')} p={o.get('p_two_sided')} 方向別 {b(k).get('delta_by_dir')}")

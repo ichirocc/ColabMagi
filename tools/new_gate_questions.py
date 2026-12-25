@@ -11,7 +11,6 @@ import argparse
 import collections
 import hashlib
 import json
-import math
 import os
 import re
 import sys
@@ -19,12 +18,9 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(os.path.dirname(HERE), d) for d in ('pipeline', 'runner')]
 
+from new_main import FOREIGN, SCRIPT, errors, pattern, verdict  # noqa: E402
+
 DIRS = ('ja>ne', 'ne>ja', 'ja>vi', 'vi>ja')
-DIGITS = str.maketrans('०१२३४५६७८९０１２３４５６７８９', '01234567890123456789')
-SCRIPT = {'ja': r'[ぁ-んァ-ヶ一-龥]', 'ne': r'[\u0900-\u097F]', 'vi': r'[A-Za-zÀ-ỹ]'}
-FOREIGN = {'ja': r'[\u0900-\u097F]', 'ne': r'[ぁ-んァ-ヶ一-龥]', 'vi': r'[ぁ-んァ-ヶ一-龥\u0900-\u097F]'}
-
-
 def read(path: str) -> list:
     with open(path, encoding='utf-8') as f:
         return [json.loads(x) for x in f if x.strip()]
@@ -33,37 +29,6 @@ def read(path: str) -> list:
 def write(path: str, rows: list) -> None:
     with open(path, 'w', encoding='utf-8') as f:
         f.writelines(json.dumps(r, ensure_ascii=False) + '\n' for r in rows)
-
-
-def norm(text: str) -> str:
-    """数字の種類と空白をそろえる。大文字と小文字は区別しない。"""
-    import unicodedata
-    return re.sub(r'\s+', ' ', unicodedata.normalize('NFC', text or '').translate(DIGITS)).strip().lower()
-
-
-def hit(pattern: str, text: str) -> bool:
-    return re.search(norm_pattern(pattern), text, re.IGNORECASE) is not None
-
-
-def norm_pattern(pattern: str) -> str:
-    import unicodedata
-    return unicodedata.normalize('NFC', pattern).translate(DIGITS)
-
-
-def errors(q: dict, hyp: str) -> list:
-    """この訳の誤りの種類。空なら正解。"""
-    h, out = norm(hyp), []
-    if not h:
-        return ['empty']
-    if '<|plamo:' in h:
-        out.append('special_tok')
-    if re.search(FOREIGN[q['tl']], h) or not re.search(SCRIPT[q['tl']], h):
-        out.append('script')
-    if re.search(r'(.{4,20})\1{2,}', h):
-        out.append('repetition')
-    out += [f'must{i}' for i, p in enumerate(q['must']) if not hit(p, h)]
-    out += [f'never{i}' for i, p in enumerate(q.get('never') or []) if hit(p, h)]
-    return out
 
 
 def faults(q: dict) -> list:
@@ -75,7 +40,7 @@ def faults(q: dict) -> list:
         return ['方向が違う']
     for p in q['must'] + (q.get('never') or []):
         try:
-            if re.search(norm_pattern(p), ''):
+            if re.search(pattern(p), ''):
                 out.append('何にでも合う語がある')
         except re.error:
             return ['正規表現が読めない']
@@ -186,21 +151,9 @@ def split(rows: list, hyp: dict, n_fail: int) -> tuple:
     return [q for q in wrong if q['id'] in keep], [q for q in right if q['id'] in keep]
 
 
-def sign_p(a: int, b: int) -> float:
-    """直した数 a と壊した数 b の両側の符号検定（McNemar の正確検定と同じ）。"""
-    n = a + b
-    return 1.0 if not n else min(1.0, 2 * sum(math.comb(n, i) for i in range(min(a, b) + 1)) / 2 ** n)
-
-
-def compare(fail_rows: list, pass_rows: list, base: dict, cand: dict) -> dict:
-    """直した数（本番が間違えた問題で正解）と、壊した数（本番が正解した問題で不正解）。"""
-    drift = sum(not errors(q, base[q['id']]) for q in fail_rows) + sum(bool(errors(q, base[q['id']])) for q in pass_rows)
-    assert not drift, f'分けたときと本番の正誤が違う問題が {drift} 問あります（本番の訳か採点が変わっています）'
-    fixed = [q for q in fail_rows if not errors(q, cand[q['id']])]
-    broken = [q for q in pass_rows if errors(q, cand[q['id']])]
-    d = lambda qs: dict(sorted(collections.Counter(f"{q['sl']}>{q['tl']}" for q in qs).items()))
-    return {'fail_n': len(fail_rows), 'pass_n': len(pass_rows), 'fixed': len(fixed), 'broken': len(broken), 'net': len(fixed) - len(broken),
-            'p': round(sign_p(len(fixed), len(broken)), 6), 'fixed_by_dir': d(fixed), 'broken_by_dir': d(broken)}
+def compare(rows: list, base: dict, cand: dict) -> dict:
+    """直した数・壊した数・合否（判定と同じ計算）。"""
+    return verdict(rows, [cand[q['id']] for q in rows], [base[q['id']] for q in rows])
 
 
 def main(argv=None):
@@ -218,8 +171,8 @@ def main(argv=None):
     ap.add_argument('--show', type=int, default=0)
     a = ap.parse_args(argv)
     if a.cmd == 'compare':
-        f, p = (read(os.path.join(a.path, n)) for n in ('fail.jsonl', 'pass.jsonl'))
-        print(json.dumps(compare(f, p, outputs(a.base, f + p), outputs(a.cand, f + p)), ensure_ascii=False, indent=1))
+        rows = read(os.path.join(a.path, 'all.jsonl'))
+        print(json.dumps(compare(rows, outputs(a.base, rows), outputs(a.cand, rows)), ensure_ascii=False, indent=1))
         return
     rows = read(a.path)
     if a.cmd == 'check':
@@ -243,6 +196,8 @@ def main(argv=None):
     os.makedirs(a.out_dir, exist_ok=True)
     write(os.path.join(a.out_dir, 'fail.jsonl'), wrong)
     write(os.path.join(a.out_dir, 'pass.jsonl'), right)
+    both = {q['id'] for q in wrong + right}
+    write(os.path.join(a.out_dir, 'all.jsonl'), [q for q in rows if q['id'] in both])  # 判定に渡すのはこれ（保管場所の eval_benchmark_new_main.jsonl）
     print(json.dumps({'fail': len(wrong), 'pass': len(right), 'fail_sha256': digest(wrong), 'pass_sha256': digest(right)}, indent=1))
 
 

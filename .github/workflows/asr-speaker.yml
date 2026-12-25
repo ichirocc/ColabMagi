@@ -1,0 +1,61 @@
+# 話す人が替わった所を見つける計算（asr/app_patches/for_app_speaker）を、スマホと同じ種類の CPU で試す。
+# 見るもの：試験、ONNX Runtime と同じ数になるか、1.5 秒の声 1 つと 10 秒の録音 1 つにかかる時間。
+name: 話す人の替わり目の計算を ARM で試す
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']
+    paths: ['asr/app_patches/for_app_speaker/*.patch', '.github/workflows/asr-speaker.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BASE: BASEREF
+  MODEL: https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx
+
+jobs:
+  arm:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: 当てて試験する
+        shell: bash
+        run: |
+          git clone -q --filter=blob:none --no-checkout https://github.com/ichirocc/MagiTranslator app && cd app
+          git sparse-checkout set --no-cone '/*' '!/models/personal/' && git checkout -q $BASE
+          git -c user.name=t -c user.email=t@t am -q ../asr/app_patches/for_app_speaker/000*.patch
+          cd rtranslator-native
+          cargo test --release speaker 2>&1 | grep -E "^test |FAILED|panicked|^error" -A3; test ${PIPESTATUS[0]} = 0
+          cargo test --release voice_model_ops 2>&1 | grep -E "^test |FAILED|panicked|^error" -A3; test ${PIPESTATUS[0]} = 0
+          cargo build -q --release --example speaker_check
+      - name: 数と時間を比べる
+        shell: bash
+        run: |
+          curl -sSfL -o m.onnx "$MODEL" && sha256sum m.onnx
+          pip install -q --break-system-packages numpy onnxruntime kaldi-native-fbank
+          python3 - <<'P'
+          import numpy as np, wave
+          r = np.random.default_rng(1); t = np.arange(160000) / 16000
+          x = sum(np.sin(2 * np.pi * f * k * t + r.random() * 6) / k for f in (118,) for k in range(1, 20)) * (np.sin(2 * np.pi * 3 * t) > -.3)
+          x[80000:] = (sum(np.sin(2 * np.pi * 215 * k * t) / k ** .5 for k in range(1, 16)) * (np.sin(2 * np.pi * 4 * t) > -.3))[80000:]
+          x = x / np.abs(x).max() * .4 + r.normal(size=len(x)) * .002
+          for name, y in (('ten.wav', x), ('one.wav', x[:24000])):
+              w = wave.open(name, 'wb'); w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000); w.writeframes((y * 32767).astype('<i2').tobytes()); w.close()
+          P
+          B=app/rtranslator-native/target/release/examples/speaker_check
+          $B voice m.onnx one.wav > rs.txt
+          python3 - <<'P'
+          import numpy as np, wave, time, onnxruntime as o, kaldi_native_fbank as k
+          w = wave.open('one.wav'); x = np.frombuffer(w.readframes(w.getnframes()), '<i2') / 32768
+          p = k.FbankOptions(); p.frame_opts.dither = 0; p.mel_opts.num_bins = 80; p.mel_opts.high_freq = -400; p.frame_opts.snip_edges = False
+          f = k.OnlineFbank(p); f.accept_waveform(16000, x.tolist()); f.input_finished()
+          a = np.array([f.get_frame(i) for i in range(f.num_frames_ready)], 'f4'); a -= a.mean(0)
+          for n in (1, 4):
+              q = o.SessionOptions(); q.intra_op_num_threads = n; s = o.InferenceSession('m.onnx', q)
+              for _ in range(3): t = time.time(); y = s.run(None, {'x': a[None]})[0][0]; t = time.time() - t
+              print('ONNX Runtime, threads', n, 'ms', round(t * 1000, 1))
+          b = np.loadtxt('rs.txt'); print('cos', float(y @ b / np.linalg.norm(y)))
+          P
+          for n in 1 2 4; do echo "threads $n"; printf 'ten.wav\nten.wav\none.wav\n' > l; RTRANSLATOR_THREADS=$n $B cuts m.onnx l; done

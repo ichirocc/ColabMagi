@@ -1,0 +1,458 @@
+From ec25411cdfc4898800597d3f0e42163fa899c338 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 10:37:41 +0000
+Subject: [PATCH] Native: where another person begins to speak (voice model
+ CAM++)
+
+src/speaker.rs compares the voice before and after each place of a recording
+and gives the places where it changes. Three operators the model needs
+(BatchNormalization, AveragePool, ReduceProd); the mel features of
+zipformer.rs are shared.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01RWR1fsRXEzEM3KutrkroTV
+---
+ rtranslator-native/examples/speaker_check.rs |  29 +++
+ rtranslator-native/src/lib.rs                |   1 +
+ rtranslator-native/src/onnx/ops2.rs          |  80 ++++++++
+ rtranslator-native/src/speaker.rs            | 198 +++++++++++++++++++
+ rtranslator-native/src/zipformer.rs          |  52 +++--
+ 5 files changed, 341 insertions(+), 19 deletions(-)
+ create mode 100644 rtranslator-native/examples/speaker_check.rs
+ create mode 100644 rtranslator-native/src/speaker.rs
+
+diff --git a/rtranslator-native/examples/speaker_check.rs b/rtranslator-native/examples/speaker_check.rs
+new file mode 100644
+index 00000000..ad5ef511
+--- /dev/null
++++ b/rtranslator-native/examples/speaker_check.rs
+@@ -0,0 +1,29 @@
++//! Developer check of the voice comparison (src/speaker.rs).
++//!
++//! speaker_check cuts MODEL LIST
++//!     The places where another voice begins in each WAV (16 kHz mono) named in LIST. Prints per file: FILE TAB LENGTH_MS
++//!     TAB the cuts in ms, commas between TAB MILLISECONDS.
++//! speaker_check voice MODEL WAV
++//!     The voice vector of the whole file, one number per line (to compare with ONNX Runtime).
++use rtranslator_native::speaker::Speaker;
++
++fn read_wav(path: &str) -> Vec<f32> {
++    let b = std::fs::read(path).expect(path);
++    b[44..].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect()
++}
++
++fn main() {
++    let a: Vec<String> = std::env::args().collect();
++    let s = Speaker::load(&a[2]).expect("the model");
++    if a[1] == "voice" {
++        for v in s.voice(&read_wav(&a[3])).expect("the voice") { println!("{v}"); }
++        return;
++    }
++    for f in std::fs::read_to_string(&a[3]).expect("the list").lines() {
++        let x = read_wav(f);
++        let t = std::time::Instant::now();
++        let cuts = s.cuts(&x).expect("the cuts");
++        let ms: Vec<String> = cuts.iter().map(|c| (c / 16).to_string()).collect();
++        println!("{f}\t{}\t{}\t{}", x.len() / 16, ms.join(","), t.elapsed().as_millis());
++    }
++}
+diff --git a/rtranslator-native/src/lib.rs b/rtranslator-native/src/lib.rs
+index 5ec31b61..6de69aa0 100644
+--- a/rtranslator-native/src/lib.rs
++++ b/rtranslator-native/src/lib.rs
+@@ -40,5 +40,6 @@ pub mod char_model;
+ pub mod sound_reader;
+ pub mod sentence_repair;
+ pub mod zipformer;
++pub mod speaker;
+ pub mod nnapi;
+ pub mod log;
+diff --git a/rtranslator-native/src/onnx/ops2.rs b/rtranslator-native/src/onnx/ops2.rs
+index 6a451741..63a25b84 100644
+--- a/rtranslator-native/src/onnx/ops2.rs
++++ b/rtranslator-native/src/onnx/ops2.rs
+@@ -578,6 +578,64 @@ mod fast_gelu_tests {
+     }
+ }
+ 
++/// BatchNormalization with the learnt mean and variance (inference): (x - mean) / sqrt(var + epsilon) * scale + bias
++fn batch_norm(node: &Node, ins: &[Option<&Tensor>]) -> R {
++    let a = get(ins, 0)?;
++    if node.attr_i("training_mode", 0) != 0 || a.shape.len() < 2 { return Err("BatchNormalization: inference on [N, C, ...] only".into()); }
++    let c = a.shape[1];
++    let p: Vec<&[f32]> = (1..5).map(|i| get(ins, i)?.as_f32()).collect::<Result<_, _>>()?;
++    if p.iter().any(|v| v.len() != c) { return Err("BatchNormalization: channel mismatch".into()); }
++    let eps = node.attr_f("epsilon", 1e-5);
++    let one: usize = a.shape[2..].iter().product();
++    let mut out = a.as_f32()?.to_vec();
++    if one == 0 { return Ok(vec![Tensor::f32(a.shape.clone(), out)]); }
++    super::par::for_rows(&mut out, one, |i, row| {
++        let i = i % c;
++        let k = p[0][i] / (p[3][i] + eps).sqrt();
++        let b = p[1][i] - p[2][i] * k;
++        for v in row { *v = *v * k + b; }
++    });
++    Ok(vec![Tensor::f32(a.shape.clone(), out)])
++}
++
++/// AveragePool over the last axis of [N, C, L] without padding; with ceil_mode the last window may reach over the end,
++/// and only the places that exist are counted
++fn average_pool(node: &Node, ins: &[Option<&Tensor>]) -> R {
++    let a = get(ins, 0)?;
++    let kernel = node.attr_ints("kernel_shape").unwrap_or(&[]);
++    if a.shape.len() != 3 || kernel.len() != 1 || node.attr_ints("pads").is_some_and(|p| p.iter().any(|&v| v != 0)) {
++        return Err("AveragePool: only one axis without padding is supported".into());
++    }
++    let (l, k, s) = (a.shape[2], kernel[0] as usize, node.attr_ints("strides").map_or(1, |v| v[0] as usize));
++    if k == 0 || s == 0 || l == 0 { return Err("AveragePool: nothing to pool".into()); }
++    let room = l.saturating_sub(k);
++    let n = match node.attr_i("ceil_mode", 0) {
++        0 if l < k => return Err("AveragePool: the input is shorter than the kernel".into()),
++        0 => room / s + 1,
++        _ => (room.div_ceil(s) + 1).min(l.div_ceil(s)), // no window begins behind the end
++    };
++    let mut out = Vec::with_capacity(a.shape[0] * a.shape[1] * n);
++    for row in a.as_f32()?.chunks_exact(l) {
++        out.extend((0..n).map(|i| {
++            let w = &row[i * s..(i * s + k).min(l)];
++            w.iter().sum::<f32>() / w.len() as f32
++        }));
++    }
++    Ok(vec![Tensor::f32(vec![a.shape[0], a.shape[1], n], out)])
++}
++
++/// ReduceProd over all axes (the size of a shape in this model)
++fn reduce_prod(node: &Node, ins: &[Option<&Tensor>]) -> R {
++    let a = get(ins, 0)?;
++    if ins.get(1).copied().flatten().is_some() || node.attr_ints("axes").is_some() { return Err("ReduceProd: only over all axes".into()); }
++    let shape = if node.attr_i("keepdims", 1) != 0 { vec![1; a.shape.len()] } else { vec![] };
++    Ok(vec![match &a.data {
++        Data::F32(v) => Tensor::f32(shape, vec![v.iter().product()]),
++        Data::I64(v) => Tensor::i64(shape, vec![v.iter().product()]),
++        _ => return Err("ReduceProd: unsupported type".into()),
++    }])
++}
++
+ /// Dispatch for the operators of this module (None = not handled here).
+ pub fn run(node: &Node, ins: &[Option<&Tensor>]) -> Option<R> {
+     let r = match (node.domain.as_str(), node.op_type.as_str()) {
+@@ -602,6 +660,10 @@ pub fn run(node: &Node, ins: &[Option<&Tensor>]) -> Option<R> {
+         ("" | "ai.onnx", "Sign") => unary(ins, |v| if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { v }),
+         ("" | "ai.onnx", "ReduceSum") => reduce_sum(node, ins),
+         ("" | "ai.onnx", "GatherElements") => gather_elements(node, ins),
++        // the voice model CAM++ (3D-Speaker export)
++        ("" | "ai.onnx", "BatchNormalization") => batch_norm(node, ins),
++        ("" | "ai.onnx", "AveragePool") => average_pool(node, ins),
++        ("" | "ai.onnx", "ReduceProd") => reduce_prod(node, ins),
+         ("" | "ai.onnx", "SimplifiedLayerNormalization") => simplified_layer_norm(node, ins),
+         ("com.microsoft", "SkipSimplifiedLayerNormalization") => skip_simplified_layer_norm(node, ins),
+         ("com.microsoft", "FastGelu") => fast_gelu(ins),
+@@ -650,4 +712,22 @@ mod zipformer_tests {
+         assert_eq!(&y.as_f32().unwrap()[..3], &[-1.0, 0.0, 1.0]);
+         assert!(y.as_f32().unwrap()[3].is_nan());
+     }
++
++    #[test]
++    fn voice_model_ops() {
++        let x = Tensor::f32(vec![1, 2, 5], (0..10).map(|v| v as f32).collect());
++        let v = |a: [f32; 2]| Tensor::f32(vec![2], a.to_vec());
++        let y = go("BatchNormalization", &[], &[&x, &v([2., 1.]), &v([1., 0.]), &v([1., 5.]), &v([4., 1.])]);
++        let want = [0., 1., 2., 3., 4., 0., 1., 2., 3., 4.];
++        assert!(y.as_f32().unwrap().iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-4), "{y:?}");
++        let pool = |ceil: i64| {
++            let ints = |k: &str, v: i64| (k.to_string(), Attr::Ints(vec![v]));
++            let n = Node { name: "p".into(), op_type: "AveragePool".into(), domain: String::new(), inputs: vec![], outputs: vec![],
++                           attrs: [ints("kernel_shape", 2), ints("strides", 2), ("ceil_mode".to_string(), Attr::Int(ceil))].into(), const_inputs: vec![] };
++            run(&n, &[Some(&x)]).unwrap().unwrap().remove(0)
++        };
++        assert_eq!(pool(1), Tensor::f32(vec![1, 2, 3], vec![0.5, 2.5, 4., 5.5, 7.5, 9.]));
++        assert_eq!(pool(0), Tensor::f32(vec![1, 2, 2], vec![0.5, 2.5, 5.5, 7.5]));
++        assert_eq!(go("ReduceProd", &[("keepdims", 0)], &[&Tensor::i64(vec![3], vec![2, 3, 4])]), Tensor::i64(vec![], vec![24]));
++    }
+ }
+diff --git a/rtranslator-native/src/speaker.rs b/rtranslator-native/src/speaker.rs
+new file mode 100644
+index 00000000..2f74ac57
+--- /dev/null
++++ b/rtranslator-native/src/speaker.rs
+@@ -0,0 +1,198 @@
++//! Where another person begins to speak in a recording. A group's talk comes as one recording when the next person
++//! answers before the microphone has heard its end of silence; cut here, each person's words are recognised (and
++//! translated, and their language told) on their own.
++//!
++//! The voice model is CAM++ (3D-Speaker, iic/speech_campplus_sv_zh_en_16k-common_advanced, Apache-2.0): a vector of 192
++//! numbers for a stretch of sound, near to each other for the same voice. The vectors live only while one recording is
++//! looked at: nothing about a voice is kept, compared with an earlier recording or given a name.
++//!
++//! 1. The voice of every 1.5 s, twice a second. Where the voice before a place and the one after it differ, a cut.
++//! 2. Neighbouring pieces of a like voice are joined again, and pieces too short to tell.
++//! 3. Each cut left moves to the quiet place near it where the voices right before and right after differ most.
++//!
++//! Two people at once are not told apart, and answers under 1.5 s stay with their neighbour. The numbers below were
++//! chosen on six real meetings (AMI, one far microphone) and checked on six others: docs/CONSULT.md.
++
++use crate::onnx::tensor::Tensor;
++use crate::onnx::Session;
++use crate::zipformer::Fbank;
++use std::collections::HashMap;
++
++/// all lengths are counted in frames of 32 ms
++const FRAME: usize = 512;
++/// a voice window (1.5 s) and the step to the next one (0.5 s)
++const WINDOW: usize = 47;
++const STEP: usize = 16;
++/// steps to each side among which the least alike place is taken (1 s), and the least distance of two cuts
++const NEAR: usize = 2;
++/// under this likeness a place is a cut at first
++const DIFFERENT: f32 = 0.4;
++/// from this likeness on neighbouring pieces are one voice
++const SAME: f32 = 0.25;
++/// speech a piece must have to stand alone (1.5 s)
++const LEAST_SPEECH: usize = 47;
++/// how far a cut may move, and how much sound beside it is compared (2.9 s, 2 s)
++const REACH: usize = 90;
++const BESIDE: usize = 62;
++/// a voice needs this much sound to be told (0.5 s)
++const LEAST_VOICE: usize = 16;
++/// a quiet place: this many frames under QUIET times the usual level of the speech
++const QUIET_FRAMES: usize = 3;
++const QUIET: f32 = 0.12;
++/// sound a cut leaves on each side at least (0.5 s)
++const EDGE: usize = 16;
++
++pub struct Speaker { model: Session, fbank: Fbank }
++
++type Voice = Vec<f32>;
++
++fn dot(a: &[f32], b: &[f32]) -> f32 { a.iter().zip(b).map(|(x, y)| x * y).sum() }
++
++fn unit(mut v: Voice) -> Voice {
++    let n = dot(&v, &v).sqrt().max(1e-9);
++    for x in &mut v { *x /= n; }
++    v
++}
++
++fn mean<'a>(voices: impl IntoIterator<Item = &'a Voice>) -> Voice {
++    let mut sum = Vec::new();
++    for v in voices {
++        if sum.is_empty() { sum = vec![0.0; v.len()]; }
++        for (s, x) in sum.iter_mut().zip(v) { *s += x; }
++    }
++    unit(sum)
++}
++
++/// the voice of the frames from..to, out of the windows inside them; of a shorter piece, the window around its middle
++fn voice_of(windows: &[Voice], from: usize, to: usize) -> Voice {
++    let inside = |i: &usize| i * STEP + 4 >= from && i * STEP + WINDOW <= to + 4;
++    let v: Vec<&Voice> = (0..windows.len()).filter(inside).map(|i| &windows[i]).collect();
++    if !v.is_empty() { return mean(v); }
++    let middle = ((from + to) / 2).saturating_sub(WINDOW / 2);
++    windows[((middle + STEP / 2) / STEP).min(windows.len() - 1)].clone()
++}
++
++/// step 1: the places where the voice changes, the least alike one near by
++fn changes(windows: &[Voice]) -> Vec<usize> {
++    let n = windows.len();
++    let alike: Vec<f32> = (0..n).map(|k| match k.checked_sub(WINDOW / STEP) {
++        None => 1.0,
++        Some(l) => dot(&windows[l], &windows[k]),
++    }).collect();
++    let mut cuts: Vec<usize> = Vec::new();
++    for k in 0..n {
++        let near = &alike[k.saturating_sub(NEAR)..(k + NEAR + 1).min(n)];
++        if alike[k] < DIFFERENT && near.iter().all(|&v| v >= alike[k]) && cuts.last().is_none_or(|&c| k * STEP >= c + NEAR * STEP) { cuts.push(k * STEP); }
++    }
++    cuts
++}
++
++/// step 2: `cuts` without those between pieces of one voice or beside a piece with too little speech
++fn joined(windows: &[Voice], cuts: Vec<usize>, speech: &[bool]) -> Vec<usize> {
++    let mut at: Vec<usize> = std::iter::once(0).chain(cuts).chain([speech.len()]).collect();
++    at.dedup();
++    while at.len() > 2 {
++        let voices: Vec<Voice> = at.windows(2).map(|p| voice_of(windows, p[0], p[1])).collect();
++        let alike: Vec<f32> = voices.windows(2).map(|p| dot(&p[0], &p[1])).collect();
++        let most = (0..alike.len()).fold(0, |b, i| if alike[i] > alike[b] { i } else { b });
++        let mut out = most;
++        if alike[most] < SAME {
++            let said: Vec<usize> = at.windows(2).map(|p| speech[p[0]..p[1]].iter().filter(|&&s| s).count()).collect();
++            let short = (0..said.len()).fold(0, |b, i| if said[i] < said[b] { i } else { b });
++            if said[short] >= LEAST_SPEECH { break; }
++            // with the neighbour whose voice is nearer
++            out = if short == 0 { 0 } else if short == said.len() - 1 || alike[short - 1] >= alike[short] { short - 1 } else { short };
++        }
++        at.remove(out + 1);
++    }
++    at[1..at.len() - 1].to_vec()
++}
++
++impl Speaker {
++    pub fn load(path: &str) -> Result<Speaker, String> { Ok(Speaker { model: Session::load(path)?, fbank: Fbank::default() }) }
++
++    /// the voice in the sound, as a vector of length 1
++    pub fn voice(&self, pcm: &[f32]) -> Result<Voice, String> {
++        let (mut x, frames) = self.fbank.features(pcm);
++        if frames == 0 { return Err("no sound".into()); }
++        let bins = x.len() / frames;
++        for b in 0..bins {
++            let m = x[b..].iter().step_by(bins).sum::<f32>() / frames as f32;
++            for v in x[b..].iter_mut().step_by(bins) { *v -= m; }
++        }
++        let input = self.model.input_names().first().ok_or("the model has no input")?.clone();
++        let out = self.model.run(HashMap::from([(input, Tensor::f32(vec![1, frames, bins], x))]))?;
++        Ok(unit(out.first().ok_or("the model has no output")?.as_f32()?.to_vec()))
++    }
++
++    /// The places (samples) where another voice begins; empty for one voice, and for sound too short for two.
++    pub fn cuts(&self, pcm: &[f32]) -> Result<Vec<usize>, String> {
++        let frames = pcm.len() / FRAME;
++        if frames < 2 * WINDOW { return Ok(vec![]); }
++        let level: Vec<f32> = pcm.chunks_exact(FRAME).map(|f| (dot(f, f) / FRAME as f32).sqrt()).collect();
++        let mut sorted = level.clone();
++        sorted.sort_by(f32::total_cmp);
++        let quiet = sorted[frames * 7 / 10] * QUIET; // the middle of the louder 60% = the usual level of the speech
++        let speech: Vec<bool> = level.iter().map(|&l| l >= quiet).collect();
++        let windows = (0..=frames - WINDOW).step_by(STEP).map(|k| self.voice(&pcm[k * FRAME..(k + WINDOW) * FRAME])).collect::<Result<Vec<_>, _>>()?;
++        let mut at = vec![0];
++        at.extend(joined(&windows, changes(&windows), &speech));
++        at.push(frames);
++        for i in 1..at.len() - 1 { at[i] = self.place(pcm, &windows, &speech, at[i - 1], at[i], at[i + 1])?; }
++        Ok(at[1..at.len() - 1].iter().map(|f| f * FRAME).collect())
++    }
++
++    /// step 3: the cut `b` between the voices of a..b and b..c, moved to the middle of a quiet place
++    fn place(&self, pcm: &[f32], windows: &[Voice], speech: &[bool], a: usize, b: usize, c: usize) -> Result<usize, String> {
++        let (low, high) = ((a + EDGE).max(b.saturating_sub(REACH)), c.saturating_sub(EDGE).min(b + REACH));
++        // the two voices, away from the doubtful place
++        let first = voice_of(windows, a, (a + WINDOW).max(b.saturating_sub(25)));
++        let second = voice_of(windows, if c - b > WINDOW + 25 { b + 25 } else { b }, c);
++        let mut best: Option<(f32, usize)> = None;
++        let mut t = low;
++        while t < high {
++            if speech[t] { t += 1; continue; }
++            let from = t;
++            while t < high && !speech[t] { t += 1; }
++            let (before, after) = (from.saturating_sub(BESIDE).max(a), (t + BESIDE).min(c));
++            if t - from < QUIET_FRAMES || from - before < LEAST_VOICE || after - t < LEAST_VOICE { continue; }
++            let (l, r) = (self.voice(&pcm[before * FRAME..from * FRAME])?, self.voice(&pcm[t * FRAME..after * FRAME])?);
++            let score = dot(&l, &r) + 0.5 * (dot(&l, &second) + dot(&r, &first) - dot(&l, &first) - dot(&r, &second));
++            if best.is_none_or(|(s, _)| score < s) { best = Some((score, (from + t) / 2)); }
++        }
++        Ok(best.map_or(b, |(_, p)| p))
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// windows of a recording whose voice is `who(frame)` (0 = one direction, 1 = another), as the model would give them
++    fn heard(frames: usize, who: impl Fn(usize) -> usize) -> Vec<Voice> {
++        (0..=frames - WINDOW).step_by(STEP).map(|k| {
++            let ones = (k..k + WINDOW).filter(|&f| who(f) == 1).count() as f32 / WINDOW as f32;
++            unit(vec![1.0 - ones, ones, 0.1])
++        }).collect()
++    }
++
++    #[test]
++    fn a_change_of_voice_is_found_and_one_voice_is_left_whole() {
++        let two = heard(400, |f| (f >= 200) as usize);
++        let cuts = joined(&two, changes(&two), &[true; 400]);
++        assert_eq!(cuts.len(), 1);
++        assert!(cuts[0].abs_diff(200) <= STEP, "{cuts:?}");
++        let one = heard(400, |_| 0);
++        assert!(joined(&one, changes(&one), &[true; 400]).is_empty());
++    }
++
++    #[test]
++    fn a_short_answer_stays_with_a_neighbour_and_like_pieces_are_joined() {
++        let one = heard(400, |_| 0);
++        assert!(joined(&one, vec![100, 200, 300], &[true; 400]).is_empty());
++        let two = heard(400, |f| (f >= 200) as usize);
++        let mut speech = [true; 400];
++        speech[230..].fill(false); // the second person says less than 1.5 s
++        assert!(joined(&two, vec![200], &speech).is_empty());
++    }
++}
+diff --git a/rtranslator-native/src/zipformer.rs b/rtranslator-native/src/zipformer.rs
+index e9506981..bb14b444 100644
+--- a/rtranslator-native/src/zipformer.rs
++++ b/rtranslator-native/src/zipformer.rs
+@@ -29,6 +29,11 @@ pub struct Zipformer {
+     pub decoder: Session,
+     pub joiner: Session,
+     pub vocab: Vec<String>,
++    fbank: Fbank,
++}
++
++/// Kaldi's log-mel features (povey window, snip_edges = false), as sherpa-onnx computes them for its models
++pub struct Fbank {
+     window: Vec<f64>,
+     /// per mel band: the first FFT bin and the weights from there
+     mel: Vec<(usize, Vec<f64>)>,
+@@ -112,27 +117,13 @@ pub fn voice(pcm: &[f32]) -> f64 {
+     13.5 * clear + 0.05 * above - 2.4 * pitch - 5.7 * mean(&|f| f[3]) - if best.len() > 25 { 5.7 } else { 0.0 } - 8.2
+ }
+ 
+-impl Zipformer {
+-    /// `prefix`: what the names of the four files in `dir` start with (VietASR_encoder.int8.onnx: "VietASR_")
+-    pub fn load(dir: &str, prefix: &str) -> Result<Zipformer, String> {
+-        let path = |f: &str| std::path::Path::new(dir).join(format!("{prefix}{f}")).to_string_lossy().into_owned();
+-        let tokens = std::fs::read_to_string(path("tokens.txt")).map_err(|e| format!("tokens.txt: {e}"))?;
+-        let mut vocab = Vec::new();
+-        for (i, line) in tokens.lines().enumerate() {
+-            let (piece, id) = line.rsplit_once(' ').ok_or_else(|| format!("tokens.txt line {}: no number", i + 1))?;
+-            if id.trim().parse() != Ok(i) { return Err(format!("tokens.txt line {}: number {id}", i + 1)); }
+-            vocab.push(piece.to_string());
+-        }
+-        Ok(Zipformer {
+-            encoder: Session::load_packed(&path("encoder.int8.onnx"), 1)?,
+-            decoder: Session::load_with_level(&path("decoder.int8.onnx"), 1)?,
+-            joiner: Session::load_with_level(&path("joiner.int8.onnx"), 1)?,
+-            vocab,
+-            window: (0..WINDOW).map(|i| (0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / (WINDOW - 1) as f64).cos()).powf(0.85)).collect(),
+-            mel: mel_bands(),
+-        })
++impl Default for Fbank {
++    fn default() -> Fbank {
++        Fbank { window: (0..WINDOW).map(|i| (0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / (WINDOW - 1) as f64).cos()).powf(0.85)).collect(), mel: mel_bands() }
+     }
++}
+ 
++impl Fbank {
+     /// log-mel features [frames][80] flat: one frame per 10 ms, the sound mirrored at both ends (Kaldi's snip_edges = false)
+     pub fn features(&self, pcm: &[f32]) -> (Vec<f32>, usize) {
+         let n = pcm.len();
+@@ -157,6 +148,29 @@ impl Zipformer {
+         });
+         (out, frames)
+     }
++}
++
++impl Zipformer {
++    /// `prefix`: what the names of the four files in `dir` start with (VietASR_encoder.int8.onnx: "VietASR_")
++    pub fn load(dir: &str, prefix: &str) -> Result<Zipformer, String> {
++        let path = |f: &str| std::path::Path::new(dir).join(format!("{prefix}{f}")).to_string_lossy().into_owned();
++        let tokens = std::fs::read_to_string(path("tokens.txt")).map_err(|e| format!("tokens.txt: {e}"))?;
++        let mut vocab = Vec::new();
++        for (i, line) in tokens.lines().enumerate() {
++            let (piece, id) = line.rsplit_once(' ').ok_or_else(|| format!("tokens.txt line {}: no number", i + 1))?;
++            if id.trim().parse() != Ok(i) { return Err(format!("tokens.txt line {}: number {id}", i + 1)); }
++            vocab.push(piece.to_string());
++        }
++        Ok(Zipformer {
++            encoder: Session::load_packed(&path("encoder.int8.onnx"), 1)?,
++            decoder: Session::load_with_level(&path("decoder.int8.onnx"), 1)?,
++            joiner: Session::load_with_level(&path("joiner.int8.onnx"), 1)?,
++            vocab,
++            fbank: Fbank::default(),
++        })
++    }
++
++    pub fn features(&self, pcm: &[f32]) -> (Vec<f32>, usize) { self.fbank.features(pcm) }
+ 
+     /// the encoder output [frames][d] flat, and d
+     pub fn encode(&self, feats: Vec<f32>, frames: usize) -> Result<(Vec<f32>, usize), String> {
+-- 
+2.43.0
+

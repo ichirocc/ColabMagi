@@ -22,6 +22,9 @@ less は、何も書かない（blank）の点数から引く数。採用した�
   3 回目（12-26 から。話し声の正解文を良くした s3v・s3w・s3x）: いまのモデルも、学習なしの候補の所も、第 2 版にする。条件は 2 回目と同じ。合計には、
     うしろで人が話している中の読み上げ（behind。会話の録音の 4 人の声を、読み上げの声より 5 dB 小さく重ねたもの）の語の誤りを、半分の重みで足す。
     「確かに良くなった」「確かに悪くはなっていない」も、会話・数の言い方・behind の 3 つで見る。
+  4 回目（12-26 夜。第 2 版と s3x の間も混ぜる）: 3 回目では、会話が良くなるのに、用語が 1 点より多く落ちて使えなかった。用語の問題が 258 語しかなく、数語の
+    違いで決まっていたので、介護の文は、混ぜ方を選ぶのにまだ使っていない「確かめる側」も足して数える。選んだものは、確かめる側だけで見ても、用語が 1 点より多く落ちて
+    いないこと。ほかの条件は 3 回目と同じ。
   日本語の声を 10% まで許すのは、アプリでこのモデルが日本語の声を聞くのは、日本語のモデルの点数が低い 0〜5% の区間だけだから（最後は asr/lang_app.py で確かめる）。
 x と less は「探す側」の音だけで選ぶ。記録に出すのは数字だけ（文は出さない）。
 """
@@ -64,12 +67,12 @@ def blend(a: str, b: str, x: float, out: str) -> None:
 
 
 def entries(data: str, rl: str, say: str = '') -> dict:
-    """{セット: 探す側の目録}。数の言い方だけは、確かめる側も。"""
+    """{セット: 探す側の目録}。数の言い方と介護の文は、確かめる側も。"""
     from asr import asr_model as am
     out = {}
     for name in SETS:
         es = am.read_manifest(f'{data}/manifests/{name}.jsonl') or am.read_manifest(f'{rl}/manifests/{name}.jsonl', root=f'{rl}/shards')
-        out[name] = es[::2] if name == 'eval_silence' else [e for e in es if e.get('side', 'explore') == 'explore']  # 無音は側が無いので偶数番
+        out[name] = es[::2] if name == 'eval_silence' else es if name == 'eval_care2' else [e for e in es if e.get('side', 'explore') == 'explore']  # 無音は側が無いので偶数番
         if not out[name]:
             raise SystemExit(f'{name} の目録がありません')
     if say:
@@ -145,7 +148,7 @@ def measure(recog, data: str, rl: str, say: str, limit: int = 0) -> list[list[di
                 hits = [y for _, y in textnorm.term_hits_v2(e['text'], h)] if name == 'eval_care2' else []
                 same = ne_count.numbers(h) == ne_count.numbers(e['text']) if name == SAY else got == want
                 rows[q].append({'set': name, 'i': i, 'd': d, 'n': n, 'wrote': int(bool(h)), 'exact': int(same), 'terms': [sum(hits), len(hits)],
-                                **({'side': e['side']} if name == SAY else {})})
+                                **({'side': e['side']} if name in (SAY, 'eval_care2') else {})})
     return rows
 
 
@@ -184,9 +187,9 @@ def measure_real(recog, ev: str, limit: int = 0) -> list[list[dict]]:
 
 
 def table(rows: list[dict], side: str = 'explore') -> dict:
-    """side は本物の声と数の言い方だけに効く（ほかは、もともと探す側だけを測る）。"""
+    """side は本物の声と数の言い方に効く（ほかは、もともと探す側だけを測る）。介護の文は、explore なら両方の側の合計、confirm なら確かめる側だけ。"""
     by = {s: [r for r in rows if r['set'] == s and r.get('side', side) == side] for s in SETS + REAL + [BEHIND, SAY]}
-    care = by['eval_care2']
+    care = by['eval_care2'] = [r for r in rows if r['set'] == 'eval_care2' and (side == 'explore' or r.get('side', side) == side)]
 
     def rate(name: str, k: str) -> float:
         return 100 * sum(r[k] for r in by[name]) / max(1, len(by[name]))
@@ -211,7 +214,7 @@ def diff(rows: list[dict], ref: list[dict], name: str = 'eval_explore', side: st
 
 
 def pick(now: list[dict], spare: list[dict], res: dict):
-    """res = {名前: 1 本ごとの数字}。使うものの名前を返す（決め方は上の説明の 3 回目）。None = spare（2 回目は学習なしの候補、3 回目は第 2 版）のまま。"""
+    """res = {名前: 1 本ごとの数字}。使うものの名前を返す（決め方は上の説明の 4 回目）。None = spare（2 回目は学習なしの候補、3 回目からは第 2 版）のまま。"""
     base, ok = table(now), []
     for k, rows in res.items():
         t = table(rows)
@@ -221,6 +224,8 @@ def pick(now: list[dict], spare: list[dict], res: dict):
     if not ok:
         return None
     best = min(ok)[1]
+    if table(res[best], 'confirm')['terms'] < table(now, 'confirm')['terms'] - 1:
+        return None
     ds = [diff(res[best], spare, n, 'confirm') for n in ('talk', BEHIND, SAY)]
     gain = [(-hi, -lo) for _, lo, hi in ds[:2]] + [ds[2][1:]]                    # どれも、上がるほど良い差にした 95% の幅
     return best if any(lo > 0 for lo, _ in gain) and all(hi >= 0 for _, hi in gain) else None
@@ -271,6 +276,7 @@ def main() -> None:
     rest = {k: v for k, v in res.items() if k not in (now, spare)}
     k = pick(res[now], res[spare], rest) or spare
     print('使うもの:', k)
+    print(f'確かめる側の用語: {now} {table(res[now], "confirm")["terms"]:.1f}% → {table(res[k], "confirm")["terms"]:.1f}%')
     for ref in dict.fromkeys((now, spare)):
         for name in ('talk', 'read', BEHIND, SAY) if ref != k else ():
             d, lo, hi = diff(res[k], res[ref], name, 'confirm')

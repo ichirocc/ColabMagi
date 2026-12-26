@@ -290,6 +290,17 @@ def test_mix_weights_and_pick():
     assert pick(a=rows(31, behind=20)) == 'a' and pick(a=rows(25, behind=31)) is None       # うしろで人が話す所だけ良くなるのも良い。そこが悪くなるものは使わない
     assert pick(a=rows(29, behind=26), b=rows(28, behind=30)) == 'a'                        # うしろで人が話す所の誤りは、合計に半分の重みで入る
 
+    def care(rs, explore, confirm):
+        """介護の文を、両方の側 100 本ずつに置きかえる。"""
+        zero = {'set': 'eval_care2', 'd': 1, 'n': 20, 'wrote': 1, 'exact': 0}
+        return [r for r in rs if r['set'] != 'eval_care2'] + [{**zero, 'i': i, 'side': s, 'terms': [int(i % 100 < k), 1]}
+                                                             for s, k, at in (('explore', explore, 0), ('confirm', confirm, 100)) for i in range(at, at + 100)]
+    base = care(now, 90, 90)
+    assert mx.table(care(now, 88, 92))['terms'] == 90 and mx.table(care(now, 88, 92), 'confirm')['terms'] == 92
+    pick2 = lambda a: mx.pick(base, care(spare, 90, 90), {'a': a})  # noqa: E731
+    assert pick2(care(rows(25), 88, 91)) == 'a' and pick2(care(rows(25), 87, 90)) is None   # 両方の側を足して、1 点まで
+    assert pick2(care(rows(25), 95, 88)) is None                                            # 確かめる側だけで見ても、1 点まで
+
 
 def test_people_behind_the_reader():
     """読み上げのうしろに重ねる 4 人の声は、決めた差だけ小さく、同じ番号なら毎回同じ（モデルどうしを同じ音で比べるため）。"""

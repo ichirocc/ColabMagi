@@ -1,9 +1,9 @@
 before_s3a trained_s3n 1.0 1
 before_s3a trained_s3n 1.0 1
-before_s3a before_s3w 1.0 0 1 2
-before_s3a before_s3w 0.8 0 1 2
-before_s3a before_s3x 1.0 0 1 2
-before_s3a before_s3x 0.8 0 1 2
-before_s3a model 1.0 0 1 2
-before_s3a model 0.8 0 1 2
-3 回目（12-26）: 選び直した正解文で学んだ 3 つを、いまの v2（1・2 行目）と比べる。決まりは、測る前に決めたもの（c019c8f）。前の版の重みは「before_次の段」という名前になるので、before_s3w = s3v、before_s3x = s3w、model = s3x
+before_s3a model 0.8 1
+trained_s3n model 0.25 1
+trained_s3n model 0.5 1 2
+trained_s3n model 0.75 1 2
+trained_s3n before_s3w 0.5 1 2
+before_s3a model 0.6 1 2
+4 回目（12-26 夜）: 第 2 版（1・2 行目）と s3x（model）、s3v（before_s3w）の間を混ぜて、用語を減らさずに会話を良くする。介護の文は確かめる側も足す。決まりは、測る前に asr/mix_eval.py の 4 回目に書いた

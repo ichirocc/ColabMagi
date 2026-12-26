@@ -37,7 +37,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5]
+        shard: [6, 7, 8, 9, 10, 11]      # 3 回目（12-27）: 決め方を選ぶのに使っていない音で確かめる（0〜5 は、選ぶのに使った）
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

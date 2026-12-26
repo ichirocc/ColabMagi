@@ -22,7 +22,11 @@ def test_sure_japanese_is_never_heard_again():
 def test_a_vietnamese_sound_is_heard_again():
     sure = part(ja_sure=True, ja_score=-0.1)
     assert by_sound(sure | {'sounds': 0.5}) == ('vi', 'vi', 800)
-    assert by_sound(sure | {'sounds': -0.5}) == ('ja', 'ja', 500)
+    assert by_sound(sure | {'sounds': 0.5, 'vi_words': 1, 'vi_score': -0.6}) == ('vi', 'vi', 800)      # 響きが確かなら 1 語でよい
+    assert by_sound(sure | {'sounds': -1}) == ('vi', 'vi', 800)                  # 近いだけなら、はっきりした文のときだけ
+    assert by_sound(sure | {'sounds': -1, 'vi_words': 2}) == ('ja', 'ja', 800)
+    assert by_sound(sure | {'sounds': -4}) == ('ja', 'ja', 500)
+    assert by_sound(part(ja_chars=0, vi_words=2, sounds=4)) == decide(part(ja_chars=0, vi_words=2), *LINE)      # 声の無い音は、今までどおり
     assert by_sound(sure | {'sounds': float('nan')}) == ('ja', 'ja', 500)         # 判定の無い版のモデル: 今までどおり
 
 

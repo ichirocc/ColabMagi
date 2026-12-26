@@ -38,6 +38,7 @@ SHARE = {'conv': 2, 'read': 2, 'quiet': 2, 'home0': 2, 'cafe0': 2}      # 日本
 MACHINES = 6
 SURE = -0.3                                                             # アプリの決まり（ParakeetJa.FIRST_DUAL_MIN_SCORE）
 APP = (SURE, -0.3, 3)                                                   # いまのアプリの線（VietAsr.TAKE_FROM・TAKE_WORDS）
+NEAR = -3                                                                # ParakeetJa.NEAR_VIETNAMESE
 WRONG = ('wrong', 'marks', 'tone', 'missing', 'extra')
 
 
@@ -68,8 +69,8 @@ def prep(shard: str, out: str, ev: str):
             add('frag', r['id'], max((x[a:a + m] for a in rng.integers(0, max(1, len(x) - m), 5)), key=lambda y: float(np.mean(y ** 2))))      # 声の無い所を避ける
             if zlib.crc32(r['id'].encode()) % 3 == 0:
                 add('loud', r['id'], mix(x, fit(sf.read(pick.choice(noises), dtype='float32')[0], len(x), pick), 5), r['ref'])
-    use = [e for e in clips if 'ja_' + e['set'] in (*JA_SETS, *NO_SETS) and zlib.crc32(e['wav'].encode()) % SHARE.get(e['set'], 1) == 0]
-    for j, e in list(enumerate(use))[k::MACHINES]:
+    use = [e for e in clips if 'ja_' + e['set'] in (*JA_SETS, *NO_SETS) and zlib.crc32(e['wav'].encode()) % SHARE.get(e['set'], 1) == k // MACHINES % SHARE.get(e['set'], 1)]
+    for j, e in list(enumerate(use))[k % MACHINES::MACHINES]:
         add('ja_' + e['set'], str(j), sf.read(f"{ev}/{e['wav']}", dtype='float32')[0])
     json.dump(rows, open(out + '/list.json', 'w', encoding='utf-8'), ensure_ascii=False)
     random.Random(k).shuffle(rows)                                       # 時間切れになっても、どの組も同じ割合で測れるように
@@ -155,8 +156,14 @@ def decide(r: dict, ask: float | None = None, take: float = 0.0, words: int = 1)
 
 
 def by_sound(r: dict) -> tuple[str, str, int]:
-    """いまのアプリの決め方に、声の響きの判定を足したもの。"""
-    return decide(r | {'ja_sure': r['ja_sure'] and not r['sounds'] > 0}, *APP)
+    """いまのアプリの決め方に、声の響きの判定を足したもの（Recognizer.parakeetFirstInDual）。響きがベトナム語なら、VietASR の 1 語でベトナム語と決める。
+    それに近いだけなら、確かな日本語の文より、はっきりしたベトナム語の文（APP の線）を取る。"""
+    if r['ja_chars'] and r['sounds'] > 0:
+        return ('vi', 'vi', r['ms'][0] + r['ms'][1]) if r['vi_words'] else decide(r | {'ja_sure': False}, *APP)
+    if r['ja_sure'] and r['sounds'] > NEAR:
+        clear = r['vi_words'] >= APP[2] and r['vi_score'] >= APP[1]
+        return 'vi' if clear else 'ja', 'vi' if clear else 'ja', r['ms'][0] + r['ms'][1]
+    return decide(r, *APP)
 
 
 def table(rows: list[dict], rules: dict):

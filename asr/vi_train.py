@@ -12,7 +12,7 @@
 
 合格の決まり（12-26、測る前に決めた）: 元の重みと新しい重みを混ぜる割合は、学ばない話し手（VietMed の train と dev の 1 割）と FLEURS の dev の誤りの平均が
 いちばん少ないものに決める。その 1 つだけを test で元のモデルと比べ、医療の会話の誤りが確かに減り（95% の幅が 0 より下）、読み上げと方言の誤りの増えが
-0.3 ポイントまで、声の無い音に書く数が増えなければ合格。
+0.3 ポイントまで、声の無い音に書く数が増えなければ合格。12-27 の 2 回目から、数のつづりのくずれ（misspelt）の増えも 3 か所まで。
 """
 from __future__ import annotations
 
@@ -49,6 +49,9 @@ EPOCHS, LR, BATCH_S, LONGEST = 6, .002, 240, 20
 LIMIT = 0.3                                                             # 読み上げと方言の、誤りの増えの上限（ポイント）
 
 
+TENS = '|'.join(vi_text.ONES[2:])
+
+
 def get(url: str, path: str) -> str:
     if not os.path.exists(path):
         subprocess.run(['curl', '-fsSL', '--retry', '8', '--retry-delay', '10', '--retry-all-errors', '-o', path + '.part', url], check=True)
@@ -67,9 +70,21 @@ def sound(b: bytes) -> np.ndarray:
     return x
 
 
+def said(m: re.Match) -> str:
+    """数字の並び 1 つを、実際に言うとおりのつづりに（25 = hai mươi lăm、21 = hai mươi mốt、15 = mười lăm）。vi_text.spoken は、数え方をそろえるために
+    mươi を mười、lăm を năm と書く形なので、そのまま学ばせてはいけない（12-27 の 1 回目がそうで、89 を tám mười chín と書くようになった）。"""
+    s = re.sub(rf'\b({TENS}) mười\b', r'\1 mươi', vi_text.spoken(m))
+    return re.sub(r'\bmươi một\b', 'mươi mốt', re.sub(r'\b(mươi|mười) năm\b', r'\1 lăm', s))
+
+
+def misspelt(hyps: list[str]) -> int:
+    """数のつづりがくずれた所の数（hai mười のように、言わない形）。"""
+    return sum(len(re.findall(rf'\b({TENS}) mười\b', h.lower())) for h in hyps)
+
+
 def written(text: str) -> str:
     """このモデルの書き方に: 大文字、句読点なし、数字は言葉。"""
-    text = re.sub(r'\d+(?:[.,]\d+)*', lambda m: f' {vi_text.spoken(m)} ', text)
+    text = re.sub(r'\d+(?:[.,]\d+)*', lambda m: f' {said(m)} ', text)
     return ' '.join(re.sub(r'[^\w\s]|_', ' ', text).split()).upper()
 
 
@@ -293,6 +308,7 @@ def judge(r: dict) -> list[str]:
     """通らない理由。空なら合格。"""
     bad = [] if r['care']['spread'][1] < 0 else ['医療の会話の誤りが、確かには減っていない']
     bad += [f'{k} の誤りが増えた' for k in ('read', 'dialect') if r[k]['new'] - r[k]['old'] > LIMIT]
+    bad += ['数のつづりのくずれが増えた'] if r['spelt']['new'] > r['spelt']['old'] + 3 else []
     return bad + (['声の無い音に書く数が増えた'] if r['silence']['new'] > r['silence']['old'] else [])
 
 
@@ -323,10 +339,14 @@ def run(work: str, out: str, short: bool, until: float = 0.) -> None:
     print('割合', pick, '→', share, round(time.time() - t0), '秒', flush=True)
     mixed(share)
     res: dict = {'share': share, 'pick': pick}
+    spelt = [0, 0]
     for k in ('care', 'read', 'dialect'):
-        a, b = wrong(d['test_' + k], base['test_' + k]), wrong(d['test_' + k], hear(model, d['test_' + k], tokens, dev))
+        got = hear(model, d['test_' + k], tokens, dev)
+        spelt = [spelt[0] + misspelt(base['test_' + k]), spelt[1] + misspelt(got)]
+        a, b = wrong(d['test_' + k], base['test_' + k]), wrong(d['test_' + k], got)
         res[k] = {'old': round(rate(a), 2), 'new': round(rate(b), 2), 'spread': spread(a, b), 'n': len(a)}
     res['silence'] = {'old': sum(bool(h) for h in base['test_silence']), 'new': sum(bool(h) for h in hear(model, d['test_silence'], tokens, dev)), 'n': len(d['test_silence'])}
+    res['spelt'] = {'old': spelt[0], 'new': spelt[1]}
     res.update(bad=judge(res), elapsed_h=round((time.time() - t0) / 3600, 2), short=short)
     json.dump(res, open(out + '/result.json', 'w'), ensure_ascii=False)
     print('RESULT', json.dumps(res, ensure_ascii=False), flush=True)

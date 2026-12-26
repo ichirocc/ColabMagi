@@ -184,7 +184,12 @@ def batches(rows: list, g: random.Random, tokens) -> list[list]:
     return out
 
 
-def learn(model, recipe, rows: list, work: str, short: bool, dev):
+def progress(step: int, total: int, now: float, start: float, until: float) -> float:
+    """学習がどこまで来たか（0 から 1）。until（終える時刻。0 = 決めない）があるときは、時間と歩数の、進んでいるほう。"""
+    return min(1., max(step / total, (now - start) / max(1., until - start) if until else 0.))
+
+
+def learn(model, recipe, rows: list, work: str, short: bool, dev, until: float = 0.):
     import k2
     import sentencepiece as spm
     import torch
@@ -218,10 +223,14 @@ def learn(model, recipe, rows: list, work: str, short: bool, dev):
                     simple, pruned = model(x=x.to(dev), x_lens=n.to(dev), y=k2.RaggedTensor([j[1] for j in b]), prune_range=5, am_scale=0., lm_scale=.25)[:2]
                     loss = .5 * simple + pruned
                 frames = int((n // 4).sum())
+                done = progress(step, total, time.time(), t0, until)
+                if done >= 1:
+                    print(f'時間なので、学習を終える epoch {ep + 1} step {step}/{total}', flush=True)
+                    return
                 for q in opt.param_groups:
                     q['lr'] = q.get('lr0', q['lr'])
                     q['lr0'] = q['lr']
-                    q['lr'] *= min(1, (step + 1) / 100) * max(.05, 1 - step / total)
+                    q['lr'] *= min(1, (step + 1) / 100) * max(.05, 1 - done)
                 scaler.scale(loss).backward()
                 scaler.step(opt)
                 scaler.update()
@@ -229,7 +238,7 @@ def learn(model, recipe, rows: list, work: str, short: bool, dev):
                 step += 1
                 acc.append(loss.item() / frames)
                 if step % (2 if short else 50) == 0:
-                    print(f'epoch {ep + 1} step {step}/{total} loss {np.mean(acc):.4f} {time.time() - t0:.0f} s', flush=True)
+                    print(f'epoch {ep + 1} step {step}/{total}（全体の {100 * done:.1f}%）loss {np.mean(acc):.4f} {time.time() - t0:.0f} s', flush=True)
                     acc = []
                 if short and step >= 6:
                     return
@@ -287,7 +296,7 @@ def judge(r: dict) -> list[str]:
     return bad + (['声の無い音に書く数が増えた'] if r['silence']['new'] > r['silence']['old'] else [])
 
 
-def run(work: str, out: str, short: bool) -> None:
+def run(work: str, out: str, short: bool, until: float = 0.) -> None:
     import torch
     os.makedirs(work, exist_ok=True)
     os.makedirs(out, exist_ok=True)
@@ -300,7 +309,7 @@ def run(work: str, out: str, short: bool) -> None:
     old = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     base = {k: hear(model, v, tokens, dev) for k, v in d.items() if k != 'learn'}
     print('元のモデル', {k: round(rate(wrong(d[k], h)), 2) for k, h in base.items() if k != 'test_silence'}, round(time.time() - t0), '秒', flush=True)
-    learn(model, recipe, d['learn'], work, short, dev)
+    learn(model, recipe, d['learn'], work, short, dev, until)
     new = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     torch.save({'model': {k: v.half() if v.is_floating_point() else v for k, v in new.items()}}, out + '/new.pt')
 
@@ -332,18 +341,25 @@ subprocess.run(['git', '-C', '/tmp/code', 'checkout', '-q', '__SHA__'], check=Tr
 v, py, cu = torch.__version__.split('+')[0], f'cp{sys.version_info[0]}{sys.version_info[1]}', torch.version.cuda
 print('torch', v, py, 'cuda', cu, flush=True)
 page = subprocess.run(['curl', '-fsSL', 'https://k2-fsa.github.io/k2/cuda.html'], capture_output=True, text=True, check=True).stdout
-found = [u for u in re.findall(r'https[^"<> ]+?[.]whl', page) if f'cuda{cu}.torch{v}-{py}' in u.replace('%2B', '+') and 'x86_64' in u]
+wheels = [u for u in re.findall(r'https[^"<> ]+?[.]whl', page) if f'cuda{cu}.torch' in u and f'-{py}-' in u and 'x86_64' in u]
+# 同じ torch 用が無ければ、末尾の番号だけが違うもの（2.14.1 に 2.14.0 用。中の呼び方は同じ）
+found = [u for u in wheels if f'.torch{v}-' in u] or [u for u in wheels if f'.torch{v.rsplit(".", 1)[0]}.' in u]
 assert found, 'この torch に合う k2 がありません'
+print('k2', sorted(found)[-1].rsplit('/', 1)[-1], flush=True)
 subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', sorted(found)[-1], 'lhotse', 'kaldialign', 'kaldifst', 'sentencepiece', 'tensorboard', 'pypinyin'], check=True)
 subprocess.run([sys.executable, '-u', '/tmp/code/asr/vi_train.py', 'run', '--work', W, '--out', OUT, *__MORE__], check=True, cwd='/tmp/code')
 '''
 
 
+def entry(sha: str, more: list[str]) -> str:
+    code = ENTRY.replace('__SHA__', sha).replace('__MORE__', repr(more))
+    compile(code, 'entry.py', 'exec')
+    return code
+
+
 def kernel(kdir: str, sha: str, short: bool) -> None:
     from asr.ja_train import kernel as write
-    code = ENTRY.replace('__SHA__', sha).replace('__MORE__', repr(['--short'] if short else []))
-    compile(code, 'entry.py', 'exec')
-    write(kdir, SLUG, code, [], True)
+    write(kdir, SLUG, entry(sha, ['--short'] if short else []), [], True)
 
 
 def show(out: str) -> int:
@@ -369,12 +385,13 @@ if __name__ == '__main__':
     p2.add_argument('--work', required=True)
     p2.add_argument('--out', required=True)
     p2.add_argument('--short', action='store_true')
+    p2.add_argument('--until', type=float, default=0., help='学習を終える時刻（UNIX 時刻。0 = 決めない）')
     p3 = sub.add_parser('show')
     p3.add_argument('out')
     a = ap.parse_args()
     if a.cmd == 'kernel':
         kernel(a.dir, a.sha, a.short)
     elif a.cmd == 'run':
-        run(a.work, a.out, a.short)
+        run(a.work, a.out, a.short, a.until)
     else:
         sys.exit(show(a.out))

@@ -23,3 +23,9 @@ def test_kernel(tmp_path, monkeypatch):
     v.kernel(str(tmp_path), 'abc', True)
     assert "'--short'" in (tmp_path / 'entry.py').read_text(encoding='utf-8')
     assert json.loads((tmp_path / 'kernel-metadata.json').read_text())['enable_gpu']
+
+
+def test_learning_ends_with_the_steps_or_the_time():
+    assert v.progress(50, 100, 10., 0., 0.) == .5
+    assert v.progress(10, 100, 60., 0., 100.) == .6
+    assert v.progress(10, 100, 200., 0., 100.) == 1. == v.progress(0, 100, 11., 10., 8.)

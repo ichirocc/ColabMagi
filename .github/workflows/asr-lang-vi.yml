@@ -2,6 +2,7 @@
 # 中身は asr/lang_vi.py。記録に出すのは数字だけ。試験の音（一部は配り直せない公開の音声）と、文字にした結果は、機械の外へ出さない。
 # 1 回目（12-23 夜）の問い: VietASR は、Whisper が言葉を決めたあとの文だけに使うか、日本語のモデルの次に先に聞くか（先に聞けば、Whisper の数秒が要らない）
 name: 日本語とベトナム語の聞き分けを測る（ARM の CPU）
+# 2 回目（12-26 夜）の問い: 日本語のモデルが確かな日本語と書いても、声の響きがベトナム語なら聞き直すと、短い返事の取り違えが減るか（判定は asr/lang_probe.py）
 on:
   push:
     branches: ['claude/project-thread-eqbu74']
@@ -51,7 +52,7 @@ jobs:
         run: |
           pip install -q numpy scipy soundfile pyarrow
           git clone -q --depth 1 https://github.com/ichirocc/MagiTranslator app && git -C app log --oneline -1
-          (cd app && git -c user.name=t -c user.email=t@t am -q ../asr/app_patches/for_app_vi/0*.patch)
+          (cd app && git -c user.name=t -c user.email=t@t am -q ../asr/app_patches/for_app_vi_sound/0*.patch)
           cp asr/app_vi/lang_vi_clips.rs app/rtranslator-native/examples/
           (cd app/rtranslator-native && cargo build -q --release --example lang_vi_clips 2>&1 | grep -E "^error" -A9 || true) &
           M=https://github.com/ichirocc/MagiTranslator/releases/download/models-v1
@@ -62,7 +63,7 @@ jobs:
           get tokenizer.json https://huggingface.co/openai/whisper-small/resolve/main/tokenizer.json &
           for f in encoder decoder joiner; do get vi/$f.int8.onnx $Z/exp/$f-epoch-12-avg-8.int8.onnx & done
           get vi/tokens.txt $Z/data/Vietnam_bpe_2000_new/tokens.txt &
-          (get ja.zip $M/Parakeet_ja_v4.zip; unzip -q ja.zip -d ja; rm ja.zip) &
+          (get ja.zip https://github.com/ichirocc/ColabMagi/releases/download/parakeet-ja-v5/Parakeet_ja_v5.zip; unzip -q ja.zip -d ja; rm ja.zip) &
           (python3 -m asr.lang_vi prep --shard ${{ matrix.shard }}/36 --out d --ev ev || touch failed) &
           wait
           [ ! -f failed ] && [ -s d/list.txt ]

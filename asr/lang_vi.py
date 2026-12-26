@@ -4,7 +4,9 @@
 VietASR（asr/app_patches/for_app_vi）を入れるときの、2 つの使い方を比べる:
   文だけ  言葉は今までどおりに決め、ベトナム語と決まった声の文だけを、VietASR が書いたものにする
   先に    日本語のモデルの点数が低ければ、Whisper より先に VietASR にも聞き、その点数が高ければベトナム語と決める（Whisper は動かさない）
-VietASR は、日本語の声にもベトナム語の文を書くことがある。そこで点数の線を引く。線は音の半分で選び、残りの半分で確かめる。
+「先に」は 12-24 にアプリに入った（線は APP）。12-26 からの問いは、確かな日本語と書かれても、声の響きがベトナム語なら（asr/lang_probe.py の判定。アプリの
+sound_language.rs）、確かでないものとして扱うと、短いベトナム語の取り違えが減るか。
+VietASR は、日本語の声にもベトナム語の文を書くことがある。そこで点数の線を引く（12-23 に、音の半分で選び、残りの半分で確かめた）。
 
   python -m asr.lang_vi prep --shard 0/36 --out d --ev 場所       試験の音。--ev = asr/ja_compare.py が作る日本語の音声
   （実行ファイル asr/app_vi/lang_vi_clips.rs が、3 つのモデルの答えを d/raw.tsv に書く）
@@ -17,6 +19,7 @@ VietASR は、日本語の声にもベトナム語の文を書くことがある
 from __future__ import annotations
 
 import argparse
+import collections
 import json
 import random
 import statistics
@@ -34,6 +37,7 @@ NO_SETS = {'silence': '無音・作った雑音', 'ja_noise': '本物の環境�
 SHARE = {'conv': 2, 'read': 2, 'quiet': 2, 'home0': 2, 'cafe0': 2}      # 日本語の音は、短い返事と雑音のほかは半分だけ使う
 MACHINES = 6
 SURE = -0.3                                                             # アプリの決まり（ParakeetJa.FIRST_DUAL_MIN_SCORE）
+APP = (SURE, -0.3, 3)                                                   # いまのアプリの線（VietAsr.TAKE_FROM・TAKE_WORDS）
 WRONG = ('wrong', 'marks', 'tone', 'missing', 'extra')
 
 
@@ -107,7 +111,7 @@ def score(data: str, raw: str, tokenizer: str, app: str, out: str):
     tok, rules = whisper_app.Detokenizer(tokenizer), Rules(app)
     got = {x[0]: x for x in (line.rstrip('\n').split('\t') for line in open(raw, encoding='utf-8'))}
     todo = json.load(open(data + '/list.json', encoding='utf-8'))
-    done = [r for r in todo if len(got.get(r['file'], ())) == 19]
+    done = [r for r in todo if len(got.get(r['file'], ())) == 20]
     print(f'{len(todo)} 本のうち {len(done)} 本を測りました')
     res = []
     for r in done:
@@ -122,7 +126,7 @@ def score(data: str, raw: str, tokenizer: str, app: str, out: str):
         res.append({'set': r['set'], 'id': r['id'], 'dur': r['dur'], 'voiced': lang_app.voiced(np.fromfile(r['file'], '<f4')),
                     'ja_sure': bool(t) and s >= SURE and rules.japanese(t) and not rules.noise(t, s), 'ja_chars': len(t), 'ja_score': s,
                     'vi_words': len(words), 'vi_kinds': len(set(words)), 'vi_score': float(x[5]), 'dropped': int(bool(x[7])),
-                    'whisper': rules.language(*rows), 'scores': [round(a[1], 3) for a in rows], 'errors': e, 'ms': [int(x[3]), int(x[6]), int(x[8])]})
+                    'whisper': rules.language(*rows), 'scores': [round(a[1], 3) for a in rows], 'errors': e, 'sounds': float(x[19]), 'ms': [int(x[3]), int(x[6]), int(x[8])]})
     json.dump(res, open(out, 'w'))
 
 
@@ -150,11 +154,9 @@ def decide(r: dict, ask: float | None = None, take: float = 0.0, words: int = 1)
     return ('vi', 'vi', ms) if r['vi_words'] else ('', '', ms)
 
 
-def today(r: dict) -> tuple[str, str, int]:
-    lang, _, ms = decide(r)
-    if r['whisper'] == 'vi' and ms > r['ms'][0]:                          # Whisper まで進んで、ベトナム語とされた: Whisper の文を使う
-        return 'vi', 'whisper', r['ms'][0] + r['ms'][2]
-    return lang, 'ja' if lang else '', ms
+def by_sound(r: dict) -> tuple[str, str, int]:
+    """いまのアプリの決め方に、声の響きの判定を足したもの。"""
+    return decide(r | {'ja_sure': r['ja_sure'] and not r['sounds'] > 0}, *APP)
 
 
 def table(rows: list[dict], rules: dict):
@@ -185,36 +187,21 @@ def sums(rows: list[dict], rule) -> dict:
             **{'ms_' + k: statistics.mean(rule(r)[2] for r in rows if r['set'] in sets) for k, sets in (('vi', VI_SETS), ('ja', JA_SETS), ('no', NO_SETS))}}
 
 
-def choose(rows: list[dict]) -> tuple[float, float, int]:
-    """先に VietASR に聞くときの線。日本語をベトナム語としてしまう割合と、声の無い音に書く割合が今より増えず、日本語とされる日本語の声も減らない中で、
-    ベトナム語の声がベトナム語とされる割合のいちばん高いもの。同じなら、声の無い音に書く割合、日本語をベトナム語としてしまう割合の順に、低いほう。
-    確かな日本語はそこで決まりのままにする（日本語の動作を変えない）ので、聞く線は SURE から動かさない。"""
-    now, ok = sums(rows, today), []
-    for take in (-0.6, -0.5, -0.4, -0.3, -0.2, -0.15, -0.1):
-        for words in (1, 2, 3, 4):
-            a = sums(rows, lambda r: decide(r, SURE, take, words))
-            if a['ja_vi'] <= now['ja_vi'] and a['noise'] <= now['noise'] and a['ja'] >= now['ja']:
-                ok.append((-a['vi'], a['noise'], a['ja_vi'], -take, -words))
-    if not ok:
-        raise SystemExit('どの線も、今より悪くなる所がある')
-    *_, take, words = min(ok)
-    return SURE, -take, -words
-
-
 def report(files: list[str], out: str):
     rows = sorted((r for f in files for r in json.load(open(f))), key=lambda r: (r['set'], r['id']))
     json.dump(rows, open(out, 'w'))
     half = [[r for r in rows if lang_app.half(r) == h] for h in (0, 1)]
-    line = choose(half[0])
-    print(f'選んだ線（音の半分で選び、残りの半分で確かめる）: 日本語の点数が {line[0]} に届かないとき先に聞き、VietASR が {line[2]} 語以上を点数 {line[1]} 以上で書けばベトナム語')
-    rules = {'今のアプリ': today, '文だけ VietASR': decide, '先に VietASR': lambda r: decide(r, *line)}
-    for rs, name in zip(half, ('線を選ぶ半分', '確かめる半分')):
+    rules = {'いまのアプリ': lambda r: decide(r, *APP), '声の響きも見る': by_sound}
+    for rs, name in zip(half, ('半分 1', '半分 2')):
         print(f'\n{name}: {len(rs)} 本')
         for what, rule in rules.items():
             a = sums(rs, rule)
             print(f"  ベトナム語の声: ベトナム語とされる {a['vi']:5.1f}%  語の誤り {a['wrong']:5.1f}%  {a['ms_vi']:5.0f} ms / 日本語の声: ベトナム語とされる {a['ja_vi']:4.2f}%  日本語とされる {a['ja']:5.1f}%"
                   f"  {a['ms_ja']:5.0f} ms / 声の無い音に書く {a['noise']:4.1f}%  {a['ms_no']:5.0f} ms   {what}")
-    table(half[1], rules)
+    table(rows, rules)
+    for name, sets in (('ベトナム語', VI_SETS), ('日本語', JA_SETS), ('声の無い音', NO_SETS)):
+        moved = collections.Counter((decide(r, *APP)[0] or 'なし', by_sound(r)[0] or 'なし') for r in rows if r['set'] in sets)
+        print(f'{name}で決め方が変わった数:', {f'{a} → {b}': n for (a, b), n in moved.items() if a != b}, '/', sum(moved.values()))
 
 
 def main():

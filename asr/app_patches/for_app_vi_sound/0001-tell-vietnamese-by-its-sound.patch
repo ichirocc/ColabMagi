@@ -1,0 +1,465 @@
+From cc3cfe672d2a029e405e249ed70690aaa26d4cbc Mon Sep 17 00:00:00 2001
+From: ichirocc <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 14:41:56 +0000
+Subject: [PATCH] Tell a Vietnamese reply from Japanese by its sound as well
+
+---
+ .../neural_networks/voice/ParakeetJa.java     |   7 +-
+ .../neural_networks/voice/Recognizer.java     |   5 ++
+ rtranslator-native/data/sound_language.bin    | Bin 0 -> 12300 bytes
+ rtranslator-native/src/jni_parakeet.rs        |   5 +-
+ rtranslator-native/src/lib.rs                 |   1 +
+ rtranslator-native/src/parakeet.rs            |   9 ++-
+ rtranslator-native/src/sound_language.rs      |  64 ++++++++++++++++++
+ 7 files changed, 87 insertions(+), 4 deletions(-)
+ create mode 100644 rtranslator-native/data/sound_language.bin
+ create mode 100644 rtranslator-native/src/sound_language.rs
+
+diff --git a/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/ParakeetJa.java b/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/ParakeetJa.java
+index 771a3495..a6750622 100644
+--- a/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/ParakeetJa.java
++++ b/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/ParakeetJa.java
+@@ -62,6 +62,9 @@ final class ParakeetJa {
+          *  piece; null / "" with the check off */
+         String ctcText = null, ctcTail = "";
+ 
++        /** above 0: the sound of the part is Vietnamese whatever the text says (native sound_language.rs); NaN: not known */
++        double vietnamese = Double.NaN;
++
+         /** the same result with another text (the CTC tail added) */
+         Result withText(String t) { return withText(t, score); }
+ 
+@@ -69,6 +72,7 @@ final class ParakeetJa {
+             Result r = new Result(t, score, featMs, encMs, decMs, frames, tokens);
+             r.ctcText = ctcText;
+             r.ctcTail = ctcTail;
++            r.vietnamese = vietnamese;
+             return r;
+         }
+ 
+@@ -539,7 +543,7 @@ final class ParakeetJa {
+     Result transcribe(float[] pcm, int valid) {
+         long h = nativeHandle;   //magi.272: read once (the idle close could set it to 0 between the check and the call)
+         if (h != 0) {
+-            double[] st = new double[10];
++            double[] st = new double[11];
+             String text = nativeTranscribe(h, pcm, valid, st);
+             if (text == null) { Log.w(TAG, "native decoding failed"); return null; }
+             String ctcText = null, ctcTail = "";
+@@ -563,6 +567,7 @@ final class ParakeetJa {
+             Result res = new Result(text, st[0], (long) st[1], (long) st[2], (long) st[3], (int) st[4], (int) st[5]);
+             res.ctcText = ctcText;
+             res.ctcTail = ctcTail;
++            res.vietnamese = st[10];
+             return res;
+         }
+         if (encoder == null || melFb == null) { Log.w(TAG, "transcribe after close"); return null; }   //magi.266
+diff --git a/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/Recognizer.java b/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/Recognizer.java
+index 5130921c..577a847a 100644
+--- a/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/Recognizer.java
++++ b/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/Recognizer.java
+@@ -3122,6 +3122,11 @@ public class Recognizer extends NeuralNetworkApi {
+             android.util.Log.i("parakeet_ja", "first (two languages): " + letters(p) + " letters for " + audioMs + " ms: Whisper decides");
+             sure = false;
+         }
++        //sure Japanese is written for some short Vietnamese replies too; what the encoder heard tells them apart
++        if (sure && r.vietnamese > 0 && ("vi".equals(bareLanguage(d.languageCode)) || "vi".equals(bareLanguage(d.languageCode2)))) {
++            android.util.Log.i("parakeet_ja", "first (two languages): sounds Vietnamese: not sure Japanese");
++            sure = false;
++        }
+         android.util.Log.i("metrics", "asr engine=parakeet lang=ja first=1 audio_ms=" + audioMs + " ms=" + ms + " rtf="
+                 + (audioMs == 0 ? 0 : Math.round(ms * 100.0 / audioMs) / 100.0) + " p_score=" + Math.round(r.score * 100) / 100.0
+                 + " taken=" + sure);
+diff --git a/rtranslator-native/data/sound_language.bin b/rtranslator-native/data/sound_language.bin
+new file mode 100644
+index 0000000000000000000000000000000000000000..18b05d32783462b0c8c9347e76376893e918812c
+GIT binary patch
+literal 12300
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/rtranslator-native/src/jni_parakeet.rs b/rtranslator-native/src/jni_parakeet.rs
+index b58db6db..c40d8c5d 100644
+--- a/rtranslator-native/src/jni_parakeet.rs
++++ b/rtranslator-native/src/jni_parakeet.rs
+@@ -118,7 +118,8 @@ pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural
+ }
+ 
+ /// the text, or null on an error; stats: log prob, feature ms, encoder ms, decoding ms, frames, tokens,
+-/// prediction runs, joint runs, names by CTC spotting, ms of the repair by sound
++/// prediction runs, joint runs, names by CTC spotting, ms of the repair by sound, how Vietnamese it sounds (above 0: it
++/// does; NaN: not known for this model)
+ #[no_mangle]
+ pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural_1networks_voice_ParakeetJa_nativeTranscribe<'l>(env: JNIEnv<'l>, _: JClass, handle: jlong, pcm: JFloatArray<'l>, valid: jni::sys::jint, stats: JDoubleArray<'l>) -> jstring {
+     let Ok(n) = crate::handles::get_shared::<Native>(handle) else { return std::ptr::null_mut() };
+@@ -132,7 +133,7 @@ pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural
+     match r {
+         Ok(Ok(o)) => {
+             *n.fixes.lock().unwrap_or_else(|e| e.into_inner()) = o.fixes.iter().map(|f| format!("{}\t{}\t{:.1}\t{:.2}{}\n", f.from, f.to, f.gap, f.distance, if f.read { "\tear" } else { "" })).collect();
+-            let s = [o.log_prob, o.feat_ms as f64, o.enc_ms as f64, o.dec_ms as f64, o.frames as f64, o.tokens as f64, o.pred_runs as f64, o.joint_runs as f64, o.spotted as f64, o.fix_ms];
++            let s = [o.log_prob, o.feat_ms as f64, o.enc_ms as f64, o.dec_ms as f64, o.frames as f64, o.tokens as f64, o.pred_runs as f64, o.joint_runs as f64, o.spotted as f64, o.fix_ms, o.vietnamese.map_or(f64::NAN, |v| v as f64)];
+             if !stats.is_null() {
+                 let m = (env.get_array_length(&stats).unwrap_or(0) as usize).min(s.len());
+                 let _ = env.set_double_array_region(&stats, 0, &s[..m]);
+diff --git a/rtranslator-native/src/lib.rs b/rtranslator-native/src/lib.rs
+index d5948ea9..0ac69108 100644
+--- a/rtranslator-native/src/lib.rs
++++ b/rtranslator-native/src/lib.rs
+@@ -39,6 +39,7 @@ pub mod whisper_native;
+ pub mod parakeet;
+ pub mod my_words;
+ pub mod sound_repair;
++pub mod sound_language;
+ pub mod char_model;
+ pub mod sound_reader;
+ pub mod sentence_repair;
+diff --git a/rtranslator-native/src/parakeet.rs b/rtranslator-native/src/parakeet.rs
+index 2ec5e973..4dd56a3c 100644
+--- a/rtranslator-native/src/parakeet.rs
++++ b/rtranslator-native/src/parakeet.rs
+@@ -36,6 +36,8 @@ pub struct Parakeet {
+     pub mine: std::sync::RwLock<Option<std::sync::Arc<crate::my_words::MyWords>>>,
+     /// care terms chosen by the sentence and the sounds heard as well (sentence_repair.rs), None: off
+     pub sentence: std::sync::RwLock<Option<std::sync::Arc<crate::sentence_repair::SentenceTerms>>>,
++    /// whether sound_language.rs has weights for this model
++    tells_vietnamese: bool,
+ }
+ 
+ #[derive(Debug, Default, Clone)]
+@@ -58,6 +60,8 @@ pub struct Output {
+     /// the terms put right by their sound, and the time it took to look for them
+     pub fixes: Vec<crate::sound_repair::Fix>,
+     pub fix_ms: f64,
++    /// above 0: the part sounds Vietnamese (sound_language.rs); None: no weights for this model
++    pub vietnamese: Option<f32>,
+ }
+ 
+ /// magi.365: the CTC head read as a second opinion on every part (setting parakeetCtcCheck, off by default). The
+@@ -119,6 +123,7 @@ impl Parakeet {
+             (Ok(w), Ok(b)) if !b.is_empty() && w.len() % b.len() == 0 => Some((w, b)),
+             _ => None,
+         };
++        let tells_vietnamese = ctc.as_ref().is_some_and(|(_, b)| crate::sound_language::fits(b));
+         Ok(Parakeet {
+             n_fft,
+             hop: num("hop")? as usize,
+@@ -139,6 +144,7 @@ impl Parakeet {
+             ctc,
+             sound: Default::default(),
+             mine: Default::default(), sentence: Default::default(),
++            tells_vietnamese,
+         })
+     }
+ 
+@@ -325,6 +331,7 @@ impl Parakeet {
+         let t1 = std::time::Instant::now();
+         let (enc, d, len) = self.encode(mel, frames)?;
+         let t2 = std::time::Instant::now();
++        let vietnamese = if self.tells_vietnamese { crate::sound_language::vietnamese(&enc, d, len) } else { None };
+         let mut hw = hw;
+         let (mut text, log_prob, tokens, pred_runs, joint_runs, written) = self.decode_pieces(&enc, d, len, hw.as_deref_mut())?;
+         let mut spotted = 0;
+@@ -364,7 +371,7 @@ impl Parakeet {
+         };
+         let t3 = std::time::Instant::now();
+         let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_millis() as u64;
+-        Ok(Output { text, log_prob, feat_ms: ms(t0, t1), enc_ms: ms(t1, t2), dec_ms: ms(t2, t3), frames: len, tokens, pred_runs, joint_runs, spotted, ctc_text, ctc_tail, fixes, fix_ms })
++        Ok(Output { text, log_prob, feat_ms: ms(t0, t1), enc_ms: ms(t1, t2), dec_ms: ms(t2, t3), frames: len, tokens, pred_runs, joint_runs, spotted, ctc_text, ctc_tail, fixes, fix_ms, vietnamese })
+     }
+ }
+ 
+diff --git a/rtranslator-native/src/sound_language.rs b/rtranslator-native/src/sound_language.rs
+new file mode 100644
+index 00000000..7763fa18
+--- /dev/null
++++ b/rtranslator-native/src/sound_language.rs
+@@ -0,0 +1,64 @@
++//! Whether a part sounds Vietnamese although the Japanese model wrote a sure Japanese sentence for it.
++//!
++//! The Japanese model writes sure Japanese for 7% of short Vietnamese replies (0.6 to 4 s), and neither its score nor
++//! its text tells them apart. What its encoder heard does: the mean, the spread and the highest value over time of the
++//! 1,024 encoder outputs, times one weight each (a logistic regression, ColabMagi asr/lang_probe.py). Measured on clips
++//! it did not learn from: 41 of 76 Vietnamese clips written as sure Japanese are recognised, and none of 961 Japanese ones.
++//!
++//! data/sound_language.bin: the FNV-1a hash (u64) of the ctc_b.bin of the model the weights were made with, the bias, and
++//! 3 * 1,024 weights (f32), little-endian. The weights mean nothing for another encoder: no answer then.
++
++const FILE: &[u8] = include_bytes!("../data/sound_language.bin");
++
++fn f32_at(i: usize) -> f32 { f32::from_le_bytes([FILE[i], FILE[i + 1], FILE[i + 2], FILE[i + 3]]) }
++
++fn fnv(bytes: impl Iterator<Item = u8>) -> u64 { bytes.fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)) }
++
++/// whether the weights were made with the model that has this CTC bias
++pub fn fits(ctc_bias: &[f32]) -> bool { FILE[..8] == fnv(ctc_bias.iter().flat_map(|v| v.to_le_bytes())).to_le_bytes() }
++
++/// above 0: Vietnamese; `enc` is frame-major [len][d]
++pub fn vietnamese(enc: &[f32], d: usize, len: usize) -> Option<f32> {
++    if len == 0 || d == 0 || enc.len() < len * d || FILE.len() != 12 + 12 * d { return None; }
++    let (mut sum, mut squares, mut most) = (vec![0f64; d], vec![0f64; d], vec![f32::MIN; d]);
++    for frame in enc[..len * d].chunks_exact(d) {
++        for (i, &v) in frame.iter().enumerate() {
++            sum[i] += v as f64;
++            squares[i] += v as f64 * v as f64;
++            most[i] = most[i].max(v);
++        }
++    }
++    let n = len as f64;
++    let weight = |k: usize| f32_at(12 + 4 * k) as f64;
++    let score: f64 = (0..d).map(|i| {
++        let mean = sum[i] / n;
++        weight(i) * mean + weight(d + i) * (squares[i] / n - mean * mean).max(0.0).sqrt() + weight(2 * d + i) * most[i] as f64
++    }).sum();
++    Some((score + f32_at(8) as f64) as f32)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn the_file_is_whole() {
++        assert_eq!(FILE.len(), 12 + 12 * 1024);
++        assert!((0..3 * 1024).all(|k| f32_at(12 + 4 * k).is_finite()));
++    }
++
++    #[test]
++    fn another_model_has_no_answer() {
++        assert!(!fits(&[0.0; 3]));
++        assert_eq!(vietnamese(&[0.0; 8], 4, 2), None);
++        assert_eq!(vietnamese(&[], 1024, 0), None);
++    }
++
++    /// frames that never change have no spread: the score is the mean's and the highest value's weights and the bias
++    #[test]
++    fn still_frames() {
++        let enc = [0.5f32; 3 * 1024];
++        let want: f64 = f32_at(8) as f64 + (0..1024).map(|i| 0.5 * (f32_at(12 + 4 * i) as f64 + f32_at(12 + 4 * (2048 + i)) as f64)).sum::<f64>();
++        assert!((vietnamese(&enc, 1024, 3).unwrap() as f64 - want).abs() < 1e-3);
++    }
++}
+-- 
+2.43.0
+

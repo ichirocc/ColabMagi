@@ -3,7 +3,7 @@
 //! Usage: lang_vi_clips <built-in Whisper dir> <Parakeet_ja dir> <VietASR dir> <list> <out.tsv>
 //! list: one raw f32le 16 kHz mono file per line, 30 s at most.
 //! out: file, Japanese text, score, ms, Vietnamese text, score, ms, the lone word dropped as a sound, Whisper's ms, then for its rows ja
-//! and vi: tokens, log-probability sum, scored, no-speech, hit max.
+//! and vi: tokens, log-probability sum, scored, no-speech, hit max; last how Vietnamese the part sounds to the Japanese model (sound_language.rs).
 use rtranslator_native::onnx::{tensor::Tensor, Session};
 use rtranslator_native::parakeet::Parakeet;
 use rtranslator_native::whisper_decode::*;
@@ -35,6 +35,7 @@ fn main() {
         padded.resize(n + 8000, 0.0); // the app adds 0.5 s of silence for Parakeet (parakeetTailPad)
         let t = Instant::now();
         let o = ja.transcribe(&padded, None).unwrap();
+        let sounds = o.vietnamese.unwrap_or(f32::NAN);
         write!(out, "{path}\t{}\t{:.4}\t{}", one_line(&o.text), o.log_prob, t.elapsed().as_millis()).unwrap();
         let t = Instant::now();
         let o = vi.transcribe(&pcm).unwrap();
@@ -57,7 +58,7 @@ fn main() {
             let tokens: Vec<String> = r.tokens.iter().map(|x| x.to_string()).collect();
             write!(out, "\t{}\t{}\t{}\t{}\t{}", tokens.join(","), r.logprob_sum, r.scored, r.no_speech, r.hit_max as u8).unwrap();
         }
-        writeln!(out).unwrap();
+        writeln!(out, "\t{sounds:.3}").unwrap();
         out.flush().unwrap(); // what is done counts, also when the time is up
     }
 }

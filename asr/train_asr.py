@@ -72,7 +72,7 @@ def build_entries(data: str, silence_frac: float, tts_frac: float, seed: int, li
 
 def build_entries_rl(data: str, rl_data: str, seed: int, replay_frac: float = 0.5, neg_frac: float = 0.15,
                      silence_frac: float = 0.05, limit: int | None = None, extra: str = '', fleurs_rep: int = 1, count: str = '',
-                     talk: str = '', count_max: int = 0):
+                     talk: str = '', count_max: int = 0, care_max: int = 0):
     """Stage 3（仕上げ）の混ぜ方。新しい文（rl_pos: 介護の文と用語の合成音声）だけで学習すると、実音声の精度が落ちる
     （分野への寄りすぎ）。そこで Stage 1 の実音声を replay_frac ぶん混ぜ続ける（合成は実音声の 1 倍以下 ＝ 上限 4 倍の内側）。
       rl_pos  全部
@@ -82,6 +82,7 @@ def build_entries_rl(data: str, rl_data: str, seed: int, replay_frac: float = 0.
     count: 数を言う声（num_data.py の出力）。あれば、その全部と同じ本数の介護の声を rl_pos の代わりにし、短い読み上げからは数字のある録音を先に全部入れる
     count_max: 数を言う声の本数の上限。あれば、介護の声は、1 語だけの声を全部と、文をその本数にする（数・1 語・文が 3 等分に近い形）。
            数ばかりを増やすと、1 語だけの声が書けなくなる（12-23 の小さな試し学習で、正答が 59% → 54〜55%）
+    care_max: count_max と一緒に使う、介護の文の本数（0 = 数を言う声と同じ本数）
     talk: 本物のふだんの話し声（talk_data.py の出力）。あれば、その全部を real の枠に入れる（短い読み上げがその分減る）"""
     rng = np.random.default_rng(seed)
     root = f'{rl_data}/shards'
@@ -101,7 +102,7 @@ def build_entries_rl(data: str, rl_data: str, seed: int, replay_frac: float = 0.
         if count_max:
             said = [said[i] for i in rng.permutation(len(said))[:count_max]]
             words, pos = [e for e in pos if e.get('short')], [e for e in pos if not e.get('short')]
-        pos = said + words + [pos[i] for i in rng.permutation(len(pos))[:len(said)]]
+        pos = said + words + [pos[i] for i in rng.permutation(len(pos))[:care_max or len(said)]]
         num = [e for e in short if re.search('[०-९]', e['text'])]
         short = [e for e in short if not re.search('[०-९]', e['text'])]
     if limit and limit < len(pos):  # 試し用: 自然な声の文も同じ割合で減らす（混ざり方を変えない）
@@ -219,6 +220,7 @@ def main():
     ap.add_argument('--rl-data', default='', help='Stage 3: rl_data.py の出力。指定すると混ぜ方が Stage 3 用になる')
     ap.add_argument('--count-data', default='', help='数を言う声（num_data.py の出力）。--rl-data と一緒に使う')
     ap.add_argument('--count-max', type=int, default=0, help='数を言う声の本数の上限（0 = 全部）。指定すると、介護の声は、1 語だけの声を全部と、文を同じ本数にする')
+    ap.add_argument('--care-max', type=int, default=0, help='--count-max と一緒に使う、介護の文の本数（0 = 数を言う声と同じ本数）')
     ap.add_argument('--talk-data', default='', help='本物のふだんの話し声（talk_data.py の出力）。--rl-data と一緒に使う')
     ap.add_argument('--rl-replay-frac', type=float, default=0.5, help='Stage 3: 実音声（Stage 1 のデータ）を混ぜ続ける割合')
     ap.add_argument('--rl-neg-frac', type=float, default=0.15, help='Stage 3: 何も書かないのが正しい音の割合')
@@ -376,7 +378,7 @@ def main():
 
     if a.rl_data:
         entries, mix = build_entries_rl(a.data, a.rl_data, a.seed, a.rl_replay_frac, a.rl_neg_frac, limit=a.limit or None,
-                                        extra=a.extra_data, fleurs_rep=a.fleurs_rep, count=a.count_data, talk=a.talk_data, count_max=a.count_max)
+                                        extra=a.extra_data, fleurs_rep=a.fleurs_rep, count=a.count_data, talk=a.talk_data, count_max=a.count_max, care_max=a.care_max)
     else:
         entries, mix = build_entries(a.data, a.silence_frac, a.tts_frac, a.seed, a.limit or None,
                                      drop_voices=set(a.drop_voice.split(',')) - {''}, extra=a.extra_data, fleurs_rep=a.fleurs_rep)

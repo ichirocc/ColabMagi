@@ -2,6 +2,7 @@
 .github/workflows/asr-colab-remote.yml が、翻訳の側の道具（tools/colab_remote.py。Google 公式の google-colab-cli）で送る。
 学習はセルから切り離して裏で動かし、終わるまで見守る（ノートブック asr_colab_run.ipynb と同じ）。GitHub の実行記録は公開なので、
 「WATCH」で始まる行（どこまで進んだかと、たった時間）だけが出る。ほかの行は、暗号化した記録にだけ残る。"""
+import json
 import os
 import re
 import subprocess
@@ -16,10 +17,16 @@ SAVED = f'{TOP}/asr_saved'   # 結果を保管場所へ戻し終えた印（asr/
 TICK_S, SAY_EVERY = 15, 20   # 15 秒ごとに見て、5 分ごとに 1 行
 
 
+def program() -> str:
+    """動かすもの（asr/COLAB_RUN.json の program）。書いていなければ、ネパール語の学習。"""
+    with open(f'{CODE}/asr/COLAB_RUN.json', encoding='utf-8') as f:
+        return json.load(f).get('program', 'colab_asr.py')
+
+
 def alive() -> bool:
     try:
         with open(PID) as f, open(f'/proc/{int(f.read())}/cmdline', 'rb') as g:
-            return b'colab_asr.py' in g.read()
+            return program().encode() in g.read()
     except (OSError, ValueError):
         return False
 
@@ -40,7 +47,7 @@ def where() -> str:
 def start(hours: float) -> None:
     with open(PID, 'w') as f:
         f.write(str(subprocess.Popen(
-            [sys.executable, '-u', f'{CODE}/asr/colab_asr.py', 'run', '--max-hours', f'{hours:.2f}'], stdout=open(LOG, 'ab'), stderr=subprocess.STDOUT,
+            [sys.executable, '-u', f'{CODE}/asr/{program()}', 'run', '--max-hours', f'{hours:.2f}'], stdout=open(LOG, 'ab'), stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL, start_new_session=True, env={k: v for k, v in os.environ.items() if not k.startswith('MAGI_')}).pid))
     time.sleep(3)   # 起動した直後は、まだプロセスの名前が読めないことがある
 

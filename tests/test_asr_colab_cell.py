@@ -31,13 +31,14 @@ def go(tmp_path):
     def git(*a):
         return subprocess.run(['git', '-C', str(repo), '-c', 'user.name=t', '-c', 'user.email=t@t', *a], check=True, capture_output=True, text=True).stdout.strip()
 
-    def run(good=1, **env):
-        (repo / 'asr/colab_asr.py').write_text(RUNNER.format(top=str(top), good=good))
+    def run(good=1, program='colab_asr.py', **env):
+        (repo / 'asr/COLAB_RUN.json').write_text(json.dumps({'program': program}))
+        (repo / 'asr' / program).write_text(RUNNER.format(top=str(top), good=good))
         git('init', '-q', '-b', 'b')
         git('add', '-A')
         git('commit', '-qm', 'x')
         sha = git('rev-parse', 'HEAD')
-        (repo / 'asr/colab_asr.py').write_text('raise SystemExit("動かすのは決めたコミット")')   # あとからブランチが進んでも、決めたコミットで動く
+        (repo / 'asr' / program).write_text('raise SystemExit("動かすのは決めたコミット")')   # あとからブランチが進んでも、決めたコミットで動く
         git('commit', '-qam', 'y')
         src = open(os.path.join(ROOT, 'asr/colab_cell.py'), encoding='utf-8').read()
         for a, b in (("SHA = ''", f'SHA = {sha!r}'), ("'https://github.com/ichirocc/ColabMagi.git', 'claude/project-thread-eqbu74'", f"{str(repo)!r}, 'b'"),
@@ -58,6 +59,11 @@ def test_runs_the_fixed_commit_and_says_only_how_far_it_got(go):
     assert calls == ['1.64'] and not any('ひみつ' in x for x in said) and 'ひみつの文' in out
 
 
+def test_runs_the_program_named_in_the_conditions(go):
+    out, calls = go(program='colab_ja.py')
+    assert calls == ['1.64'] and out[-1] == 'WATCH finished'
+
+
 def test_goes_on_once_when_the_result_was_not_saved(go):
     out, calls = go(good=2)
     assert calls == ['1.64', '1.64'] and out[-2:] == ['WATCH 結果は保管場所へ保存しました', 'WATCH finished'] and any('もう一度' in x for x in out)
@@ -74,3 +80,4 @@ def test_limits_agreed_with_the_user():
     c = json.load(open(os.path.join(ROOT, 'asr/COLAB_RUN.json'), encoding='utf-8'))
     kinds = {m.split()[1] for m in c['machines']}   # 機械は L4 か T4。1 時間あたりの高い A100 や H100 は使わない
     assert c['max_units'] <= 4.6 and kinds and kinds <= {'L4', 'T4'} and c['action'] in ('usage', 'start', 'stop')
+    assert os.path.exists(os.path.join(ROOT, 'asr', c['program']))

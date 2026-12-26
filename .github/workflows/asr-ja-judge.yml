@@ -1,5 +1,5 @@
 # 学習した日本語の写しを、割合ごとに、いまのアプリのモデルと比べて、採用の決まりにかける（無料の CPU。中身は asr/ja_judge.py と asr/ja_train.py の judge）。
-# 学習したモデルは承認の前なので、成果物にもキャッシュにも置かない（それぞれの計算機が Kaggle の非公開の出力から取り、終わると消える）。記録に出すのは数だけ。
+# 学習したモデルは承認の前なので、成果物にもキャッシュにも置かない（それぞれの計算機が Kaggle の非公開のデータセットから取り、終わると消える）。記録に出すのは数だけ。
 # 起動: asr/JA_JUDGE（理由を書く）を書き換えて push
 name: 日本語の写しを判定する（CPU）
 on:
@@ -67,7 +67,8 @@ jobs:
             sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /usr/share/swift
             sudo swapoff -a; sudo rm -f /mnt/swapfile /swapfile; sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
             pip install -q --extra-index-url https://download.pytorch.org/whl/cpu torch==2.9.1+cpu torchaudio==2.9.1+cpu "nemo_toolkit[asr]==3.0.0" soundfile scipy onnx onnxruntime kaggle six
-            kaggle kernels output "$KAGGLE_USERNAME/magi-asr-ja-gpu" -p t -o --file-pattern 'best\.ckpt$' > /dev/null
+            # Colab で学んだ重み（asr/colab_ja.py）
+            kaggle datasets download "$KAGGLE_USERNAME/magi-asr-ja-trained" -p t --unzip -q > /dev/null
             python -c "from asr.ja_compare import get; from asr.kaggle_asr import BASES; get(BASES['dena'], 'base.nemo')"
             python asr/export_onnx.py --base base.nemo --keep-vocab --ckpt "$(find t -name best.ckpt)" --train-layers "$(python -c 'from asr.ja_train import LAYERS; print(LAYERS)')" --share ${{ matrix.share }} --out app 2>&1 | tail -3
             python -m asr.ja_judge pack --app app --out m

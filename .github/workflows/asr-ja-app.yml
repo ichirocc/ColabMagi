@@ -1,0 +1,64 @@
+# 公開した日本語のモデルを、スマホのアプリの実行部（MagiTranslator の main の rtranslator-native）で、前の版と比べる。スマホと同じ種類の CPU（ARM）。
+# 聞いた文は出さない。読みの誤り、書かなかった本数、声の無い音に書いた本数、かかった時間とメモリだけを出す。アプリのリポジトリは読むだけ。
+# 起動: asr/JA_APP の 1 行目に、今の版と新しい版の URL を空白で区切って書いて push
+name: 日本語のモデルをアプリの実行部で比べる（ARM の CPU）
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']
+    paths: ['asr/JA_APP']
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        which: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache/restore@v4
+        with:
+          path: ev
+          key: ja-ev-v1       # asr-ja-compare.yml が作った評価の音声
+          fail-on-cache-miss: true
+      - name: 準備
+        run: |
+          git clone -q --filter=blob:none --no-checkout https://github.com/ichirocc/MagiTranslator app
+          (cd app && git sparse-checkout set --no-cone '/rtranslator-native/' '/app/src/main/resources/jane/' && git checkout -q main && git log --oneline -1)
+          cp asr/app_context/parakeet_sentence.rs app/rtranslator-native/examples/
+          (cut -d' ' -f${{ matrix.which }} asr/JA_APP | head -1 | xargs curl -sSfL --retry 5 -o m.zip; unzip -q m.zip -d model; ls -l model/*) &
+          (cd app/rtranslator-native && cargo build -q --release --example parakeet_sentence --example parakeet_memory 2>&1 | grep -E "^error" -A9 || true) &
+          pip install -q numpy soundfile "jacer @ git+https://github.com/third-intelligence/jacer@v1.2.0" &
+          wait
+      - name: 測る
+        run: |
+          python3 - <<'PY'
+          import collections, json, os, numpy as np, soundfile as sf
+          from asr.ja_compare import load
+          seen, rows = collections.Counter(), []
+          for r in load('ev'):
+              seen[r['set']] += 1
+              if r['set'] in ('read', 'conv', 'short', 'noise') and (r['set'] == 'noise' or seen[r['set']] % 3 == 0):
+                  rows.append({**r, 'wav': os.path.abspath('ev/' + r['wav'])})
+          json.dump(rows, open('rows.json', 'w'))
+          open('list', 'w').write('\n'.join(r['wav'] for r in rows) + '\n')
+          v = np.concatenate([sf.read(r['wav'], dtype='float32')[0] for r in rows if r['set'] == 'read'][:14])
+          for s in (3, 10, 29):
+              v[:s * 16000].astype('<f4').tofile(f'{s}.f32')
+          PY
+          B=app/rtranslator-native/target/release/examples; J=app/app/src/main/resources/jane; export RTRANSLATOR_THREADS=4
+          $B/parakeet_memory model/Parakeet_ja 2 3.f32 10.f32 29.f32 | cut -c1-300
+          xargs $B/parakeet_sentence model/Parakeet_ja $J $J/asr_sentence_terms.bin < list > h.tsv
+          python3 - <<'PY'
+          import json
+          from asr.ja_judge import count
+          rows = json.load(open('rows.json'))
+          heard = {a: c for a, _, c in (x.rstrip('\n').split('\t') for x in open('h.tsv', encoding='utf-8'))}
+          heard = {r['wav']: heard[r['wav'].rsplit('/', 1)[1]] for r in rows}
+          for k, v in count(rows, heard).items():
+              print(k, '読みの誤り %.2f%%' % (100 * v[0] / v[1]) if v[1] else '', '書かなかった', v[2], '書いた', v[3])
+          PY

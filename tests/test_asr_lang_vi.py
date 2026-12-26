@@ -2,9 +2,7 @@
 import pytest
 
 pytest.importorskip('numpy')
-from asr.lang_vi import decide, today  # noqa: E402
-
-LINE = (-0.3, -0.3, 3)                                                   # VietAsr.java の TAKE_FROM と TAKE_WORDS
+from asr.lang_vi import APP as LINE, by_sound, decide  # noqa: E402
 
 
 def part(**k) -> dict:
@@ -15,11 +13,17 @@ def part(**k) -> dict:
 def test_vietnamese_is_taken_before_whisper():
     assert decide(part(), *LINE) == ('vi', 'vi', 800)
     assert decide(part()) == ('vi', 'vi', 2800)                          # 文だけに使うときは、Whisper が決めてから聞く
-    assert today(part()) == ('vi', 'whisper', 2500)
 
 
 def test_sure_japanese_is_never_heard_again():
     assert decide(part(ja_sure=True, ja_score=-0.1, vi_score=-0.01, vi_words=20), *LINE) == ('ja', 'ja', 500)
+
+
+def test_a_vietnamese_sound_is_heard_again():
+    sure = part(ja_sure=True, ja_score=-0.1)
+    assert by_sound(sure | {'sounds': 0.5}) == ('vi', 'vi', 800)
+    assert by_sound(sure | {'sounds': -0.5}) == ('ja', 'ja', 500)
+    assert by_sound(sure | {'sounds': float('nan')}) == ('ja', 'ja', 500)         # 判定の無い版のモデル: 今までどおり
 
 
 @pytest.mark.parametrize('weak', [{'vi_words': 2}, {'vi_score': -0.31}])

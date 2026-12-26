@@ -46,6 +46,11 @@ jobs:
           path: units.bin
           if-no-files-found: ignore
           retention-days: 1
+      - name: ベトナム語の学習（記録の終わりのほう。asr/vi_train.py は文を書き出さない）
+        run: |
+          K="$KAGGLE_USERNAME/magi-asr-vi-gpu"; kaggle kernels status "$K" 2>&1 || true
+          timeout 60 kaggle kernels logs -f "$K" > /tmp/vi.txt 2>&1 || true
+          wc -l /tmp/vi.txt; tail -n 25 /tmp/vi.txt | cut -c1-200
       - name: 話し声のデータ作りと、正解文の多数決（動いていれば進み具合、失敗していたらエラーの所。文は出さない）
         run: |
           for N in talk vote; do

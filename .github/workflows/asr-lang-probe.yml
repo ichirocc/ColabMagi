@@ -1,0 +1,61 @@
+# 日本語のモデルの中の信号から、声が日本語かベトナム語かを見分ける小さな判定を作り、確かめる。中身は asr/lang_probe.py。
+# 記録に出すのは数字だけ。試験の音（一部は配り直せない公開の音声）は、機械の外へ出さない。
+name: 声の響きで日本語とベトナム語を見分ける（CPU）
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']
+    paths: ['asr/lang_probe.py', '.github/workflows/asr-lang-probe.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: asr-lang-probe
+  cancel-in-progress: true
+
+jobs:
+  hear:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [learn, test]
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - if: matrix.part == 'test'
+        uses: actions/cache/restore@v4
+        with:
+          path: ev
+          key: ja-ev-v1
+          fail-on-cache-miss: true
+      - run: pip install -q numpy scipy soundfile pyarrow onnxruntime
+      - if: matrix.part == 'learn'
+        run: python -u -m asr.lang_probe learn --shard ${{ matrix.shard }}/4 --out l${{ matrix.shard }}.npz
+      - if: matrix.part == 'test'
+        run: python -u -m asr.lang_probe test --shard ${{ matrix.shard }}/4 --ev ev --out t${{ matrix.shard }}.npz
+      - uses: actions/upload-artifact@v4      # 組の名前・長さ・点数と、まとめた数だけ（音にも文にも戻せない）
+        with:
+          name: ${{ matrix.part }}${{ matrix.shard }}
+          path: '*.npz'
+          retention-days: 7
+
+  report:
+    needs: hear
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          path: parts
+      - run: pip install -q numpy scikit-learn && python -m asr.lang_probe report parts --out probe.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: probe
+          path: probe.json

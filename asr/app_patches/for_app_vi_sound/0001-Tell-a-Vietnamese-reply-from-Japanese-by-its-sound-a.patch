@@ -1,24 +1,23 @@
-From b0fec1d2f0157abe3074dea785fb0b3f8231248f Mon Sep 17 00:00:00 2001
-From: ichirocc <noreply@anthropic.com>
-Date: Sat, 26 Dec 2026 14:41:56 +0000
+From 151fb6a77b2631dbc61818776dc6f617a798d87a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 21:06:37 +0000
 Subject: [PATCH] Tell a Vietnamese reply from Japanese by its sound as well
 
-The Japanese model writes a sure Japanese sentence for some short Vietnamese replies. What its encoder heard tells them
-apart (rtranslator-native sound_language.rs, 12 KB of weights for Parakeet_ja_v5, nothing to download).
 ---
- .../neural_networks/voice/ParakeetJa.java     |  10 ++-
+ .../neural_networks/voice/ParakeetJa.java     |   7 +-
  .../neural_networks/voice/Recognizer.java     |  18 +++--
+ .../neural_networks/voice/VietAsr.java        |   8 ++-
  rtranslator-native/data/sound_language.bin    | Bin 0 -> 12300 bytes
  rtranslator-native/src/jni_parakeet.rs        |   5 +-
  rtranslator-native/src/lib.rs                 |   1 +
  rtranslator-native/src/parakeet.rs            |   9 ++-
  rtranslator-native/src/sound_language.rs      |  64 ++++++++++++++++++
- 7 files changed, 98 insertions(+), 9 deletions(-)
+ 8 files changed, 101 insertions(+), 11 deletions(-)
  create mode 100644 rtranslator-native/data/sound_language.bin
  create mode 100644 rtranslator-native/src/sound_language.rs
 
 diff --git a/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/ParakeetJa.java b/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/ParakeetJa.java
-index 771a3495..18532dc9 100644
+index 771a3495..a6750622 100644
 --- a/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/ParakeetJa.java
 +++ b/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/ParakeetJa.java
 @@ -62,6 +62,9 @@ final class ParakeetJa {
@@ -39,17 +38,7 @@ index 771a3495..18532dc9 100644
              return r;
          }
  
-@@ -170,6 +174,9 @@ final class ParakeetJa {
-     static final String KEY_FIRST_DUAL = "parakeetFirstDual";
-     /** a Parakeet text at least this sure (average log-probability) is Japanese speech without Whisper */
-     static final double FIRST_DUAL_MIN_SCORE = -0.3;
-+    /** Result.vietnamese above this: near enough to Vietnamese that VietASR hears a sure Japanese part of a Japanese and
-+     *  Vietnamese conversation as well (fitted on 2,108 clips: 2 of 892 sure Japanese ones come this near) */
-+    static final double NEAR_VIETNAMESE = -3;
- 
-     /** magi.406 setting dualGuard (off by default, to be measured): see Recognizer.sparse and DUAL_LOW_SCORE */
-     static final String KEY_DUAL_GUARD = "dualGuard";
-@@ -539,7 +546,7 @@ final class ParakeetJa {
+@@ -539,7 +543,7 @@ final class ParakeetJa {
      Result transcribe(float[] pcm, int valid) {
          long h = nativeHandle;   //magi.272: read once (the idle close could set it to 0 between the check and the call)
          if (h != 0) {
@@ -58,7 +47,7 @@ index 771a3495..18532dc9 100644
              String text = nativeTranscribe(h, pcm, valid, st);
              if (text == null) { Log.w(TAG, "native decoding failed"); return null; }
              String ctcText = null, ctcTail = "";
-@@ -563,6 +570,7 @@ final class ParakeetJa {
+@@ -563,6 +567,7 @@ final class ParakeetJa {
              Result res = new Result(text, st[0], (long) st[1], (long) st[2], (long) st[3], (int) st[4], (int) st[5]);
              res.ctcText = ctcText;
              res.ctcTail = ctcTail;
@@ -67,30 +56,32 @@ index 771a3495..18532dc9 100644
          }
          if (encoder == null || melFb == null) { Log.w(TAG, "transcribe after close"); return null; }   //magi.266
 diff --git a/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/Recognizer.java b/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/Recognizer.java
-index 5130921c..a0aecd0b 100644
+index 5130921c..c9663f30 100644
 --- a/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/Recognizer.java
 +++ b/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/Recognizer.java
-@@ -2350,10 +2350,12 @@ public class Recognizer extends NeuralNetworkApi {
+@@ -2350,10 +2350,13 @@ public class Recognizer extends NeuralNetworkApi {
       * built-in Whisper compares its two rows. It writes Vietnamese for Japanese speech too, but few words or unsure ones:
       * at least VietAsr.TAKE_WORDS words scored VietAsr.TAKE_FROM or more are Vietnamese speech, and the result. Otherwise all
       * goes on as before, and the text is used if Whisper says Vietnamese; when it writes nothing and the Japanese model
 -     * wrote nothing either, nobody spoke (parakeetFirstInDual). A part of sure Japanese never comes here.
 +     * wrote nothing either, nobody spoke (parakeetFirstInDual). A part of sure Japanese comes here only when it sounds
-+     * nearly Vietnamese (ParakeetJa.NEAR_VIETNAMESE).
-+     * @param sounds the Japanese model wrote something, but the part sounds Vietnamese: one word of VietASR is enough
++     * Vietnamese, and stays Japanese unless VietASR is surer than that (VietAsr.TAKE_OVER_SURE).
++     * @param sounds the Japanese model wrote something, but the part sounds Vietnamese
++     * @param sure the Japanese text is sure; if not, one word of VietASR is enough for a part that sounds Vietnamese
       * @return whether the part is answered
       */
 -    private boolean vietnameseFirstInDual(DataContainer d) {
-+    private boolean vietnameseFirstInDual(DataContainer d, boolean sounds) {
++    private boolean vietnameseFirstInDual(DataContainer d, boolean sounds, boolean sure) {
          if (d.vietnameseFirst != null || d.languageCode2 == null || d.gen != generation.get()) return false;
          String one = bareLanguage(d.languageCode), two = bareLanguage(d.languageCode2);
          boolean first = "vi".equals(one) && "ja".equals(two);
-@@ -2362,11 +2364,11 @@ public class Recognizer extends NeuralNetworkApi {
+@@ -2362,11 +2365,12 @@ public class Recognizer extends NeuralNetworkApi {
          if (r == null) return false;
          d.vietnameseFirst = r;
          if (r.text.isEmpty()) return false;
 -        if (!r.clear() || madeUpAnyEngine("vietasr", r.text, d.data)) {
-+        if (!sounds && !r.clear() || madeUpAnyEngine("vietasr", r.text, d.data)) {
++        boolean enough = sure ? r.clear(VietAsr.TAKE_OVER_SURE) : sounds || r.clear(VietAsr.TAKE_FROM);
++        if (!enough || madeUpAnyEngine("vietasr", r.text, d.data)) {
              android.util.Log.i(VietAsr.TAG, "first (two languages): unsure, not taken at once");
              return false;
          }
@@ -99,15 +90,13 @@ index 5130921c..a0aecd0b 100644
          if (compareData == d) clearCompare();   //Gemini's Japanese of the part is not wanted
          dualParakeet = null;
          dumpAudio(d);
-@@ -3122,6 +3124,11 @@ public class Recognizer extends NeuralNetworkApi {
+@@ -3122,6 +3126,9 @@ public class Recognizer extends NeuralNetworkApi {
              android.util.Log.i("parakeet_ja", "first (two languages): " + letters(p) + " letters for " + audioMs + " ms: Whisper decides");
              sure = false;
          }
 +        //sure Japanese is written for some short Vietnamese replies too; what the encoder heard tells them apart
 +        boolean withVietnamese = "vi".equals(bareLanguage(d.languageCode)) || "vi".equals(bareLanguage(d.languageCode2));
 +        boolean soundsVietnamese = withVietnamese && !p.isEmpty() && r.vietnamese > 0;
-+        boolean nearVietnamese = withVietnamese && sure && !soundsVietnamese && r.vietnamese > ParakeetJa.NEAR_VIETNAMESE;
-+        if (soundsVietnamese) sure = false;
          android.util.Log.i("metrics", "asr engine=parakeet lang=ja first=1 audio_ms=" + audioMs + " ms=" + ms + " rtf="
                  + (audioMs == 0 ? 0 : Math.round(ms * 100.0 / audioMs) / 100.0) + " p_score=" + Math.round(r.score * 100) / 100.0
                  + " taken=" + sure);
@@ -116,11 +105,37 @@ index 5130921c..a0aecd0b 100644
          if (sure && PhraseSplit.askNepaliWhenShort(PhraseSplit.partSpeechReads(d.data), r.score)
                  && nepaliFirstInDual(d, r.score - PhraseSplit.DUAL_SHORT_BEHIND)) return true;
 -        if (!sure && vietnameseFirstInDual(d)) return true;
-+        //near: only a clear Vietnamese sentence wins over the sure Japanese one
-+        if ((!sure || nearVietnamese) && vietnameseFirstInDual(d, soundsVietnamese)) return true;
++        //sure Japanese that sounds Vietnamese: only a clear Vietnamese sentence wins over it (Japanese with an accent)
++        if ((!sure || soundsVietnamese) && vietnameseFirstInDual(d, soundsVietnamese, sure)) return true;
          //neither model wrote anything: nobody spoke, or too unclear for both. Whisper's two rows take the longest of all there and
          //added little: Japanese for 0.2% of the Japanese parts (all beside loud voices), made-up text for 2% of the parts without
          //speech (ColabMagi asr/lang_app.py; beside Vietnamese, asr/lang_vi.py: none of the Japanese and Vietnamese parts, made-up
+diff --git a/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/VietAsr.java b/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/VietAsr.java
+index 80ba89cd..96a0f69f 100644
+--- a/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/VietAsr.java
++++ b/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/VietAsr.java
+@@ -34,6 +34,10 @@ final class VietAsr {
+      *  Vietnamese 91 -> 95%, its words wrong 31 -> 11%, Japanese speech taken for Vietnamese 0 of 471 before and after */
+     static final int TAKE_WORDS = 3;
+     static final double TAKE_FROM = -0.3;
++    /** the same over a sure Japanese text of a part that sounds Vietnamese: more of it, because staff speak Japanese with a
++     *  Vietnamese accent too. ColabMagi asr/vi_accent.py, 297 such sure Japanese texts (synthetic voices): with TAKE_FROM 10
++     *  became Vietnamese, with this 3; of 345 Vietnamese parts of 1 to 4 s, 12 instead of 21 are taken for Japanese */
++    static final double TAKE_OVER_SURE = -0.2;
+     static final String DIR = "VietASR";
+     /** what the names of its files start with (ModelSources knows files by name, whatever folder they are in) */
+     static final String PREFIX = "VietASR_";
+@@ -51,8 +55,8 @@ final class VietAsr {
+         }
+ 
+         /** enough of it, and sure enough, to be Vietnamese speech (it writes some words for Japanese speech too) */
+-        boolean clear() {
+-            return score >= TAKE_FROM && text.split(" ").length >= TAKE_WORDS;
++        boolean clear(double from) {
++            return score >= from && text.split(" ").length >= TAKE_WORDS;
+         }
+     }
+ 
 diff --git a/rtranslator-native/data/sound_language.bin b/rtranslator-native/data/sound_language.bin
 new file mode 100644
 index 0000000000000000000000000000000000000000..18b05d32783462b0c8c9347e76376893e918812c

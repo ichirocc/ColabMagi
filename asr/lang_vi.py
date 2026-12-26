@@ -38,7 +38,7 @@ SHARE = {'conv': 2, 'read': 2, 'quiet': 2, 'home0': 2, 'cafe0': 2}      # 日本
 MACHINES = 6
 SURE = -0.3                                                             # アプリの決まり（ParakeetJa.FIRST_DUAL_MIN_SCORE）
 APP = (SURE, -0.3, 3)                                                   # いまのアプリの線（VietAsr.TAKE_FROM・TAKE_WORDS）
-NEAR = -3                                                                # ParakeetJa.NEAR_VIETNAMESE
+OVER_SURE = -.2                                                          # VietAsr.TAKE_OVER_SURE
 WRONG = ('wrong', 'marks', 'tone', 'missing', 'extra')
 
 
@@ -156,14 +156,14 @@ def decide(r: dict, ask: float | None = None, take: float = 0.0, words: int = 1)
 
 
 def by_sound(r: dict) -> tuple[str, str, int]:
-    """いまのアプリの決め方に、声の響きの判定を足したもの（Recognizer.parakeetFirstInDual）。響きがベトナム語なら、VietASR の 1 語でベトナム語と決める。
-    それに近いだけなら、確かな日本語の文より、はっきりしたベトナム語の文（APP の線）を取る。"""
-    if r['ja_chars'] and r['sounds'] > 0:
-        return ('vi', 'vi', r['ms'][0] + r['ms'][1]) if r['vi_words'] else decide(r | {'ja_sure': False}, *APP)
-    if r['ja_sure'] and r['sounds'] > NEAR:
-        clear = r['vi_words'] >= APP[2] and r['vi_score'] >= APP[1]
-        return 'vi' if clear else 'ja', 'vi' if clear else 'ja', r['ms'][0] + r['ms'][1]
-    return decide(r, *APP)
+    """いまのアプリの決め方に、声の響きの判定を足したもの（Recognizer.parakeetFirstInDual）。響きがベトナム語のとき、日本語の文が確かでなければ、VietASR の 1 語で
+    ベトナム語と決める。確かなら、はっきりしたベトナム語の文（OVER_SURE）だけがそれに勝つ（ベトナム語のなまりがある日本語のため。asr/vi_accent.py）。"""
+    if not r['ja_chars'] or not r['sounds'] > 0:
+        return decide(r, *APP)
+    vi = r['vi_words'] >= APP[2] and r['vi_score'] >= OVER_SURE if r['ja_sure'] else r['vi_words']
+    if vi:
+        return 'vi', 'vi', r['ms'][0] + r['ms'][1]
+    return ('ja', 'ja', r['ms'][0] + r['ms'][1]) if r['ja_sure'] else decide(r, *APP)
 
 
 def table(rows: list[dict], rules: dict):

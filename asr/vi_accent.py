@@ -8,6 +8,8 @@
 
 決まり（測る前に決めた）: なまりのある日本語をベトナム語とする割合が「今のアプリ」より 1 点より多く増えない決め方のうち、短いベトナム語の取り違えを
 いちばん減らすもの（--others の、前に測ったベトナム語の声）を使う。
+12-27 の結果（実行 52005263785）: 最初の案（近い響き、または 1 語）も、アプリの会話の案（確かな日本語には clear）も線を超えた。同じ音を見てから、確かな日本語には
+響き 0 超・3 語以上・-0.2 以上を求める形に狭め（いまの lang_vi.by_sound）、話す人を半分に分けても線の中にあることを見た。
 """
 from __future__ import annotations
 
@@ -82,29 +84,22 @@ def make(shard: str, voice: str, out: str):
     print(len(rows), '本')
 
 
-def clear(r: dict) -> bool:
-    return r['vi_words'] >= lang_vi.APP[2] and r['vi_score'] >= lang_vi.APP[1]
+def first(r: dict, near: float = -3) -> tuple[str, str, int]:
+    """PR 262 の最初の案: 響きがベトナム語なら 1 語で決める。それに近いだけなら、確かな日本語の文よりはっきりしたベトナム語の文を取る。"""
+    if r['ja_chars'] and r['sounds'] > 0:
+        return ('vi', 'vi', sum(r['ms'][:2])) if r['vi_words'] else lang_vi.decide(r | {'ja_sure': False}, *lang_vi.APP)
+    return guarded(r, near)
 
 
-def guarded(r: dict) -> tuple[str, str, int]:
-    """確かな日本語の文があれば、響きがベトナム語でも、はっきりしたベトナム語の文を求める。"""
-    if r['ja_sure'] and r['sounds'] > lang_vi.NEAR:
-        return ('vi', 'vi', sum(r['ms'][:2])) if clear(r) else ('ja', 'ja', sum(r['ms'][:2]))
+def guarded(r: dict, near: float = -3) -> tuple[str, str, int]:
+    """確かな日本語の文があれば、響きがベトナム語でも、はっきりしたベトナム語の文（いまのアプリの線）を求める。"""
+    if r['ja_sure'] and r['sounds'] > near:
+        clear = r['vi_words'] >= lang_vi.APP[2] and r['vi_score'] >= lang_vi.APP[1]
+        return ('vi', 'vi', sum(r['ms'][:2])) if clear else ('ja', 'ja', sum(r['ms'][:2]))
     return lang_vi.by_sound(r)
 
 
-def strict(r: dict) -> tuple[str, str, int]:
-    """確かでない日本語の文でも、はっきりしたベトナム語でなければ、今までどおり Whisper が決める。"""
-    return guarded(r) if r['ja_sure'] else lang_vi.decide(r, *lang_vi.APP)
-
-
-def far(line: float):
-    """guarded に、響きの線を足す: 確かでない日本語の文は、響きが line を超えるときだけ VietASR の 1 語で決める。"""
-    return lambda r: guarded(r) if r['ja_sure'] or r['sounds'] > line else lang_vi.decide(r, *lang_vi.APP)
-
-
-RULES = {'今のアプリ': lambda r: lang_vi.decide(r, *lang_vi.APP), 'PR 262': lang_vi.by_sound, '確かな日本語なら clear も': guarded,
-         '同 + 響き 2 超': far(2), '同 + 響き 4 超': far(4), '同 + 確かでないときは今までどおり': strict}
+RULES = {'今のアプリ': lambda r: lang_vi.decide(r, *lang_vi.APP), '最初の案': first, '確かな日本語には clear': guarded, 'いまの案': lang_vi.by_sound}
 
 
 def report(files: list[str], others: str):

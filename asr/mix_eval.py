@@ -31,6 +31,9 @@ less は、何も書かない（blank）の点数から引く数。採用した�
     → 第 2 版のまま。落ちた用語は、つづりの違いではなく、本当の聞き間違いだった（बेड → बेट、हात → हाट、प्याड → प्याट など、似た音の 1 字違い）。
   7 回目（12-27。公開のモデル kriti を混ぜる）: 正解文をモデルが書いた会話では、これ以上良くならないので、人の書き起こしで学んだ同じ形のモデル（asr/kriti.py）と
     混ぜる。決まりは 4 回目と同じで、そのうえ、一度も使っていない電話の会話（NepTel、CC BY 4.0、人が直した正解文）で確かに悪くなったものは使わない。
+    → 第 2 版のまま。s3y に kriti を 0.3 混ぜると、会話 −1.1 点・うしろで人が話している中 −1.0 点・電話の会話 −4.3 点と、どれも確かに良くなるが、
+      介護の用語が 93.6% → 91.1% に落ちる。
+  8 回目（s3z = s3y と kriti を半分ずつ混ぜたものから、介護の文を学び直したもの。学ぶ前に決めた）: 決まりは 7 回目と同じ。
   日本語の声を 10% まで許すのは、アプリでこのモデルが日本語の声を聞くのは、日本語のモデルの点数が低い 0〜5% の区間だけだから（最後は asr/lang_app.py で確かめる）。
 x と less は「探す側」の音だけで選ぶ。記録に出すのは数字だけ（文は出さない）。
 """
@@ -64,12 +67,17 @@ def mix(a: dict, b: dict, x: float) -> dict:
     return {k: (a[k].float() + x * (b[k].float() - a[k].float())).to(b[k].dtype) if b[k].is_floating_point() else b[k] for k in b}
 
 
-def blend(a: str, b: str, x: float, out: str) -> None:
-    """2 つの保存を混ぜた重みを、学習の出発点に使える形で書く。"""
+def blend(a: str, b: str, x: float, out: str, base: str = '') -> None:
+    """2 つの保存を混ぜた重みを、学習の出発点に使える形で書く。base = 元のモデル（.nemo）: 片方の保存に無い所（学習していない入口の層）は、ここから取る。"""
     import torch
     from asr import asr_model as am
     ka, kb = (torch.load(f, map_location='cpu', weights_only=False) for f in (a, b))
-    torch.save({'state_dict': mix(am.ckpt_weights(ka), am.ckpt_weights(kb), x), 'asr_meta': kb.get('asr_meta', {}), 'global_step': 0}, out)
+    wa, wb = am.ckpt_weights(ka), am.ckpt_weights(kb)
+    if base:
+        import nemo.collections.asr as nemo_asr
+        whole = nemo_asr.models.ASRModel.restore_from(base, map_location='cpu').state_dict()
+        wa, wb = {**whole, **wa}, {**whole, **wb}
+    torch.save({'state_dict': mix(wa, wb, x), 'asr_meta': kb.get('asr_meta', {}), 'global_step': 0}, out)
     print(f'{os.path.basename(a)} → {os.path.basename(b)} の割合 {x} で混ぜた重みを出発点にします', flush=True)
 
 
@@ -258,11 +266,11 @@ def main() -> None:
     p.add_argument('--texts', default='', help='聞き取った文も、このファイルに書く')
     p.add_argument('--work', default='/tmp/mix')
     p.add_argument('--limit', type=int, default=0)
-    p = sub.add_parser('blend'); p.add_argument('a'); p.add_argument('b'); p.add_argument('--x', type=float, required=True); p.add_argument('--out', required=True)
+    p = sub.add_parser('blend'); p.add_argument('a'); p.add_argument('b'); p.add_argument('--x', type=float, required=True); p.add_argument('--out', required=True); p.add_argument('--base', default='')
     p = sub.add_parser('report'); p.add_argument('files', nargs='+')
     a = ap.parse_args()
     if a.cmd == 'blend':
-        return blend(a.a, a.b, a.x, a.out)
+        return blend(a.a, a.b, a.x, a.out, a.base)
     if a.cmd == 'data':
         return fetch_data(a.data, a.rl, a.count)
     if a.cmd == 'run':

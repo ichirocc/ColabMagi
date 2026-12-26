@@ -553,8 +553,11 @@ try:
             if name in START_MIX:  # 保管場所の 2 つの重みを混ぜたものから始める（名前の付け方は mix_eval.py と同じ）
                 *pair, share = START_MIX[name]
                 start = '/tmp/start_mix.ckpt'
-                sh([sys.executable, '-u', f'{W}/code/asr/mix_eval.py', 'blend', *[f"{ADOPTED}/{'' if k == 'model' else 'model_'}{k}.ckpt" for k in pair],
-                    '--x', str(share), '--out', start], tries=1)
+                files, more_base = {k: f"{ADOPTED}/{'' if k == 'model' else 'model_'}{k}.ckpt" for k in pair}, []
+                if 'kriti' in pair:  # 公開のモデル（asr/kriti.py）。学習していない入口の層まで違うので、足りない所は元のモデルから取って混ぜる
+                    files['kriti'], more_base = '/tmp/kriti.ckpt', ['--base', base]
+                    sh([sys.executable, '-u', f'{W}/code/asr/kriti.py', '--out', files['kriti']])
+                sh([sys.executable, '-u', f'{W}/code/asr/mix_eval.py', 'blend', *[files[k] for k in pair], '--x', str(share), '--out', start, *more_base], tries=1)
             targs = ['--vram-frac', '0.80', '--val-every', '400', '--save-every', '200', '--workers', '-1',
                      '--rl-data', rl, '--init-from', start] + extra + count_args + talk_args + more
             st3 = train_loop(S3, calmer(targs, S3), dl3)
@@ -884,14 +887,18 @@ if NATIVE:
     # 3 回目の判定（12-26）では、s3x は会話が 0.8 点、うしろで人が話している中の読み上げが 1.0 点良くなったが、介護の用語が 1.5 点落ちて使えなかった。
     # そこで s3x の続きから、介護の文を 2 倍にして 1 周だけ学び、落ちた用語を戻す。会話で良くなった分を失わないよう、学習率は 3 分の 2 にする
     S3_ARGS += (('s3y', with_args(dict(S3_ARGS)['s3x'], {'--epochs': '1', '--care-max': '16000', '--lr-head': '6e-5', '--lr-enc': '2e-5'})),)
+    # 7 回目の判定（12-27）では、人の書き起こしで学んだ公開のモデル（asr/kriti.py）を s3y に 0.3 混ぜると、会話 1.1 点・うしろで人が話している中 1.0 点・電話の会話
+    # 4.3 点と、どれも確かに良くなったが、介護の用語が 2.5 点落ちた。そこで、半分ずつ混ぜたものから始め、介護の文・数・何も書かない音だけを同じ設定で学び直す。
+    # 話し声は公開のモデルがもう知っているので、モデルが書いた（語の約 2 割が誤りの）正解文では学ばない
+    S3_ARGS += (('s3z', with_args(dict(S3_ARGS)['s3y'], {'--talk-data': ''})),)
 # 出発点の混ぜ方: 学習する前の重み + x ×（いま採用中の重み − 学習する前の重み）。書いていない段は、いま採用中の重みから。
 # 3a は、本物の会話の 5 本に 1 本に何も書かなくなっていた（asr/ne_real.py）。0.7 で混ぜると、会話の語の誤りが 43% → 35%、数の正答が 76% → 82%、
 # FLEURS dev の誤りが 7.4% → 7.0% と良くなり、短い言葉の正答だけが 56% → 52% と落ちる（asr/mix_eval.py、実行 51308129985）。落ちる所は、この段で学び直す
 # s3y は、いま採用中の重み（s3x）から。s3v が採用されると「いま採用中の重み」が入れ替わるが、あとの 2 つはそれを使わないので、この順なら、どの出発点も動かない
-START_MIX = {'s3n': ('before_s3a', 'model', 0.7), 's3v': ('before_s3a', 'model', 0.7), **{k: ('before_s3a', 'trained_s3n', 1.0) for k in ('s3w', 's3x')}}
+START_MIX = {'s3z': ('trained_s3y', 'kriti', 0.5), 's3n': ('before_s3a', 'model', 0.7), 's3v': ('before_s3a', 'model', 0.7), **{k: ('before_s3a', 'trained_s3n', 1.0) for k in ('s3w', 's3x')}}
 S3_ALL = S3_ARGS
-if NATIVE:  # 動かすのは、まだの段だけ（3a は採用、3b と s3n は判定で不採用。s3n の重みは第 2 版に使った。s3v・s3w・s3x は採用）。済んだ段を残すと、データを作り直したときに、それも最初から学び直してしまう
-    S3_ARGS = tuple(x for x in S3_ALL if x[0] == 's3y')
+if NATIVE:  # 動かすのは、まだの段だけ（3a は採用、3b と s3n は判定で不採用。s3n の重みは第 2 版に使った。s3v・s3w・s3x は採用、s3y は不採用）。済んだ段を残すと、データを作り直したときに、それも最初から学び直してしまう
+    S3_ARGS = tuple(x for x in S3_ALL if x[0] == 's3z')
 
 
 def _user() -> str:

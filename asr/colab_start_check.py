@@ -4,7 +4,7 @@
   python asr/colab_start_check.py <コードの版>           取り込みと、戻す塊を作る所まで（学習は 1 歩進んだことにする。約 10 分）
   python asr/colab_start_check.py <コードの版> --train   学習も本当に動かす（CPU で 2 歩ずつ。上 6 層の続き → 12 層 → 全 24 層）
 環境変数 ASR_BASE=indic を付けると、元モデルを IndicConformer に替えたときの道を通す（保管場所が無い所から → 学習前のモデルを測る →
-仕上げの学習（kaggle_asr.S3_ARGS の段。全 17 層）と、その合否判定 → スマホ用の書き出し）。
+仕上げの学習（kaggle_asr.S3_ARGS の段。全 17 層。出発点を混ぜる段は、混ぜる所も）と、その合否判定 → スマホ用の書き出し）。
 
   ・Colab と同じ中身のイメージの中で、/kaggle/input を読むだけのマウントにして動かす（本物の Colab がそうなっているという推定）。
   ・colab_asr.run() と kaggle_asr.GPU_ENTRY をそのまま使う。偽物に替えるのは、札の読み書き、保管場所への書き込み（中身だけ見て送らない）、

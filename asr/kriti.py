@@ -13,7 +13,10 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 import urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 REPO, FILE = 'Aarjan/kriti-telephony', 'kriti_telephony.nemo'
 

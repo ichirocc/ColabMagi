@@ -1,0 +1,61 @@
+# 追加で学習したベトナム語のモデル（asr/colab_vi.py が非公開の場所に置いた重み）を、アプリが読む形にし、アプリの真ん中のマイクの動かし方で、いまのモデルと同じ音で測る。
+# 記録に出すのは数字だけ。モデルは非公開のデータセットに、文の表は暗号化して渡す（公開と採用は、利用者が決めてから）。
+name: ベトナム語の新しいモデルをアプリの形にして測る
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']
+    paths: ['asr/vi_export.py', '.github/workflows/asr-vi-next.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: asr-vi-next
+  cancel-in-progress: true
+
+jobs:
+  export:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+      KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: 準備
+        run: |
+          pip install -q torch==2.9.1 torchaudio==2.9.1 --index-url https://download.pytorch.org/whl/cpu
+          K2=$(curl -fsSL --retry 5 https://k2-fsa.github.io/k2/cpu.html | grep -oE 'https[^"<> ]+cpu\.torch2\.9\.1-cp311-cp311-[^"<> ]*x86_64[^"<> ]*\.whl' | sort | tail -1)
+          pip install -q "$K2" numpy scipy soundfile pyarrow lhotse kaldialign kaldifst sentencepiece tensorboard pypinyin onnx onnxruntime sherpa-onnx cryptography kaggle six
+          kaggle datasets download "$KAGGLE_USERNAME/magi-asr-vi-trained" -p got --unzip -q && ls -la got
+      - name: 書き出す
+        run: |
+          S=$(python -c "import json; r = json.load(open('got/result.json')); assert not r['bad'] and not r['short']; print(r['share'])")
+          python asr/vi_export.py make --new got/new.pt --share "$S" --work w --out new 2> new.log || { tail -30 new.log; exit 1; }
+          python asr/vi_export.py make --work w --out old 2> old.log || { tail -30 old.log; exit 1; }
+          Z=https://huggingface.co/zzasdf/viet_iter3_pseudo_label/resolve/main
+          mkdir -p public texts && cp w/tokens.txt public/
+          for f in encoder decoder joiner; do curl -sSfL --retry 5 --retry-all-errors -o public/$f.int8.onnx $Z/exp/$f-epoch-12-avg-8.int8.onnx; done
+          python asr/vi_export.py check --public public --old old --new new --work w --texts texts/vi_fleurs_now_new.tsv
+          sha256sum new/*
+      - name: 非公開の場所へ置く
+        run: |
+          echo "{\"title\": \"magi-asr-vi-phone\", \"id\": \"$KAGGLE_USERNAME/magi-asr-vi-phone\", \"licenses\": [{\"name\": \"other\"}]}" > new/dataset-metadata.json
+          if kaggle datasets status "$KAGGLE_USERNAME/magi-asr-vi-phone" > /dev/null 2>&1; then kaggle datasets version -p new -m "$GITHUB_SHA" -q; else kaggle datasets create -p new -q; fi
+          for i in $(seq 30); do sleep 10; S=$(kaggle datasets status "$KAGGLE_USERNAME/magi-asr-vi-phone" 2>&1 || true); echo "$S" | grep -q ready && break; done; echo "$S"
+          python asr/handoff.py pack texts texts.bin --pub asr/HANDOFF_PUB.pem
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vi_texts
+          path: texts.bin
+
+  measure:
+    needs: export
+    uses: ./.github/workflows/asr-lang-vi.yml
+    with:
+      vi_model: magi-asr-vi-phone
+    secrets: inherit

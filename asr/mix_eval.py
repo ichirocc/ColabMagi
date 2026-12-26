@@ -266,7 +266,9 @@ def main() -> None:
         res[k] = g['rows']
         print(f'{("【いま】", "【比べる相手】")[i] if i < 2 else ""}{k}: 会話 {t["talk"]:.1f}%（空 {t["lost"]:.1f}%） 読み上げ {t["read"]:.1f}%（うしろで人が話していると {t[BEHIND]:.1f}%） 本物の声の数 {t["number"]:.1f}% 数の言い方 {t["say"]:.1f}% ｜ '
               f'dev {t["dev"]:.2f}% 介護の文 {t["care"]:.2f}% 用語 {t["terms"]:.1f}% 短い言葉 {t["short"]:.1f}% ｜ 書いた: 無音 {t["silence"]:.1f}% 環境音 {t["noise"]:.1f}% 日本語 {t["foreign"]:.1f}%')
-    (now, spare), rest = list(res)[:2], dict(list(res.items())[2:])
+    names = [f'{g["a"]} → {g["b"]} の {g["x"]:.2f}、less {g["less"]:.1f}' for gs in got for g in gs]
+    now, spare = names[:2]                       # 1・2 行目が同じモデル（いま = 比べる相手）なら、同じ名前になる
+    rest = {k: v for k, v in res.items() if k not in (now, spare)}
     k = pick(res[now], res[spare], rest) or spare
     print('使うもの:', k)
     for ref in dict.fromkeys((now, spare)):

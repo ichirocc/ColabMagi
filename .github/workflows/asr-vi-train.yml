@@ -1,0 +1,57 @@
+# アプリのベトナム語のモデルを、人が書き起こした医療の会話で追加で学習する（asr/vi_train.py の説明）。Kaggle の GPU を使い、枠は共有台帳で予約する。
+# 起動: asr/VI_TRAIN を書き換えて push（先頭が short なら数歩だけの試し、run なら本番、read なら前の回の記録を読むだけ）
+name: ベトナム語の音声モデルの学習
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']
+    paths: ['asr/VI_TRAIN']
+  workflow_dispatch:
+
+permissions:
+  contents: write  # GPU 枠の共有台帳（ブランチ kaggle-ledger）を書くため。コードのブランチには書かない
+
+concurrency: asr-vi-train
+
+env:
+  KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+  KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -q -U kaggle six numpy
+      - name: どの回か
+        run: |
+          M=$(head -1 asr/VI_TRAIN | cut -d' ' -f1); echo "MODE=$M" >> "$GITHUB_ENV"
+          echo "KERNEL=$KAGGLE_USERNAME/magi-asr-vi-gpu" >> "$GITHUB_ENV"
+          if [ "$M" = short ]; then echo "HOURS=0.4" >> "$GITHUB_ENV"; echo "MORE=--short" >> "$GITHUB_ENV"; else echo "HOURS=2.5" >> "$GITHUB_ENV"; fi
+      - name: 枠を予約して動かす
+        if: env.MODE != 'read'
+        run: |
+          python runner/gpu_ledger.py reserve --owner asr --hours "$HOURS" --run "$GITHUB_RUN_ID" --kernel "$KERNEL"
+          python asr/vi_train.py kernel /tmp/k --sha "$GITHUB_SHA" $MORE
+          kaggle kernels push -p /tmp/k || { python runner/gpu_ledger.py release --owner asr --run "$GITHUB_RUN_ID" --used 0; exit 1; }
+          sleep 20; kaggle kernels status "$KERNEL"
+      - name: 終わるのを待つ
+        if: env.MODE != 'read'
+        run: |
+          for i in $(seq 220); do
+            S=$(kaggle kernels status "$KERNEL" 2>&1 || true)
+            if echo "$S" | grep -qiE 'complete|error|cancel'; then echo "$S"; exit 0; fi
+            sleep 60
+          done
+          echo "まだ動いています: $S"; exit 1
+      - name: 記録を読む
+        if: always()
+        run: |
+          mkdir -p out && kaggle kernels output "$KERNEL" -p out -o -q --file-pattern '(\.log|result\.json)$' > /dev/null 2>&1 || true
+          U=$(python -c "import json;print(round(json.load(open('out/result.json'))['elapsed_h'] + 0.1, 2))" 2>/dev/null || true)
+          if [ "$MODE" != read ]; then python runner/gpu_ledger.py release --owner asr --run "$GITHUB_RUN_ID" ${U:+--used $U}; fi
+          python asr/vi_train.py show out

@@ -1,0 +1,76 @@
+# ベトナム語のなまりがある日本語を、アプリがベトナム語と取り違えないかを、アプリの実行部のまま測る。中身は asr/vi_accent.py。
+# 記録に出すのは数字だけ。作った音と、文字にした結果は、機械の外へ出さない。
+name: ベトナム語なまりの日本語を測る（ARM の CPU）
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']
+    paths: ['asr/vi_accent.py', '.github/workflows/asr-vi-accent.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: asr-vi-accent
+  cancel-in-progress: true
+
+jobs:
+  run:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 70
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: 準備
+        run: |
+          pip install -q numpy scipy soundfile pyarrow piper-tts
+          git clone -q --depth 1 --branch claude/project-thread-eqbu74 https://github.com/ichirocc/MagiTranslator app && git -C app log --oneline -1      # PR 262
+          cp asr/app_vi/lang_vi_clips.rs app/rtranslator-native/examples/
+          (cd app/rtranslator-native && cargo build -q --release --example lang_vi_clips 2>&1 | grep -E "^error" -A9 || true) &
+          M=https://github.com/ichirocc/MagiTranslator/releases/download/models-v1
+          Z=https://huggingface.co/zzasdf/viet_iter3_pseudo_label/resolve/main
+          get() { curl -sSfL --retry 5 --retry-all-errors -o "$1" "$2" || touch failed; }
+          mkdir w vi
+          for f in initializer encoder decoder cache_initializer_batch; do get w/Whisper_$f.onnx $M/Whisper_$f.onnx & done
+          get tokenizer.json https://huggingface.co/openai/whisper-small/resolve/main/tokenizer.json &
+          for f in encoder decoder joiner; do get vi/$f.int8.onnx $Z/exp/$f-epoch-12-avg-8.int8.onnx & done
+          get vi/tokens.txt $Z/data/Vietnam_bpe_2000_new/tokens.txt &
+          (get ja.zip https://github.com/ichirocc/ColabMagi/releases/download/parakeet-ja-v5/Parakeet_ja_v5.zip; unzip -q ja.zip -d ja; rm ja.zip) &
+          (curl -sSfL --retry 5 https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-vi_VN-vivos-x_low.tar.bz2 | tar xj && python3 -m asr.vi_accent make --shard ${{ matrix.shard }}/3 --voice vits-piper-vi_VN-vivos-x_low/vi_VN-vivos-x_low.onnx --out d || touch failed) &
+          wait
+          [ ! -f failed ] && [ -s d/list.txt ]
+      - name: 動かす
+        run: |
+          export RTRANSLATOR_THREADS=4
+          time timeout 45m app/rtranslator-native/target/release/examples/lang_vi_clips w "$(dirname "$(find ja -name config.json)")" vi d/list.txt d/raw.tsv || echo '時間切れ（測れた分だけで数える）'
+          python3 -m asr.lang_vi score --data d --raw d/raw.tsv --tokenizer tokenizer.json --app app --out s${{ matrix.shard }}.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: s${{ matrix.shard }}
+          path: s${{ matrix.shard }}.json
+
+  report:
+    needs: run
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: s*
+          merge-multiple: true
+          path: parts
+      - uses: actions/download-artifact@v4      # 決め方を選ぶのに使っていない、本物の声の結果（12-27 の 3 回目）
+        with:
+          name: lang_vi
+          run-id: 51966183418
+          github-token: ${{ github.token }}
+          path: old
+      - run: pip install -q numpy scipy soundfile && python3 -m asr.vi_accent report parts/s*.json --others old/lang_vi.json

@@ -21,7 +21,7 @@ jobs:
           KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
           KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
         run: |
-          pip install -q --extra-index-url https://download.pytorch.org/whl/cpu torch==2.9.1+cpu numpy cryptography kaggle six
+          pip install -q --extra-index-url https://download.pytorch.org/whl/cpu torch==2.9.1+cpu numpy omegaconf cryptography kaggle six
           kaggle datasets download "$KAGGLE_USERNAME/magi-asr-ja-trained" -p t --unzip -q > /dev/null
           mkdir x
           python - <<'PY'

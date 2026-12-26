@@ -28,6 +28,9 @@ less は、何も書かない（blank）の点数から引く数。採用した�
   5 回目（12-27 朝。介護の文を倍にした s3y）: 決まりは 4 回目と同じ。
   6 回目（12-27。会話の正解文の、二重に書かれた語尾を直したあと。ne_real.clean）: これまでの候補を、直した物差しで測り直す。決まりは 4 回目と同じ。
     聞き取った文も受け取り、落ちた用語を 1 つずつ見る。
+    → 第 2 版のまま。落ちた用語は、つづりの違いではなく、本当の聞き間違いだった（बेड → बेट、हात → हाट、प्याड → प्याट など、似た音の 1 字違い）。
+  7 回目（12-27。公開のモデル kriti を混ぜる）: 正解文をモデルが書いた会話では、これ以上良くならないので、人の書き起こしで学んだ同じ形のモデル（asr/kriti.py）と
+    混ぜる。決まりは 4 回目と同じで、そのうえ、一度も使っていない電話の会話（NepTel、CC BY 4.0、人が直した正解文）で確かに悪くなったものは使わない。
   日本語の声を 10% まで許すのは、アプリでこのモデルが日本語の声を聞くのは、日本語のモデルの点数が低い 0〜5% の区間だけだから（最後は asr/lang_app.py で確かめる）。
 x と less は「探す側」の音だけで選ぶ。記録に出すのは数字だけ（文は出さない）。
 """
@@ -50,6 +53,7 @@ from asr.ne_numbers import comparable  # noqa: E402
 SETS = ['eval_explore', 'eval_care2', 'eval_short', 'eval_silence', 'eval_noise', 'eval_foreign']
 SAY = 'eval_count'                          # 数の言い方（合成の声）
 REAL = ['read', 'talk', 'number']           # asr/ne_real.py の本物の声
+PHONE = 'phone'                             # 本物の電話の会話（NepTel）。選ぶときには使わず、確かめるだけ
 BEHIND, BEHIND_DB = 'behind', 5             # 読み上げの声のうしろで、会話の録音の 4 人が話しているもの
 
 
@@ -114,7 +118,10 @@ def fetch_data(data: str, rl: str, count: str) -> None:
 def fetch_weights(names: list[str], work: str) -> dict:
     """保管場所から、要る重みだけを取り出す。{名前: ファイル}"""
     from asr import kaggle_asr as ka
-    want = {n: 'adopted/model.ckpt' if n == 'model' else f'adopted/model_{n}.ckpt' for n in names}
+    if 'kriti' in names:                         # 公開のモデル（asr/kriti.py）
+        from asr import kriti
+        kriti.fetch(f'{work}/kriti.ckpt')
+    want = {n: 'adopted/model.ckpt' if n == 'model' else f'adopted/model_{n}.ckpt' for n in names if n != 'kriti'}
     with tarfile.open(ka.fetch_store(work + '/store')) as t:
         have = {os.path.normpath(m.name): m for m in t}
         for n, p in want.items():
@@ -174,7 +181,7 @@ def measure_real(recog, ev: str, limit: int = 0, texts: list | None = None) -> l
     from asr.ne_input import SR, room
     every, rows = list(enumerate(json.load(open(ev + '/list.json', encoding='utf-8')))), []
     sound = lambda r: np.fromfile(f"{ev}/{r['file']}", '<i2').astype(np.float32) / 32768  # noqa: E731
-    for kind in REAL + [BEHIND]:
+    for kind in REAL + [PHONE, BEHIND]:
         rs = [(i, r) for i, r in every if r['kind'] == ('read' if kind == BEHIND else kind) and r['dur'] < 27][::3 if kind == BEHIND else 1][:limit or None]
         voices = [sound(r) for _, r in every if r['kind'] == 'talk' and r['dur'] > 4] if kind == BEHIND else []
         xs = [people_behind(sound(r), voices, i) if voices else room(sound(r), i) for i, r in rs]
@@ -189,13 +196,13 @@ def measure_real(recog, ev: str, limit: int = 0, texts: list | None = None) -> l
                     texts.append({'set': kind, 'i': i, 'q': q, 'ref': r['ref'], 'hyp': h})
                 half = parts.index(r['rec']) if kind == 'talk' else r['who'] if kind == 'number' else i
                 rows[q].append({'set': kind, 'i': i, 'd': nr.distance(a, b), 'n': len(a), 'wrote': int(bool(h)), 'exact': int(nr.said(h) == nr.said(r['ref'])),
-                                'terms': [0, 0], 'side': ('explore', 'confirm')[half % 2]})
+                                'terms': [0, 0], 'side': 'confirm' if kind == PHONE else ('explore', 'confirm')[half % 2]})
     return rows
 
 
 def table(rows: list[dict], side: str = 'explore') -> dict:
     """side は本物の声と数の言い方に効く（ほかは、もともと探す側だけを測る）。介護の文は、explore なら両方の側の合計、confirm なら確かめる側だけ。"""
-    by = {s: [r for r in rows if r['set'] == s and r.get('side', side) == side] for s in SETS + REAL + [BEHIND, SAY]}
+    by = {s: [r for r in rows if r['set'] == s and r.get('side', side) == side] for s in SETS + REAL + [PHONE, BEHIND, SAY]}
     care = by['eval_care2'] = [r for r in rows if r['set'] == 'eval_care2' and (side == 'explore' or r.get('side', side) == side)]
 
     def rate(name: str, k: str) -> float:
@@ -206,7 +213,7 @@ def table(rows: list[dict], side: str = 'explore') -> dict:
     return {'dev': wrong('eval_explore'), 'care': wrong('eval_care2'), 'terms': 100 * sum(r['terms'][0] for r in care) / max(1, sum(r['terms'][1] for r in care)),
             'short': rate('eval_short', 'exact'), 'silence': rate('eval_silence', 'wrote'), 'noise': rate('eval_noise', 'wrote'),
             'foreign': rate('eval_foreign', 'wrote'), 'read': wrong('read'), 'talk': wrong('talk'), 'lost': 100 - rate('talk', 'wrote'), 'number': rate('number', 'exact'), 'say': rate(SAY, 'exact'),
-            BEHIND: wrong(BEHIND)}
+            BEHIND: wrong(BEHIND), PHONE: wrong(PHONE)}
 
 
 def diff(rows: list[dict], ref: list[dict], name: str = 'eval_explore', side: str = 'explore') -> tuple[float, float, float]:
@@ -235,6 +242,8 @@ def pick(now: list[dict], spare: list[dict], res: dict):
         return None
     ds = [diff(res[best], spare, n, 'confirm') for n in ('talk', BEHIND, SAY)]
     gain = [(-hi, -lo) for _, lo, hi in ds[:2]] + [ds[2][1:]]                    # どれも、上がるほど良い差にした 95% の幅
+    if diff(res[best], spare, PHONE, 'confirm')[1] > 0:                         # 電話の会話が、確かに悪くなった
+        return None
     return best if any(lo > 0 for lo, _ in gain) and all(hi >= 0 for _, hi in gain) else None
 
 
@@ -261,10 +270,15 @@ def main() -> None:
         from asr import asr_model as am, kaggle_asr as ka
         os.makedirs(a.work, exist_ok=True)
         f = fetch_weights([a.a, a.b], a.work)
-        wa, wb = (am.ckpt_weights(torch.load(f[n], map_location='cpu', weights_only=False)) for n in (a.a, a.b))
+        got = [torch.load(f[n], map_location='cpu', weights_only=False) for n in (a.a, a.b)]
         ka.fetch_base(a.work + '/base.nemo')
         model = am.build_model(a.work + '/base.nemo', f'{a.data}/tokenizer')
         am.apply_freeze(model, ka.FULL_LAYERS)
+        for g in got:
+            if g.get('vocab', list(model.joint.vocabulary)) != list(model.joint.vocabulary):
+                raise SystemExit('文字の表が違うので、混ぜられません')
+        base = {k: v.clone() for k, v in model.state_dict().items()}   # 保存に無い所（入口の層など）は、元のモデルの重み
+        wa, wb = ({**base, **am.ckpt_weights(g)} for g in got)
         am.load_trainable(model, mix(wa, wb, float(a.x)))
         less = [float(z) for z in a.less.split()]
         recog = lambda xs: am.transcribe(model, xs, batch_sec=60, device='cpu', less=less)  # noqa: E731  # 長い声を 240 秒分まとめると、メモリ 16GB で落ちる
@@ -289,7 +303,7 @@ def main() -> None:
     print('使うもの:', k)
     print(f'確かめる側の用語: {now} {table(res[now], "confirm")["terms"]:.1f}% → {table(res[k], "confirm")["terms"]:.1f}%')
     for ref in dict.fromkeys((now, spare)):
-        for name in ('talk', 'read', BEHIND, SAY) if ref != k else ():
+        for name in ('talk', PHONE, 'read', BEHIND, SAY) if ref != k else ():
             d, lo, hi = diff(res[k], res[ref], name, 'confirm')
             q = {SAY: 'say'}.get(name, name)
             print(f'確かめる側の{name}: {ref} {table(res[ref], "confirm")[q]:.1f}% → {table(res[k], "confirm")[q]:.1f}%（差 {d:+.1f} 点、95% の幅 {lo:+.1f}〜{hi:+.1f}）')

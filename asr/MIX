@@ -1,9 +1,9 @@
 before_s3a trained_s3n 1.0 1
 before_s3a trained_s3n 1.0 1
-before_s3a model 0.8 1
-before_s3a model 1.0 1
-before_s3a trained_s3y 0.8 1
-before_s3a trained_s3y 1.0 1
-trained_s3n model 0.5 1
-trained_s3n trained_s3y 0.5 1
-6 回目（12-27）: 会話の正解文の、二重に書かれた語尾を直したので、これまでの候補を測り直す。落ちた用語を 1 つずつ見るため、文も暗号で受け取る。決まりは 4 回目と同じ
+before_s3a kriti 1.0 0 1
+trained_s3n kriti 0.25 0 1
+trained_s3n kriti 0.5 0 1
+trained_s3n kriti 0.75 0 1
+trained_s3y kriti 0.3 0 1
+trained_s3y kriti 0.5 0 1
+7 回目（12-27）: 人が書き起こした会話で学んだ公開のモデル（kriti、MIT）と、第 2 版・s3y を混ぜる。決まりは、測る前に asr/mix_eval.py の 7 回目に書いた

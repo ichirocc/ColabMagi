@@ -88,6 +88,12 @@ def prep(out: str):
         m = re.fullmatch(r'data/(\d+)_(\d+)\.mp3', r['file_name'])
         if m and int(m[1]) <= 10:
             add('number', sound(r['audio']['bytes']), r['transcript'], who=int(m[1]))
+    # 本物の電話の会話（NepTel 0.2、8 kHz、Ampixa Labs と InfoBayAI、CC BY 4.0。測るだけで、学習には使わない決まりのもの）
+    refs = json.load(open(download('https://raw.githubusercontent.com/Ampixa/rani-asr/HEAD/benchmark/references.json', f'{out}/neptel.json'), encoding='utf-8'))
+    for r in refs['segments']:
+        with open(download(f"{HF}ampixa/neptel/resolve/main/v0.2/audio/{r['seg']}", f'{out}/x.wav'), 'rb') as f:
+            add('phone', sound(f.read()), r['reference'], call=r['stratum'])
+        os.remove(f'{out}/x.wav')
     json.dump(rows, open(out + '/list.json', 'w', encoding='utf-8'), ensure_ascii=False)
     for k, v in collections.Counter(r['kind'] for r in rows).items():
         print(k, v, '本 %.1f 分' % (sum(r['dur'] for r in rows if r['kind'] == k) / 60))

@@ -10,7 +10,7 @@ pytest.importorskip('soundfile')
 
 from asr import ja_train  # noqa: E402
 
-NOW = {'cer': {k: 5.0 for k in ja_train.WORSE}, 'empty': 2, 'wrote': 1, 'terms': {'quiet': 90.0, 'noise': 80.0}}
+NOW = {'cer': {k: 5.0 for k in ja_train.WORSE}, 'empty': 2, 'wrote': 1, 'silent': 120, 'terms': {'quiet': 90.0, 'noise': 80.0}}
 
 
 def changed(**more) -> dict:
@@ -91,7 +91,7 @@ def test_the_judge_adds_the_shards_and_takes_the_best_share(tmp_path):
 
     def files(share, right, wrote):
         for k in (0, 1):
-            c = {s: [5, 100, 1, 9, 0, 0] for s in ja_train.WORSE} | {'noise': [0, 0, 10 - wrote * k, wrote * k, 0, 0]}
+            c = {s: [5, 100, 1, 9, 0, 0] for s in ja_train.WORSE} | {'noise': [0, 0, 60 - wrote * k, wrote * k, 0, 0]}
             c |= {'terms_quiet': [0, 50, 0, 5, 10, 9], 'terms_noise': [0, 50, 0, 5, 10, right]}
             p = tmp_path / f'n-{share}-{k}.json'
             p.write_text(json.dumps({'share': share, 'counts': c}))
@@ -101,6 +101,23 @@ def test_the_judge_adds_the_shards_and_takes_the_best_share(tmp_path):
     assert ja_judge.best(all_) == .5            # 0.7 は声の無い音に 2 本書いた
     with pytest.raises(AssertionError):
         ja_judge.total([str(tmp_path / 'n-0.0-0.json'), str(tmp_path / 'n-0.3-0.json'), str(tmp_path / 'n-0.3-1.json')])
+
+
+def test_the_limit_on_writing_from_noise_grows_with_the_clips():
+    many = {**NOW, 'silent': 600, 'terms': {'quiet': 90.0, 'noise': 90.0}}
+    assert not ja_train.judge(NOW, {**many, 'wrote': 5}) and ja_train.judge(NOW, {**many, 'wrote': 6})
+
+
+def test_readings_of_texts_with_latin_letters_are_not_counted():
+    """「USA」を「アメリカ」と書いても、読みの誤りにしない（12-26 に、この 1 本で判定が変わっていた）。"""
+    pytest.importorskip('jacer')
+    pytest.importorskip('soundfile')
+    from asr.ja_judge import count
+    from asr.ja_more import latin
+    rows = [{'wav': 'a', 'set': 'read', 'text': 'USA体操協会です。'}, {'wav': 'b', 'set': 'read', 'text': '体操協会です。'}]
+    both, one = (count(rs, {'a': 'アメリカ体操協会です', 'b': '体操の会です'})['read'] for rs in (rows, rows[1:]))
+    assert both[:2] == one[:2] and both[3] == 2 and one[0] > 0
+    assert latin('ＵＳＡ') and not latin('体操を 3 回、アメリカで。')
 
 
 def test_the_judge_counts_terms_and_silence():

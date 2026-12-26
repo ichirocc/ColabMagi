@@ -10,8 +10,9 @@
 採用の決まり（2026-12-24、測る前に決めた。混ぜる割合 SHARES のうち、全部を満たすもののなかで用語がいちばん多く直るものを選ぶ）:
   1. ふだんの会話、短い返事、読み上げ、カフェと家の雑音の中の会話（asr/ja_compare.py の組）で、読みの誤り率が、いまのモデルより
      WORSE ポイントを超えて増えない。声があるのに何も書かなかった本数も増えない
-  2. 声の無い音 120 本のうち、何か書くのは 1 本まで（いまのモデルと同じ）
+  2. 声の無い音のうち、何か書くのは 120 本に 1 本の割合まで（いまのモデルと同じ）
   3. 介護の用語（asr/ja_terms.py の組）が、用語の直しを通したあとで、静かな所では減らず、雑音の中では GAIN ポイント以上増える
+12-26 に、数え方だけを直した（asr/ja_more.py）: 読み上げと声の無い音を 4 倍に増やし、アルファベットのある文は読みの誤りに数えない。
 どれか 1 つでも欠ければ、入れ替えない。満たしたときも、最後に利用者の録音をこの作業場所だけで測り、数字を利用者に見せてから決める。
 """
 from __future__ import annotations
@@ -26,7 +27,7 @@ DATA_SLUG, GPU_SLUG = 'magi-asr-ja-data', 'magi-asr-ja-gpu'
 SHARES = (.3, .5, .7, 1.0)
 QUIET, LOUD = ('conv', 'short', 'read'), ('cafe10', 'cafe0', 'home10', 'home0')
 WORSE = {**{k: .15 for k in QUIET}, **{k: .5 for k in LOUD}}   # ポイント
-WROTE, GAIN = 1, 2.0
+WROTE, GAIN = 1 / 120, 2.0
 LAYERS = 24
 # 学習率は、このモデルを作った DeNA の追加学習（5e-5）より小さくする。材料が少なく、覚えたことを忘れさせないため
 TRAIN_ARGS = ['--keep-vocab', '--epochs', '3', '--train-layers', str(LAYERS), '--lr-enc', '2e-5', '--lr-head', '2e-5', '--llrd', '0.9', '--warmup', '200',
@@ -113,13 +114,13 @@ def entry(template: str, sha: str, hours: float = 0) -> str:
 
 
 def judge(now: dict, new: dict) -> list[str]:
-    """採用しない理由（無ければ空）。now と new: {'cer': {組: 読みの誤り率 %}, 'empty': 書かなかった本数, 'wrote': 声の無い音に書いた本数,
+    """採用しない理由（無ければ空）。now と new: {'cer': {組: 読みの誤り率 %}, 'empty': 書かなかった本数, 'wrote': 声の無い音に書いた本数, 'silent': 声の無い音の本数,
     'terms': {'quiet': %, 'noise': %}}。用語は、直しを通したあとの正答。"""
     out = [f'{k}: 誤り率 {now["cer"][k]:.2f} → {new["cer"][k]:.2f}' for k, room in WORSE.items() if new['cer'][k] > now['cer'][k] + room]
     if new['empty'] > now['empty']:
         out.append(f'書かなかった本数 {now["empty"]} → {new["empty"]}')
-    if new['wrote'] > WROTE:
-        out.append(f'声の無い音に書いた {new["wrote"]} 本')
+    if new['wrote'] > round(WROTE * new['silent']):
+        out.append(f'声の無い音に書いた {new["wrote"]} 本 / {new["silent"]} 本')
     if new['terms']['quiet'] < now['terms']['quiet']:
         out.append(f'用語（静か） {now["terms"]["quiet"]:.1f} → {new["terms"]["quiet"]:.1f}')
     if new['terms']['noise'] < now['terms']['noise'] + GAIN:

@@ -30,6 +30,18 @@ jobs:
           docker run -d -p 50021:50021 voicevox/voicevox_engine:cpu-latest > /dev/null
           for i in $(seq 60); do curl -s http://127.0.0.1:50021/version && break; sleep 2; done
           python3 -m asr.ja_read voice --out v
+      - uses: actions/cache/restore@v4
+        with:
+          path: ev
+          key: ja-ev-v1
+          fail-on-cache-miss: true
+      - id: more
+        uses: actions/cache@v4      # 読み上げと声の無い音を足す（asr/ja_more.py）。作り方を変えたら番号を上げる
+        with:
+          path: more
+          key: ja-ev-more-v1
+      - if: steps.more.outputs.cache-hit != 'true'
+        run: pip install -q numpy soundfile && python3 -u -m asr.ja_more --ev ev --out more
   measure:
     needs: voice
     runs-on: ubuntu-24.04
@@ -48,6 +60,11 @@ jobs:
         with:
           path: ev
           key: ja-ev-v1       # asr-ja-compare.yml が作った評価の音声
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@v4
+        with:
+          path: more
+          key: ja-ev-more-v1
           fail-on-cache-miss: true
       - uses: actions/cache/restore@v4
         with:
@@ -79,7 +96,7 @@ jobs:
           pip install -q numpy soundfile scipy "jacer @ git+https://github.com/third-intelligence/jacer@v1.2.0"
           git init -q e && git -C e fetch -q --depth 1 https://github.com/ichirocc/MPtranslation $ENGINE && git -C e checkout -q FETCH_HEAD
           (cd e/core-rs && cargo build -q --release --locked --example asr_check)
-          python -m asr.ja_judge list --ev ev --voice v --out x --shard ${{ matrix.k }}/3
+          python -m asr.ja_judge list --ev ev more --voice v --out x --shard ${{ matrix.k }}/3
           e/core-rs/target/release/examples/asr_check m ja 0 x/list > h.tsv
           python -m asr.ja_judge count --rows x/rows.json --heard h.tsv --share ${{ matrix.share }} --out n-${{ matrix.share }}-${{ matrix.k }}.json
       - uses: actions/upload-artifact@v4

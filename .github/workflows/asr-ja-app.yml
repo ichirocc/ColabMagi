@@ -20,11 +20,6 @@ jobs:
         which: [1, 2]
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/cache/restore@v4
-        with:
-          path: ev
-          key: ja-ev-v1       # asr-ja-compare.yml が作った評価の音声
-          fail-on-cache-miss: true
       - name: 準備
         run: |
           git clone -q --filter=blob:none --no-checkout https://github.com/ichirocc/MagiTranslator app
@@ -32,7 +27,8 @@ jobs:
           cp asr/app_context/parakeet_sentence.rs app/rtranslator-native/examples/
           (cut -d' ' -f${{ matrix.which }} asr/JA_APP | head -1 | xargs curl -sSfL --retry 5 -o m.zip; unzip -q m.zip -d model; ls -l model/*) &
           (cd app/rtranslator-native && cargo build -q --release --example parakeet_sentence --example parakeet_memory 2>&1 | grep -E "^error" -A9 || true) &
-          pip install -q numpy soundfile "jacer @ git+https://github.com/third-intelligence/jacer@v1.2.0" &
+          pip install -q numpy soundfile "jacer @ git+https://github.com/third-intelligence/jacer@v1.2.0"
+          mkdir none && touch none/list.jsonl && python3 -m asr.ja_more --ev none --out ev      # 公開の読み上げ（FLEURS）と、声の無い音
           wait
       - name: 測る
         run: |
@@ -42,7 +38,7 @@ jobs:
           seen, rows = collections.Counter(), []
           for r in load('ev'):
               seen[r['set']] += 1
-              if r['set'] in ('read', 'conv', 'short', 'noise') and (r['set'] == 'noise' or seen[r['set']] % 3 == 0):
+              if seen[r['set']] % 4 == 0:
                   rows.append({**r, 'wav': os.path.abspath('ev/' + r['wav'])})
           json.dump(rows, open('rows.json', 'w'))
           open('list', 'w').write('\n'.join(r['wav'] for r in rows) + '\n')

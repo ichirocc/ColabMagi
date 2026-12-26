@@ -307,7 +307,7 @@ def gen(argv: list) -> int:
     t0, n = time.time(), next((int(a[2:]) for a in argv if a.startswith('n=')), 0)
     eng = Llama(model, None if lora == 'none' else lora, **({'seqs': 2 * (1 + n), 'ctx_per_seq': 512, 'shared': True} if n else {}))  # 「ファイル@0.7」= 追加学習を 0.7 倍の強さで効かせる
     scale = '+'.join(x.partition('@')[2] or '1' for x in lora.split('+'))
-    preds = eng.translate(prompts, [256 if x['set'] in ('flores', 'care_ref', 'dev', 'care_new', 'field') else 128 for x in items], log=200, draw=n)
+    preds = eng.translate(prompts, [256 if x['set'] in ('flores', 'care_ref', 'dev', 'care_new', 'field') or len(x['in']) > 60 else 128 for x in items], log=200, draw=n)
     ps = P._app_preprocess_fn((P._load_rules_cfg(work).get('stat_eval') or {}).get('blind_promotion_gate') or {})
     again = [i for i, (x, y) in enumerate(zip(items, preds)) if x['row'].get('back') and y and not n]
     back = dict(zip(again, eng.translate([prompt(items[i]['tl'], items[i]['sl'], ps(items[i]['tl'], preds[i]), []) for i in again], [128] * len(again), log=200))) if again else {}

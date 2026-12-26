@@ -76,6 +76,7 @@ def check(public: str, old: str, new: str, work: str, texts: str) -> int:
     rows = vt.fleurs('dev', work, 200)
     said = [hear(d, [x for x, _ in rows]) for d in (public, old, new)]
     n = sum(a == b for a, b in zip(*said[:2]))
+    ok &= n >= .95 * len(rows)
     print(f'元の重み: 公開のファイルと、書き出し直したファイルが同じ文 {n} / {len(rows)} 本')
     print('語の誤り（公開・書き出し直し・新しい）', *(f'{vt.rate(vt.wrong(rows, t)):.2f}%' for t in said))
     rows = vt.fleurs('test', work, 10_000)
@@ -83,7 +84,7 @@ def check(public: str, old: str, new: str, work: str, texts: str) -> int:
     with open(texts, 'w', encoding='utf-8') as f:
         f.writelines('\t'.join(r) + '\n' for r in [('reference', 'now', 'new'), *zip((t for _, t in rows), *said)])
     print('FLEURS の test の語の誤り（いま・新しい）', *(f'{vt.rate(vt.wrong(rows, t)):.2f}%' for t in said), len(rows), '本')
-    return 0 if ok and n >= .95 * len(rows) else 1
+    return 0 if ok else 1
 
 
 def main() -> None:

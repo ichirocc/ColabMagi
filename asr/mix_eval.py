@@ -25,6 +25,9 @@ less は、何も書かない（blank）の点数から引く数。採用した�
   4 回目（12-26 夜。第 2 版と s3x の間も混ぜる）: 3 回目では、会話が良くなるのに、用語が 1 点より多く落ちて使えなかった。用語の問題が 258 語しかなく、数語の
     違いで決まっていたので、介護の文は、混ぜ方を選ぶのにまだ使っていない「確かめる側」も足して数える。選んだものは、確かめる側だけで見ても、用語が 1 点より多く落ちて
     いないこと。ほかの条件は 3 回目と同じ。
+  5 回目（12-27 朝。介護の文を倍にした s3y）: 決まりは 4 回目と同じ。
+  6 回目（12-27。会話の正解文の、二重に書かれた語尾を直したあと。ne_real.clean）: これまでの候補を、直した物差しで測り直す。決まりは 4 回目と同じ。
+    聞き取った文も受け取り、落ちた用語を 1 つずつ見る。
   日本語の声を 10% まで許すのは、アプリでこのモデルが日本語の声を聞くのは、日本語のモデルの点数が低い 0〜5% の区間だけだから（最後は asr/lang_app.py で確かめる）。
 x と less は「探す側」の音だけで選ぶ。記録に出すのは数字だけ（文は出さない）。
 """
@@ -131,8 +134,8 @@ def hear(recog, arrays: list, tag: str) -> list[list[str]]:
     return [[textnorm.normalize(h) for h in hs] for hs in out]
 
 
-def measure(recog, data: str, rl: str, say: str, limit: int = 0) -> list[list[dict]]:
-    """less の数ごとに、1 本ごとの数字。"""
+def measure(recog, data: str, rl: str, say: str, limit: int = 0, texts: list | None = None) -> list[list[dict]]:
+    """less の数ごとに、1 本ごとの数字。texts には、介護の文を（公開の場所には、暗号にしてから出す）。"""
     from asr import asr_model as am
     rows = []
     for name, ents in entries(data, rl, say).items():
@@ -145,6 +148,8 @@ def measure(recog, data: str, rl: str, say: str, limit: int = 0) -> list[list[di
             for i, (e, h) in enumerate(zip(ents, hyps)):
                 want, got = comparable(e['text']), comparable(h)
                 d, n = textnorm.cer_counts(want, got)
+                if texts is not None and name == 'eval_care2':
+                    texts.append({'set': name, 'i': i, 'q': q, 'ref': e['text'], 'hyp': h, 'side': e['side']})
                 hits = [y for _, y in textnorm.term_hits_v2(e['text'], h)] if name == 'eval_care2' else []
                 same = ne_count.numbers(h) == ne_count.numbers(e['text']) if name == SAY else got == want
                 rows[q].append({'set': name, 'i': i, 'd': d, 'n': n, 'wrote': int(bool(h)), 'exact': int(same), 'terms': [sum(hits), len(hits)],
@@ -163,7 +168,7 @@ def people_behind(x: np.ndarray, voices: list[np.ndarray], seed: int) -> np.ndar
     return y / max(1, np.abs(y).max())
 
 
-def measure_real(recog, ev: str, limit: int = 0) -> list[list[dict]]:
+def measure_real(recog, ev: str, limit: int = 0, texts: list | None = None) -> list[list[dict]]:
     """本物の声。d と n は語で数える。探す側と確かめる側は、会話は録音で、数は話す人で、読み上げは 1 本おきに分ける。"""
     from asr import ne_real as nr
     from asr.ne_input import SR, room
@@ -180,6 +185,8 @@ def measure_real(recog, ev: str, limit: int = 0) -> list[list[dict]]:
                 rows.append([])
             for (i, r), h in zip(rs, hyps):
                 a, b = nr.form(r['ref']).split(), nr.form(h).split()
+                if texts is not None:
+                    texts.append({'set': kind, 'i': i, 'q': q, 'ref': r['ref'], 'hyp': h})
                 half = parts.index(r['rec']) if kind == 'talk' else r['who'] if kind == 'number' else i
                 rows[q].append({'set': kind, 'i': i, 'd': nr.distance(a, b), 'n': len(a), 'wrote': int(bool(h)), 'exact': int(nr.said(h) == nr.said(r['ref'])),
                                 'terms': [0, 0], 'side': ('explore', 'confirm')[half % 2]})
@@ -239,6 +246,7 @@ def main() -> None:
     for k in ('--a', '--b', '--x', '--data', '--rl', '--say', '--real', '--out'):
         p.add_argument(k, required=True)
     p.add_argument('--less', default='0')
+    p.add_argument('--texts', default='', help='聞き取った文も、このファイルに書く')
     p.add_argument('--work', default='/tmp/mix')
     p.add_argument('--limit', type=int, default=0)
     p = sub.add_parser('blend'); p.add_argument('a'); p.add_argument('b'); p.add_argument('--x', type=float, required=True); p.add_argument('--out', required=True)
@@ -260,8 +268,11 @@ def main() -> None:
         am.load_trainable(model, mix(wa, wb, float(a.x)))
         less = [float(z) for z in a.less.split()]
         recog = lambda xs: am.transcribe(model, xs, batch_sec=60, device='cpu', less=less)  # noqa: E731  # 長い声を 240 秒分まとめると、メモリ 16GB で落ちる
-        both = zip(less, measure(recog, a.data, a.rl, a.say, a.limit), measure_real(recog, a.real, a.limit))
+        texts = [] if a.texts else None
+        both = zip(less, measure(recog, a.data, a.rl, a.say, a.limit, texts), measure_real(recog, a.real, a.limit, texts))
         json.dump([{'x': float(a.x), 'less': z, 'a': a.a, 'b': a.b, 'rows': m + r} for z, m, r in both], open(a.out, 'w'))
+        if a.texts:
+            json.dump(texts, open(a.texts, 'w', encoding='utf-8'), ensure_ascii=False)
         return
     got = [json.load(open(p)) for p in a.files]
     print('どれも「探す側」の音。会話と読み上げは語の誤り、dev と介護の文は文字の誤り、数の言い方は数の並びが全部正しい割合')

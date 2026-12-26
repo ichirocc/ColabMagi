@@ -1,9 +1,9 @@
 before_s3a trained_s3n 1.0 1
 before_s3a trained_s3n 1.0 1
+before_s3a model 0.8 1
+before_s3a model 1.0 1
+before_s3a trained_s3y 0.8 1
 before_s3a trained_s3y 1.0 1
-before_s3a trained_s3y 0.8 1 2
-before_s3a trained_s3y 0.6 1 2
-trained_s3n trained_s3y 0.75 1 2
-trained_s3n trained_s3y 0.5 1 2
-trained_s3n trained_s3y 0.25 1 2
-5 回目（12-27 朝）: 介護の文を倍にして学び直した s3y（自動の関門では不採用なので trained_s3y）と、第 2 版（1・2 行目）を比べる。決まりは 4 回目と同じ（asr/mix_eval.py）。割合は測る前に決めた
+trained_s3n model 0.5 1
+trained_s3n trained_s3y 0.5 1
+6 回目（12-27）: 会話の正解文の、二重に書かれた語尾を直したので、これまでの候補を測り直す。落ちた用語を 1 つずつ見るため、文も暗号で受け取る。決まりは 4 回目と同じ

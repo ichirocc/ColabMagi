@@ -15,6 +15,11 @@ def test_marks_are_removed_and_endings_stay_on_the_word():
     assert nr.clean('मेरा-नाम-जोकर (Mera Naam Joker) देखाइदिन्छु') == 'मेरा-नाम-जोकर देखाइदिन्छु'
 
 
+def test_endings_written_twice_count_once():
+    assert nr.clean('पार्टीहरू (parties)-हरू मोबाइलमा(mobile) - मा') == 'पार्टीहरू मोबाइलमा'
+    assert nr.clean('एकजना (1)-जना राजेश (Rajesh) राजेश') == 'एकजना राजेश राजेश'
+
+
 def test_turns_without_unclear_or_overlapping_speech():
     def turn(a, b, text):
         return {'start_time': a, 'end_time': b, 'transcript': text}

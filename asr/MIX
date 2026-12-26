@@ -1,8 +1,9 @@
-before_s3a model 1.0 0
-before_s3a model 0.9 2
-before_s3a trained_s3n 0.8 0 1 2
-before_s3a trained_s3n 0.9 0 1 2
-before_s3a trained_s3n 1.0 0 1 2
-model trained_s3n 0.5 0 1 2
-2 回目（12-24）: 数と、本物のふだんの話し声で学び直した重み（trained_s3n。Colab の実行 51341052445）を、測る前に決めた規則で選ぶ。学習側の判定は、FLEURS test の誤りが 0.26 点増えたため不採用。会話は、そこでは測っていない
-（1 回目の起動は、試験の音のキャッシュが消えていて止まったので、やり直す）
+before_s3a trained_s3n 1.0 1
+before_s3a trained_s3n 1.0 1
+before_s3a before_s3w 1.0 0 1 2
+before_s3a before_s3w 0.8 0 1 2
+before_s3a before_s3x 1.0 0 1 2
+before_s3a before_s3x 0.8 0 1 2
+before_s3a model 1.0 0 1 2
+before_s3a model 0.8 0 1 2
+3 回目（12-26）: 選び直した正解文で学んだ 3 つを、いまの v2（1・2 行目）と比べる。決まりは、測る前に決めたもの（c019c8f）。前の版の重みは「before_次の段」という名前になるので、before_s3w = s3v、before_s3x = s3w、model = s3x

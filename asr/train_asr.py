@@ -225,6 +225,7 @@ def main():
     ap.add_argument('--rl-replay-frac', type=float, default=0.5, help='Stage 3: 実音声（Stage 1 のデータ）を混ぜ続ける割合')
     ap.add_argument('--rl-neg-frac', type=float, default=0.15, help='Stage 3: 何も書かないのが正しい音の割合')
     ap.add_argument('--p-behind', type=float, default=0.0, help='文のある声に、うしろで話している人の声や本物の環境音を重ねる割合（asr_model.ShardAudio.behind）')
+    ap.add_argument('--behind-db', default='', help='うしろの声や音より、話す人の声が何 dB 大きいか（例 0,15）。空 = augment.BEHIND_DB')
     ap.add_argument('--grpo', action='store_true', help='Stage 3b: 報酬つきの学習（仕様書 §4.3。asr/grpo.py）。--rl-data と一緒に使う')
     ap.add_argument('--grpo-anchor', type=float, default=1.0, help='正解の手本（SFT アンカー）の重み')
     ap.add_argument('--init-from', default='', help='学習の出発点にする保存（Stage 3 は Stage 1 の採用モデル）。続きがあれば使わない')
@@ -414,7 +415,8 @@ def main():
     class DM(pl.LightningDataModule):
         def train_dataloader(self):
             rank = self.trainer.global_rank if self.trainer else 0
-            ds = am.ShardAudio(entries, shard_root, tok, train=True, seed=a.seed, p_behind=a.p_behind)
+            ds = am.ShardAudio(entries, shard_root, tok, train=True, seed=a.seed, p_behind=a.p_behind,
+                                 **({'behind_db': tuple(map(float, a.behind_db.split(',')))} if a.behind_db else {}))
             self.sampler = am.DurationBatchSampler([e['dur'] for e in entries], batch_sec, seed=a.seed, rank=rank, world=world)
             self.sampler.epoch_fn = lambda: self.trainer.current_epoch if self.trainer else 0
             self.ds = ds

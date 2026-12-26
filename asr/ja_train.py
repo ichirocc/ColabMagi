@@ -29,9 +29,10 @@ QUIET, LOUD = ('conv', 'short', 'read'), ('cafe10', 'cafe0', 'home10', 'home0')
 WORSE = {**{k: .15 for k in QUIET}, **{k: .5 for k in LOUD}}   # ポイント
 WROTE, GAIN = 1 / 120, 2.0
 LAYERS = 24
+# 12-27: 雑音（5 dB）の中で、用語の 4 割が文ごと聞き取れなかった。材料に重ねてある雑音のほかに、学習のたびに、ほかの人の声を強く重ねる（--p-behind）
 # 学習率は、このモデルを作った DeNA の追加学習（5e-5）より小さくする。材料が少なく、覚えたことを忘れさせないため
 TRAIN_ARGS = ['--keep-vocab', '--epochs', '3', '--train-layers', str(LAYERS), '--lr-enc', '2e-5', '--lr-head', '2e-5', '--llrd', '0.9', '--warmup', '200',
-              '--silence-frac', '0.10', '--tts-frac', '0.70', '--fleurs-rep', '2', '--max-batch-sec', '240', '--val-every', '150', '--save-every', '300']
+              '--silence-frac', '0.10', '--tts-frac', '0.70', '--fleurs-rep', '2', '--max-batch-sec', '240', '--p-behind', '0.4', '--behind-db', '3,18', '--val-every', '150', '--save-every', '300']
 
 END = r'''
     res['ok'] = True

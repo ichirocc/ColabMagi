@@ -242,7 +242,7 @@ def pick(now: list[dict], spare: list[dict], res: dict):
         return None
     ds = [diff(res[best], spare, n, 'confirm') for n in ('talk', BEHIND, SAY)]
     gain = [(-hi, -lo) for _, lo, hi in ds[:2]] + [ds[2][1:]]                    # どれも、上がるほど良い差にした 95% の幅
-    if diff(res[best], spare, PHONE, 'confirm')[1] > 0:                         # 電話の会話が、確かに悪くなった
+    if any(r['set'] == PHONE for r in spare) and diff(res[best], spare, PHONE, 'confirm')[1] > 0:                         # 電話の会話が、確かに悪くなった
         return None
     return best if any(lo > 0 for lo, _ in gain) and all(hi >= 0 for _, hi in gain) else None
 

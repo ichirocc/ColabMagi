@@ -29,8 +29,12 @@ jobs:
         with:
           python-version: '3.11'
       - name: 準備
+        env:
+          VI: magi-asr-vi-phone      # 追加で学習したモデル（非公開。asr-vi-next.yml）。空なら公開のモデル
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
         run: |
-          pip install -q numpy scipy soundfile pyarrow piper-tts
+          pip install -q numpy scipy soundfile pyarrow piper-tts kaggle six
           git clone -q --depth 1 --branch claude/project-thread-eqbu74 https://github.com/ichirocc/MagiTranslator app && git -C app log --oneline -1      # PR 262
           cp asr/app_vi/lang_vi_clips.rs app/rtranslator-native/examples/
           (cd app/rtranslator-native && cargo build -q --release --example lang_vi_clips 2>&1 | grep -E "^error" -A9 || true) &
@@ -40,7 +44,8 @@ jobs:
           mkdir w vi
           for f in initializer encoder decoder cache_initializer_batch; do get w/Whisper_$f.onnx $M/Whisper_$f.onnx & done
           get tokenizer.json https://huggingface.co/openai/whisper-small/resolve/main/tokenizer.json &
-          for f in encoder decoder joiner; do get vi/$f.int8.onnx $Z/exp/$f-epoch-12-avg-8.int8.onnx & done
+          if [ -n "$VI" ]; then (kaggle datasets download "$KAGGLE_USERNAME/$VI" -p vi --unzip -q || touch failed) &
+          else for f in encoder decoder joiner; do get vi/$f.int8.onnx $Z/exp/$f-epoch-12-avg-8.int8.onnx & done; fi
           get vi/tokens.txt $Z/data/Vietnam_bpe_2000_new/tokens.txt &
           (get ja.zip https://github.com/ichirocc/ColabMagi/releases/download/parakeet-ja-v5/Parakeet_ja_v5.zip; unzip -q ja.zip -d ja; rm ja.zip) &
           (curl -sSfL --retry 5 https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-vi_VN-vivos-x_low.tar.bz2 | tar xj && python3 -m asr.vi_accent make --shard ${{ matrix.shard }}/3 --voice vits-piper-vi_VN-vivos-x_low/vi_VN-vivos-x_low.onnx --out d || touch failed) &

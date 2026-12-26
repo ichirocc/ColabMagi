@@ -1,9 +1,9 @@
 before_s3a trained_s3n 1.0 1
 before_s3a trained_s3n 1.0 1
-before_s3a model 0.8 1
-trained_s3n model 0.25 1
-trained_s3n model 0.5 1 2
-trained_s3n model 0.75 1 2
-trained_s3n before_s3w 0.5 1 2
-before_s3a model 0.6 1 2
-4 回目（12-26 夜）: 第 2 版（1・2 行目）と s3x（model）、s3v（before_s3w）の間を混ぜて、用語を減らさずに会話を良くする。介護の文は確かめる側も足す。決まりは、測る前に asr/mix_eval.py の 4 回目に書いた
+before_s3a trained_s3y 1.0 1
+before_s3a trained_s3y 0.8 1 2
+before_s3a trained_s3y 0.6 1 2
+trained_s3n trained_s3y 0.75 1 2
+trained_s3n trained_s3y 0.5 1 2
+trained_s3n trained_s3y 0.25 1 2
+5 回目（12-27 朝）: 介護の文を倍にして学び直した s3y（自動の関門では不採用なので trained_s3y）と、第 2 版（1・2 行目）を比べる。決まりは 4 回目と同じ（asr/mix_eval.py）。割合は測る前に決めた

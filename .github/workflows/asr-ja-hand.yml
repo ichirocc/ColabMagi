@@ -1,0 +1,41 @@
+# Colab で学んだ日本語の写しの重みを、暗号化して Claude の作業場所へ渡す（本人の声で学ぶのは、その場所の中だけ。声はここへ来ない）。
+# 承認の前の重みなので、成果物に置くのは暗号文だけ（開ける鍵は作業場所だけにある。asr/handoff.py）。
+# 起動: asr/JA_HAND（理由を書く）を書き換えて push
+name: 日本語の写しの重みを渡す（暗号化）
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']
+    paths: ['asr/JA_HAND']
+permissions:
+  contents: read
+jobs:
+  hand:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+        run: |
+          pip install -q --extra-index-url https://download.pytorch.org/whl/cpu torch==2.9.1+cpu numpy cryptography kaggle six
+          kaggle datasets download "$KAGGLE_USERNAME/magi-asr-ja-trained" -p t --unzip -q > /dev/null
+          mkdir x
+          python - <<'PY'
+          import glob
+          import torch
+          ck = torch.load(glob.glob('t/**/best.ckpt', recursive=True)[0], map_location='cpu', weights_only=False, mmap=True)
+          w = {k: v.half() if v.is_floating_point() else v.clone() for k, v in ck['state_dict'].items()}  # 半分の精度で足りる（写すだけ）
+          torch.save({'state_dict': w}, 'x/ja.ckpt')
+          PY
+          rm -rf t
+          python asr/handoff.py pack x ja.bin --pub asr/HANDOFF_PUB.pem
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ja
+          path: ja.bin
+          retention-days: 1
+          compression-level: 0

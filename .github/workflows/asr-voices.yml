@@ -21,6 +21,8 @@ jobs:
             S=$(kaggle datasets list --mine --search magi-asr-ne --csv 2>&1 | cut -d, -f1,3,4); echo "$S" | grep -q magi-asr-ne-voices && break; echo "まだありません（$i）"; sleep 20
           done
           echo "$S"; kaggle datasets status "$KAGGLE_USERNAME/magi-asr-ne-voices" 2>&1 | tail -2 || true
+          kaggle datasets files "$KAGGLE_USERNAME/magi-asr-ne-voices" 2>&1 | tail -8 || true
+          curl -s -H "Authorization: Bearer $KAGGLE_API_TOKEN" "https://www.kaggle.com/api/v1/datasets/view/$KAGGLE_USERNAME/magi-asr-ne-voices" | python3 -c "import json,sys; d=json.load(sys.stdin); print({k: d.get(k) for k in ('totalBytes','currentVersionNumber','isPrivate','lastUpdated','code','message')}, [(v.get('versionNumber'), v.get('status')) for v in d.get('versions') or []])" || true
           kaggle datasets download "$KAGGLE_USERNAME/magi-asr-ne-voices" -p v --unzip -q > /dev/null
           python - <<'PY'
           import collections, glob

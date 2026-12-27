@@ -1,4 +1,4 @@
-# 追加で学習したベトナム語のモデル（asr/colab_vi.py が非公開の場所に置いた重み）を、アプリが読む形にし、アプリの真ん中のマイクの動かし方で、いまのモデルと同じ音で測る。
+# 追加で学習したベトナム語のモデル（asr/VI_TRAIN = run の重み。Kaggle のノートブックの出力にある）を、アプリが読む形にし、アプリの真ん中のマイクの動かし方で、いまのモデルと同じ音で測る。
 # 記録に出すのは数字だけ。モデルは非公開のデータセットに、文の表は暗号化して渡す（公開と採用は、利用者が決めてから）。
 name: ベトナム語の新しいモデルをアプリの形にして測る
 on:
@@ -31,7 +31,7 @@ jobs:
           pip install -q torch==2.9.1 torchaudio==2.9.1 --index-url https://download.pytorch.org/whl/cpu
           K2=$(curl -fsSL --retry 5 https://k2-fsa.github.io/k2/cpu.html | grep -oE 'https[^"<> ]+cpu\.torch2\.9\.1-cp311-cp311-[^"<> ]*x86_64[^"<> ]*\.whl' | sort | tail -1)
           pip install -q "$K2" numpy scipy soundfile pyarrow lhotse kaldialign kaldifst sentencepiece tensorboard pypinyin onnx onnxruntime sherpa-onnx cryptography kaggle six
-          kaggle datasets download "$KAGGLE_USERNAME/magi-asr-vi-trained" -p got --unzip -q && ls -la got
+          kaggle kernels output "$KAGGLE_USERNAME/magi-asr-vi-gpu" -p got -o --file-pattern '(new\.pt|result\.json)$' > /dev/null && ls -la got
       - name: 書き出す
         run: |
           S=$(python -c "import json; r = json.load(open('got/result.json')); assert not r['bad'] and not r['short']; print(r['share'])")

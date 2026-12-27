@@ -26,7 +26,7 @@ jobs:
           pip install -q numpy onnxruntime
           for f in dpdfnet4.onnx inp_16k.wav; do curl -sSfLO --retry 5 https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/$f; done
           git clone -q --filter=blob:none --no-checkout https://github.com/ichirocc/MagiTranslator app
-          git -C app sparse-checkout set rtranslator-native && git -C app checkout -q $BASE && git -C app apply ../asr/app_patches/noise/noise.patch
+          git -C app sparse-checkout set rtranslator-native app/src/main/resources/jane && git -C app checkout -q $BASE && git -C app apply ../asr/app_patches/noise/noise.patch
           cd app/rtranslator-native && export RUSTFLAGS='-C target-feature=+dotprod,+i8mm,+fp16,+bf16,+lse,+rcpc'
           cargo test -q --release --lib 2>&1 | tail -5; test ${PIPESTATUS[0]} = 0
           cargo build -q --release --example denoise_check 2>&1 | grep -E '^error' -A9 || true

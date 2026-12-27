@@ -17,7 +17,10 @@ jobs:
     steps:
       - run: |
           pip install -q -U kaggle six pyarrow
-          for i in $(seq 1 20); do kaggle datasets status "$KAGGLE_USERNAME/magi-asr-ne-voices" 2>&1 | grep -qi ready && break; echo "まだ使えません（$i）"; sleep 30; done
+          for i in $(seq 1 10); do
+            S=$(kaggle datasets list --mine --search magi-asr-ne --csv 2>&1 | cut -d, -f1,3,4); echo "$S" | grep -q magi-asr-ne-voices && break; echo "まだありません（$i）"; sleep 20
+          done
+          echo "$S"; kaggle datasets status "$KAGGLE_USERNAME/magi-asr-ne-voices" 2>&1 | tail -2 || true
           kaggle datasets download "$KAGGLE_USERNAME/magi-asr-ne-voices" -p v --unzip -q > /dev/null
           python - <<'PY'
           import collections, glob

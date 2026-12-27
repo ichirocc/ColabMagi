@@ -938,16 +938,17 @@ if NATIVE:
     # 先に、少しのデータで試す（持ち主 12-28 01:43）: 同じ出発点・同じ混ざり方で、量だけ 3 割ほどにする。良くなる向きなら、全部の量で s3h を学ぶ
     S3_ARGS += (('s3t', with_args(dict(S3_ARGS)['s3h'], {'--limit': '8000', '--warmup': '50', '--val-every': '150', '--save-every': '100'})),)
     # s3h と並べて、同じデータで 2 通りを Colab で学ぶ（持ち主 12-28: Colab を並べて使う）。3 本の重みを同じ mix_eval の線と選び方で 1 つに決める。
-    # s3hb = 出発点をアプリの第 2 版にする / s3hc = 学習率を半分にする
-    S3_ARGS += (('s3hb', dict(S3_ARGS)['s3h']), ('s3hc', with_args(dict(S3_ARGS)['s3h'], {'--lr-head': '3e-5', '--lr-enc': '1e-5'})))
+    # s3hb = 出発点をアプリの第 2 版にする / s3hc = 学習率を半分にする / s3hd = 数の材料を 2 倍にする（s3t で本物の声の数が 93.6 → 91〜93 に落ちたため）
+    S3_ARGS += (('s3hb', dict(S3_ARGS)['s3h']), ('s3hc', with_args(dict(S3_ARGS)['s3h'], {'--lr-head': '3e-5', '--lr-enc': '1e-5'})),
+                ('s3hd', with_args(dict(S3_ARGS)['s3h'], {'--count-max': '16000'})))
 # 出発点の混ぜ方: 学習する前の重み + x ×（いま採用中の重み − 学習する前の重み）。書いていない段は、いま採用中の重みから。
 # 3a は、本物の会話の 5 本に 1 本に何も書かなくなっていた（asr/ne_real.py）。0.7 で混ぜると、会話の語の誤りが 43% → 35%、数の正答が 76% → 82%、
 # FLEURS dev の誤りが 7.4% → 7.0% と良くなり、短い言葉の正答だけが 56% → 52% と落ちる（asr/mix_eval.py、実行 51308129985）。落ちる所は、この段で学び直す
 # s3y は、いま採用中の重み（s3x）から。s3v が採用されると「いま採用中の重み」が入れ替わるが、あとの 2 つはそれを使わないので、この順なら、どの出発点も動かない
-START_MIX = {**{k: ('trained_s3y', 'ailab', 0.3) for k in ('s3h', 's3t', 's3hc')}, 's3hb': ('before_s3a', 'trained_s3n', 1.0), 's3z': ('trained_s3y', 'kriti', 0.5), 's3n': ('before_s3a', 'model', 0.7), 's3v': ('before_s3a', 'model', 0.7), **{k: ('before_s3a', 'trained_s3n', 1.0) for k in ('s3w', 's3x')}}
+START_MIX = {**{k: ('trained_s3y', 'ailab', 0.3) for k in ('s3h', 's3t', 's3hc', 's3hd')}, 's3hb': ('before_s3a', 'trained_s3n', 1.0), 's3z': ('trained_s3y', 'kriti', 0.5), 's3n': ('before_s3a', 'model', 0.7), 's3v': ('before_s3a', 'model', 0.7), **{k: ('before_s3a', 'trained_s3n', 1.0) for k in ('s3w', 's3x')}}
 S3_ALL = S3_ARGS
 if NATIVE:  # 動かすのは、まだの段だけ（3a は採用、3b と s3n は判定で不採用。s3n の重みは第 2 版に使った。s3v・s3w・s3x は採用、s3y・s3z は不採用）。済んだ段を残すと、データを作り直したときに、それも最初から学び直してしまう
-    STAGE = os.environ.get('ASR_STAGE', 's3t')  # Colab で並べて動かすときは、1 本ごとに段を選ぶ（asr/colab_runs/*.json の env）
+    STAGE = os.environ.get('ASR_STAGE', 's3h')  # Kaggle では s3h（s3t は 12-28 に済み）。Colab で並べて動かすときは、1 本ごとに段を選ぶ（asr/colab_runs/*.json の env）
     S3_ARGS = tuple(x for x in S3_ALL if x[0] == STAGE)
     if not S3_ARGS:
         raise SystemExit(f'段 {STAGE} はありません')

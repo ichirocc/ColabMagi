@@ -30,5 +30,7 @@ jobs:
           pip install -q "$K2" numpy scipy soundfile pyarrow lhotse kaldialign kaldifst sentencepiece tensorboard pypinyin kaggle six
           for s in magi-asr-vi-v2 magi-asr-vi-yodas; do kaggle datasets download "$KAGGLE_USERNAME/$s" -p input/$s --unzip -q; done
           ls -la input/*
-      - run: python -u asr/vi_train.py run --work w --out o --short 2>&1 | grep -E "^(学ぶ|epoch|元のモデル|割合|RESULT|\{)|Error|error|Traceback|File " | cut -c1-600
-      - run: test -s o/result.json && python -c "import json; r = json.load(open('o/result.json')); print({k: v for k, v in r.items()})"
+      - run: |
+          python -u asr/vi_train.py run --work w --out o --short 2>&1 | grep -E "^(学ぶ|epoch|元のモデル|割合|RESULT|\{)|Error|error|Traceback|File " | cut -c1-600
+      - run: |
+          test -s o/result.json && python -c "import json; r = json.load(open('o/result.json')); print({k: v for k, v in r.items()})"

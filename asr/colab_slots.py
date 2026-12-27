@@ -35,7 +35,7 @@ def changed(before: str, branch: str) -> list[str]:
     """この push で足した・書き換えた条件のうち、この枝で動かすもの。"""
     if subprocess.run(['git', 'cat-file', '-e', f'{before}^{{commit}}'], capture_output=True).returncode:   # 新しい枝・書き直した枝
         before = 'HEAD~1'
-    out = subprocess.run(['git', 'diff', '--name-only', '--diff-filter=AM', before, 'HEAD', '--', f'{RUNS}/*.json'], check=True, capture_output=True, text=True).stdout
+    out = subprocess.run(['git', 'diff', '--no-renames', '--name-only', '--diff-filter=AM', before, 'HEAD', '--', f'{RUNS}/*.json'], check=True, capture_output=True, text=True).stdout
     names = [os.path.basename(p)[:-5] for p in out.split()]
     return [n for n in names if load(n)['branch'] == branch]
 

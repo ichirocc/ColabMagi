@@ -1,5 +1,5 @@
 {
- "n": 1,
+ "n": 2,
  "branch": "claude/project-thread-eqbu74",
  "program": "colab_ja.py",
  "machines": ["--gpu T4 --high-mem", "--gpu T4", "--gpu L4"],

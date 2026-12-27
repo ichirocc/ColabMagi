@@ -37,6 +37,10 @@ def test_only_what_this_push_changed_for_this_branch(repo):
     repo(two=GOOD, other={**GOOD, 'branch': 'c'})          # ほかの枝の条件を取り込んでも、動かさない
     assert cs.changed(old, 'b') == ['two'] and cs.changed(old, 'c') == ['other']
     assert cs.changed('0' * 40, 'b') == ['two']             # 新しい枝（前の commit が無い）
+    old = repo()
+    os.remove(f'{cs.RUNS}/two.json')
+    repo(three=GOOD)                                       # 似た条件を消して足すと、git には名前の変更に見える
+    assert cs.changed(old, 'b') == ['three']
 
 
 @pytest.mark.parametrize('wrong', [{'max_hours': 5}, {'max_units': 2}, {'key': ''}, {'program': 'nothing.py'}])

@@ -32,11 +32,13 @@ WHOLE = r'''
                          for p in glob.glob(f'__KIN__/**/manifests/{x}.jsonl', recursive=True)]}:
         size = {os.path.basename(p): os.path.getsize(p) for p in glob.glob(f'{root}/shards/*')}
         for mf in sorted(glob.glob(f'{root}/manifests/*.jsonl')):
+            before = n
             for line in open(mf, encoding='utf-8'):
                 e = json.loads(line)
                 if 'shard' in e:
                     n += 1
                     short += e['off'] + e['len'] > size.get(e['shard'], 0)
+            print(f'🔎 {os.path.basename(mf)}: {n - before:,} 件')
         print(f'🔎 音声の塊 {len(size)} 個 {sum(size.values()) / 1e9:.1f}GB')
     print(f'🔎 学習データ: 目録の {n:,} 件のうち、塊に無いもの {short} 件')
     assert n and not short

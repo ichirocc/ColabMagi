@@ -333,11 +333,13 @@ class ShardAudio(torch.utils.data.Dataset):
 
     def __init__(self, entries: list[dict], shard_root: str, tokenizer, train: bool, aug_cfg=None,
                  p_aug_real: float = 0.5, p_aug_tts: float = 0.9, seed: int = 0, p_behind: float = 0.0,
-                 behind_db: tuple = augment.BEHIND_DB):
-        """p_behind: 学習のとき、文のある声に、うしろの声と音（behind）を重ねる割合。behind_db: 話している人の声が、それより何 dB 大きいか（幅）。"""
+                 behind_db: tuple = augment.BEHIND_DB, hard: tuple = (), p_hard: float = 0.0):
+        """p_behind: 学習のとき、文のある声に、うしろの声と音（behind）を重ねる割合。behind_db: 話している人の声が、それより何 dB 大きいか（幅）。
+        p_hard: 学習のとき、文のある声を、hard（augment.HARD の名前）のどれか 1 つの、聞き取りにくい声にする割合。"""
         self.e, self.root, self.tok, self.train = entries, shard_root, tokenizer, train
         self.cfg = aug_cfg or augment.AugConfig()
         self.p_real, self.p_tts, self.p_behind, self.behind_db, self.seed = p_aug_real, p_aug_tts, p_behind, behind_db, seed
+        self.hard, self.p_hard = hard, p_hard if hard else 0.0
         self.said = [i for i, e in enumerate(entries) if e.get('text')]
         self.other = [i for i, e in enumerate(entries) if not e.get('text') and 'silence' not in e]      # 何も書かない側（日本語の声、本物の環境音）
         self.epoch = 0
@@ -389,6 +391,9 @@ class ShardAudio(torch.utils.data.Dataset):
                 x = augment.simulate(x, rng, self.cfg)
             if self.p_behind and e.get('text') and rng.random() < self.p_behind:
                 x = augment.mix_at_snr(x, self.behind(len(x), rng), float(rng.uniform(*self.behind_db)))
+                x *= min(1, 0.99 / (float(np.max(np.abs(x))) + 1e-9))
+            if self.p_hard and e.get('text') and rng.random() < self.p_hard:
+                x = augment.HARD[self.hard[rng.integers(len(self.hard))]](x, rng)
                 x *= min(1, 0.99 / (float(np.max(np.abs(x))) + 1e-9))
             if rng.random() < 0.5:      # 学習のときだけ（評価用の音声は simulate で作るので、そちらは変えない）
                 x = augment.change_volume(x, rng)

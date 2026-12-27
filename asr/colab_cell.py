@@ -10,6 +10,7 @@ import sys
 import time
 
 SHA = ''   # 動かすコミット。ワークフローが書き込む
+RUN, SLOT = 'asr/COLAB_RUN.json', ''   # 条件のファイルと、並べて動かすときの 1 本ごとの名前（asr-colab-slots.yml が書き込む）
 URL, BRANCH = 'https://github.com/ichirocc/ColabMagi.git', 'claude/project-thread-eqbu74'
 TOP = '/content'
 CODE, PID, LOG = f'{TOP}/asr_code/ColabMagi', f'{TOP}/asr_runner.pid', f'{TOP}/asr_runner.log'
@@ -17,10 +18,14 @@ SAVED = f'{TOP}/asr_saved'   # 結果を保管場所へ戻し終えた印（asr/
 TICK_S, SAY_EVERY = 15, 20   # 15 秒ごとに見て、5 分ごとに 1 行
 
 
+def conf() -> dict:
+    with open(f'{CODE}/{RUN}', encoding='utf-8') as f:
+        return json.load(f)
+
+
 def program() -> str:
-    """動かすもの（asr/COLAB_RUN.json の program）。書いていなければ、ネパール語の学習。"""
-    with open(f'{CODE}/asr/COLAB_RUN.json', encoding='utf-8') as f:
-        return json.load(f).get('program', 'colab_asr.py')
+    """動かすもの（条件の program）。書いていなければ、ネパール語の学習。"""
+    return conf().get('program', 'colab_asr.py')
 
 
 def alive() -> bool:
@@ -48,7 +53,8 @@ def start(hours: float) -> None:
     with open(PID, 'w') as f:
         f.write(str(subprocess.Popen(
             [sys.executable, '-u', f'{CODE}/asr/{program()}', 'run', '--max-hours', f'{hours:.2f}'], stdout=open(LOG, 'ab'), stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL, start_new_session=True, env={k: v for k, v in os.environ.items() if not k.startswith('MAGI_')}).pid))
+            stdin=subprocess.DEVNULL, start_new_session=True, 
+            env={**{k: v for k, v in os.environ.items() if not k.startswith('MAGI_')}, **conf().get('env', {}), **({'ASR_SLOT': SLOT} if SLOT else {})}).pid))
     time.sleep(3)   # 起動した直後は、まだプロセスの名前が読めないことがある
 
 

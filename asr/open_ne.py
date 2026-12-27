@@ -5,7 +5,7 @@
 
 なぜ: 学習に使える、人が書き起こした自由な話し声が無かった。持ち主が 12-27 に、非営利の条件の声も使うと決めた（できたモデルは公開しない）。
   parliament  国会の声（WorldSpeech の ne_np。disco-eth、CC BY-NC 4.0、arXiv 2605.09167）。12-27 に測った: 58.0 時間のうち 12 秒までは 1.1 時間、
-              人の文といまのモデルの語の食い違いは 59%。記録の文は言い直しを整えたものなので、合う所だけを切り出す（asr/parl_data.py）
+              人の文といまのモデルの語の食い違いは 59%。記録の文は言い直しを整えたものなので、合う所だけを切り出す（asr/human_data.py）
   lecture     講義の声（saileshbro/nepali-cs-asr。YouTube の理工系の講義、CC BY-NC 4.0）。1 本 3〜14 秒で、英語の語をネパール文字にした文も付いている
 モデルの答えとの食い違いには、モデルの間違いも入る（会話の録音では、正しい文との食い違いが 24%）。音も文も配らない。
 申し込みが要る形なら、そこで止まる（回り道はしない）。
@@ -26,7 +26,7 @@ from asr.ne_real import distance
 from asr.web_ne import MODEL, SR, curl
 
 HUB = 'https://huggingface.co'
-SET, CONFIG = 'disco-eth/WorldSpeech', 'ne_np'   # parl_data.py も使う
+SET, CONFIG = 'disco-eth/WorldSpeech', 'ne_np'   # human_data.py も使う
 SETS = {      # 名前: (置き場, ファイル名に含まれる字, 正解文の列, 元の記録の列, 長さの列)
     'parliament': (SET, CONFIG, 'human_transcript', 'source_url', 'duration'),
     'lecture': ('saileshbro/nepali-cs-asr', '', 'transcription_devanagari', 'video_id', 'duration_s'),

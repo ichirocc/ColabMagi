@@ -101,6 +101,7 @@ RL_SLUG = 'magi-asr-ne-rl'    # Stage 3（仕上げ・強化学習）用のデ�
 EXTRA_SLUG = 'magi-asr-ne-extra'  # 12 秒を超えて使っていなかった録音を切り分けた学習データ（CPU。long_clips.py）と、数を言う声（num_data.py）
 TALK_SLUG = 'magi-asr-ne-talk'  # 本物のふだんの話し声（CPU。talk_data.py）
 VOTE_SLUG = 'magi-asr-ne-vote'  # その正解文を、3 つのモデルの多数決で選び直したもの（CPU。vote_data.py）。学習にはこちらを使う
+HUMAN_SLUG = 'magi-asr-ne-human'  # それに、人が書き起こした講義と国会の声を足したもの（CPU。human_data.py）
 STORE_SLUG = 'magi-asr-store-indic' if NATIVE else 'magi-asr-store'
 TRANSLATION_STORE = 'magi-store'  # 読み取り専用（介護文のネパール語側を TTS 原稿にする）
 INDIC_NE = 'https://huggingface.co/OpenVoiceOS-Model-Exports/ai4bharat-indicconformer-ne-onnx/resolve/main'
@@ -851,6 +852,38 @@ finally:
 sys.exit(0)
 '''
 
+HUMAN_ENTRY = COMMON + r'''
+try:
+    os.makedirs(W, exist_ok=True)
+    clone()
+    talk = [os.path.dirname(p) for p in glob.glob('/kaggle/input/**/talk_report.json', recursive=True)]
+    assert talk, '多数決の話し声（magi-asr-ne-vote）がありません'
+    sh([sys.executable, '-m', 'pip', 'install', '-q', 'soundfile', 'scipy', 'pyarrow', 'onnx-asr', 'onnxruntime'])
+    d, n, parts = '/tmp/indic_ne', os.cpu_count() or 4, []
+    os.makedirs(d, exist_ok=True)
+    for f in ('config.json', 'vocab.txt', 'model.int8.onnx'):
+        sh(['curl', '-sSL', '--fail', '-o', f'{d}/{f}', f'__INDIC__/{f}'])
+    for name in ('lecture', 'parliament'):
+        now = [f'/tmp/human/{name}_{i}' for i in range(n)]
+        run = [subprocess.Popen([sys.executable, '-u', '-m', 'asr.human_data', 'make', p, '--set', name, '--model', d, '--shard', f'{i}/{n}'] + __HUMAN_ARGS__, cwd=f'{W}/code')
+               for i, p in enumerate(now)]
+        bad = [i for i, p in enumerate(run) if p.wait(timeout=max(60, T_START + 11 * 3600 - time.time())) != 0]
+        if bad:
+            raise RuntimeError(f'{name} の分担 {bad} が失敗')
+        parts += now
+    subprocess.check_call([sys.executable, '-m', 'asr.human_data', 'join', OUT, *parts, '--talk', talk[0]], cwd=f'{W}/code')
+    res['talk'] = json.load(open(f'{OUT}/talk_report.json'))
+    res['ok'] = True
+except BaseException as e:
+    print('❌', repr(e), flush=True)
+    res['error'] = repr(e)[:500]
+finally:
+    res['elapsed_h'] = round((time.time() - T_START) / 3600, 2)
+    json.dump(res, open(f'{OUT}/result.json', 'w'), ensure_ascii=False)
+    print('RESULT', json.dumps(res, ensure_ascii=False)[:3000], flush=True)
+sys.exit(0)
+'''
+
 # Stage 1 の学習設定（仕様書 §2 の表どおり。VRAM はユーザー選択で T4 の約15GBまで＝測定で自動決定）
 # 上 12 層は 1 周だけ（全 24 層へ進む前の足ならし）。12-20〜22 の上 6 層の学習は、始めの半周で頭打ちになり、その後の 4 周では検証が
 # 下がらなかった。学習データと同じ種類の声（OpenSLR54 の別の話者）でも 23% 誤る ＝ 周を重ねるより、学ぶ層を増やすほうが効く
@@ -980,6 +1013,16 @@ def vote_kernel(kdir: str, sha: str, args: list[str]):
         'id': f'{u}/{VOTE_SLUG}', 'title': VOTE_SLUG, 'code_file': 'entry.py', 'language': 'python',
         'kernel_type': 'script', 'is_private': True, 'enable_gpu': False, 'enable_internet': True,
         'dataset_sources': [f'{u}/{STORE_SLUG}'], 'competition_sources': [], 'kernel_sources': [f'{u}/{TALK_SLUG}'], 'model_sources': [],
+    })
+
+
+def human_kernel(kdir: str, sha: str, args: list[str]):
+    """人が書き起こした講義と国会の声を、多数決の話し声に足す（CPU）。保管場所には触れない。"""
+    u = _user()
+    _write(kdir, (HUMAN_ENTRY.replace('__SHA__', repr(sha)).replace('__REPO__', repr(REPO_URL)).replace('__INDIC__', INDIC_NE).replace('__HUMAN_ARGS__', repr(args))), {
+        'id': f'{u}/{HUMAN_SLUG}', 'title': HUMAN_SLUG, 'code_file': 'entry.py', 'language': 'python',
+        'kernel_type': 'script', 'is_private': True, 'enable_gpu': False, 'enable_internet': True,
+        'dataset_sources': [], 'competition_sources': [], 'kernel_sources': [f'{u}/{VOTE_SLUG}'], 'model_sources': [],
     })
 
 
@@ -1430,7 +1473,7 @@ def main():
     a2.add_argument('--with-talk', action='store_true')
     a10 = sub.add_parser('extra-kernel'); a10.add_argument('dir'); a10.add_argument('--sha', required=True)
     a13 = sub.add_parser('failure'); a13.add_argument('log')
-    for k in ('talk-kernel', 'vote-kernel'):
+    for k in ('talk-kernel', 'vote-kernel', 'human-kernel'):
         a12 = sub.add_parser(k); a12.add_argument('dir'); a12.add_argument('--sha', required=True); a12.add_argument('--args', default='')
     a3 = sub.add_parser('collect'); a3.add_argument('outdir'); a3.add_argument('store_dir')
     a3.add_argument('--current', default=None, help='今の保管場所の塊（無ければ空文字）。指定すると巻き戻りを検査する')
@@ -1488,8 +1531,8 @@ def main():
         extra_kernel(a.dir, a.sha)
     elif a.cmd == 'failure':
         print(failure(a.log))
-    elif a.cmd in ('talk-kernel', 'vote-kernel'):
-        (talk_kernel if a.cmd == 'talk-kernel' else vote_kernel)(a.dir, a.sha, a.args.split())
+    elif a.cmd in ('talk-kernel', 'vote-kernel', 'human-kernel'):
+        {'talk-kernel': talk_kernel, 'vote-kernel': vote_kernel, 'human-kernel': human_kernel}[a.cmd](a.dir, a.sha, a.args.split())
     else:
         res = collect(a.outdir, a.store_dir, a.current, a.run_id, free=True)
         print(json.dumps(res, ensure_ascii=False, indent=1))

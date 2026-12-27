@@ -1,6 +1,5 @@
-# いまのアプリの Whisper が書くベトナム語の文を、VietASR の文と同じ音（FLEURS vi_vn の test、CC BY 4.0）で作る。
-# モデルを替える前に、翻訳の担当が 2 つの文の訳を比べるため。アプリのリポジトリは読むだけ。中身は asr/vi_texts.py。
-name: ベトナム語の文を、いまのアプリの Whisper で作る（ARM の CPU）
+# ベトナム語のいまのモデルと学び直したモデルが、医療の話し言葉をどう書くかの表を作る（asr/vi_texts.py）。表は暗号化して渡す。
+name: ベトナム語の新旧のモデルの文の表（医療の話し言葉）
 on:
   push:
     branches: ['claude/project-thread-eqbu74']
@@ -10,44 +9,27 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: asr-vi-texts
-  cancel-in-progress: true
-
 jobs:
-  run:
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1, 2, 3]
+  texts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+      KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: 準備
-        run: |
-          pip install -q numpy scipy soundfile
-          git clone -q --depth 1 https://github.com/ichirocc/MagiTranslator app && git -C app log --oneline -1
-          cp asr/app_whisper/whisper_ne_clips.rs app/rtranslator-native/examples/
-          (cd app/rtranslator-native && cargo build -q --release --example whisper_ne_clips 2>&1 | grep -E "^error" -A9 || true) &
-          mkdir model
-          for f in encoder decoder cache_initializer initializer; do
-            curl -sSfL --retry 5 --retry-all-errors -o model/Whisper_$f.onnx https://github.com/ichirocc/MagiTranslator/releases/download/models-v1/Whisper_$f.onnx &
-          done
-          curl -sSfL --retry 5 --retry-all-errors -o tokenizer.json https://huggingface.co/openai/whisper-small/resolve/main/tokenizer.json &
-          (python3 -m asr.vi_texts prep --shard ${{ matrix.shard }}/4 --out d || touch failed) &
-          wait
-          [ ! -f failed ] && [ -s d/list.txt ]
-      - name: アプリの Whisper で聞く
-        run: |
-          export RTRANSLATOR_THREADS=4
-          time app/rtranslator-native/target/release/examples/whisper_ne_clips model model/Whisper_initializer.onnx 50278 d/list.txt d/raw.tsv | tail -3
-          python3 -m asr.vi_texts table --data d --tokenizer tokenizer.json --out t${{ matrix.shard }}.tsv
-      - uses: ./.github/actions/keep
+      - run: |
+          pip install -q numpy scipy soundfile pyarrow sherpa-onnx cryptography kaggle six
+          kaggle datasets download "$KAGGLE_USERNAME/magi-asr-vi-phone" -p new --unzip -q
+          Z=https://huggingface.co/zzasdf/viet_iter3_pseudo_label/resolve/main
+          mkdir -p now texts && cp new/tokens.txt now/
+          for f in encoder decoder joiner; do curl -sSfL --retry 5 --retry-all-errors -o now/$f.int8.onnx $Z/exp/$f-epoch-12-avg-8.int8.onnx; done
+          python asr/vi_texts.py --now now --new new --out texts/vi_med_now_new.tsv
+          python asr/handoff.py pack texts texts.bin --pub asr/HANDOFF_PUB.pem
+      - uses: actions/upload-artifact@v4
         with:
-          name: t${{ matrix.shard }}
-          path: t${{ matrix.shard }}.tsv
-          days: '3'
+          name: vi_med_texts
+          path: texts.bin

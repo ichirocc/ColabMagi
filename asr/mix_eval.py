@@ -38,6 +38,9 @@ less は、何も書かない（blank）の点数から引く数。採用した�
     → 第 2 版のまま。s3y に 0.15 混ぜたものは、用語・会話・電話・うしろで人が話している中がどれも少し良いが、「確かに良くなった」と言えるだけの差が無い（実行 52092811127）。
   10 回目（s3h = s3y に ailab を 0.3 混ぜたものから、人が書き起こした講義と国会の声も足して学び直したもの。学ぶ前に決めた）: 決まりは 7 回目と同じ。
     混ぜる相手は、第 2 版・s3y・ailab。同じ録音で 10 回選んでいるので、合格しても、差は少し割り引いて見る。不合格なら、同じ材料ではくり返さない。
+    台本の文（script_data.py の学習に使わない文と声）も測るが、合否には使わない（機械の声で、訳を母語話者が確かめていない）。
+    その前の小さな試し（s3t）は、合否ではなく向きを見る。混ぜたものの中に、第 2 版と比べて「会話 − 数の言い方 + behind ÷ 2」が良く、用語が 1 点より多く落ちず、
+    台本の文の誤りも増えないものがあれば、全部のデータで学ぶ（s3h）。無ければ、全部では学ばず、原因を調べる。
   日本語の声を 10% まで許すのは、アプリでこのモデルが日本語の声を聞くのは、日本語のモデルの点数が低い 0〜5% の区間だけだから（最後は asr/lang_app.py で確かめる）。
 x と less は「探す側」の音だけで選ぶ。記録に出すのは数字だけ（文は出さない）。
 """
@@ -60,6 +63,7 @@ from asr.ne_numbers import comparable  # noqa: E402
 SETS = ['eval_explore', 'eval_care2', 'eval_short', 'eval_silence', 'eval_noise', 'eval_foreign']
 SAY = 'eval_count'                          # 数の言い方（合成の声）
 REAL = ['read', 'talk', 'number']           # asr/ne_real.py の本物の声
+SCRIPT = 'eval_script'                      # 持ち主の台本を訳した文（合成の声）。選ぶときには使わない
 PHONE = 'phone'                             # 本物の電話の会話（NepTel）。選ぶときには使わず、確かめるだけ
 BEHIND, BEHIND_DB = 'behind', 5             # 読み上げの声のうしろで、会話の録音の 4 人が話しているもの
 
@@ -102,13 +106,16 @@ def entries(data: str, rl: str, say: str = '') -> dict:
             raise SystemExit(f'{name} の目録がありません')
     if say:
         out[SAY] = am.read_manifest(f'{say}/manifests/{SAY}.jsonl', root=f'{say}/shards')
+        learn = os.path.dirname(say) + '/learn'     # 台本の文は、学習に添えるデータと一緒にできる
+        out[SCRIPT] = am.read_manifest(f'{learn}/manifests/{SCRIPT}.jsonl', root=f'{learn}/shards')
     return out
 
 
 def fetch_data(data: str, rl: str, count: str) -> None:
     """目録を取り、そこに載っている音の塊だけを取る（学習用も含めた全部は 12GB ある）。"""
     from asr import kaggle_asr as ka
-    where = {data: ka.DATA_SLUG, rl: ka.RL_SLUG, count: ka.EXTRA_SLUG}
+    learn = f'{count}/learn'
+    where = {data: ka.DATA_SLUG, rl: ka.RL_SLUG, count: ka.EXTRA_SLUG, learn: ka.LEARN_SLUG}
 
     def get(dst: str, pattern: str) -> None:
         rc, out = ka._kaggle('kernels', 'output', f'{ka._user()}/{where[dst]}', '-p', dst, '--page-size', '200', '--file-pattern', pattern, tries=2)
@@ -121,10 +128,13 @@ def fetch_data(data: str, rl: str, count: str) -> None:
     for s in ('shards', 'manifests'):
         os.makedirs(f'{count}/count/{s}', exist_ok=True)
     get(count, rf'count/manifests/{SAY}\.jsonl$')
-    need = {data: set(), rl: set(), count: set()}
+    os.makedirs(f'{learn}/shards', exist_ok=True)
+    os.makedirs(f'{learn}/manifests', exist_ok=True)
+    get(learn, rf'manifests/{SCRIPT}\.jsonl$')
+    need = {data: set(), rl: set(), count: set(), learn: set()}
     for name, es in entries(data, rl, count + '/count').items():
         for e in es:
-            need[count if name == SAY else rl if str(e.get('root', '')).startswith(rl) else data].add(('count/' if name == SAY else '') + 'shards/' + e['shard'])
+            need[count if name == SAY else learn if name == SCRIPT else rl if str(e.get('root', '')).startswith(rl) else data].add(('count/' if name == SAY else '') + 'shards/' + e['shard'])
     for d, names in need.items():
         get(d, '(' + '|'.join(re.escape(n) for n in sorted(names)) + ')$')
         lost = [n for n in names if not os.path.exists(f'{d}/{n}')]
@@ -223,7 +233,7 @@ def measure_real(recog, ev: str, limit: int = 0, texts: list | None = None) -> l
 
 def table(rows: list[dict], side: str = 'explore') -> dict:
     """side は本物の声と数の言い方に効く（ほかは、もともと探す側だけを測る）。介護の文は、explore なら両方の側の合計、confirm なら確かめる側だけ。"""
-    by = {s: [r for r in rows if r['set'] == s and r.get('side', side) == side] for s in SETS + REAL + [PHONE, BEHIND, SAY]}
+    by = {s: [r for r in rows if r['set'] == s and r.get('side', side) == side] for s in SETS + REAL + [PHONE, BEHIND, SAY, SCRIPT]}
     care = by['eval_care2'] = [r for r in rows if r['set'] == 'eval_care2' and (side == 'explore' or r.get('side', side) == side)]
 
     def rate(name: str, k: str) -> float:
@@ -234,7 +244,7 @@ def table(rows: list[dict], side: str = 'explore') -> dict:
     return {'dev': wrong('eval_explore'), 'care': wrong('eval_care2'), 'terms': 100 * sum(r['terms'][0] for r in care) / max(1, sum(r['terms'][1] for r in care)),
             'short': rate('eval_short', 'exact'), 'silence': rate('eval_silence', 'wrote'), 'noise': rate('eval_noise', 'wrote'),
             'foreign': rate('eval_foreign', 'wrote'), 'read': wrong('read'), 'talk': wrong('talk'), 'lost': 100 - rate('talk', 'wrote'), 'number': rate('number', 'exact'), 'say': rate(SAY, 'exact'),
-            BEHIND: wrong(BEHIND), PHONE: wrong(PHONE)}
+            BEHIND: wrong(BEHIND), PHONE: wrong(PHONE), SCRIPT: wrong(SCRIPT)}
 
 
 def diff(rows: list[dict], ref: list[dict], name: str = 'eval_explore', side: str = 'explore') -> tuple[float, float, float]:
@@ -316,7 +326,7 @@ def main() -> None:
         k, t = f'{g["a"]} → {g["b"]} の {g["x"]:.2f}、less {g["less"]:.1f}', table(g['rows'])
         res[k] = g['rows']
         print(f'{("【いま】", "【比べる相手】")[i] if i < 2 else ""}{k}: 会話 {t["talk"]:.1f}%（空 {t["lost"]:.1f}%） 読み上げ {t["read"]:.1f}%（うしろで人が話していると {t[BEHIND]:.1f}%） 本物の声の数 {t["number"]:.1f}% 数の言い方 {t["say"]:.1f}% ｜ '
-              f'dev {t["dev"]:.2f}% 介護の文 {t["care"]:.2f}% 用語 {t["terms"]:.1f}% 短い言葉 {t["short"]:.1f}% ｜ 書いた: 無音 {t["silence"]:.1f}% 環境音 {t["noise"]:.1f}% 日本語 {t["foreign"]:.1f}%')
+              f'dev {t["dev"]:.2f}% 介護の文 {t["care"]:.2f}% 用語 {t["terms"]:.1f}% 台本の文 {t[SCRIPT]:.2f}% 短い言葉 {t["short"]:.1f}% ｜ 書いた: 無音 {t["silence"]:.1f}% 環境音 {t["noise"]:.1f}% 日本語 {t["foreign"]:.1f}%')
     names = [f'{g["a"]} → {g["b"]} の {g["x"]:.2f}、less {g["less"]:.1f}' for gs in got for g in gs]
     now, spare = names[:2]                       # 1・2 行目が同じモデル（いま = 比べる相手）なら、同じ名前になる
     rest = {k: v for k, v in res.items() if k not in (now, spare)}

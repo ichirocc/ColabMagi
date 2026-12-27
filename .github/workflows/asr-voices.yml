@@ -1,0 +1,38 @@
+# 利用者が置いた IndicVoices のネパール語の声（Kaggle の非公開のデータセット magi-asr-ne-voices）の、列の名前・本数・長さだけを確かめる。
+# 声も文も、記録にも成果物にも出さない。起動: asr/VOICES（理由を書く）を書き換えて push
+name: 置かれたネパール語の声の形を確かめる
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']
+    paths: ['asr/VOICES']
+permissions:
+  contents: read
+jobs:
+  look:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+      KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+    steps:
+      - run: |
+          pip install -q -U kaggle six pyarrow
+          for i in $(seq 1 20); do kaggle datasets status "$KAGGLE_USERNAME/magi-asr-ne-voices" 2>&1 | grep -qi ready && break; echo "まだ使えません（$i）"; sleep 30; done
+          kaggle datasets download "$KAGGLE_USERNAME/magi-asr-ne-voices" -p v --unzip -q > /dev/null
+          python - <<'PY'
+          import collections, glob
+          import pyarrow.parquet as pq
+          for p in sorted(glob.glob('v/**/*.parquet', recursive=True)):
+              f = pq.ParquetFile(p)
+              print(p.rsplit('/', 1)[-1], f.metadata.num_rows, '本')
+              print(f.schema_arrow)
+              for c in f.schema_arrow.names:
+                  if 'audio' in c:
+                      continue
+                  v = f.read(columns=[c]).column(0).to_pylist()
+                  if v and isinstance(v[0], (int, float)):
+                      print(c, '合計', round(sum(x or 0 for x in v), 1), '最大', max(x or 0 for x in v))
+                  else:
+                      n = collections.Counter(str(x) for x in v)
+                      print(c, '種類', len(n), dict(n.most_common(6)) if len(n) <= 12 else '平均の字数 %.0f' % (sum(len(str(x)) for x in v) / len(v)))
+          PY

@@ -1,0 +1,44 @@
+# Kaggle の TPU（週 20 時間の別枠）に、中身を決める前に並んでおく（runner/tpu_hold.py の説明）。中身は tools/tpu_hold.json にあとから書く
+name: TPU の順番を取る（Kaggle）
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']
+    paths: ['tools/tpu_hold_queue.json']
+concurrency: magi-tpu-queue
+permissions:
+  contents: read
+env:
+  KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+  KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+  KERNEL: magi-tpu-hold
+jobs:
+  hold:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -q -U kaggle six
+      - name: 枠と、いま並んでいるもの
+        run: |
+          kaggle quota || true
+          for k in magi-tpu-train "$KERNEL"; do kaggle kernels status "$KAGGLE_USERNAME/$k" 2>&1 | tee -a state.txt || true; done
+          echo "ACTION=$(python -c "import json; print(json.load(open('tools/tpu_hold_queue.json'))['action'])")" >> "$GITHUB_ENV"
+      - name: 並ぶ（TPU は 1 人 1 つ。並んでいるか動いているときは何もしない）
+        if: ${{ env.ACTION == 'queue' }}
+        run: |
+          if grep -Eq 'QUEUED|RUNNING' state.txt; then echo 'もう並んでいます'; exit 1; fi
+          mkdir k && cp runner/tpu_hold.py k/
+          python - <<'PY'
+          import json, os
+          u, k = os.environ['KAGGLE_USERNAME'], os.environ['KERNEL']
+          json.dump({'id': f'{u}/{k}', 'title': k, 'code_file': 'tpu_hold.py', 'language': 'python', 'kernel_type': 'script', 'is_private': True,
+                     'enable_gpu': False, 'enable_tpu': True, 'enable_internet': True, 'machine_shape': 'TpuV5E8',
+                     'dataset_sources': [f'{u}/magi-store', f'{u}/magi-asr-store-indic'], 'competition_sources': [], 'kernel_sources': [], 'model_sources': []},
+                    open('k/kernel-metadata.json', 'w'))
+          PY
+          kaggle kernels push -p k
+          sleep 20
+          kaggle kernels status "$KAGGLE_USERNAME/$KERNEL"

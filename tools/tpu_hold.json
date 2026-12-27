@@ -1,0 +1,7 @@
+{
+ "ready": false,
+ "name": "",
+ "branch": "claude/project-thread-eqbu74",
+ "cmd": [],
+ "note": "TPU の順番が来たときに動かす中身。決まったら name・branch・cmd（例: [\"python\", \"-u\", \"runner/tpu_train.py\"]）を書き、ready を true にして push する。並び直しは要らない"
+}

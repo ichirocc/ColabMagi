@@ -257,6 +257,36 @@ def renew() -> None:
         shutil.rmtree(p) if os.path.isdir(p) else os.path.exists(p) and os.remove(p)
 
 
+DROP_FIELDS = ('source', 'target', 'chosen', 'rejected', 'src', 'tgt', 'prompt', 'read')
+
+
+def drop_rows(work: str, listing: str) -> None:
+    """持ち主が学習から外すと決めた行を、材料のファイルから除く（2026-12-27）。listing = 外す文の SHA-256（norm した文）。
+    判定の問題（eval_benchmark_*）と訳の控え（*_cache.json）は変えない。"""
+    import gzip
+    with open(listing, encoding='utf-8') as f:
+        bad = {x.strip() for x in f if x.strip()}
+    gone = 0
+    for p in sorted(glob.glob(os.path.join(work, '**', '*.jsonl'), recursive=True) + glob.glob(os.path.join(work, '**', '*.jsonl.gz'), recursive=True)):
+        if os.path.basename(p).startswith('eval_benchmark'):
+            continue
+        op = gzip.open if p.endswith('.gz') else open
+        with op(p, 'rt', encoding='utf-8') as f:
+            lines = [x for x in f if x.strip()]
+        keep = []
+        for x in lines:
+            r = json.loads(x)
+            if isinstance(r, dict) and any(isinstance(r.get(k), str) and hashlib.sha256(norm(r[k]).encode('utf-8')).hexdigest() in bad for k in DROP_FIELDS):
+                continue
+            keep.append(x if x.endswith('\n') else x + '\n')
+        if len(keep) != len(lines):
+            gone += len(lines) - len(keep)
+            with op(p, 'wt', encoding='utf-8') as f:
+                f.writelines(keep)
+    log(f'外すと決めた行を除きました: {gone} 行')
+    assert gone > 0, '外す行が見つかりません（一覧か材料の版がちがう）'
+
+
 def prepare() -> None:
     """保管場所の材料とモデルをそろえ、学習データを作る（1 回だけ。2 つ目の run からは使い回す）。計画の pull の数を変えると、保管場所から取り直して作り直す。"""
     mark, turn = os.path.join(TMP, 'prepared'), str(read_plan().get('pull', 0))
@@ -274,6 +304,8 @@ def prepare() -> None:
             for m in t:
                 if m.isfile() and not re.search(r'\.gguf$|^build/|backup|_cache', m.name):
                     t.extract(m, WORK + '.new', filter='data')
+        if read_plan().get('drop_rows'):
+            drop_rows(WORK + '.new', os.path.join(ROOT, 'tools', read_plan()['drop_rows']))
         os.replace(WORK + '.new', WORK)
     base = f'https://huggingface.co/{MODEL}/resolve/{REV}/'
     for fn in ('config.json', 'generation_config.json', 'modeling_plamo.py', 'special_tokens_map.json', 'tokenization_plamo.py', 'tokenizer.jsonl',

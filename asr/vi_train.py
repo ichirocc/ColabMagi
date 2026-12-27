@@ -156,7 +156,7 @@ def material(work: str, short: bool) -> dict[str, list]:
                 break
             d['learn'].append(take(a, r))
             left -= r['n']
-        half = [[x for x in held if zlib.crc32(x[1]['video'].encode()) % 2 == h] for h in (0, 1)]
+        half = [[x for x in held if zlib.crc32((x[1]['video'] + '/half').encode()) % 2 == h] for h in (0, 1)]      # 試験に回す動画も crc32 % 20 == 0 で選んだので、別の鍵で分ける
         d['pick_talk'] = [take(a, r) for a, r in half[0][:min(n, TALK)]]
         d['test_talk'] = [take(a, r) for a, r in half[1][:min(n, TALK)]]
     rng = np.random.default_rng(99)

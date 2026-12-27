@@ -21,7 +21,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from asr import colab_asr as ca, kaggle_asr as ka, vi_train as vt  # noqa: E402
 
-SLUG = 'magi-asr-vi-trained'
+SLUG = 'magi-asr-vi-trained' + (f'-{ca.SLOT}' if ca.SLOT else '')     # 並べて動かすときは、1 本ごとに分ける
 ROOT = '/content/vi_io'
 OUT = f'{ROOT}/working'
 REST_H = .6          # 学ぶ時間の外に残す時間（学び終えたモデルで聞く、重みを送る）

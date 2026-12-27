@@ -1,9 +1,9 @@
-# ネパールの国会の声と人の書き起こし（WorldSpeech の ne_np）が、学習の正解文に使えるかを測る（asr/parl_ne.py の説明）。文は出さない
-name: ネパールの国会の声を測る
+# 公開のネパール語の声と人の書き起こし（いまは講義の声 nepali-cs-asr）が、学習の正解文に使えるかを測る（asr/open_ne.py の説明）。文は出さない
+name: 公開のネパール語の声を測る
 on:
   push:
     branches: ['claude/project-thread-eqbu74']
-    paths: ['asr/parl_ne.py', '.github/workflows/asr-parl-ne.yml']
+    paths: ['asr/open_ne.py', '.github/workflows/asr-open-ne.yml']
 permissions:
   contents: read
 jobs:
@@ -20,11 +20,11 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install -q numpy scipy soundfile onnxruntime pyarrow
-      - run: python -m asr.parl_ne hear --shard ${{ matrix.shard }}/4 --out parl_ne_${{ matrix.shard }}.json
+      - run: python -m asr.open_ne hear --set lecture --shard ${{ matrix.shard }}/4 --out open_ne_${{ matrix.shard }}.json
       - uses: ./.github/actions/keep
         with:
-          name: parl_ne_${{ matrix.shard }}
-          path: parl_ne_*.json
+          name: open_ne_${{ matrix.shard }}
+          path: open_ne_*.json
           days: '3'
   report:
     needs: hear
@@ -35,4 +35,4 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           merge-multiple: true
-      - run: pip install -q numpy; python -m asr.parl_ne report parl_ne_*.json | tee -a "$GITHUB_STEP_SUMMARY"
+      - run: pip install -q numpy; python -m asr.open_ne report open_ne_*.json | tee -a "$GITHUB_STEP_SUMMARY"

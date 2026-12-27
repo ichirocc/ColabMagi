@@ -4,7 +4,7 @@
   python -m asr.parl_data total x.json ...                                              数えたものを合わせる
 
 なぜ: 58 時間のうち、12 秒までの声は 1.1 時間しか無く、記録の文は、言い直しを整えたり、前後がずれたりしている（いまのモデルの答えとの語の食い違いは
-59%。asr/parl_ne.py、12-27）。そこで、公開の IndicConformer が書いた文と、人の文が同じ語になる間（ま）だけを切れ目にし（long_clips.cut_points）、
+59%。asr/open_ne.py、12-27）。そこで、公開の IndicConformer が書いた文と、人の文が同じ語になる間（ま）だけを切れ目にし（long_clips.cut_points）、
 その間の文の食い違いが小さい所だけを残す。残した所の正解文は、人の文にする。残せる長さがいちばん長くなるように選ぶ。
 音も文も配らない（CC BY-NC 4.0。非公開のノートブックの出力に置くだけ）。記録に出すのは数字だけ。
 
@@ -26,7 +26,7 @@ import numpy as np
 from asr import augment, prep_data as pd, textnorm
 from asr.long_clips import LONGEST, SHORTEST, cut_points, words_of
 from asr.ne_real import distance
-from asr.parl_ne import HUB, SET, files
+from asr.open_ne import HUB, SET, files
 
 PAUSE = 0.07       # 切ってよい間（ま）の長さの下限（秒）
 FAR = 0.3          # 残す所の、語の食い違いの上限（会話の録音で、モデルの多数決の正解文に残る誤り 19% より、人の文のほうが正しいとみなせる線）

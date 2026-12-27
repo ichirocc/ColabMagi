@@ -34,6 +34,7 @@ less は、何も書かない（blank）の点数から引く数。採用した�
     → 第 2 版のまま。s3y に kriti を 0.3 混ぜると、会話 −1.1 点・うしろで人が話している中 −1.0 点・電話の会話 −4.3 点と、どれも確かに良くなるが、
       介護の用語が 93.6% → 91.1% に落ちる。
   8 回目（s3z = s3y と kriti を半分ずつ混ぜたものから、介護の文を学び直したもの。学ぶ前に決めた）: 決まりは 7 回目と同じ。
+  9 回目（12-27 夜。公開のモデル ailab の、声を読む側だけを、第 2 版と s3y に混ぜる。測る前に決めた）: 決まりは 7 回目と同じ。
   日本語の声を 10% まで許すのは、アプリでこのモデルが日本語の声を聞くのは、日本語のモデルの点数が低い 0〜5% の区間だけだから（最後は asr/lang_app.py で確かめる）。
 x と less は「探す側」の音だけで選ぶ。記録に出すのは数字だけ（文は出さない）。
 """
@@ -67,16 +68,22 @@ def mix(a: dict, b: dict, x: float) -> dict:
     return {k: (a[k].float() + x * (b[k].float() - a[k].float())).to(b[k].dtype) if b[k].is_floating_point() else b[k] for k in b}
 
 
+def whole(got: list[dict], base: dict) -> tuple[dict, dict]:
+    """2 つの保存の重み。保存に無い所（学習していない入口の層など）は、元のモデル（base）から。声を読む側だけの保存（kriti.fetch_ailab）では、相手の重みのまま。"""
+    from asr import asr_model as am
+    a = {**base, **am.ckpt_weights(got[0])}
+    return a, {**(a if got[1].get('only_part') else base), **am.ckpt_weights(got[1])}
+
+
 def blend(a: str, b: str, x: float, out: str, base: str = '') -> None:
     """2 つの保存を混ぜた重みを、学習の出発点に使える形で書く。base = 元のモデル（.nemo）: 片方の保存に無い所（学習していない入口の層）は、ここから取る。"""
     import torch
-    from asr import asr_model as am
     ka, kb = (torch.load(f, map_location='cpu', weights_only=False) for f in (a, b))
-    wa, wb = am.ckpt_weights(ka), am.ckpt_weights(kb)
+    start = {}
     if base:
         import nemo.collections.asr as nemo_asr
-        whole = nemo_asr.models.ASRModel.restore_from(base, map_location='cpu').state_dict()
-        wa, wb = {**whole, **wa}, {**whole, **wb}
+        start = nemo_asr.models.ASRModel.restore_from(base, map_location='cpu').state_dict()
+    wa, wb = whole([ka, kb], start)
     torch.save({'state_dict': mix(wa, wb, x), 'asr_meta': kb.get('asr_meta', {}), 'global_step': 0}, out)
     print(f'{os.path.basename(a)} → {os.path.basename(b)} の割合 {x} で混ぜた重みを出発点にします', flush=True)
 
@@ -129,7 +136,10 @@ def fetch_weights(names: list[str], work: str) -> dict:
     if 'kriti' in names:                         # 公開のモデル（asr/kriti.py）
         from asr import kriti
         kriti.fetch(f'{work}/kriti.ckpt')
-    want = {n: 'adopted/model.ckpt' if n == 'model' else f'adopted/model_{n}.ckpt' for n in names if n != 'kriti'}
+    if 'ailab' in names:                         # 公開のモデルの、声を読む側だけ
+        from asr import kriti
+        kriti.fetch_ailab(f'{work}/ailab.ckpt')
+    want = {n: 'adopted/model.ckpt' if n == 'model' else f'adopted/model_{n}.ckpt' for n in names if n not in ('kriti', 'ailab')}
     with tarfile.open(ka.fetch_store(work + '/store')) as t:
         have = {os.path.normpath(m.name): m for m in t}
         for n, p in want.items():
@@ -286,7 +296,7 @@ def main() -> None:
             if g.get('vocab', list(model.joint.vocabulary)) != list(model.joint.vocabulary):
                 raise SystemExit('文字の表が違うので、混ぜられません')
         base = {k: v.clone() for k, v in model.state_dict().items()}   # 保存に無い所（入口の層など）は、元のモデルの重み
-        wa, wb = ({**base, **am.ckpt_weights(g)} for g in got)
+        wa, wb = whole(got, base)
         am.load_trainable(model, mix(wa, wb, float(a.x)))
         less = [float(z) for z in a.less.split()]
         recog = lambda xs: am.transcribe(model, xs, batch_sec=60, device='cpu', less=less)  # noqa: E731  # 長い声を 240 秒分まとめると、メモリ 16GB で落ちる

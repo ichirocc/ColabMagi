@@ -947,7 +947,10 @@ if NATIVE:
 START_MIX = {**{k: ('trained_s3y', 'ailab', 0.3) for k in ('s3h', 's3t', 's3hc')}, 's3hb': ('before_s3a', 'trained_s3n', 1.0), 's3z': ('trained_s3y', 'kriti', 0.5), 's3n': ('before_s3a', 'model', 0.7), 's3v': ('before_s3a', 'model', 0.7), **{k: ('before_s3a', 'trained_s3n', 1.0) for k in ('s3w', 's3x')}}
 S3_ALL = S3_ARGS
 if NATIVE:  # 動かすのは、まだの段だけ（3a は採用、3b と s3n は判定で不採用。s3n の重みは第 2 版に使った。s3v・s3w・s3x は採用、s3y・s3z は不採用）。済んだ段を残すと、データを作り直したときに、それも最初から学び直してしまう
-    S3_ARGS = tuple(x for x in S3_ALL if x[0] == 's3t')
+    STAGE = os.environ.get('ASR_STAGE', 's3t')  # Colab で並べて動かすときは、1 本ごとに段を選ぶ（asr/colab_runs/*.json の env）
+    S3_ARGS = tuple(x for x in S3_ALL if x[0] == STAGE)
+    if not S3_ARGS:
+        raise SystemExit(f'段 {STAGE} はありません')
 
 
 def _user() -> str:

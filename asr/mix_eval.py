@@ -152,7 +152,19 @@ def fetch_weights(names: list[str], work: str) -> dict:
     if 'ailab' in names:                         # 公開のモデルの、声を読む側だけ
         from asr import kriti
         kriti.fetch_ailab(f'{work}/ailab.ckpt')
-    want = {n: 'adopted/model.ckpt' if n == 'model' else f'adopted/model_{n}.ckpt' for n in names if n not in ('kriti', 'ailab')}
+    for n in names:                              # Colab で並べて学んだ 1 本（try_<名前>）は、それぞれの置き場から
+        if n.startswith('try_'):
+            rc, out = ka._kaggle('datasets', 'download', f"{ka._user()}/magi-asr-try-{n[4:]}", '-f', 'best.ckpt', '-p', f'{work}/{n}', '-o', '-q')
+            if rc:
+                raise SystemExit(f'{n} を取れません: {out[-300:]}')
+            got = f'{work}/{n}/best.ckpt'
+            if not os.path.exists(got):          # 大きなファイルは zip で届くことがある
+                import zipfile
+                with zipfile.ZipFile(got + '.zip') as z:
+                    z.extract('best.ckpt', f'{work}/{n}')
+                os.remove(got + '.zip')
+            os.replace(got, f'{work}/{n}.ckpt')
+    want = {n: 'adopted/model.ckpt' if n == 'model' else f'adopted/model_{n}.ckpt' for n in names if n not in ('kriti', 'ailab') and not n.startswith('try_')}
     with tarfile.open(ka.fetch_store(work + '/store')) as t:
         have = {os.path.normpath(m.name): m for m in t}
         for n, p in want.items():

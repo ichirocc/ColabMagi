@@ -39,7 +39,8 @@ jobs:
           pip install -q numpy scipy soundfile onnxruntime
           git clone -q --depth 1 -b $PC https://github.com/ichirocc/MPtranslation pc
           cp asr/pc_chain/pc_chain.rs pc/core-rs/examples/
-          (cd pc/core-rs && cargo build -q --release --example pc_chain 2>&1 | grep -E '^error' -A9; true)
+          (cd pc/core-rs && cargo build -q --release --example pc_chain 2>&1 | grep -E '^error' -A9 || true)
+          test -x pc/core-rs/target/release/examples/pc_chain
           python3 -u -m asr.noise_clip_pc prep --ev ev --shard ${{ matrix.k }}/8 --out p
           pc/core-rs/target/release/examples/pc_chain p/list.txt > p/flags.tsv
           python3 -u -m asr.noise_clip_pc hear --dir p --out r${{ matrix.k }}.json

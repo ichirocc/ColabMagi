@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import collections
 import json
+import os
 
 import numpy as np
 import soundfile as sf
@@ -23,7 +24,9 @@ from asr.denoise import Denoiser, loud
 from asr.ja_compare import Parakeet, TAIL, load, bare
 from asr.noise_share import V5, noisy_db
 
-LIMIT, SHARE_MAX = 0.99, 0.01
+LIMIT, SHARE_MAX = float(os.environ.get('CLIP_LIMIT', '0.99')), 0.01
+# CLIP_CHAIN=hp: 割ったあと、スマホの Recorder と同じ 80 Hz のうなり除け（HighPass.java、16 kHz）を通してから判定する（12-28 追加）
+CHAIN = os.environ.get('CLIP_CHAIN', '')
 FIX = ('guard', 'spline', 'poly')
 
 
@@ -54,6 +57,15 @@ def repair(x, how):
 GAINS = (6, 12, 18, 24)
 
 
+def high_pass(x, sr=16000, hz=80.0):
+    """HighPass.java（RBJ の 2 次 Butterworth）と同じ式。"""
+    from scipy.signal import lfilter
+    w = 2 * np.pi * hz / sr
+    c, al = np.cos(w), np.sin(w) / (2 * np.sqrt(0.5))
+    a0 = 1 + al
+    return lfilter([(1 + c) / 2 / a0, -(1 + c) / a0, (1 + c) / 2 / a0], [1, -2 * c / a0, (1 - al) / a0], x).astype(np.float32)
+
+
 def jobs(ev):
     out = []
     for r in load(ev):
@@ -73,6 +85,8 @@ def run(ev, shard, out):
         x = sf.read(f"{ev}/{r['wav']}", dtype='float32')[0]
         if g:
             x = np.clip(x / (np.abs(x).max() + 1e-9) * 10 ** (g / 20), -1, 1).astype(np.float32)
+        if CHAIN == 'hp':
+            x = high_pass(x)
         c = d(x)
         drop = float(20 * np.log10((loud(c) + 1e-6) / (loud(x) + 1e-6)))
         nd, at = noisy_db(x), float(np.mean(np.abs(x) >= LIMIT))

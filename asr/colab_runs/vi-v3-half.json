@@ -1,14 +1,17 @@
 {
- "n": 1,
+ "n": 2,
  "branch": "claude/project-thread-1ko3rt",
  "program": "colab_vi.py",
  "machines": [
   "--gpu L4",
-  "--gpu T4 --high-mem"
+  "--gpu A100",
+  "--gpu T4 --high-mem",
+  "--gpu G4",
+  "--gpu T4"
  ],
  "max_hours": 3.0,
- "wait_min": 30,
+ "wait_min": 60,
  "env": {},
  "key": "MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAxFOPCAticlD8SWKId7c1-tF1Mot1pYoHAy_l10D5hDcryiBverqz4qb79J-JP46zcV2q1WZfrrAVEN4eae8aji4s5jBgG0QIhRqPvMo8nePbv1Fo9612SqEn5UGtAhO1EYo-byDh2GDEJ4xUAfc8hbj1xJShDn7aE6bA_T_iOQL35av08o5YIiZsl3ixWa1AaYA__IOiIGiiM4RC13zsL64zBf3G9iv2PDH4FOMUo_O1JcKOlWxJK0bwvOcDGp_HQYBfF8inn8nV-XCYCLpLgnIYQ23RNQQ71OrINtjgEr_2Hp6MFsQkUycpkHFEou6EfNFEN8hxJiSuMbqbVcULmUqC5mKTYTqEW8xCie9G8QVAfaqyTCIvY3CI2SVdqN2QeUzbtuGjsfzGFe4NchfkWrPycBC0VH-RCuiz-nsNY-o_4KUd8LhQJLGgOfr-qfqh5w8Yj8R6UtTtZT2cL7MscWBtiLftRhWEUTh-bckbulWAEsG6sFygGNq6vth6NGydRyMsue_ZTa1wQA6XjjzBT_X1a1t5TnE_QK9piLnzuZya7DiFhGJsgzQ_SNEi9S2dqSMtfqr-eZDJa8YDyQD6tJ_EvnKZIylKJ9d3SyYtXbnr4Ilrrq7CdGLSVaDv6nrqIpBrH1eEYHO1yFeZe3M9QN9E9GUxZVeM8HehshYXKzECAwEAAQ",
- "note": "ベトナム語 v3 の別の組（YODAS 10 時間）。Kaggle GPU の組（20 時間）と並べ、割合を決める分の誤りで 1 つを選ぶ。持ち主のカード「いま始める」12-28 07:01"
+ "note": "ベトナム語 v3 の別の組（YODAS 10 時間）。Kaggle GPU の組（20 時間）と並べ、割合を決める分の誤りで 1 つを選ぶ。持ち主のカード「いま始める」12-28 07:01。2 回目（12-28 08:06）: 1 回目は L4 と T4 high-mem が 30 分空かなかったので、A100・G4・T4 も足す"
 }

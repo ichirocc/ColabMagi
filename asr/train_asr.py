@@ -539,6 +539,8 @@ def main():
         ps = [p for p in model.parameters() if p.requires_grad]
         return bool(torch.stack([torch.isfinite(p).all() for p in ps]).all()) if ps else True
 
+    kept = {}      # この実行で保存した歩（どの GPU でも同じ値を持つ。片方だけ保存しようとすると、互いに待って固まる）
+
     def safe_save(trainer, name: str) -> bool:
         """学習中の重みが有限のときだけ保存する（壊れた重みで正常な last/best を上書きしない）"""
         if not weights_finite():
@@ -550,6 +552,7 @@ def main():
         # 別名で書いてから入れ替える（書いている途中で落ちたり、ドライブへの写しと重なったりしても、読める保存が必ず残る）
         dst = os.path.join(a.ckpt_dir, name)
         trainer.save_checkpoint(dst + '.tmp')
+        kept[name] = trainer.global_step
         if trainer.is_global_zero:
             os.replace(dst + '.tmp', dst)
         if name == 'last.ckpt' and trainer.is_global_zero:
@@ -595,7 +598,7 @@ def main():
         def on_train_batch_start(self, trainer, pl_module, batch, batch_idx):
             now = time.time()
             if getattr(self, 't_end', None) is not None:
-                self.wait = getattr(self, 'wait', 0.0) + (now - self.t_end)  # GPU がデータを待っていた時間
+                self.wait = getattr(self, 'wait', 0.0) + (now - self.t_end)  # GPU がデータを待っていた時間（検証と保存は side に分ける）
             self.t_start = now
 
         def on_train_start(self, trainer, pl_module):
@@ -616,6 +619,7 @@ def main():
             now = time.time()
             self.busy = getattr(self, 'busy', 0.0) + (now - getattr(self, 't_start', now))
             self.t_end = now
+            self.side = getattr(self, 'side', 0.0)
             if a.heartbeat:
                 try:
                     with open(a.heartbeat, 'w') as f:
@@ -633,15 +637,19 @@ def main():
                 sp = steps_per_epoch or 1
                 el = (time.time() - self.t0) / 3600
                 w, b = getattr(self, 'wait', 0.0), getattr(self, 'busy', 0.0)
-                wait_pct = 100 * w / max(1e-6, w + b)
+                side = getattr(self, 'side', 0.0)
+                wait_pct, side_pct = (100 * t / max(1e-6, w + b + side) for t in (w, side))
                 g0_, p0_ = st.get('sched', [0, 0.0])
                 pct = 100 * min(1.0, p0_ + (gs - g0_) / max(1, total_steps()))
                 log(f'📈 epoch {trainer.current_epoch} step {gs}（全体の {pct:.1f}%・1周 {sp}）loss {loss:.3f} '
-                    f'VRAMピーク {mem:.1f}GiB データ待ち {wait_pct:.0f}% 経過 {el:.2f}h'
+                    f'VRAMピーク {mem:.1f}GiB データ待ち {wait_pct:.0f}% 検証と保存 {side_pct:.0f}% 経過 {el:.2f}h'
                     + ('  ← CPU（音声の読み込み・加工）が追いついていない' if wait_pct > 30 else ''))
-                self.wait = self.busy = 0.0
+                self.wait = self.busy = self.side = 0.0
             if a.save_every and gs and gs % a.save_every == 0 and batch_idx % a.accum == a.accum - 1:
+                t = time.time()
                 safe_save(trainer, 'last.ckpt')
+                self.t_end = time.time()
+                self.side += self.t_end - t
             # 締切の判定は rank 0 の時計で決めて全 rank に配る（rank ごとにずれると片方だけ止まって相互待ちで固まる）
             late = bool(a.deadline) and batch_idx % 20 == 0 and trainer.strategy.broadcast(time.time() > a.deadline, src=0)
             if late:
@@ -654,12 +662,20 @@ def main():
                 trainer.should_stop = True  # 止める合図を出すと、Lightning が終わる前に検証を 1 回行う
 
         def on_validation_start(self, trainer, pl_module):
+            self.t_val = time.time()
             if ema_box['ema'] is not None and not trainer.sanity_checking:
                 ema_box['ema'].swap()
 
         def on_validation_end(self, trainer, pl_module):
             if trainer.sanity_checking:
                 return
+            try:
+                self.after_validation(trainer)
+            finally:
+                self.t_end = time.time()
+                self.side = getattr(self, 'side', 0.0) + self.t_end - self.t_val
+
+        def after_validation(self, trainer):
             ema = ema_box['ema']
             if ema is not None and ema.swapped:
                 ema.swap()  # 学習中の重みに戻す（last.ckpt はこちらで保存する）
@@ -674,7 +690,9 @@ def main():
                 save_state()
                 return
             log(f'🔎 探索セット（FLEURS dev）CER {v * 100:.2f}%  step {trainer.global_step}')
-            if not math.isfinite(v) or not safe_save(trainer, 'last.ckpt'):
+            # 再開用の保存は大きいモデルで 1 回 30 秒近い → 直前（save-every 歩以内）に保存していれば、途中の検証では省く。終わりの検証では必ず保存する
+            fresh = not trainer.should_stop and trainer.global_step - kept.get('last.ckpt', -10**9) < a.save_every and weights_finite()
+            if not math.isfinite(v) or not (fresh or safe_save(trainer, 'last.ckpt')):
                 return
             # 頭打ち・悪化の見張り（この区切り＝今の層の数での学習の中だけで数える）
             # 全 rank で同じ値を数える（v は配布済み）。rank 0 だけで数えると、2 枚のとき 2 枚目の一覧が空で落ち、止める判断もずれる

@@ -1,0 +1,11 @@
+{
+ "ready": false,
+ "name": "訳のモデルを、名前と会話の文を除いた材料で元のモデルから学習し直す",
+ "branch": "claude/project-thread-mv7aen",
+ "cmd": [
+  "python",
+  "-u",
+  "runner/tpu_train.py"
+ ],
+ "note": "TPU の順番が来たときに動かす中身（持ち主の決定 2026-12-27 19:10・12-28 01:35）。ready を true にして push すると、そのとき動く。並び直しは要らない"
+}

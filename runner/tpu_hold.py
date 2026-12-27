@@ -1,8 +1,9 @@
 """Kaggle の TPU の順番待ちに、中身を決める前に並んでおく起動役（持ち主 2026-12-27 18:44「予約を入れる。具体的な内容は後から考えます」）。
 
-Kaggle に日時の予約は無く、並んで順番を待つ（これまでは 1 日から 2 日）。動き始めたら GitHub の tools/tpu_hold.json を読み、
+Kaggle に日時の予約は無く、並んで順番を待つ（これまでは 1 日から 2 日）。動き始めたら GitHub の tools/tpu_job.json を読み、
 ready が true なら branch のコードを取って cmd を動かす。false のままなら WAIT_S まで待ち、それでも決まっていなければ何もせずに終わる（TPU の枠を減らさない）。
-保管場所は読むだけ。添付のデータは、並んだときの版のまま。失敗しても終了コードは 0（Kaggle はエラー終了だと出力を残さないことがある）。
+保管場所は読むだけ。添付のデータは、並んだときの版のままなので、保管場所の材料を替えたときは並び直す。計画のファイル名を
+前の版（tpu_hold.json）から変えてあるのは、古い材料のまま並んでいた版が、もし動いても何も始めないようにするため。失敗しても終了コードは 0（Kaggle はエラー終了だと出力を残さないことがある）。
 """
 import io
 import json
@@ -42,7 +43,7 @@ def code(branch: str, dst: str = SRC) -> None:
 
 def plan() -> dict:
     code(PLAN_BRANCH)
-    with open(os.path.join(SRC, 'tools', 'tpu_hold.json'), encoding='utf-8') as f:
+    with open(os.path.join(SRC, 'tools', 'tpu_job.json'), encoding='utf-8') as f:
         return json.load(f)
 
 

@@ -1,0 +1,42 @@
+# 雑音を減らす前処理を、スマホのアプリの実行部（MagiTranslator の rtranslator-native）で動かし、速さと音の一致を、スマホと同じ種類の CPU（ARM）で測る。
+name: 雑音を減らす前処理をアプリの実行部で測る（ARM の CPU）
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']
+    paths: ['asr/app_patches/noise/**', 'asr/denoise_app.py', '.github/workflows/asr-denoise-app.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BASE: a2fb6072e995ae17a189e9661eb51661dc64ec6b
+
+jobs:
+  speed:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: 準備
+        run: |
+          pip install -q numpy onnxruntime
+          for f in dpdfnet4.onnx inp_16k.wav; do curl -sSfLO --retry 5 https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/$f; done
+          git clone -q --filter=blob:none --no-checkout https://github.com/ichirocc/MagiTranslator app
+          git -C app sparse-checkout set rtranslator-native && git -C app checkout -q $BASE && git -C app apply ../asr/app_patches/noise/noise.patch
+          cd app/rtranslator-native && export RUSTFLAGS='-C target-feature=+dotprod,+i8mm,+fp16,+bf16,+lse,+rcpc'
+          cargo test -q --release --lib 2>&1 | tail -5; test ${PIPESTATUS[0]} = 0
+          cargo build -q --release --example denoise_check 2>&1 | grep -E '^error' -A9 || true
+      - name: 測る
+        run: |
+          mkdir -p out grown && echo inp_16k.wav > list
+          R=app/rtranslator-native/target/release/examples/denoise_check
+          echo 'アプリの実行部（音の長さ ms、かかった時間 ms、話し終えたあとの時間 ms）'
+          taskset -c 1 $R dpdfnet4.onnx list out
+          taskset -c 1 $R dpdfnet4.onnx list grown 700
+          RT_PROFILE=1 taskset -c 1 $R dpdfnet4.onnx list grown | tail -12
+          echo onnxruntime; taskset -c 1 python -m asr.denoise dpdfnet4.onnx 20
+          python -m asr.denoise_app dpdfnet4.onnx inp_16k.wav out/inp_16k.wav

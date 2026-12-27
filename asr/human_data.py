@@ -10,8 +10,10 @@
   parliament  国会の声。1 本 15〜30 秒で、記録の文は言い直しを整えたり、前後がずれたりしている（いまのモデルの答えとの語の食い違い 59%）。公開の
               IndicConformer が書いた文と、人の文が同じ語になる間（ま）だけを切れ目にし（long_clips.cut_points）、その間の食い違いが FAR までの所だけを残す。
               試しでは 4.8 時間から 0.83 時間（17%）が残った。配布元の字の食い違いが MAX_CER より大きいものは、残りにくいので、始めから聞かない
+  voices      ふだんの話と会話（IndicVoices、AI4Bharat、CC BY 4.0、話し言葉のまま書き起こした verbatim の列）。申し込みの要る配布元なので、持ち主が自分で受け取って
+              非公開の置き場（magi-asr-ne-voices）に入れたファイルだけを読む。ここから取りには行かない。12 秒までの 1 本はまるごと、長いものは切り出す
 残した所の正解文は、人の文にする。配布元の組分けの train だけを使う。
-音も文も配らない（CC BY-NC 4.0。非公開のノートブックの出力に置くだけ）。記録に出すのは数字だけ。
+音も文も配らない（講義と国会は CC BY-NC 4.0。非公開のノートブックの出力に置くだけ）。記録に出すのは数字だけ。
 
 出力: 話し声のデータ（talk_data.py）と同じ形。src は 'talk'、video は元の記録、set は声の種類。
 """
@@ -20,10 +22,12 @@ from __future__ import annotations
 import argparse
 import bisect
 import collections
+import glob
 import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -38,7 +42,9 @@ from asr.open_ne import HUB, SETS, files
 PAUSE = 0.07       # 切ってよい間（ま）の長さの下限（秒）
 FAR = 0.3          # 残す所の、語の食い違いの上限
 WHOLE = 0.6        # 講義の声をまるごと使うときの上限（英語の多い声では、公開のモデルの間違いが多い）
+PLACED = {'voices': ('/kaggle/input/**/train-*-of-*.parquet', 'audio_filepath', 'verbatim', 'speaker_id')}     # 持ち主が置いたファイル: (場所, 音の列, 正解文の列, 話す人の列)
 MAX_CER = 0.2      # 国会の声の、配布元の字の食い違いの上限
+MARKED = re.compile(r'[\[\]<>{}()]')     # 書き起こしの印（笑い声、聞き取れない所）
 HELD = 5           # 元の記録 256 本に 5 本の割合で、学習に使わず、確かめるために残す
 
 
@@ -78,8 +84,26 @@ def parts(x: np.ndarray, words: list[tuple[str, float, float]], ref: list[str]) 
     return [(x[int(pts[i][0] * pd.SR):int(pts[j][0] * pd.SR)], ' '.join(ref[pts[i][2]:pts[j][2]]), e) for i, j, e in best(pts, heard, ref)]
 
 
+def placed(name: str, shard: int, of: int):
+    """持ち主が置いたファイルから、(音, 人の文, 話す人) を順に。笑い声などの印が付いた文は使わない。"""
+    import pyarrow.parquet as pq
+    import soundfile as sf
+    where, audio, text, who = PLACED[name]
+    n = 0
+    for path in sorted(glob.glob(where, recursive=True)):
+        for b in pq.ParquetFile(path).iter_batches(batch_size=32, columns=[audio, text, who]):
+            for r in b.to_pylist():
+                n += 1
+                if n % of == shard and r[text] and not MARKED.search(r[text]):
+                    x, sr = sf.read(io.BytesIO(r[audio]['bytes']), dtype='float32', always_2d=True)
+                    yield augment.trim_silence(pd.to16k(x.mean(axis=1), sr)), r[text], r[who] or ''
+
+
 def clips(name: str, shard: int, of: int):
     """(音, 人の文, 元の記録) を順に。"""
+    if name in PLACED:
+        yield from placed(name, shard, of)
+        return
     import pyarrow.parquet as pq
     import soundfile as sf
     repo, part, text, src, _ = SETS[name]
@@ -112,7 +136,7 @@ def make(out: str, name: str, model: str, shard: int, of: int, limit: int, minut
         words = [(v, a, b) for w, a, b in words_of(r.tokens or [], r.timestamps or []) for v in textnorm.label(textnorm.normalize(w)).split()]
         if not ref or not words:
             got, why['文なし'] = [], why['文なし'] + 1
-        elif name == 'lecture' and len(x) <= LONGEST * pd.SR:
+        elif name in ('lecture', *PLACED) and len(x) <= LONGEST * pd.SR:
             far = distance(ref, [w for w, _, _ in words]) / len(ref)
             got = [(x, ' '.join(ref), far)] if far <= WHOLE else []
         else:
@@ -164,7 +188,7 @@ if __name__ == '__main__':
     ap.add_argument('what', choices=['make', 'join'])
     ap.add_argument('out')
     ap.add_argument('parts', nargs='*')
-    ap.add_argument('--set', choices=SETS)
+    ap.add_argument('--set', choices=[*SETS, *PLACED])
     ap.add_argument('--model')
     ap.add_argument('--shard', default='0/1')
     ap.add_argument('--limit', type=int, default=0)

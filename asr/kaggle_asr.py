@@ -105,6 +105,7 @@ HUMAN_SLUG = 'magi-asr-ne-human'  # それに、人が書き起こした講義�
 SMALL_SLUG = 'magi-asr-ne-human-small'  # その小さな版（human_data.py の --minutes で、短い時間で作る）。小さく試す学習（s3t）のため
 LEARN_SLUG = 'magi-asr-ne-learn'  # 上のどちらかに、台本を訳した文の機械の声を添えたもの（CPU。script_data.py）。学習にはこれを添付する
 SCRIPT_DATA = 'magi-asr-ne-script'  # その文（非公開のデータセット。文は暗号化して届ける。.github/workflows/asr-script.yml）
+VOICES_DATA = 'magi-asr-ne-voices'  # 持ち主が自分で受け取って置いた、IndicVoices の声（非公開。notebooks/ne_voices_in.ipynb）
 STORE_SLUG = 'magi-asr-store-indic' if NATIVE else 'magi-asr-store'
 TRANSLATION_STORE = 'magi-store'  # 読み取り専用（介護文のネパール語側を TTS 原稿にする）
 INDIC_NE = 'https://huggingface.co/OpenVoiceOS-Model-Exports/ai4bharat-indicconformer-ne-onnx/resolve/main'
@@ -1014,7 +1015,20 @@ try:
     talk = [os.path.dirname(p) for p in glob.glob('/kaggle/input/**/talk_report.json', recursive=True)]
     pairs = glob.glob('/kaggle/input/**/pairs.tsv', recursive=True)
     assert talk and pairs, '話し声のデータか、台本の文がありません'
-    sh([sys.executable, '-m', 'pip', 'install', '-q', 'soundfile', 'scipy', 'piper-tts>=1.7,<2'])
+    sh([sys.executable, '-m', 'pip', 'install', '-q', 'soundfile', 'scipy', 'pyarrow', 'onnx-asr', 'onnxruntime', 'piper-tts>=1.7,<2'])
+    if glob.glob('/kaggle/input/**/train-*-of-*.parquet', recursive=True):      # 持ち主が置いた、ふだんの話と会話の声
+        d, n = '/tmp/indic_ne', os.cpu_count() or 4
+        os.makedirs(d, exist_ok=True)
+        for f in ('config.json', 'vocab.txt', 'model.int8.onnx'):
+            sh(['curl', '-sSL', '--fail', '-o', f'{d}/{f}', f'__INDIC__/{f}'])
+        parts = [f'/tmp/human/voices_{i}' for i in range(n)]
+        run = [subprocess.Popen([sys.executable, '-u', '-m', 'asr.human_data', 'make', p, '--set', 'voices', '--model', d, '--shard', f'{i}/{n}'], cwd=f'{W}/code')
+               for i, p in enumerate(parts)]
+        bad = [i for i, p in enumerate(run) if p.wait(timeout=5 * 3600) != 0]
+        if bad:
+            raise RuntimeError(f'voices の分担 {bad} が失敗')
+        subprocess.check_call([sys.executable, '-m', 'asr.human_data', 'join', '/tmp/human/all', *parts, '--talk', talk[0]], cwd=f'{W}/code')
+        talk = ['/tmp/human/all']
     subprocess.check_call([sys.executable, '-u', '-m', 'asr.script_data', OUT, '--talk', talk[0], '--pairs', pairs[0]], cwd=f'{W}/code')
     res['talk'] = json.load(open(f'{OUT}/talk_report.json'))
     res['ok'] = True
@@ -1063,10 +1077,10 @@ def human_kernel(kdir: str, sha: str, args: list[str]):
 def learn_kernel(kdir: str, sha: str, args: list[str]):
     """話し声のデータ（args = small なら小さな版、full なら全部）に、台本の声を添える（CPU）。"""
     u, source = _user(), {'small': SMALL_SLUG, 'full': HUMAN_SLUG}[args[0]]
-    _write(kdir, LEARN_ENTRY.replace('__SHA__', repr(sha)).replace('__REPO__', repr(REPO_URL)), {
+    _write(kdir, LEARN_ENTRY.replace('__SHA__', repr(sha)).replace('__REPO__', repr(REPO_URL)).replace('__INDIC__', INDIC_NE), {
         'id': f'{u}/{LEARN_SLUG}', 'title': LEARN_SLUG, 'code_file': 'entry.py', 'language': 'python',
         'kernel_type': 'script', 'is_private': True, 'enable_gpu': False, 'enable_internet': True,
-        'dataset_sources': [f'{u}/{SCRIPT_DATA}'], 'competition_sources': [], 'kernel_sources': [f'{u}/{source}'], 'model_sources': [],
+        'dataset_sources': [f'{u}/{SCRIPT_DATA}', f'{u}/{VOICES_DATA}'], 'competition_sources': [], 'kernel_sources': [f'{u}/{source}'], 'model_sources': [],
     })
 
 

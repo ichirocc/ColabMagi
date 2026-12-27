@@ -59,3 +59,17 @@ def test_numbers_stay_when_talk_fills_the_quota(tmp_path):
     got, mix = ta.build_entries_rl(str(tmp_path / 'base'), str(tmp_path / 'rl'), 1, count=str(tmp_path / 'count'), talk=str(tmp_path / 'talk'))
     assert mix['count_real'] == 5 and sum(e['text'] == '५ जना' for e in got) == 5
     assert mix['talk'] == mix['real_replay'] - 5
+
+
+def test_placed_files_are_read_as_spoken(tmp_path, monkeypatch):
+    pa, sf = pytest.importorskip('pyarrow'), pytest.importorskip('soundfile')
+    import io
+
+    import pyarrow.parquet as pq
+    b = io.BytesIO()
+    sf.write(b, np.random.default_rng(0).normal(0, .1, 16000), 16000, format='WAV')
+    rows = [{'audio_filepath': {'bytes': b.getvalue(), 'path': ''}, 'verbatim': t, 'speaker_id': 's'} for t in ('एक', 'दुई [laugh]', 'तीन', '')]
+    pq.write_table(pa.Table.from_pylist(rows), tmp_path / 'train-00000-of-00073.parquet')
+    monkeypatch.setitem(hd.PLACED, 'voices', (str(tmp_path / 'train-*-of-*.parquet'), 'audio_filepath', 'verbatim', 'speaker_id'))
+    got = [t for i in range(2) for x, t, who in hd.clips('voices', i, 2) if len(x) and who == 's']
+    assert sorted(got) == ['एक', 'तीन']            # 印の付いた文と、空の文は使わない

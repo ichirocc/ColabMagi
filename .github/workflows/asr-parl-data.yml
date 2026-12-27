@@ -1,0 +1,41 @@
+# 国会の声（WorldSpeech の ne_np）から、声と人の文が合う所をどれだけ切り出せるかを数える（asr/parl_data.py の説明）。音も文も出さない
+name: ネパールの国会の声の切り出しを試す
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']
+    paths: ['asr/parl_data.py', '.github/workflows/asr-parl-data.yml']
+permissions:
+  contents: read
+jobs:
+  count:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -q numpy scipy soundfile pyarrow onnx-asr onnxruntime
+      - run: |
+          mkdir m && for f in config.json vocab.txt model.int8.onnx; do curl -fsSL --retry 5 -o m/$f https://huggingface.co/OpenVoiceOS-Model-Exports/ai4bharat-indicconformer-ne-onnx/resolve/main/$f; done
+          python -m asr.parl_data out --model m --shard ${{ matrix.shard }}/4 --per-file 40 --count
+          mv out/talk_report.json parl_${{ matrix.shard }}.json
+      - uses: ./.github/actions/keep
+        with:
+          name: parl_${{ matrix.shard }}
+          path: parl_*.json
+          days: '3'
+  total:
+    needs: count
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - run: pip install -q numpy scipy soundfile; python -m asr.parl_data total parl_*.json | tee -a "$GITHUB_STEP_SUMMARY"

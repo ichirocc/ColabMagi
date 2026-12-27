@@ -26,7 +26,7 @@ jobs:
           mkdir -p v
           # まとめての取り出しは、置いた直後は 404 になる。1 本ずつなら取れる
           kaggle datasets files "$KAGGLE_USERNAME/magi-asr-ne-voices" --csv | cut -d, -f1 | grep parquet | xargs -P 4 -I{} kaggle datasets download "$KAGGLE_USERNAME/magi-asr-ne-voices" -f {} -p v -q
-          (cd v; for z in *.zip; do [ -f "$z" ] \&\& unzip -oq "$z" \&\& rm "$z"; done; true)
+          (cd v; for z in *.zip; do [ -f "$z" ] && unzip -oq "$z" && rm "$z"; done; true)
           python - <<'PY'
           import collections, glob
           import pyarrow.parquet as pq

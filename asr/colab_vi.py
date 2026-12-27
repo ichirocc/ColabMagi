@@ -46,7 +46,18 @@ def save(sha: str) -> None:
         raise RuntimeError(f'重みを送れません: {out[-300:]}')
 
 
-def run(max_hours: float, sha: str) -> int:
+def inputs() -> dict:
+    """Kaggle のノートブックにつなぐデータセット（YODAS の材料、v2 の重み）を取ってきて、vi_train が見る場所（MAGI_INPUT）にする。"""
+    root = f'{ROOT}/input'
+    for slug in (vt.YODAS, vt.V2):
+        if not os.path.isdir(f'{root}/{slug}'):
+            rc, out = ka._kaggle('datasets', 'download', f'{ka._user()}/{slug}', '-p', f'{root}/{slug}', '--unzip', '-q', timeout=3600)
+            if rc:
+                raise RuntimeError(f'{slug} を取れません: {out[-300:]}')
+    return {**os.environ, 'MAGI_INPUT': root}
+
+
+def run(max_hours: float, sha: str, yodas_hours: float) -> int:
     end = time.time() + max_hours * 3600
     gpu = ca.gpu_name()
     ca.log(f'▶️ ベトナム語の追加学習 {sha[:7]} / GPU: {gpu or "なし"}')
@@ -66,9 +77,10 @@ def run(max_hours: float, sha: str) -> int:
             os.makedirs(OUT, exist_ok=True)
             entry = f'{ROOT}/entry.py'
             until = end - REST_H * 3600
-            open(entry, 'w').write(vt.entry(sha, ['--until', str(int(until))]).replace('/tmp/', f'{ROOT}/').replace('/kaggle/', f'{ROOT}/'))
+            open(entry, 'w').write(vt.entry(sha, ['--until', str(int(until)), '--yodas-hours', str(yodas_hours)]).replace('/tmp/', f'{ROOT}/').replace('/kaggle/', f'{ROOT}/'))
+            env = ca.again('材料の取得', inputs)
             with open(ca.LOG, 'a', encoding='utf-8') as f:
-                p = subprocess.Popen([sys.executable, '-u', entry], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
+                p = subprocess.Popen([sys.executable, '-u', entry], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace', env=env)
                 for line in p.stdout:
                     print(line, end='', flush=True)
                     f.write(line)
@@ -102,13 +114,15 @@ def show() -> int:
 
 def main() -> None:
     sub = (ap := argparse.ArgumentParser()).add_subparsers(dest='cmd', required=True)
-    sub.add_parser('run').add_argument('--max-hours', type=float, required=True)
+    r = sub.add_parser('run')
+    r.add_argument('--max-hours', type=float, required=True)
+    r.add_argument('--yodas-hours', type=float, default=vt.YODAS_HOURS / 2, help='YODAS から学ぶ時間。Kaggle（20 時間）と並べる別の組として、既定は半分')
     sub.add_parser('show')
     a = ap.parse_args()
     if a.cmd == 'show':
         sys.exit(show())
     sha = subprocess.check_output(['git', '-C', os.path.dirname(ca.HERE), 'rev-parse', 'HEAD'], text=True).strip()
-    sys.exit(run(a.max_hours, sha))
+    sys.exit(run(a.max_hours, sha, a.yodas_hours))
 
 
 if __name__ == '__main__':

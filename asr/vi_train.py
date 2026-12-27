@@ -122,7 +122,7 @@ def fleurs(part: str, work: str, limit: int) -> list[tuple[np.ndarray, str]]:
     return out
 
 
-def material(work: str, short: bool) -> dict[str, list]:
+def material(work: str, short: bool, yodas_hours: float = YODAS_HOURS) -> dict[str, list]:
     """{組: [(音, 文)]}。learn と、割合を決める pick_*、合否を決める test_*。"""
     from asr import augment
     n = 24 if short else 10**9
@@ -150,7 +150,7 @@ def material(work: str, short: bool) -> dict[str, list]:
         g.shuffle(learn)
         g.shuffle(held)
         take = lambda a, r: (np.asarray(a[r['at']:r['at'] + r['n']], np.float32) / 32768, r['text'])  # noqa: E731
-        left = YODAS_HOURS * 3600 * SR
+        left = yodas_hours * 3600 * SR
         for a, r in learn[:n]:
             if left <= 0:
                 break
@@ -351,12 +351,12 @@ def judge(r: dict) -> list[str]:
     return bad + (['声の無い音に書く数が増えた'] if r['silence']['new'] > r['silence']['old'] else [])
 
 
-def run(work: str, out: str, short: bool, until: float = 0.) -> None:
+def run(work: str, out: str, short: bool, until: float = 0., yodas_hours: float = YODAS_HOURS) -> None:
     import torch
     os.makedirs(work, exist_ok=True)
     os.makedirs(out, exist_ok=True)
     t0, dev = time.time(), 'cuda' if torch.cuda.is_available() else 'cpu'
-    d = material(work, short)
+    d = material(work, short, yodas_hours)
     print({k: (len(v), round(sum(len(x) for x, _ in v) / SR / 3600, 2)) for k, v in d.items()}, round(time.time() - t0), '秒', flush=True)
     model, recipe = build(work)
     model.to(dev)
@@ -461,12 +461,13 @@ if __name__ == '__main__':
     p2.add_argument('--out', required=True)
     p2.add_argument('--short', action='store_true')
     p2.add_argument('--until', type=float, default=0., help='学習を終える時刻（UNIX 時刻。0 = 決めない）')
+    p2.add_argument('--yodas-hours', type=float, default=YODAS_HOURS, help='YODAS から学ぶ時間（Colab で別の組を並べるとき）')
     p3 = sub.add_parser('show')
     p3.add_argument('out')
     a = ap.parse_args()
     if a.cmd == 'kernel':
         kernel(a.dir, a.sha, a.short)
     elif a.cmd == 'run':
-        run(a.work, a.out, a.short, a.until)
+        run(a.work, a.out, a.short, a.until, a.yodas_hours)
     else:
         sys.exit(show(a.out))

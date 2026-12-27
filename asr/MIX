@@ -1,9 +1,9 @@
 before_s3a trained_s3n 1.0 1
 before_s3a trained_s3n 1.0 1
-before_s3a kriti 1.0 0 1
-trained_s3n kriti 0.25 0 1
-trained_s3n kriti 0.5 0 1
-trained_s3n kriti 0.75 0 1
-trained_s3y kriti 0.3 0 1
-trained_s3y kriti 0.5 0 1
-7 回目（12-27）: 人が書き起こした会話で学んだ公開のモデル（kriti、MIT）と、第 2 版・s3y を混ぜる。決まりは、測る前に asr/mix_eval.py の 7 回目に書いた
+trained_s3n trained_s3z 1.0 0 1
+trained_s3n trained_s3z 0.8 0 1
+trained_s3n trained_s3z 0.6 0 1
+trained_s3n trained_s3z 0.4 0 1
+before_s3a trained_s3z 0.8 0 1
+trained_s3y trained_s3z 0.5 0 1
+8 回目（12-27）: s3y と kriti を半分ずつ混ぜて、介護の文を学び直した s3z（trained_s3z）。第 2 版とも混ぜて、用語を落とさない割合を探す。決まりは 7 回目と同じ

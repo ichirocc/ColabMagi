@@ -3,11 +3,17 @@
   python -m asr.web_vi count --shard 0/4 --out c.json     字幕だけを数える（音は取らない）
   python -m asr.web_vi hear --shard 0/4 --out x.json      字幕と、アプリのモデル（vietasr-v2）の答えの食い違いを測る
   python -m asr.web_vi report c*.json x*.json
+  python -m asr.web_vi cut --shard 0/8 --out y0                 学習の材料を切り出す（下の決まり。音と文は Kaggle の非公開データセットへ）
 
 なぜ: 12-27 の追加学習は人が書き起こした医療の会話（VietMed、9.8 時間）だけで、ふだんの会話の正解文が足りない。人が付けた字幕なら量がある。
 ただし字幕は、別の言葉への訳、要約、時刻のずれ、歌のことがある。考え方と線は asr/web_ne.py と同じ（モデルの答えに近い字幕は声と合う、動画ごとの
 食い違いの真ん中の値で動画をまるごと選ぶ形も数える）。vi000 は塊が多いので、hear は STEP 塊に 1 つだけ聞く。
 音声: CC BY で公開された YouTube の動画（YODAS2、CC BY 3.0）。音も文も配らない。
+
+材料の決まり（12-28、学ぶ前に決めた。実行 52155657338 の照合で、食い違いの真ん中の値が 30% 未満の動画は全体の約 250 時間）:
+CUT_STEP 塊に 1 つ（hear と重ならない位置）から、動画ごとに CHECK 本をモデルに聞かせ、食い違いの真ん中の値が VIDEO_OK 未満の動画だけを、まるごと使う。
+1 本ずつの食い違いでは選ばない（モデルが間違える声ほど捨てることになるため）。1 本の動画から KEEP 本まで、始めから終わりまで均等に。
+動画の 1/20（crc32 で決める）は学ばずに、ふだんの会話の試験に回す（字幕が正解なので、合否には使わず、目安にだけ使う）。
 """
 from __future__ import annotations
 
@@ -20,6 +26,7 @@ import re
 import subprocess
 import tarfile
 import zipfile
+import zlib
 
 import numpy as np
 
@@ -30,6 +37,7 @@ from asr.web_ne import VIDEO, curl, times
 BASE, API = (f'https://huggingface.co/{a}datasets/espnet/yodas2/{b}/main/data/vi000{c}' for a, b, c in (('', 'resolve', ''), ('api/', 'tree', '/text')))
 MODEL = 'https://github.com/ichirocc/ColabMagi/releases/download/vietasr-v2/VietASR_v2.zip'      # いまアプリに入っているモデル
 SR, PER, NEAR, STEP = 16000, 6, 0.3, 16     # 1 本の動画から測る数、1 文として合う線、聞く塊の間隔
+CUT_STEP, CHECK, VIDEO_OK, KEEP, HELD = 4, 6, 0.3, 40, 20
 VI = set('àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ')
 
 
@@ -116,6 +124,57 @@ def hear(shard: int, of: int, out: str) -> None:
     print(len(res), '本')
 
 
+def cut(shard: int, of: int, out: str) -> None:
+    """選んだ動画の字幕と音を {out}/audio.npy（int16 をつないだもの）と {out}/rows.json（文、始め、長さ、動画、試験か）に書く。"""
+    import os
+    import soundfile as sf
+    from scipy.signal import resample_poly
+    r, audio, rows, seen, pos = model(), [], [], collections.Counter(), 0
+    os.makedirs(out, exist_ok=True)
+
+    def text_of(x: np.ndarray) -> str:
+        s = r.create_stream()
+        s.accept_waveform(SR, np.concatenate([x, np.zeros(SR // 2, np.float32)]))
+        r.decode_stream(s)
+        return s.result.text
+    for n in names()[1::CUT_STEP][shard::of]:
+        subs = {}
+        for v in json.loads(curl(f'{BASE}/text/{n}.json')):
+            got = [(*t, x.strip()) for k, x in sorted(v['text'].items()) if (t := times(k)) and not reason(x.strip(), t[1] - t[0])]
+            if got:
+                subs[v['audio_id']] = got
+        p = subprocess.Popen(['curl', '-fsSL', '--retry', '5', f'{BASE}/audio/{n}.tar.gz'], stdout=subprocess.PIPE)
+        with tarfile.open(fileobj=p.stdout, mode='r|gz') as t:
+            for m in t:
+                v = m.name.rsplit('/', 1)[-1].rsplit('.', 1)[0]
+                if not m.isfile() or v not in subs:
+                    continue
+                with sf.SoundFile(io.BytesIO(t.extractfile(m).read())) as f:
+                    g, sr, frames = math.gcd(f.samplerate, SR), f.samplerate, f.frames
+                    x = f.read(dtype='float32', always_2d=True).mean(axis=1)
+                pieces = [(a, b, s) for a, b, s in subs[v] if b * sr <= frames]
+                clip = lambda a, b: resample_poly(x[int(a * sr):int(b * sr)], SR // g, sr // g).astype(np.float32)  # noqa: E731
+                step = max(1, len(pieces) // CHECK)
+                far = [distance(w := vi_text.norm(s).split(), vi_text.norm(text_of(clip(a, b))).split()) / max(1, len(w)) for a, b, s in pieces[step // 2::step][:CHECK]]
+                seen['動画'] += 1
+                if not far or float(np.median(far)) >= VIDEO_OK:
+                    continue
+                held = zlib.crc32(v.encode()) % HELD == 0
+                step = max(1, len(pieces) // KEEP)
+                for a, b, s in pieces[step // 2::step][:KEEP]:
+                    y = np.clip(clip(a, b) * 32767, -32768, 32767).astype(np.int16)
+                    audio.append(y)
+                    rows.append({'text': s, 'at': pos, 'n': len(y), 'video': v, 'held': held})
+                    pos += len(y)
+                seen['使う動画'] += 1
+        p.wait()
+    np.save(f'{out}/audio.npy', np.concatenate(audio) if audio else np.zeros(0, np.int16))
+    json.dump(rows, open(f'{out}/rows.json', 'w'), ensure_ascii=False)
+    learn = [x for x in rows if not x['held']]
+    print(f'動画 {seen["動画"]} 本のうち {seen["使う動画"]} 本を使う。学ぶ {len(learn)} 本 {sum(x["n"] for x in learn) / SR / 3600:.1f} 時間'
+          f'（3 語まで {sum(len(x["text"].split()) <= 3 for x in learn)} 本）、試験 {len(rows) - len(learn)} 本')
+
+
 def report(files: list[str]) -> None:
     import statistics
     why, videos, short, rows = collections.Counter(), collections.Counter(), 0, []
@@ -151,7 +210,7 @@ def report(files: list[str]) -> None:
 
 if __name__ == '__main__':
     ap = argparse.ArgumentParser()
-    ap.add_argument('what', choices=['count', 'hear', 'report'])
+    ap.add_argument('what', choices=['count', 'hear', 'cut', 'report'])
     ap.add_argument('files', nargs='*')
     ap.add_argument('--shard', default='0/1')
     ap.add_argument('--out')
@@ -159,4 +218,4 @@ if __name__ == '__main__':
     if a.what == 'report':
         report(a.files)
     else:
-        (count if a.what == 'count' else hear)(*map(int, a.shard.split('/')), a.out)
+        {'count': count, 'hear': hear, 'cut': cut}[a.what](*map(int, a.shard.split('/')), a.out)

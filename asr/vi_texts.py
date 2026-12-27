@@ -8,6 +8,8 @@ import argparse
 import os
 import sys
 
+import numpy as np
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from asr import vi_export, vi_train as vt  # noqa: E402
 
@@ -18,7 +20,8 @@ if __name__ == '__main__':
     a = ap.parse_args()
     path = vt.get(vt.MED + 'test-00000-of-00001.parquet', 'med_test.parquet')
     rows = [(vt.sound(r['audio']['bytes']), r['text']) for r in vt.table(path, ['audio', 'text'])]
-    said = [vi_export.hear(d, [x for x, _ in rows]) for d in (a.now, a.new)]
+    clips = [np.pad(x, (0, max(0, vt.SR - len(x)))) for x, _ in rows]  # 1 秒より短い声は、モデルの最初の層に足りないことがある
+    said = [vi_export.hear(d, clips) for d in (a.now, a.new)]
     with open(a.out, 'w', encoding='utf-8') as f:
         f.writelines('\t'.join(r) + '\n' for r in [('reference', 'now', 'new'), *zip((t for _, t in rows), *said)])
     print(len(rows), '本。語の誤り（いま・新しい）', *(f'{vt.rate(vt.wrong(rows, t)):.2f}%' for t in said))

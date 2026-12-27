@@ -3,7 +3,7 @@
 name: ASR の状態確認（Kaggle）
 on:
   push:
-    branches: ['claude/project-thread-eqbu74']      # main に入れたときに、勝手に始まらないように
+    branches: ['claude/project-thread-eqbu74', 'claude/project-thread-qxoyx9']      # main に入れたときに、勝手に始まらないように（後者はネパール語の担当の枝）
     paths: ['asr/STATUS']
   workflow_dispatch:
 env:
@@ -51,6 +51,16 @@ jobs:
           K="$KAGGLE_USERNAME/magi-asr-vi-gpu"; kaggle kernels status "$K" 2>&1 || true
           timeout 60 kaggle kernels logs -f "$K" > /tmp/vi.txt 2>&1 || true
           wc -l /tmp/vi.txt; tail -n 25 /tmp/vi.txt | cut -c1-200
+      - name: 人の書き起こしの声のデータ（全部の版。動いていれば何本目か、終わっていれば結果）
+        run: |
+          K="$KAGGLE_USERNAME/magi-asr-ne-human"; S=$(kaggle kernels status "$K" 2>&1 || true); echo "== $S"
+          if echo "$S" | grep -qi running; then
+            timeout 90 kaggle kernels logs -f "$K" > /tmp/hu.txt 2>&1 || true
+            wc -l /tmp/hu.txt; grep -aoE '[0-9]+ [^ ]+ [0-9.]+ [^ ]+ [0-9]+ ' /tmp/hu.txt | tail -5 || true; tail -n 3 /tmp/hu.txt | cut -c1-160 | tr -cd '[:print:]\n' || true
+          else
+            kaggle kernels output "$K" -p /tmp/xhu -o --file-pattern '(\.log|result\.json)$' > /dev/null 2>&1 || true
+            ls -la /tmp/xhu 2>/dev/null || true; [ ! -s /tmp/xhu/result.json ] || cat /tmp/xhu/result.json
+          fi
       - name: 話し声のデータ作りと、正解文の多数決（動いていれば進み具合、失敗していたらエラーの所。文は出さない）
         run: |
           for N in talk vote; do

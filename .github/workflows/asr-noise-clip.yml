@@ -35,7 +35,7 @@ jobs:
           key: ${{ env.EV }}
           fail-on-cache-miss: true
       - run: |
-          pip install -q numpy soundfile onnxruntime
+          pip install -q numpy scipy soundfile onnxruntime
           curl -sSfLO --retry 5 https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/dpdfnet4.onnx
           python3 -u -m asr.noise_clip run --ev ev --shard ${{ matrix.k }}/8 --out c${{ matrix.k }}.json
       - uses: actions/upload-artifact@v4

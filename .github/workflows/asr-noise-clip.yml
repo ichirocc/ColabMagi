@@ -17,9 +17,6 @@ env:
   EV: ja-ev-v1
 
 jobs:
-  run: |
-          pip install -q numpy soundfile
-          python3 -u -m asr.ja_compare prep --out ev
   run:
     runs-on: ubuntu-latest
     timeout-minutes: 120

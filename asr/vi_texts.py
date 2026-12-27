@@ -20,8 +20,9 @@ if __name__ == '__main__':
     a = ap.parse_args()
     path = vt.get(vt.MED + 'test-00000-of-00001.parquet', 'med_test.parquet')
     rows = [(vt.sound(r['audio']['bytes']), r['text']) for r in vt.table(path, ['audio', 'text'])]
+    total, rows = len(rows), [r for r in rows if len(r[0]) <= vt.LONGEST * vt.SR]     # ONNX の形は、1 本 40 秒より長い声を受け取れない。学習と判定と同じ 20 秒まで
     clips = [np.pad(x, (0, max(0, vt.SR - len(x)))) for x, _ in rows]  # 1 秒より短い声は、モデルの最初の層に足りないことがある
     said = [vi_export.hear(d, clips) for d in (a.now, a.new)]
     with open(a.out, 'w', encoding='utf-8') as f:
         f.writelines('\t'.join(r) + '\n' for r in [('reference', 'now', 'new'), *zip((t for _, t in rows), *said)])
-    print(len(rows), '本。語の誤り（いま・新しい）', *(f'{vt.rate(vt.wrong(rows, t)):.2f}%' for t in said))
+    print(len(rows), '/', total, '本。語の誤り（いま・新しい）', *(f'{vt.rate(vt.wrong(rows, t)):.2f}%' for t in said))

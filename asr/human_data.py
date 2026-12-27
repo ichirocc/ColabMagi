@@ -1,6 +1,6 @@
 """人が書き起こした、公開のネパール語の声から、学習データを作る。Kaggle の CPU ノートブック（magi-asr-ne-human）で動かす。GPU 枠は使わない。
 
-  python -m asr.human_data make OUT --set lecture --model DIR [--shard 0/4] [--limit N]     学習データ（1 つの分担）
+  python -m asr.human_data make OUT --set lecture --model DIR [--shard 0/4] [--limit N] [--minutes M]     学習データ（1 つの分担。M 分たったら、そこまでで終える）
   python -m asr.human_data join OUT --talk 話し声のデータ 分担 ...                             分担と、多数決の話し声（vote_data.py）を 1 つにする
 
 なぜ: ふだんの会話の正解文は、モデルが書いたもの（語の約 2 割が誤り）しか無く、これまでの学習は、会話が良くなると介護の言葉が減って不合格だった。
@@ -95,7 +95,7 @@ def clips(name: str, shard: int, of: int):
     os.remove(raw)
 
 
-def make(out: str, name: str, model: str, shard: int, of: int, limit: int) -> None:
+def make(out: str, name: str, model: str, shard: int, of: int, limit: int, minutes: float = 0) -> None:
     import onnx_asr
     import onnxruntime as ort
     opt = ort.SessionOptions()
@@ -127,7 +127,7 @@ def make(out: str, name: str, model: str, shard: int, of: int, limit: int) -> No
                 'dur': round(len(y) / pd.SR, 3), 'text': said, 'src': 'talk', 'set': name, 'video': key.hexdigest()[:8], 'trim': False, 'piece': False, 'err': round(err, 3)})
         if n % 200 == 0:
             print(f'{name} {shard}: {n} 本 {seen / 3600:.1f} 時間を {time.time() - t0:.0f} 秒で', dict(why), flush=True)
-        if n == limit:
+        if n == limit or minutes and time.time() - t0 > 60 * minutes:
             break
     sw.close()
     for k, v in rows.items():
@@ -168,9 +168,10 @@ if __name__ == '__main__':
     ap.add_argument('--model')
     ap.add_argument('--shard', default='0/1')
     ap.add_argument('--limit', type=int, default=0)
+    ap.add_argument('--minutes', type=float, default=0)
     ap.add_argument('--talk', default='')
     a = ap.parse_args()
     if a.what == 'join':
         join(a.out, a.talk, a.parts)
     else:
-        make(a.out, a.set, a.model, *map(int, a.shard.split('/')), a.limit)
+        make(a.out, a.set, a.model, *map(int, a.shard.split('/')), a.limit, a.minutes)

@@ -102,6 +102,8 @@ EXTRA_SLUG = 'magi-asr-ne-extra'  # 12 秒を超えて使っていなかった�
 TALK_SLUG = 'magi-asr-ne-talk'  # 本物のふだんの話し声（CPU。talk_data.py）
 VOTE_SLUG = 'magi-asr-ne-vote'  # その正解文を、3 つのモデルの多数決で選び直したもの（CPU。vote_data.py）
 HUMAN_SLUG = 'magi-asr-ne-human'  # それに、人が書き起こした講義と国会の声を足したもの（CPU。human_data.py）。学習にはこちらを使う
+SMALL_SLUG = 'magi-asr-ne-human-small'  # その小さな版（human_data.py の --minutes で、短い時間で作る）。小さく試す学習（s3t）に使う
+LEARN_SLUG = SMALL_SLUG  # いま学習に添付するほう
 STORE_SLUG = 'magi-asr-store-indic' if NATIVE else 'magi-asr-store'
 TRANSLATION_STORE = 'magi-store'  # 読み取り専用（介護文のネパール語側を TTS 原稿にする）
 INDIC_NE = 'https://huggingface.co/OpenVoiceOS-Model-Exports/ai4bharat-indicconformer-ne-onnx/resolve/main'
@@ -931,14 +933,16 @@ if NATIVE:
     # 話している中がどれも少し良くなった（確かと言える差ではない）。0.3 では電話の会話が 4.1 点良くなる代わりに、短い言葉と日本語の声の扱いが少し悪い。
     # そこで 0.3 から始め、人が書き起こした声（講義と国会。human_data.py）を多数決の話し声に足し、介護の文と一緒に 1 周だけ学ぶ。設定は s3y と同じ
     S3_ARGS += (('s3h', dict(S3_ARGS)['s3y']),)
+    # 先に、少しのデータで試す（持ち主 12-28 01:43）: 同じ出発点・同じ混ざり方で、量だけ 3 割ほどにする。良くなる向きなら、全部の量で s3h を学ぶ
+    S3_ARGS += (('s3t', with_args(dict(S3_ARGS)['s3h'], {'--limit': '8000', '--warmup': '50', '--val-every': '150', '--save-every': '100'})),)
 # 出発点の混ぜ方: 学習する前の重み + x ×（いま採用中の重み − 学習する前の重み）。書いていない段は、いま採用中の重みから。
 # 3a は、本物の会話の 5 本に 1 本に何も書かなくなっていた（asr/ne_real.py）。0.7 で混ぜると、会話の語の誤りが 43% → 35%、数の正答が 76% → 82%、
 # FLEURS dev の誤りが 7.4% → 7.0% と良くなり、短い言葉の正答だけが 56% → 52% と落ちる（asr/mix_eval.py、実行 51308129985）。落ちる所は、この段で学び直す
 # s3y は、いま採用中の重み（s3x）から。s3v が採用されると「いま採用中の重み」が入れ替わるが、あとの 2 つはそれを使わないので、この順なら、どの出発点も動かない
-START_MIX = {'s3h': ('trained_s3y', 'ailab', 0.3), 's3z': ('trained_s3y', 'kriti', 0.5), 's3n': ('before_s3a', 'model', 0.7), 's3v': ('before_s3a', 'model', 0.7), **{k: ('before_s3a', 'trained_s3n', 1.0) for k in ('s3w', 's3x')}}
+START_MIX = {**{k: ('trained_s3y', 'ailab', 0.3) for k in ('s3h', 's3t')}, 's3z': ('trained_s3y', 'kriti', 0.5), 's3n': ('before_s3a', 'model', 0.7), 's3v': ('before_s3a', 'model', 0.7), **{k: ('before_s3a', 'trained_s3n', 1.0) for k in ('s3w', 's3x')}}
 S3_ALL = S3_ARGS
 if NATIVE:  # 動かすのは、まだの段だけ（3a は採用、3b と s3n は判定で不採用。s3n の重みは第 2 版に使った。s3v・s3w・s3x は採用、s3y・s3z は不採用）。済んだ段を残すと、データを作り直したときに、それも最初から学び直してしまう
-    S3_ARGS = tuple(x for x in S3_ALL if x[0] == 's3h')
+    S3_ARGS = tuple(x for x in S3_ALL if x[0] == 's3t')
 
 
 def _user() -> str:
@@ -1025,9 +1029,9 @@ def vote_kernel(kdir: str, sha: str, args: list[str]):
 
 def human_kernel(kdir: str, sha: str, args: list[str]):
     """人が書き起こした講義と国会の声を、多数決の話し声に足す（CPU）。保管場所には触れない。"""
-    u = _user()
+    u, slug = _user(), SMALL_SLUG if '--minutes' in args else HUMAN_SLUG
     _write(kdir, (HUMAN_ENTRY.replace('__SHA__', repr(sha)).replace('__REPO__', repr(REPO_URL)).replace('__INDIC__', INDIC_NE).replace('__HUMAN_ARGS__', repr(args))), {
-        'id': f'{u}/{HUMAN_SLUG}', 'title': HUMAN_SLUG, 'code_file': 'entry.py', 'language': 'python',
+        'id': f'{u}/{slug}', 'title': slug, 'code_file': 'entry.py', 'language': 'python',
         'kernel_type': 'script', 'is_private': True, 'enable_gpu': False, 'enable_internet': True,
         'dataset_sources': [], 'competition_sources': [], 'kernel_sources': [f'{u}/{VOTE_SLUG}'], 'model_sources': [],
     })
@@ -1049,7 +1053,7 @@ def gpu_kernel(kdir: str, sha: str, with_store: bool, budget_h: float = 10.8, wi
         'machine_shape': 'NvidiaTeslaT4',
         'dataset_sources': [f'{u}/{STORE_SLUG}'] if with_store else [], 'competition_sources': [],
         # Stage 3 用データ（magi-asr-ne-rl の出力）、切り分けた録音（magi-asr-ne-extra）、話し声（magi-asr-ne-human）は、できていれば添付する
-        'kernel_sources': [f'{u}/{DATA_SLUG}'] + [f'{u}/{x}' for x, on in ((RL_SLUG, with_rl), (EXTRA_SLUG, with_extra), (HUMAN_SLUG, with_talk)) if on],
+        'kernel_sources': [f'{u}/{DATA_SLUG}'] + [f'{u}/{x}' for x, on in ((RL_SLUG, with_rl), (EXTRA_SLUG, with_extra), (LEARN_SLUG, with_talk)) if on],
         'model_sources': [],
     })
 

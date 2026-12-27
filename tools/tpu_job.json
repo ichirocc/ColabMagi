@@ -1,5 +1,5 @@
 {
- "ready": false,
+ "ready": true,
  "name": "訳のモデルを、名前と会話の文を除いた材料で元のモデルから学習し直す",
  "branch": "claude/project-thread-mv7aen",
  "cmd": [

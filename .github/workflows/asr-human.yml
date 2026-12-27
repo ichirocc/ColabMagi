@@ -4,7 +4,7 @@
 name: 人の書き起こしの声を学習に足す（Kaggle CPU）
 on:
   push:
-    branches: ['claude/project-thread-eqbu74']      # main に入れたときに、勝手に始まらないように
+    branches: ['claude/project-thread-eqbu74', 'claude/project-thread-qxoyx9']      # main に入れたときに、勝手に始まらないように（後者はネパール語の担当の枝）
     paths: ['asr/HUMAN']
   workflow_dispatch:
 concurrency: magi-asr-human-${{ github.sha }}   # 全部を作っている間にも、小さな版を作れるように
@@ -22,7 +22,7 @@ jobs:
       - run: pip install -q -U kaggle six
       - name: 起動して、終わるのを待つ（最長 5 時間 40 分。ノートブックは最長 11 時間動くので、終わらなければ asr/STATUS で見る）
         run: |
-          A="$(head -1 asr/HUMAN)"; K="$KAGGLE_USERNAME/magi-asr-ne-human"; case "$A" in *--minutes*) K="$K-small";; esac; echo "K=$K" >> "$GITHUB_ENV"
+          A="$(head -1 asr/HUMAN)"; K="$KAGGLE_USERNAME/magi-asr-ne-human"; case "$A" in *--full*) ;; *--minutes*) K="$K-small";; esac; echo "K=$K" >> "$GITHUB_ENV"
           python asr/kaggle_asr.py human-kernel /tmp/k --sha "$GITHUB_SHA" --args="$A"
           kaggle kernels push -p /tmp/k
           for i in $(seq 1 340); do

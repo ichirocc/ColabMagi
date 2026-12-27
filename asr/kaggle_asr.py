@@ -1066,7 +1066,9 @@ def vote_kernel(kdir: str, sha: str, args: list[str]):
 
 def human_kernel(kdir: str, sha: str, args: list[str]):
     """人が書き起こした講義と国会の声を、多数決の話し声に足す（CPU）。保管場所には触れない。"""
-    u, slug = _user(), SMALL_SLUG if '--minutes' in args else HUMAN_SLUG
+    # --full: 時間を区切っても全部の版の名前で作る（11 時間で講義と国会を聞き終わらないため）
+    full, args = '--full' in args, [a for a in args if a != '--full']
+    u, slug = _user(), SMALL_SLUG if '--minutes' in args and not full else HUMAN_SLUG
     _write(kdir, (HUMAN_ENTRY.replace('__SHA__', repr(sha)).replace('__REPO__', repr(REPO_URL)).replace('__INDIC__', INDIC_NE).replace('__HUMAN_ARGS__', repr(args))), {
         'id': f'{u}/{slug}', 'title': slug, 'code_file': 'entry.py', 'language': 'python',
         'kernel_type': 'script', 'is_private': True, 'enable_gpu': False, 'enable_internet': True,

@@ -257,6 +257,20 @@ def renew() -> None:
         shutil.rmtree(p) if os.path.isdir(p) else os.path.exists(p) and os.remove(p)
 
 
+def expect_store(work: str) -> None:
+    """保管場所の版が、名前を除いた材料を入れたあとのものかを確かめる（2026-12-28）。違えば学習せずに止まる。
+    一覧 = tools/tpu_store_expect.json（ファイル名 → sha256）。無ければ何もしない。"""
+    p = os.path.join(ROOT, 'tools', 'tpu_store_expect.json')
+    if not os.path.exists(p):
+        return
+    with open(p, encoding='utf-8') as f:
+        want = json.load(f)
+    bad = [n for n, h in want.items() if sha256(os.path.join(work, n)) != h]
+    if bad:
+        raise SystemExit(f'保管場所の版が古い（名前を除く前の材料）: {len(bad)} ファイルが合いません。学習しません: {bad[:5]}')
+    log(f'保管場所の版を確かめました: {len(want)} ファイル一致')
+
+
 DROP_FIELDS = ('source', 'target', 'chosen', 'rejected', 'src', 'tgt', 'prompt', 'read')
 
 
@@ -304,6 +318,7 @@ def prepare() -> None:
             for m in t:
                 if m.isfile() and not re.search(r'\.gguf$|^build/|backup|_cache', m.name):
                     t.extract(m, WORK + '.new', filter='data')
+        expect_store(WORK + '.new')
         if read_plan().get('drop_rows'):
             drop_rows(WORK + '.new', os.path.join(ROOT, 'tools', read_plan()['drop_rows']))
         os.replace(WORK + '.new', WORK)

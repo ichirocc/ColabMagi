@@ -15,7 +15,7 @@ import time
 import traceback
 import urllib.request
 
-REPO, BRANCH = 'ichirocc/ColabMagi', 'claude/project-thread-mv7aen'
+REPO, BRANCH = 'ichirocc/ColabMagi', os.environ.get('TPU_BRANCH', 'claude/project-thread-tompli')
 OUT = '/kaggle/working' if os.path.isdir('/kaggle/working') else '/tmp/tpu_out'
 DST = '/tmp/cm'
 WAIT_S, EVERY_S = 3600, 120

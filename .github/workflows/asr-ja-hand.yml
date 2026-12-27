@@ -1,6 +1,6 @@
 # Colab で学んだ日本語の写しの重みを、暗号化して Claude の作業場所へ渡す（本人の声で学ぶのは、その場所の中だけ。声はここへ来ない）。
 # 承認の前の重みなので、成果物に置くのは暗号文だけ（開ける鍵は作業場所だけにある。asr/handoff.py）。
-# 起動: asr/JA_HAND（理由を書く）を書き換えて push
+# 起動: asr/JA_HAND（1 行目に置き場の名前、2 行目から理由）を書き換えて push。並べて動かした学習は magi-asr-ja-trained-<名前>
 name: 日本語の写しの重みを渡す（暗号化）
 on:
   push:
@@ -22,7 +22,9 @@ jobs:
           KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
         run: |
           pip install -q --extra-index-url https://download.pytorch.org/whl/cpu torch==2.9.1+cpu numpy omegaconf cryptography kaggle six
-          kaggle datasets download "$KAGGLE_USERNAME/magi-asr-ja-trained" -p t --unzip -q > /dev/null
+          SLUG=$(head -1 asr/JA_HAND | tr -d '\r')
+          [[ "$SLUG" =~ ^magi-asr-ja-trained(-[a-z0-9-]+)?$ ]] || { echo "asr/JA_HAND の 1 行目に置き場の名前がありません"; exit 1; }
+          kaggle datasets download "$KAGGLE_USERNAME/$SLUG" -p t --unzip -q > /dev/null
           mkdir x
           python - <<'PY'
           import glob

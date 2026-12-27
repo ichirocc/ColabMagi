@@ -100,8 +100,8 @@ CPU_SLUG = 'magi-asr-ne-cpu'  # 誤りの書き出し（CPU。GPU 枠を使わ�
 RL_SLUG = 'magi-asr-ne-rl'    # Stage 3（仕上げ・強化学習）用のデータ作り（CPU）。データ準備（magi-asr-ne-data）とは別の出力
 EXTRA_SLUG = 'magi-asr-ne-extra'  # 12 秒を超えて使っていなかった録音を切り分けた学習データ（CPU。long_clips.py）と、数を言う声（num_data.py）
 TALK_SLUG = 'magi-asr-ne-talk'  # 本物のふだんの話し声（CPU。talk_data.py）
-VOTE_SLUG = 'magi-asr-ne-vote'  # その正解文を、3 つのモデルの多数決で選び直したもの（CPU。vote_data.py）。学習にはこちらを使う
-HUMAN_SLUG = 'magi-asr-ne-human'  # それに、人が書き起こした講義と国会の声を足したもの（CPU。human_data.py）
+VOTE_SLUG = 'magi-asr-ne-vote'  # その正解文を、3 つのモデルの多数決で選び直したもの（CPU。vote_data.py）
+HUMAN_SLUG = 'magi-asr-ne-human'  # それに、人が書き起こした講義と国会の声を足したもの（CPU。human_data.py）。学習にはこちらを使う
 STORE_SLUG = 'magi-asr-store-indic' if NATIVE else 'magi-asr-store'
 TRANSLATION_STORE = 'magi-store'  # 読み取り専用（介護文のネパール語側を TTS 原稿にする）
 INDIC_NE = 'https://huggingface.co/OpenVoiceOS-Model-Exports/ai4bharat-indicconformer-ne-onnx/resolve/main'
@@ -492,7 +492,7 @@ try:
             tk[0] = shutil.copytree(tk[0], '/tmp/asr_talk', dirs_exist_ok=True)
         talk_args = ['--talk-data', tk[0]]
     elif any('--count-max' in more for _, more in S3_ARGS):
-        raise RuntimeError('本物の話し声（magi-asr-ne-vote）がありません')
+        raise RuntimeError('本物の話し声（magi-asr-ne-human）がありません')
     if os.path.exists(f'{STATE}/LAYERS'):
         targs_s1 = layer_args(targs_s1, int(open(f'{STATE}/LAYERS').read().strip()))
     status = train_loop(STATE, targs_s1, deadline)
@@ -558,6 +558,9 @@ try:
                 if 'kriti' in pair:  # 公開のモデル（asr/kriti.py）。学習していない入口の層まで違うので、足りない所は元のモデルから取って混ぜる
                     files['kriti'], more_base = '/tmp/kriti.ckpt', ['--base', base]
                     sh([sys.executable, '-u', f'{W}/code/asr/kriti.py', '--out', files['kriti']])
+                if 'ailab' in pair:  # 公開のモデルの、声を読む側だけ
+                    files['ailab'], more_base = '/tmp/ailab.ckpt', ['--base', base]
+                    sh([sys.executable, '-u', f'{W}/code/asr/kriti.py', '--ailab', '--out', files['ailab']])
                 sh([sys.executable, '-u', f'{W}/code/asr/mix_eval.py', 'blend', *[files[k] for k in pair], '--x', str(share), '--out', start, *more_base], tries=1)
             targs = ['--vram-frac', '0.80', '--val-every', '400', '--save-every', '200', '--workers', '-1',
                      '--rl-data', rl, '--init-from', start] + extra + count_args + talk_args + more
@@ -924,14 +927,18 @@ if NATIVE:
     # 4.3 点と、どれも確かに良くなったが、介護の用語が 2.5 点落ちた。そこで、半分ずつ混ぜたものから始め、介護の文・数・何も書かない音だけを同じ設定で学び直す。
     # 話し声は公開のモデルがもう知っているので、モデルが書いた（語の約 2 割が誤りの）正解文では学ばない
     S3_ARGS += (('s3z', with_args(dict(S3_ARGS)['s3y'], {'--talk-data': ''})),)
+    # 9 回目の測定（12-27 夜）では、AI Lab の公開モデルの声を読む側を s3y に 0.15 混ぜると、学習なしで、介護の用語を落とさずに会話・電話・うしろで人が
+    # 話している中がどれも少し良くなった（確かと言える差ではない）。0.3 では電話の会話が 4.1 点良くなる代わりに、短い言葉と日本語の声の扱いが少し悪い。
+    # そこで 0.3 から始め、人が書き起こした声（講義と国会。human_data.py）を多数決の話し声に足し、介護の文と一緒に 1 周だけ学ぶ。設定は s3y と同じ
+    S3_ARGS += (('s3h', dict(S3_ARGS)['s3y']),)
 # 出発点の混ぜ方: 学習する前の重み + x ×（いま採用中の重み − 学習する前の重み）。書いていない段は、いま採用中の重みから。
 # 3a は、本物の会話の 5 本に 1 本に何も書かなくなっていた（asr/ne_real.py）。0.7 で混ぜると、会話の語の誤りが 43% → 35%、数の正答が 76% → 82%、
 # FLEURS dev の誤りが 7.4% → 7.0% と良くなり、短い言葉の正答だけが 56% → 52% と落ちる（asr/mix_eval.py、実行 51308129985）。落ちる所は、この段で学び直す
 # s3y は、いま採用中の重み（s3x）から。s3v が採用されると「いま採用中の重み」が入れ替わるが、あとの 2 つはそれを使わないので、この順なら、どの出発点も動かない
-START_MIX = {'s3z': ('trained_s3y', 'kriti', 0.5), 's3n': ('before_s3a', 'model', 0.7), 's3v': ('before_s3a', 'model', 0.7), **{k: ('before_s3a', 'trained_s3n', 1.0) for k in ('s3w', 's3x')}}
+START_MIX = {'s3h': ('trained_s3y', 'ailab', 0.3), 's3z': ('trained_s3y', 'kriti', 0.5), 's3n': ('before_s3a', 'model', 0.7), 's3v': ('before_s3a', 'model', 0.7), **{k: ('before_s3a', 'trained_s3n', 1.0) for k in ('s3w', 's3x')}}
 S3_ALL = S3_ARGS
-if NATIVE:  # 動かすのは、まだの段だけ（3a は採用、3b と s3n は判定で不採用。s3n の重みは第 2 版に使った。s3v・s3w・s3x は採用、s3y は不採用）。済んだ段を残すと、データを作り直したときに、それも最初から学び直してしまう
-    S3_ARGS = tuple(x for x in S3_ALL if x[0] == 's3z')
+if NATIVE:  # 動かすのは、まだの段だけ（3a は採用、3b と s3n は判定で不採用。s3n の重みは第 2 版に使った。s3v・s3w・s3x は採用、s3y・s3z は不採用）。済んだ段を残すと、データを作り直したときに、それも最初から学び直してしまう
+    S3_ARGS = tuple(x for x in S3_ALL if x[0] == 's3h')
 
 
 def _user() -> str:
@@ -1041,8 +1048,8 @@ def gpu_kernel(kdir: str, sha: str, with_store: bool, budget_h: float = 10.8, wi
         'kernel_type': 'script', 'is_private': True, 'enable_gpu': True, 'enable_internet': True,
         'machine_shape': 'NvidiaTeslaT4',
         'dataset_sources': [f'{u}/{STORE_SLUG}'] if with_store else [], 'competition_sources': [],
-        # Stage 3 用データ（magi-asr-ne-rl の出力）、切り分けた録音（magi-asr-ne-extra）、話し声（magi-asr-ne-vote）は、できていれば添付する
-        'kernel_sources': [f'{u}/{DATA_SLUG}'] + [f'{u}/{x}' for x, on in ((RL_SLUG, with_rl), (EXTRA_SLUG, with_extra), (VOTE_SLUG, with_talk)) if on],
+        # Stage 3 用データ（magi-asr-ne-rl の出力）、切り分けた録音（magi-asr-ne-extra）、話し声（magi-asr-ne-human）は、できていれば添付する
+        'kernel_sources': [f'{u}/{DATA_SLUG}'] + [f'{u}/{x}' for x, on in ((RL_SLUG, with_rl), (EXTRA_SLUG, with_extra), (HUMAN_SLUG, with_talk)) if on],
         'model_sources': [],
     })
 

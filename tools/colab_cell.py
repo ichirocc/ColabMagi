@@ -6,7 +6,7 @@ import subprocess
 import sys
 import time
 
-BRANCH, PID, LOG = 'claude/project-thread-uqmpqm', '/content/magi_runner.pid', '/content/magi_runner.log'
+BRANCH, PID, LOG = 'claude/project-thread-tompli', '/content/magi_runner.pid', '/content/magi_runner.log'
 
 
 def alive() -> bool:

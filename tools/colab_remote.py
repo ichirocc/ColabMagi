@@ -17,7 +17,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.path.join(HERE, '..', 'runner')]
 DIR = os.environ.get('COLAB_REMOTE_DIR', '/tmp/colab_remote')   # 接続の情報。次の job へは暗号化して渡す
-NAME, WATCH_S, PAUSE_S = 'magi', 19000, 90
+NAME, WATCH_S, PAUSE_S = 'magi-tr', 19000, 90
 
 
 def conf() -> dict:

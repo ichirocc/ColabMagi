@@ -25,6 +25,7 @@ from asr.web_ne import MODEL, SR, curl
 HUB = 'https://huggingface.co'
 SET, CONFIG = 'disco-eth/WorldSpeech', 'ne_np'
 PER = 150                                        # 1 つの機械が聞く数
+LIMIT = 20                                       # モデルに聞かせる長さ（これより長い声は、モデルが受け取れないことがある）
 LONGEST = 11.6                                   # 学習に使える長さ（talk_data.py と同じ）
 EDGES = (0, .1, .2, .3, .5, 1e9)
 
@@ -57,7 +58,8 @@ def hear(shard: int, of: int, out: str) -> None:
         t = pq.ParquetFile('x.parquet')
         meta = t.read(columns=['duration', 'cer', 'snr', 'source_url', 'human_transcript']).to_pylist()
         rows += [{'file': n, 'dur': r['duration'], 'cer': r['cer'], 'snr': r['snr'], 'src': r['source_url'], 'words': len((r['human_transcript'] or '').split())} for r in meta]
-        want = set(np.linspace(0, len(meta) - 1, min(len(meta), PER // len(mine) + 1)).astype(int).tolist())
+        fit = [i for i, r in enumerate(meta) if r['duration'] <= LIMIT]
+        want = set(fit[i] for i in np.linspace(0, len(fit) - 1, min(len(fit), PER // len(mine) + 1)).astype(int)) if fit else set()
         at = 0
         for b in t.iter_batches(batch_size=64, columns=['audio', 'human_transcript', 'asr_transcript', 'duration', 'cer']):
             for r in (r for i, r in enumerate(b.to_pylist(), at) if i in want):

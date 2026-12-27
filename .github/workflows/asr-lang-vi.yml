@@ -62,7 +62,6 @@ jobs:
         run: |
           pip install -q numpy scipy soundfile pyarrow
           git clone -q --depth 1 https://github.com/ichirocc/MagiTranslator app && git -C app log --oneline -1
-          (cd app && git -c user.name=t -c user.email=t@t am -q ../asr/app_patches/for_app_vi_sound/0*.patch)
           cp asr/app_vi/lang_vi_clips.rs app/rtranslator-native/examples/
           (cd app/rtranslator-native && cargo build -q --release --example lang_vi_clips 2>&1 | grep -E "^error" -A9 || true) &
           M=https://github.com/ichirocc/MagiTranslator/releases/download/models-v1

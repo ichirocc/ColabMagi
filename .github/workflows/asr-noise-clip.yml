@@ -1,0 +1,64 @@
+# 割れた大きな声で、雑音を減らす機能が「声なし」と間違える件の線を、公開の声で確かめる（asr/noise_clip.py）。記録に出すのは数字だけ。
+name: 割れた大きな声で雑音を減らす機能を止める線を確かめる
+on:
+  push:
+    branches: ['claude/project-thread-rczoop']
+    paths: ['asr/noise_clip.py', '.github/workflows/asr-noise-clip.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: asr-noise-clip
+  cancel-in-progress: true
+
+env:
+  EV: ja-ev-v1
+
+jobs:
+  run: |
+          pip install -q numpy soundfile
+          python3 -u -m asr.ja_compare prep --out ev
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        k: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/cache/restore@v4
+        with:
+          path: ev
+          key: ${{ env.EV }}
+          fail-on-cache-miss: true
+      - run: |
+          pip install -q numpy soundfile onnxruntime
+          curl -sSfLO --retry 5 https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/dpdfnet4.onnx
+          python3 -u -m asr.noise_clip run --ev ev --shard ${{ matrix.k }}/8 --out c${{ matrix.k }}.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clip-${{ matrix.k }}
+          path: c*.json
+          retention-days: 3
+  report:
+    needs: run
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: clip-*
+          merge-multiple: true
+      - run: |
+          pip install -q numpy soundfile "jacer @ git+https://github.com/third-intelligence/jacer@v1.2.0"
+          python3 -u -m asr.noise_clip report c*.json

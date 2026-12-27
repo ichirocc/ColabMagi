@@ -1,0 +1,67 @@
+# 台本をネパール語に訳した文（非公開）から機械の声を作り、話し声のデータに添える（Kaggle の CPU。GPU 枠は使わない。中身は asr/script_data.py）。
+# 文の受け渡し: この実行がその場で鍵を作り、公開鍵だけをブランチ asr-drop-script に置く → Claude が文を暗号化し、同じブランチに drop/<実行ID>.bin として置く
+#              → ここで開いて Kaggle の非公開のデータセットに入れ、鍵もブランチも消す。文は記録にも成果物にも出さない。
+# 起動: asr/SCRIPT（1 行目 = 「text small」「small」「full」。text = 文も受け取る、small / full = どちらの話し声に添えるか。2 行目 = 理由）を書き換えて push
+name: 台本の訳文の機械音声を学習に足す（Kaggle CPU）
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']      # main に入れたときに、勝手に始まらないように
+    paths: ['asr/SCRIPT']
+concurrency: magi-asr-script
+permissions:
+  contents: write      # 受け渡し用のブランチ asr-drop-script だけに書く
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+      KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install -q -U kaggle six cryptography && head -1 asr/SCRIPT
+      - name: 文を受け取る
+        run: |
+          case "$(head -1 asr/SCRIPT)" in text\ *) ;; *) echo "前に届いた文を使います"; exit 0;; esac
+          D="$RUNNER_TEMP/drop"; mkdir -p "$D"; umask 077
+          python asr/handoff.py keygen "$D/key.pem" "$D/pub.pem" > /dev/null
+          git config user.name magi-drop; git config user.email magi-drop@users.noreply.github.com
+          git worktree add -q --detach "$D/tree" && cd "$D/tree" && git checkout -q --orphan asr-drop-script && git rm -rqf . && mkdir -p drop
+          cp "$D/pub.pem" "drop/$GITHUB_RUN_ID.pub" && git add drop && git commit -qm "公開鍵 $GITHUB_RUN_ID" && git push -qf origin asr-drop-script
+          cd "$GITHUB_WORKSPACE"
+          for i in $(seq 1 90); do
+            sleep 20
+            if git fetch -q --depth 1 origin asr-drop-script 2>/dev/null && git cat-file -e "FETCH_HEAD:drop/$GITHUB_RUN_ID.bin" 2>/dev/null; then
+              git show "FETCH_HEAD:drop/$GITHUB_RUN_ID.bin" > "$D/in.bin"; break
+            fi
+          done
+          python asr/handoff.py unpack "$D/in.bin" "$D/set" --priv "$D/key.pem"; rm -f "$D/key.pem"
+          [ "$(ls "$D/set")" = pairs.tsv ] || { echo "🛑 中身が違います"; exit 1; }
+          wc -l < "$D/set/pairs.tsv"
+          python -c "import json, os, sys; json.dump({'title': 'magi-asr-ne-script', 'id': os.environ['KAGGLE_USERNAME'] + '/magi-asr-ne-script', 'licenses': [{'name': 'other'}]}, open(sys.argv[1], 'w'))" "$D/set/dataset-metadata.json"
+          if kaggle datasets status "$KAGGLE_USERNAME/magi-asr-ne-script" 2>&1 | grep -qi ready; then kaggle datasets version -p "$D/set" -m "asr script" -q; else kaggle datasets create -p "$D/set" -q; fi   # 作ると非公開になる
+          rm -rf "$D/set"
+          sleep 300   # 新しい版は、使えるようになるまで 5 分ほどかかる
+          kaggle datasets status "$KAGGLE_USERNAME/magi-asr-ne-script"
+      - name: 受け渡し用のブランチを消す
+        if: always()
+        run: git push -q origin --delete asr-drop-script 2>/dev/null || true
+      - name: 声を作るノートブックを起動して、終わるのを待つ
+        run: |
+          K="$KAGGLE_USERNAME/magi-asr-ne-learn"; W="$(head -1 asr/SCRIPT | awk '{print $NF}')"
+          FROM="$KAGGLE_USERNAME/magi-asr-ne-human"; [ "$W" = small ] && FROM="$FROM-small"
+          for i in $(seq 1 60); do   # 話し声のデータを作っている途中なら、できるのを待つ
+            S=$(kaggle kernels status "$FROM" 2>&1 || true); echo "$S" | grep -qiE 'running|queued' || break; sleep 60
+          done
+          echo "$S" | grep -qi complete || { echo "🛑 話し声のデータがありません: $S"; exit 1; }
+          python asr/kaggle_asr.py learn-kernel /tmp/k --sha "$GITHUB_SHA" --args="$W"
+          kaggle kernels push -p /tmp/k
+          for i in $(seq 1 110); do
+            sleep 60
+            S=$(kaggle kernels status "$K" 2>&1 || true)
+            [ $((i % 5)) = 0 ] && echo "$(date -u +%H:%M) $S"
+            if echo "$S" | grep -qiE 'complete|error|cancel'; then echo "$S"; break; fi
+          done
+          kaggle kernels output "$K" -p /tmp/x -o --file-pattern '(\.log|result\.json)$' > /dev/null
+          cat /tmp/x/result.json | tee -a "$GITHUB_STEP_SUMMARY"
+          python -c "import json; raise SystemExit(0 if json.load(open('/tmp/x/result.json')).get('ok') else 1)" || { echo; python asr/kaggle_asr.py failure /tmp/x/*.log; exit 1; }

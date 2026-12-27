@@ -83,15 +83,19 @@ def build_entries_rl(data: str, rl_data: str, seed: int, replay_frac: float = 0.
     count_max: 数を言う声の本数の上限。あれば、介護の声は、1 語だけの声を全部と、文をその本数にする（数・1 語・文が 3 等分に近い形）。
            数ばかりを増やすと、1 語だけの声が書けなくなる（12-23 の小さな試し学習で、正答が 59% → 54〜55%）
     care_max: count_max と一緒に使う、介護の文の本数（0 = 数を言う声と同じ本数）
-    talk: 本物のふだんの話し声（talk_data.py の出力）。あれば、その全部を real の枠に入れる（短い読み上げがその分減る）"""
+    talk: 本物のふだんの話し声（talk_data.py の出力）。あれば、その全部を real の枠に入れる（短い読み上げがその分減る）。
+          台本の声（script_data.py の train_script.jsonl）が添えてあれば、その全部を介護の文の枠に入れる（ほかの介護の文がその分減る）。測る文と同じ文は入れない"""
     rng = np.random.default_rng(seed)
     root = f'{rl_data}/shards'
     pos = am.read_manifest(f'{rl_data}/manifests/rl_pos.jsonl', root=root)
     neg = am.read_manifest(f'{rl_data}/manifests/rl_neg.jsonl', root=root)
     real = real_entries(data, extra)
     natural = [e for e in real if e.get('src') == 'fleurs_train'] * fleurs_rep
+    script = []
     if talk:
         natural += am.read_manifest(f'{talk}/manifests/train_talk.jsonl', root=f'{talk}/shards')
+        asked = {e['text'] for k in ('eval_care2', 'eval_short') for e in am.read_manifest(f'{rl_data}/manifests/{k}.jsonl')}
+        script = [e for e in am.read_manifest(f'{talk}/manifests/train_script.jsonl', root=f'{talk}/shards') if e['text'] not in asked]
     short = [e for e in real if e.get('src') != 'fleurs_train']
     if not pos:
         raise SystemExit(f'Stage 3 のデータがありません: {rl_data}/manifests/rl_pos.jsonl')
@@ -102,9 +106,11 @@ def build_entries_rl(data: str, rl_data: str, seed: int, replay_frac: float = 0.
         if count_max:
             said = [said[i] for i in rng.permutation(len(said))[:count_max]]
             words, pos = [e for e in pos if e.get('short')], [e for e in pos if not e.get('short')]
-        pos = said + words + [pos[i] for i in rng.permutation(len(pos))[:care_max or len(said)]]
+        pos = said + words + script + [pos[i] for i in rng.permutation(len(pos))[:max(0, (care_max or len(said)) - len(script))]]
         num = [e for e in short if re.search('[०-९]', e['text'])]
         short = [e for e in short if not re.search('[०-९]', e['text'])]
+    else:
+        pos = pos + script
     if limit and limit < len(pos):  # 試し用: 自然な声の文も同じ割合で減らす（混ざり方を変えない）
         natural = [natural[i] for i in rng.permutation(len(natural))[:len(natural) * limit // len(pos)]]
         num = num[:len(num) * limit // len(pos)]
@@ -122,6 +128,7 @@ def build_entries_rl(data: str, rl_data: str, seed: int, replay_frac: float = 0.
            for s, d in zip(rng.integers(0, 2**31 - 1, n_sil), rng.uniform(0.6, 8.0, n_sil))]
     return pos + neg + real + sil, {'rl_pos': len(pos), 'rl_neg': len(neg), 'real_replay': len(real), 'fleurs': sum(e['src'] == 'fleurs_train' for e in natural),
                                     'silence': n_sil, **({'talk': sum(e['src'] == 'talk' for e in natural)} if talk else {}),
+                                    **({'script': sum(e.get('src') == 'tts_script' for e in pos)} if script else {}),
                                     **({'count_voice': sum(e.get('src') == 'tts_count' for e in pos), 'count_real': len(num),
                                         'single_words': sum(bool(e.get('short')) for e in pos)} if count else {})}
 

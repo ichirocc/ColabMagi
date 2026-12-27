@@ -26,8 +26,8 @@ import numpy as np
 from asr import textnorm
 from asr.ne_real import distance
 
-BASE = 'https://huggingface.co/datasets/espnet/yodas2/resolve/main/data/ne000'
-API = 'https://huggingface.co/api/datasets/espnet/yodas2/tree/main/data/ne000/text'
+SET = 'yodas2'
+BASE, API = (f'https://huggingface.co/{a}datasets/espnet/{SET}/{b}/main/data/ne000{c}' for a, b, c in (('', 'resolve', ''), ('api/', 'tree', '/text')))
 MODEL = 'https://github.com/ichirocc/ColabMagi/releases/download/parakeet-ne-v2/Parakeet_ne_v2.zip'      # いまアプリに入っているモデル
 SR, PER, NEAR, VIDEO = 16000, 12, 0.3, 0.45      # 1 本の動画から測る数、1 文として合う線、動画として合う線（語の食い違い）
 
@@ -61,18 +61,23 @@ def reason(text: str, sec: float) -> str:
 
 
 def count() -> None:
-    sec, why, videos, short = 0.0, collections.Counter(), collections.Counter(), 0
+    why, videos, short, seen, odd = collections.Counter(), collections.Counter(), 0, 0, 0
+    print('data の下', [(x['path'], x['type']) for x in json.loads(curl(API.rsplit('/', 1)[0]))])
     for n in names():
-        for r in json.loads(curl(f'{BASE}/text/{n}.json')):
+        rows = json.loads(curl(f'{BASE}/text/{n}.json'))
+        seen += len(rows)
+        for r in rows:
             for k, v in r['text'].items():
                 if not (t := times(k)):
+                    odd += 1
                     continue
                 w = reason(v.strip(), t[1] - t[0])
                 why[w or '使える'] += t[1] - t[0]
                 if not w:
                     videos[r['audio_id']] += t[1] - t[0]
                     short += len(v.split()) <= 3
-    print('塊', len(names()), '動画', len(videos))
+    print('塊', len(names()), '字幕のある動画', seen, '使える字幕のある動画', len(videos), '時刻の読めない字幕', odd)
+    print('音の長さ', sum(float(x.split()[-1]) for n in names() for x in curl(f'{BASE}/duration/{n}.txt').decode().splitlines() if x.strip()) / 3600, '時間')
     for k, v in why.most_common():
         print(f'{k}: {v / 3600:.1f} 時間')
     top = [v for _, v in videos.most_common()]

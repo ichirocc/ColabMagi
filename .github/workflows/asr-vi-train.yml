@@ -3,7 +3,7 @@
 name: ベトナム語の音声モデルの学習
 on:
   push:
-    branches: ['claude/project-thread-eqbu74']
+    branches: ['claude/project-thread-1ko3rt']
     paths: ['asr/VI_TRAIN']
   workflow_dispatch:
 
@@ -31,7 +31,7 @@ jobs:
         run: |
           M=$(head -1 asr/VI_TRAIN | cut -d' ' -f1); echo "MODE=$M" >> "$GITHUB_ENV"
           echo "KERNEL=$KAGGLE_USERNAME/magi-asr-vi-gpu" >> "$GITHUB_ENV"
-          if [ "$M" = short ]; then echo "HOURS=0.4" >> "$GITHUB_ENV"; echo "MORE=--short" >> "$GITHUB_ENV"; else echo "HOURS=2.5" >> "$GITHUB_ENV"; fi
+          if [ "$M" = short ]; then echo "HOURS=0.4" >> "$GITHUB_ENV"; echo "MORE=--short" >> "$GITHUB_ENV"; else echo "HOURS=4" >> "$GITHUB_ENV"; fi
       - name: 枠を予約して動かす
         if: env.MODE != 'read' && env.MODE != 'colab'
         run: |

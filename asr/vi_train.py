@@ -8,11 +8,18 @@
   VietMed の train と dev   医療の相談・電話の話し言葉 9.8 時間。人の書き起こし（MIT）
   FLEURS vi_vn の train     読み上げ（CC BY 4.0）。ふだんの文を忘れないように混ぜる
   声の無い音                asr/augment.py が作る。正解は空。このモデルは、物音に 1 語書くことが多い
-確かめる音（学ばない）: VietMed の test、FLEURS の test、ViMD の test（方言。CC BY-NC-ND なので測るだけ）、作った声の無い音。
+  YODAS2 vi000              ふだんの話し言葉（CC BY の YouTube 動画と人の字幕）。asr/web_vi.py の cut が選んだ動画から YODAS_HOURS 時間まで（v3 から）
+確かめる音（学ばない）: VietMed の test、FLEURS の test、ViMD の test（方言。CC BY-NC-ND なので測るだけ）、作った声の無い音、
+YODAS の学ばない動画（ふだんの会話。正解は字幕）。
 
 合格の決まり（12-26、測る前に決めた）: 元の重みと新しい重みを混ぜる割合は、学ばない話し手（VietMed の train と dev の 1 割）と FLEURS の dev の誤りの平均が
 いちばん少ないものに決める。その 1 つだけを test で元のモデルと比べ、医療の会話の誤りが確かに減り（95% の幅が 0 より下）、読み上げと方言の誤りの増えが
 0.3 ポイントまで、声の無い音に書く数が増えなければ合格。12-27 の 2 回目から、数のつづりのくずれ（misspelt）の増えも 3 か所まで。
+
+v3 の合格の決まり（12-28、学ぶ前に決めた。公開中の v2 が入力 V2 にあるとき）: 比べる相手は v2。医療の会話・読み上げ・方言の誤りの増えがどれも 0.3 ポイントまで、
+方言かふだんの会話（YODAS の学ばない動画）の誤りが v2 より確かに減り（95% の幅が 0 より下）、声の無い音に書く数が v2 より増えず、数のつづりのくずれの増えが 3 か所まで。
+混ぜる割合は、学ばない話し手・FLEURS の dev・YODAS の学ばない動画の半分の誤りの平均で決める。このあと書き出したファイルで、1〜2 語の返事と日本語との聞き分けを
+GitHub で測り、v2 より悪ければ入れない（asr-vi-next.yml）。
 """
 from __future__ import annotations
 
@@ -47,9 +54,18 @@ SHARES = (.3, .5, .7, 1.)
 WRONG = ('wrong', 'marks', 'tone', 'missing', 'extra')
 EPOCHS, LR, BATCH_S, LONGEST = 6, .002, 240, 20
 LIMIT = 0.3                                                             # 読み上げと方言の、誤りの増えの上限（ポイント）
+YODAS, V2 = 'magi-asr-vi-yodas', 'magi-asr-vi-v2'                     # Kaggle の非公開データセット。ない（v2 まで）ときは使わない
+YODAS_HOURS, TALK = 20, 600                                             # YODAS から学ぶ時間、ふだんの会話の試験の本数（割合を決める分も同じ数）
 
 
 TENS = '|'.join(vi_text.ONES[2:])
+
+
+def attached(slug: str, file: str) -> str:
+    """ノートブックにつないだデータセットの場所（Kaggle の置き方が変わっても見つける）。無ければ空。"""
+    root = os.environ.get('MAGI_INPUT', '/kaggle/input')                # GitHub の CPU で試すときは、ここに置く
+    found = sorted(glob.glob(f'{root}/**/{slug}/**/{file}', recursive=True) + glob.glob(f'{root}/{slug}/{file}'))
+    return os.path.dirname(found[0]) if found else ''
 
 
 def get(url: str, path: str) -> str:
@@ -125,6 +141,24 @@ def material(work: str, short: bool) -> dict[str, list]:
         p = get(f'{DIALECT}test-{j:05d}-of-00014.parquet', f'{work}/vimd.parquet')
         d['test_dialect'] += [(sound(r['audio']['bytes']), r['text']) for i, r in enumerate(table(p, ['audio', 'text'])) if i % 2 == 0][:n]
         os.remove(p)
+    if y := attached(YODAS, 'rows_0.json'):
+        learn, held, g = [], [], random.Random(7)
+        for f in sorted(glob.glob(y + '/rows_*.json')):
+            a = np.load(f.replace('rows_', 'audio_').replace('.json', '.npy'), mmap_mode='r')
+            for r in json.load(open(f, encoding='utf-8')):
+                (held if r['held'] else learn).append((a, r))
+        g.shuffle(learn)
+        g.shuffle(held)
+        take = lambda a, r: (np.asarray(a[r['at']:r['at'] + r['n']], np.float32) / 32768, r['text'])  # noqa: E731
+        left = YODAS_HOURS * 3600 * SR
+        for a, r in learn[:n]:
+            if left <= 0:
+                break
+            d['learn'].append(take(a, r))
+            left -= r['n']
+        half = [[x for x in held if zlib.crc32(x[1]['video'].encode()) % 2 == h] for h in (0, 1)]
+        d['pick_talk'] = [take(a, r) for a, r in half[0][:min(n, TALK)]]
+        d['test_talk'] = [take(a, r) for a, r in half[1][:min(n, TALK)]]
     rng = np.random.default_rng(99)
     d['test_silence'] = [(augment.silence_chunk(rng), '') for _ in range(min(n, 300))]
     return {k: [(x, t) for x, t in v if .3 * SR < len(x) < (LONGEST if k == 'learn' else 29) * SR] for k, v in d.items()}
@@ -305,7 +339,12 @@ def spread(a: list, b: list) -> list[float]:
 
 
 def judge(r: dict) -> list[str]:
-    """通らない理由。空なら合格。"""
+    """通らない理由。空なら合格。v2 と比べた数があれば、v3 の決まり（説明の先頭）。"""
+    if 'v2' in r['care']:
+        bad = [f'{k} の誤りが v2 より増えた' for k in ('care', 'read', 'dialect') if r[k]['new'] - r[k]['v2'] > LIMIT]
+        bad += [] if any(k in r and r[k]['spread_v2'][1] < 0 for k in ('dialect', 'talk')) else ['方言もふだんの会話も、v2 より確かには減っていない']
+        bad += ['数のつづりのくずれが増えた'] if r['spelt']['new'] > r['spelt']['v2'] + 3 else []
+        return bad + (['声の無い音に書く数が v2 より増えた'] if r['silence']['new'] > r['silence']['v2'] else [])
     bad = [] if r['care']['spread'][1] < 0 else ['医療の会話の誤りが、確かには減っていない']
     bad += [f'{k} の誤りが増えた' for k in ('read', 'dialect') if r[k]['new'] - r[k]['old'] > LIMIT]
     bad += ['数のつづりのくずれが増えた'] if r['spelt']['new'] > r['spelt']['old'] + 3 else []
@@ -334,19 +373,31 @@ def run(work: str, out: str, short: bool, until: float = 0.) -> None:
     pick = {}
     for s in SHARES:
         mixed(s)
-        pick[s] = [round(rate(wrong(d[k], hear(model, d[k], tokens, dev))), 2) for k in ('pick_care', 'pick_read')]
+        pick[s] = [round(rate(wrong(d[k], hear(model, d[k], tokens, dev))), 2) for k in ('pick_care', 'pick_read', 'pick_talk') if k in d]
     share = min(SHARES, key=lambda s: sum(pick[s]))
     print('割合', pick, '→', share, round(time.time() - t0), '秒', flush=True)
+    sets = [k for k in ('care', 'read', 'dialect', 'talk') if 'test_' + k in d]
+    v2 = {}
+    if v2dir := attached(V2, 'new.pt'):                                 # 公開中の v2 で聞く（比べる相手）
+        w, s2 = torch.load(v2dir + '/new.pt', map_location='cpu')['model'], json.load(open(v2dir + '/result.json'))['share']
+        model.load_state_dict({k: (1 - s2) * old[k] + s2 * w[k].float() if v.is_floating_point() else v for k, v in old.items()})
+        v2 = {k: hear(model, d['test_' + k], tokens, dev) for k in sets + ['silence']}
     mixed(share)
     res: dict = {'share': share, 'pick': pick}
-    spelt = [0, 0]
-    for k in ('care', 'read', 'dialect'):
+    spelt = [0, 0, 0]
+    for k in sets:
         got = hear(model, d['test_' + k], tokens, dev)
-        spelt = [spelt[0] + misspelt(base['test_' + k]), spelt[1] + misspelt(got)]
+        spelt = [spelt[0] + misspelt(base['test_' + k]), spelt[1] + misspelt(got), spelt[2] + (misspelt(v2[k]) if v2 else 0)]
         a, b = wrong(d['test_' + k], base['test_' + k]), wrong(d['test_' + k], got)
         res[k] = {'old': round(rate(a), 2), 'new': round(rate(b), 2), 'spread': spread(a, b), 'n': len(a)}
+        if v2:
+            c = wrong(d['test_' + k], v2[k])
+            res[k].update(v2=round(rate(c), 2), spread_v2=spread(c, b))
     res['silence'] = {'old': sum(bool(h) for h in base['test_silence']), 'new': sum(bool(h) for h in hear(model, d['test_silence'], tokens, dev)), 'n': len(d['test_silence'])}
     res['spelt'] = {'old': spelt[0], 'new': spelt[1]}
+    if v2:
+        res['silence']['v2'] = sum(bool(h) for h in v2['silence'])
+        res['spelt']['v2'] = spelt[2]
     res.update(bad=judge(res), elapsed_h=round((time.time() - t0) / 3600, 2), short=short)
     json.dump(res, open(out + '/result.json', 'w'), ensure_ascii=False)
     print('RESULT', json.dumps(res, ensure_ascii=False), flush=True)
@@ -378,8 +429,12 @@ def entry(sha: str, more: list[str]) -> str:
 
 
 def kernel(kdir: str, sha: str, short: bool) -> None:
-    from asr.ja_train import kernel as write
-    write(kdir, SLUG, entry(sha, ['--short'] if short else []), [], True)
+    from asr.kaggle_asr import _user, _write
+    u = _user()
+    _write(kdir, entry(sha, ['--short'] if short else []), {
+        'id': f'{u}/{SLUG}', 'title': SLUG, 'code_file': 'entry.py', 'language': 'python', 'kernel_type': 'script', 'is_private': True,
+        'enable_gpu': True, 'enable_internet': True, 'dataset_sources': [f'{u}/{x}' for x in (YODAS, V2)], 'competition_sources': [],
+        'kernel_sources': [], 'model_sources': [], 'machine_shape': 'NvidiaTeslaT4'})
 
 
 def show(out: str) -> int:

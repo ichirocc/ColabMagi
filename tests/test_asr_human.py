@@ -38,3 +38,24 @@ def test_encoder_only_weights_leave_the_writer_alone():
     a, b = mx.whole([{'state_dict': {'joint.b': torch.ones(1)}}, {'state_dict': {'encoder.a': torch.ones(1) * 4}, 'only_part': True}], base)
     got = mx.mix(a, b, .5)
     assert got['encoder.a'].item() == 2 and got['joint.b'].item() == 1
+
+
+def test_numbers_stay_when_talk_fills_the_quota(tmp_path):
+    pytest.importorskip('torch')
+    from asr import train_asr as ta
+
+    def write(root, name, rows):
+        w = pd.ShardWriter(str(tmp_path / root))
+        rows = [w.add_array(np.full(1600, .1, np.float32)) | {'dur': .1} | r for r in rows]
+        w.close()
+        os.makedirs(tmp_path / root / 'manifests', exist_ok=True)
+        pd.write_jsonl(str(tmp_path / root / f'manifests/{name}.jsonl'), rows)
+    write('base', 'train_real', [{'text': '५ जना' if i < 5 else 'पानी', 'src': 'openslr54'} for i in range(20)])
+    write('rl', 'rl_pos', [{'text': 'क', 'src': 'tts'}] * 10)
+    write('rl2', 'rl_neg', [{'text': '', 'src': 'noise'}])
+    os.replace(tmp_path / 'rl2/manifests/rl_neg.jsonl', tmp_path / 'rl/manifests/rl_neg.jsonl')
+    write('count', 'train_count', [{'text': '५', 'src': 'tts_count'}] * 5)
+    write('talk', 'train_talk', [{'text': 'ख', 'src': 'talk'}] * 200)
+    got, mix = ta.build_entries_rl(str(tmp_path / 'base'), str(tmp_path / 'rl'), 1, count=str(tmp_path / 'count'), talk=str(tmp_path / 'talk'))
+    assert mix['count_real'] == 5 and sum(e['text'] == '५ जना' for e in got) == 5
+    assert mix['talk'] == mix['real_replay'] - 5

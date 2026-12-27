@@ -114,8 +114,9 @@ def build_entries_rl(data: str, rl_data: str, seed: int, replay_frac: float = 0.
     n_neg, n_real, n_sil = int(total * neg_frac), int(total * replay_frac), int(total * silence_frac)
     if len(neg) > n_neg:
         neg = [neg[i] for i in rng.permutation(len(neg))[:n_neg]]
-    natural = [natural[i] for i in rng.permutation(len(natural))[:n_real]]
-    real = (natural + num)[:n_real]
+    num = num[:n_real]  # 話し声が多くて枠からあふれるときも、本物の声の数は残す
+    natural = [natural[i] for i in rng.permutation(len(natural))[:n_real - len(num)]]
+    real = natural + num
     real += [short[i] for i in rng.permutation(len(short))[:n_real - len(real)]]
     sil = [{'silence': int(s), 'dur': float(d), 'text': '', 'src': 'silence'}
            for s, d in zip(rng.integers(0, 2**31 - 1, n_sil), rng.uniform(0.6, 8.0, n_sil))]

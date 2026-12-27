@@ -3,7 +3,7 @@
 name: 音声の Colab が始めから通るか
 on:
   push:
-    branches: ['claude/project-thread-eqbu74']
+    branches: ['claude/project-thread-eqbu74', 'claude/project-thread-qxoyx9']
     paths: ['asr/colab_start_check.py', '.github/workflows/asr-colab-start.yml']
   workflow_dispatch:
 
@@ -25,8 +25,12 @@ jobs:
       fail-fast: false
       matrix:
         # 機械は翻訳の作業と分け合うので、いま要るものだけにする。--train は、学習なしの確認（mode: ''）も含む。元モデルは asr/BASE の候補
+        # 並べる段を 1 本ずつ確かめる（ASR_STAGE。ネパール語の担当、12-28）
         include:
-          - {mode: '--train', base: indic}
+          - {mode: '--train', base: indic, stage: s3h}
+          - {mode: '--train', base: indic, stage: s3hb}
+          - {mode: '--train', base: indic, stage: s3hc}
+          - {mode: '--train', base: indic, stage: s3hd}
     steps:
       - uses: actions/checkout@v4
       - name: 空きを作る（イメージは約 20GB、開くとその 2〜3 倍）
@@ -48,6 +52,6 @@ jobs:
           KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
         run: |
           mkdir -p /tmp/ro
-          docker run --rm --entrypoint /bin/bash -e KAGGLE_API_TOKEN -e KAGGLE_USERNAME -e ASR_BASE=${{ matrix.base }} -v /tmp/ro:/kaggle/input:ro \
+          docker run --rm --entrypoint /bin/bash -e KAGGLE_API_TOKEN -e KAGGLE_USERNAME -e ASR_BASE=${{ matrix.base }} -e ASR_STAGE=${{ matrix.stage }} -v /tmp/ro:/kaggle/input:ro \
             -v "$PWD:/content/asr_code/ColabMagi" -w /content "$IMAGE" -lc \
             'python3 -m pip install -q -U kaggle; kaggle --version; python3 -u /content/asr_code/ColabMagi/asr/colab_start_check.py ${{ github.sha }} ${{ matrix.mode }}'

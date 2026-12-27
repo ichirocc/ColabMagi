@@ -1,0 +1,66 @@
+# 割れた大きな声の描き足しを、パソコン版の入力の流れ（MPtranslation PR 171）を通した音で測る（asr/noise_clip_pc.py）。記録に出すのは数字だけ。
+name: 割れた大きな声の描き足しをパソコン版の流れで測る
+on:
+  push:
+    branches: ['claude/project-thread-rczoop']
+    paths: ['asr/noise_clip_pc.py', 'asr/pc_chain/**', '.github/workflows/asr-noise-clip-pc.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: asr-noise-clip-pc
+  cancel-in-progress: true
+
+env:
+  EV: ja-ev-v1
+  PC: claude/project-thread-lduugf     # MPtranslation PR 171
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        k: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/cache/restore@v4
+        with:
+          path: ev
+          key: ${{ env.EV }}
+          fail-on-cache-miss: true
+      - run: |
+          pip install -q numpy scipy soundfile onnxruntime
+          git clone -q --depth 1 -b $PC https://github.com/ichirocc/MPtranslation pc
+          cp asr/pc_chain/pc_chain.rs pc/core-rs/examples/
+          (cd pc/core-rs && cargo build -q --release --example pc_chain 2>&1 | grep -E '^error' -A9; true)
+          python3 -u -m asr.noise_clip_pc prep --ev ev --shard ${{ matrix.k }}/8 --out p
+          pc/core-rs/target/release/examples/pc_chain p/list.txt > p/flags.tsv
+          python3 -u -m asr.noise_clip_pc hear --dir p --out r${{ matrix.k }}.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pc-${{ matrix.k }}
+          path: r*.json
+          retention-days: 3
+  report:
+    needs: run
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pc-*
+          merge-multiple: true
+      - run: |
+          pip install -q numpy soundfile "jacer @ git+https://github.com/third-intelligence/jacer@v1.2.0"
+          python3 -u -m asr.noise_clip_pc report r*.json

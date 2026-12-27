@@ -1,5 +1,5 @@
 {
- "ready": false,
+ "ready": true,
  "n": 9,
  "idle_min": 40,
  "fix_min": 180,

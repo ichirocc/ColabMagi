@@ -1,7 +1,7 @@
 {
- "n": 8,
+ "n": 9,
  "action": "start",
- "program": "colab_ja.py",
+ "program": "colab_asr.py",
  "machines": [
   "--gpu L4",
   "--gpu T4 --high-mem",

@@ -5,62 +5,83 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
+import android.provider.Settings;
 import android.view.View;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-/** 準備の 3 段と、回す・止める・記録を見る。 */
+/** 上に「いまの様子」、準備が残っていれば次の 1 段だけ、そのあとに操作と記録。開いている間は 15 秒ごとに読み直す。 */
 public final class MainActivity extends Activity {
     static final String SETUP = "curl -fsSL https://raw.githubusercontent.com/ichirocc/ColabMagi/"
             + "claude/project-thread-gsdg8a-phone/phone/setup.sh | bash -s claude/project-thread-gsdg8a-phone";
+    private static final long EVERY_MS = 15000;
 
-    private TextView status, log;
-    private volatile String latestName = "";
-    private Button toggle;
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private final ExecutorService bg = Executors.newSingleThreadExecutor();
+    private TextView now, battery, steps, last, log;
+    private Button next, stopJob;
+    private Switch auto;
+    private volatile String latestName = "", state = "", runnerVersion = "";
+    private final Runnable tick = new Runnable() {
+        @Override public void run() { readTermux(); ui.postDelayed(this, EVERY_MS); }
+    };
 
     @Override
     protected void onCreate(Bundle s) {
         super.onCreate(s);
+        float dp = getResources().getDisplayMetrics().density;
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
-        int pad = (int) (16 * getResources().getDisplayMetrics().density);
-        col.setPadding(pad, pad, pad, pad);
-        status = new TextView(this);
-        status.setTextSize(16);
-        col.addView(status);
-        col.addView(button("1. Termux を入れる・新しくする", v -> getTermux()));
-        col.addView(button("2. Termux に貼る 1 行をコピーして Termux を開く", v -> copySetup()));
-        col.addView(button("3. Termux を呼ぶ許可・通知・電池の最適化を外す", v -> {
-            TickWorker.prefs(this).edit().putBoolean("asked", true).apply();
-            requestPermissions(new String[]{Termux.PERMISSION, "android.permission.POST_NOTIFICATIONS"}, 1);
-            // 裏から通知つきで動き始めるには、このアプリが電池の最適化の対象外である必要がある（Android 12 以降）
-            if (!getSystemService(android.os.PowerManager.class).isIgnoringBatteryOptimizations(getPackageName()))
-                startActivity(new Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + getPackageName())));
-        }));
-        toggle = button("", v -> {
-            boolean on = TickWorker.prefs(this).getBoolean("on", false);
-            if (on) TickWorker.stop(this); else TickWorker.start(this);
-            TickWorker.prefs(this).edit().putBoolean("on", !on).apply();
+        col.setPadding((int) (20 * dp), (int) (16 * dp), (int) (20 * dp), (int) (16 * dp));
+
+        TextView title = text(col, 24);
+        title.setText(R.string.app_name);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        now = text(col, 18);
+        battery = text(col, 14);
+        last = text(col, 14);
+
+        steps = text(col, 16);
+        steps.setPadding(0, (int) (16 * dp), 0, 0);
+        next = button(col, "", v -> doNext());
+
+        auto = new Switch(this);
+        auto.setText("充電中に自動で回す（15 分ごと）");
+        auto.setTextSize(16);
+        auto.setPadding(0, (int) (16 * dp), 0, (int) (8 * dp));
+        auto.setOnCheckedChangeListener((b, on) -> {
+            if (on == prefs().getBoolean("on", false)) return;
+            if (on) TickWorker.start(this); else TickWorker.stop(this);
+            prefs().edit().putBoolean("on", on).apply();
             refresh();
         });
-        col.addView(toggle);
-        col.addView(button("今すぐ 1 回（充電中のとき）", v -> { TickWorker.once(this); toast("頼みました"); }));
-        col.addView(button("Termux の記録を見る", v -> showLog()));
-        col.addView(button("動いている仕事を止める", v -> Executors.newSingleThreadExecutor().execute(() -> {
-            try { Termux.tick(this, "stop", "手で止めた"); } catch (Exception e) { runOnUiThread(() -> toast(e.getMessage())); }
-        })));
-        log = new TextView(this);
+        col.addView(auto);
+        button(col, "今すぐ 1 回", v -> { TickWorker.once(this); toast("頼みました。充電中なら 1 分ほどで始まります"); });
+        stopJob = button(col, "動いている仕事を止める", v -> bg.execute(() -> {
+            try { Termux.tick(this, "stop", "手で止めた"); } catch (Exception e) { say(e.getMessage()); }
+        }));
+
+        TextView h = text(col, 14);
+        h.setText("Termux の記録");
+        h.setTypeface(Typeface.DEFAULT_BOLD);
+        h.setPadding(0, (int) (16 * dp), 0, 0);
+        log = text(col, 13);
+        log.setTypeface(Typeface.MONOSPACE);
         log.setTextIsSelectable(true);
-        col.addView(log);
+
         ScrollView sv = new ScrollView(this);
         sv.addView(col);
         // Android 15 は画面の端まで描くので、上の時計の帯と下の操作の帯の分だけ空ける
@@ -76,38 +97,124 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         refresh();
-        if (latestName.isEmpty()) Executors.newSingleThreadExecutor().execute(() -> {   // 最新の版を一度だけ尋ねて並べる
-            try { latestName = TermuxGet.check(this).latestName; runOnUiThread(this::refresh); } catch (Exception ignored) { }
+        ui.post(tick);
+        if (latestName.isEmpty()) bg.execute(() -> {   // 最新の版を一度だけ尋ねる
+            try { latestName = TermuxGet.check(this).latestName; ui.post(this::refresh); } catch (Exception ignored) { }
         });
     }
 
     @Override
+    protected void onPause() { super.onPause(); ui.removeCallbacks(tick); }
+
+    @Override
     public void onRequestPermissionsResult(int code, String[] p, int[] r) { refresh(); }
 
+    private android.content.SharedPreferences prefs() { return TickWorker.prefs(this); }
+
+    // ---- 準備の段 ----
+
+    private enum Step { TERMUX, SETUP, PERMISSION, BATTERY, AUTO, DONE }
+
+    private boolean termux() { return TermuxGet.installedCode(this) >= 0; }
+    private boolean allowed() { return checkSelfPermission(Termux.PERMISSION) == PackageManager.PERMISSION_GRANTED; }
+    private boolean batteryFree() { return getSystemService(PowerManager.class).isIgnoringBatteryOptimizations(getPackageName()); }
+    private boolean ready() { return !runnerVersion.isEmpty() || prefs().getBoolean("ready", false); }
+
+    private Step step() {
+        if (!termux()) return Step.TERMUX;
+        if (!allowed()) return Step.PERMISSION;   // 許可が無いと Termux の準備を確かめられない
+        if (!ready()) return Step.SETUP;
+        if (!batteryFree()) return Step.BATTERY;
+        if (!prefs().getBoolean("on", false)) return Step.AUTO;
+        return Step.DONE;
+    }
+
+    private void doNext() {
+        switch (step()) {
+            case TERMUX: getTermux(); break;
+            case PERMISSION:
+                prefs().edit().putBoolean("asked", true).apply();
+                requestPermissions(new String[]{Termux.PERMISSION, "android.permission.POST_NOTIFICATIONS"}, 1);
+                break;
+            case SETUP: copySetup(); break;
+            case BATTERY:
+                startActivity(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + getPackageName())));
+                break;
+            case AUTO: auto.setChecked(true); break;
+            default: break;
+        }
+    }
+
     private void refresh() {
-        boolean termux = installed();
-        boolean allowed = checkSelfPermission(Termux.PERMISSION) == PackageManager.PERMISSION_GRANTED;
-        boolean on = TickWorker.prefs(this).getBoolean("on", false);
-        status.setText("Termux: " + (termux ? TermuxGet.installedName(this) : "なし") + (latestName.isEmpty() ? "" : "（最新 " + latestName + "）") + "\n呼ぶ許可: " + (allowed ? "あり" : "なし")
-                + "\n電池の最適化: " + (getSystemService(android.os.PowerManager.class).isIgnoringBatteryOptimizations(getPackageName()) ? "外した" : "かかっている（裏で始められないことがある）")
-                + "\n" + (on ? "回している（充電中に 15 分ごと）" : "止めている")
-                + "\nいま: " + Battery.now(this) + "\n最後: " + TickWorker.prefs(this).getString("last", "まだ"));
-        toggle.setText(on ? "止める" : "回し始める");
-        if (termux && !allowed && getPackageManager().checkPermission(Termux.PERMISSION, getPackageName()) != PackageManager.PERMISSION_GRANTED
-                && TickWorker.prefs(this).getBoolean("asked", false))
-            log.setText("Termux を呼ぶ許可が出せない状態です。計算係を Termux より先に入れたときに起きます。"
-                    + "計算係をアンインストールして入れ直し、ボタン 3 を押してください（Termux とトークンはそのまま）。");
+        Battery b = Battery.now(this);
+        boolean on = prefs().getBoolean("on", false);
+        boolean running = state.startsWith("running ");
+        if (running) {
+            String[] w = state.split(" ");
+            now.setText("回している: " + w[1] + "（" + w[2] + " 分）");
+        } else {
+            String why = b.whyNot(false);
+            now.setText(!on ? "止めている" : why == null ? "待っている（次の仕事を 15 分ごとに見に行く）" : "待っている: " + why);
+        }
+        battery.setText((b.plugged ? "充電中 " : "電池 ") + b.pct + "%・" + b.celsius + "℃");
+        last.setText("最後: " + prefs().getString("last", "まだ"));
+        stopJob.setVisibility(running ? View.VISIBLE : View.GONE);
+        if (auto.isChecked() != on) auto.setChecked(on);
+
+        Step st = step();
+        String tv = termux() ? TermuxGet.installedName(this) : "なし";
+        steps.setText("準備\n"
+                + mark(termux()) + " Termux " + tv + (latestName.isEmpty() || latestName.equals(tv) ? "" : "（最新 " + latestName + "）") + "\n"
+                + mark(allowed()) + " Termux を呼ぶ許可\n"
+                + mark(ready()) + " Termux の中の準備" + (runnerVersion.isEmpty() ? "" : "（版 " + runnerVersion + "）") + "\n"
+                + mark(batteryFree()) + " 電池の最適化を外す\n"
+                + mark(on) + " 自動で回す");
+        String label;
+        switch (st) {
+            case TERMUX: label = "Termux を入れる"; break;
+            case PERMISSION: label = "Termux を呼ぶ許可を出す"; break;
+            case SETUP: label = "1 行をコピーして Termux を開く（貼って Enter）"; break;
+            case BATTERY: label = "電池の最適化を外す"; break;
+            case AUTO: label = "自動で回し始める"; break;
+            default: label = "";
+        }
+        next.setText(label);
+        next.setVisibility(st == Step.DONE ? View.GONE : View.VISIBLE);
+        if (termux() && !allowed() && prefs().getBoolean("asked", false))
+            log.setText("Termux を呼ぶ許可が出ない状態です。計算係を Termux より先に入れたときに起きます。"
+                    + "計算係をアンインストールして入れ直してください（Termux とトークンはそのまま）。");
+    }
+
+    private static String mark(boolean ok) { return ok ? "✓" : "○"; }
+
+    /** Termux に、いまの様子と記録を尋ねる（許可があるときだけ）。 */
+    private void readTermux() {
+        if (!termux() || !allowed()) return;
+        bg.execute(() -> {
+            try {
+                Termux.Pending p = Termux.tick(this, "state");
+                if (p.await(20)) {
+                    String[] l = p.text().split("\n");
+                    state = l.length > 0 ? l[0].trim() : "";
+                    runnerVersion = l.length > 1 ? l[1].trim() : "?";
+                    prefs().edit().putBoolean("ready", true).apply();
+                }
+                Termux.Pending q = Termux.tick(this, "status", "12");
+                String t = q.await(20) ? q.text() : "Termux から返事がない（Termux を一度開くと直ることがあります）";
+                ui.post(() -> { log.setText(t.isEmpty() ? "（まだ記録なし）" : t); refresh(); });
+            } catch (Exception e) { say("Termux を呼べない: " + e.getMessage()); }
+        });
     }
 
     /** F-Droid の版と比べ、古いか無ければ取ってきて入れる。 */
     private void getTermux() {
         if (!getPackageManager().canRequestPackageInstalls()) {
             toast("このアプリに「不明なアプリのインストール」を許可して、もう一度押してください");
-            startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName())));
+            startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName())));
             return;
         }
         log.setText("F-Droid に版を尋ねています…");
-        Executors.newSingleThreadExecutor().execute(() -> {
+        bg.execute(() -> {
             try {
                 TermuxGet.Versions v = TermuxGet.check(this);
                 latestName = v.latestName;
@@ -117,38 +224,28 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private void say(String s) { runOnUiThread(() -> { log.setText(s); refresh(); }); }
-
-    private boolean installed() {
-        try { getPackageManager().getPackageInfo(Termux.PKG, 0); return true; }
-        catch (PackageManager.NameNotFoundException e) { return false; }
-    }
-
     private void copySetup() {
         getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("setup", SETUP));
-        toast("コピーしました。Termux に貼って Enter。途中で GitHub のトークンを聞かれます");
+        toast("コピーしました。Termux の画面を長押しして Paste、Enter");
         Intent i = getPackageManager().getLaunchIntentForPackage(Termux.PKG);
         if (i != null) startActivity(i);
     }
 
-    private void showLog() {
-        log.setText("読んでいます…");
-        Executors.newSingleThreadExecutor().execute(() -> {
-            String t;
-            try {
-                Termux.Pending p = Termux.tick(this, "status", "20");
-                t = p.await(30) ? p.text() : "Termux から返事がない";
-            } catch (Exception e) { t = "失敗: " + e.getMessage(); }
-            String shown = t.isEmpty() ? "（まだ記録なし）" : t;
-            new Handler(Looper.getMainLooper()).post(() -> log.setText(shown));
-        });
+    private void say(String s) { ui.post(() -> { log.setText(s); refresh(); }); }
+
+    private TextView text(LinearLayout col, float sp) {
+        TextView t = new TextView(this);
+        t.setTextSize(sp);
+        col.addView(t);
+        return t;
     }
 
-    private Button button(String text, View.OnClickListener l) {
+    private Button button(LinearLayout col, String label, View.OnClickListener l) {
         Button b = new Button(this);
-        b.setText(text);
+        b.setText(label);
         b.setAllCaps(false);
         b.setOnClickListener(l);
+        col.addView(b);
         return b;
     }
 

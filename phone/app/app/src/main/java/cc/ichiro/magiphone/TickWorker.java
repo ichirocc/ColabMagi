@@ -77,6 +77,7 @@ public final class TickWorker extends Worker {
             long waited = 0, stoppedAt = -1;
             while (!p.await(20)) {
                 waited += 20;
+                if (waited % 60 == 0) showState(c);
                 String w = Battery.now(c).whyNot(true);
                 if (w == null && waited >= MAX_RUN_SEC) w = "6 時間を超えた";
                 if (w != null && stoppedAt < 0) {
@@ -92,6 +93,16 @@ public final class TickWorker extends Worker {
             note(c, "失敗: " + e.getMessage());
         }
         return Result.success();
+    }
+
+    /** 通知に、いま回している仕事と経過時間を出す。 */
+    private void showState(Context c) {
+        try {
+            Termux.Pending s = Termux.tick(c, "state");
+            if (!s.await(15)) return;
+            String[] w = s.text().split("\n")[0].trim().split(" ");
+            if (w.length == 3 && w[0].equals("running")) setForegroundAsync(foreground(c, w[1] + " を回しています（" + w[2] + " 分）"));
+        } catch (Exception ignored) { }
     }
 
     private static ForegroundInfo foreground(Context c, String text) {

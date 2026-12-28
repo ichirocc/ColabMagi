@@ -1,12 +1,14 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# magi-phone-runner: 3
+# magi-phone-runner: 4
 # スマホ（Termux）で、署名つきの仕事を 1 つ取りに行って回す。Android の予約（termux-job-scheduler）が 15 分ごとに起こす。
 # 仕事 = ColabMagi の仕事の枝 の jobs/<id>.sh と、その ed25519 署名 jobs/<id>.sh.sig。署名が合わないものは動かさない。
 # 結果 = 出力とログを age で暗号にして、非公開リポジトリ magi-phone-results の main の results/<id>.age へ。秘密鍵はスマホに置かない。
 set -u
 H=$HOME/.magi-phone
 REPO=${MAGI_PHONE_REPO:-https://github.com/ichirocc/ColabMagi}
-PUSH=${MAGI_PHONE_PUSH:-https://x-access-token:$(cat "$H/token" 2>/dev/null)@github.com/ichirocc/magi-phone-results}   # 中身も鍵も無い非公開の置き場
+PUSH=${MAGI_PHONE_PUSH:-https://github.com/ichirocc/magi-phone-results}   # 中身も鍵も無い非公開の置き場
+# トークンは URL に入れない（git のエラー文や画面に出ないように）。ヘッダーで渡す
+auth() { [ -s "$H/token" ] && echo "http.extraHeader=Authorization: Basic $(printf 'x-access-token:%s' "$(cat "$H/token")" | base64 | tr -d '\n')" || echo "core.askPass=true"; }
 MAX_C=${MAGI_PHONE_MAX_C:-40}      # 電池の温度（℃）がこれ以上なら始めない・止める
 MIN_PCT=${MAGI_PHONE_MIN_PCT:-50}  # 電池の残り（%）がこれ未満なら始めない
 mkdir -p "$H/done" "$H/work"
@@ -17,6 +19,7 @@ if [ "${1:-}" = stop ]; then        # ラッパーアプリから：動いてい
 fi
 if [ "${1:-}" = status ]; then tail -n "${2:-5}" "$H/tick.log" 2>/dev/null; exit 0; fi
 if [ "${1:-}" = state ]; then                 # ラッパーアプリの表示用：「回している ID 分」か「待っている」と、仕組みの版
+  touch "$H/heartbeat"                        # ラッパーアプリが見張っている印（回している間は 1 分ごとに来る）
   if [ -s "$H/running" ] && read -r p i t < "$H/running" && kill -0 "$p" 2>/dev/null; then
     echo "running $i $(( ($(date +%s) - t) / 60 ))"; else echo idle; fi
   sed -n 's/^# magi-phone-runner: //p' "$0" | head -n 1; exit 0
@@ -29,7 +32,10 @@ log() { echo "$(date '+%F %T') $*" | tee -a "$H/tick.log"; }
 
 battery() { termux-battery-status 2>/dev/null | jq -r "$1"; }
 ok_to_run() {
-  [ "${MAGI_PHONE_EXT:-}" = 1 ] && return 0   # ラッパーアプリ（phone/app）が電池と温度を見ている
+  if [ "${MAGI_PHONE_EXT:-}" = 1 ]; then      # ラッパーアプリ（phone/app）が電池と温度を見ている。見張りが 5 分来なければ止める
+    [ -z "${pid:-}" ] || [ -n "$(find "$H/heartbeat" -mmin -5 2>/dev/null)" ] || { echo "ラッパーアプリの見張りが止まった"; return 1; }
+    return 0
+  fi
   local plug pct temp
   plug=$(battery .plugged); pct=$(battery .percentage); temp=$(battery .temperature)
   [ "$plug" != UNPLUGGED ] && [ -n "$plug" ] || { echo "充電していない"; return 1; }
@@ -68,7 +74,7 @@ for s in $(ls "$J"/jobs/*.sh 2>/dev/null | sort); do
   termux-wake-lock 2>/dev/null
   start=$(date +%s)
   ( cd "$W" && OUT="$W/out" exec setsid nice -n 10 bash job.sh ) > "$W/out/job.log" 2>&1 &
-  pid=$!; stop=""; echo "$pid $id $start" > "$H/running"; rm -f "$H/stopreason"
+  pid=$!; stop=""; echo "$pid $id $start" > "$H/running"; rm -f "$H/stopreason"; touch "$H/heartbeat"
   while kill -0 $pid 2>/dev/null; do
     sleep 20
     why=$(ok_to_run) || { stop="$why"; kill -TERM -- -$pid 2>/dev/null; sleep 5; kill -KILL -- -$pid 2>/dev/null; break; }
@@ -87,11 +93,11 @@ for s in $(ls "$J"/jobs/*.sh 2>/dev/null | sort); do
     "$(getprop ro.product.model)" "$(nproc)" > "$W/out/run.json"
   tar -C "$W" -czf - out | age -r "$(cat "$H/results_age_pub.txt")" > "$W/$id.age"
   R=$H/results
-  rm -rf "$R"; git clone -q --depth 1 "$PUSH" "$R" || { log "$id: 結果の置き場を取れない"; exit 0; }
+  rm -rf "$R"; git -c "$(auth)" clone -q --depth 1 "$PUSH" "$R" || { log "$id: 結果の置き場を取れない"; exit 0; }
   git -C "$R" checkout -q -B main                 # 作ったばかりの空のリポジトリでも始められる
   mkdir -p "$R/results"; cp "$W/$id.age" "$R/results/"
   git -C "$R" add results && git -C "$R" -c user.name=magi-phone -c user.email=magi-phone@users.noreply.github.com commit -qm "phone: $id rc=$rc"
-  for i in 1 2 3 4; do git -C "$R" push -q origin HEAD:main && break; sleep $((i*10)); git -C "$R" pull -q --rebase origin main; done \
+  for i in 1 2 3 4; do git -C "$R" -c "$(auth)" push -q origin HEAD:main && break; sleep $((i*10)); git -C "$R" -c "$(auth)" pull -q --rebase origin main; done \
     || { log "$id: 結果を送れない"; exit 0; }
   touch "$H/done/$id"; rm -rf "$W"
   log "$id: 終わり rc=$rc $((end-start)) 秒"

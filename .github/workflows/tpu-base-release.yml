@@ -21,6 +21,7 @@ jobs:
       - name: 取り出す
         run: |
           pip install -q kaggle
+          sleep 60   # a dataset version is readable only some minutes after it was saved
           mkdir -p /tmp/c /tmp/s /tmp/r
           kaggle datasets download "$KAGGLE_USERNAME/magi-tpu-compiled-base" -p /tmp/c --unzip -o -q
           kaggle datasets download "$KAGGLE_USERNAME/magi-tpu-src-base" -p /tmp/s --unzip -o -q
@@ -41,7 +42,7 @@ jobs:
           PY
       - name: 公開する
         run: |
-          N=$(python -c "import json;print(json.load(open('tools/tpu_base_release.json'))['n'])")
+          N=$(python -c "import json;r=json.load(open('tools/tpu_base_release.json'));print(r.get('tag', r['n']))")
           T="plamo-tpu-g5-base-$N"
           cat > /tmp/notes.md <<'MD'
           Built with PLaMo.

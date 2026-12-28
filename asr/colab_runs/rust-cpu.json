@@ -1,0 +1,16 @@
+{
+ "n": 1,
+ "branch": "claude/project-thread-kwiqya",
+ "program": "rust_cpu_bench.py",
+ "machines": [
+  "--gpu L4",
+  "--gpu A100",
+  "--gpu T4 --high-mem",
+  "--gpu T4"
+ ],
+ "wait_min": 30,
+ "max_hours": 1.0,
+ "env": {},
+ "key": "MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAzDghG5KeKZ5Hl6OFy1BPmy5yJ0b8W-7bkfqtg2ehZoESG4V3dYWLulZ4-nU0X9YmahuqczMoj1B4LAq5PShMbcCBPIwEsMsW7ZfOgPoz_J3AKl4oDdUGokhYen4xF-vcCP3SxRXvg9H1POaBRsJQjxGGxKw_tansjZrektglx3AsRs6XyKl23nbU28bI_JAuFOQ_5rUalvAO8W7FCZHYCWlcjPwYsScCZkjmrqAmQldPlRKkGDclHa7MiaI3Xw20iAjaUsUKpPvIbfi3nWJ4Z-ZpaXYe1ED9AB2xTJbzu1W8VZBYhW41dGvWBvalYDAyT8pHIPIDQYmuhHhBDZcd9R1A4ZStFd0-JzS8UJDX_b1emkKonP6vwqdlW_r5XBbN5j2F3Fe-hWZfdtatJ4HOEBkTgM0Mp8etWo3H9tnUiRn7ZoA4oGlgpm5FAq2_XLwNsf9GkQ9LrSrQTFddwzMdkfgjBABnSbWQcfFRAGXpXSSCZkLqE6-Mhci1i9nzvPVw3U5qCS6ewK7og7MEVI2ZGND14EborJavnC0HGObkMM8vGLtbmlESsm-bk9C9D46SgcDCNCCQXrS9IeC8RgLcHnepWQuy4TC5-WAz4Yi-uG2D0ohYSxgcJPlxMv9Fj3y2z_r0mdZlVLiZ7MQBB6tlXayiggZvV7sh0WCTXBSO3xECAwEAAQ",
+ "note": "パソコン版（x86 の Rust）の訳の速さをスレッド数ごとに測る。学習はしない"
+}

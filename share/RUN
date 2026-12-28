@@ -1,5 +1,4 @@
-read
-# 例（同居させるときは read の行を消して書く）:
-# hours 3.5
-# job vi claude/project-thread-1ko3rt python asr/vi_train.py kernel {DIR} --sha {SHA}
-# job overlap claude/project-thread-hsho9c python -m asr.overlap.kernels gpu {DIR} --sha {SHA} --hours 3 --args "--batch 96"
+hours 3.3
+# グループ会話の重なり検出器 本番 2 案（予定管理の決定 12-28 10:33 JST、担当の sha 4b6f74d）
+job a claude/project-thread-hsho9c python -m asr.overlap.kernels gpu {DIR} --sha {SHA} --hours 3 --args "--arch gru --batch 96"
+job b claude/project-thread-hsho9c python -m asr.overlap.kernels gpu {DIR} --sha {SHA} --hours 3 --args "--arch conv --batch 96"

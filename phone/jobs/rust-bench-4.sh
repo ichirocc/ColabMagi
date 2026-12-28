@@ -1,5 +1,7 @@
 # Rust の書き直しの担当から（12-28）：Pixel の大小のコアで、量子化の行列積と Parakeet のエンコーダーを測る。録音は使わない。
 set -eux
+# スマホ全体のメモリーの空き（始めと終わりの 2 回）
+date '+%F %T'; grep -E '^(MemTotal|MemFree|MemAvailable|Cached|SwapTotal|SwapFree|AnonPages|Mapped)' /proc/meminfo || true
 # リポジトリは 2.1 GB（大半が models/ と app/）。要る 2 つのフォルダ（約 6 MB）だけを取る。切れたらやり直す
 for i in 1 2 3; do
   rm -rf src
@@ -34,3 +36,4 @@ md=$(dirname "$(find m -name encoder.int8.onnx | head -1)")
 E=target/release/examples
 for th in 1 2 4 6 7 8; do echo "== qgemm th=$th"; RTRANSLATOR_THREADS=$th $E/qgemm_bench 126; sleep 30; done
 for th in 1 2 4 6 7 8; do grep Cpus_allowed_list /proc/self/status; echo "== parakeet th=$th"; RT_PROFILE=1 RTRANSLATOR_THREADS=$th ENC_HASH=1 $E/parakeet_bench "$md" 10 10; sleep 30; done
+date '+%F %T'; grep -E '^(MemTotal|MemFree|MemAvailable|Cached|SwapTotal|SwapFree|AnonPages|Mapped)' /proc/meminfo || true

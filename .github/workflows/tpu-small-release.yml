@@ -25,7 +25,7 @@ jobs:
           mkdir -p /tmp/c /tmp/s /tmp/r
           for D in magi-tpu-compiled-small:/tmp/c magi-tpu-speaker:/tmp/s; do
             S=${D%%:*}; P=${D##*:}
-            kaggle datasets files "$KAGGLE_USERNAME/$S" --page-size 200 --csv | tail -n +2 | cut -d, -f1 | grep -v apply_plugin > /tmp/list || true
+            kaggle datasets files "$KAGGLE_USERNAME/$S" --page-size 200 --csv | tail -n +2 | cut -d, -f1 | grep -v apply_plugin | grep -v encoder_speedtest > /tmp/list || true
             cat /tmp/list
             while read -r f; do kaggle datasets download "$KAGGLE_USERNAME/$S" -f "$f" -p "$P" -o -q; done < /tmp/list
           done

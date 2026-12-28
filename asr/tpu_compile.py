@@ -24,7 +24,7 @@ SRC_SLUG = os.environ.get('TPU_SRC_SLUG', 'magi-tpu-src')
 OUT_SLUG = os.environ.get('TPU_OUT_SLUG', 'magi-tpu-compiled')
 WORK = '/content/tpu_io'
 LITERT = '2.4.1'      # Google の手順書（SDK v2.3、2026-12-03）と同じ版
-MODELS = os.environ.get('TPU_MODELS', 'tiny2/model_quantized.tflite,w8/model_quantized.tflite').split(',')
+MODELS = os.environ.get('TPU_MODELS', 'tiny2/model_quantized.tflite,w8/model_quantized.tflite,url/encoder_speedtest_random.tflite').split(',')
 FLAGS = json.loads(os.environ.get('TPU_FLAGS', '{"google_tensor_enable_large_model_support": "true"}'))
 
 

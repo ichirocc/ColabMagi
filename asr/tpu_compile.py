@@ -13,6 +13,7 @@ import argparse
 import glob
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -93,9 +94,14 @@ print('SECONDS', round(time.time() - t0))
     with open(f'{out_dir}/compile_log.txt', 'w', encoding='utf-8') as f:
         f.write(text)
     rep = text.split('REPORT_BEGIN', 1)[-1].split('REPORT_END', 1)[0] if 'REPORT_BEGIN' in text else ''
+    for e in re.findall(r'See (/tmp/\S+?\.error)', rep):   # the compiler's own reason for a failure
+        try:
+            rep += '\n--- ' + e + '\n' + open(e, encoding='utf-8', errors='replace').read()[-2500:]
+        except OSError:
+            pass
     outs = {os.path.basename(p): os.path.getsize(p) >> 20 for p in glob.glob(f'{out_dir}/**/*.tflite', recursive=True)}
     jsons = glob.glob(f'{out_dir}/**/*.json', recursive=True)
-    return {'rc': r.returncode, 'report': rep.strip()[-3000:], 'outputs_mb': outs, 'json': [os.path.basename(j) for j in jsons],
+    return {'rc': r.returncode, 'report': rep.strip()[-5000:], 'outputs_mb': outs, 'json': [os.path.basename(j) for j in jsons],
             'tail': '' if r.returncode == 0 else text[-1500:]}
 
 
@@ -121,7 +127,8 @@ def run(max_hours: float) -> int:
     else:
         raise SystemExit('tensor-sdk が届かない')
     install(tar)
-    fetch_models(f'{WORK}/src')
+    if SRC_SLUG:   # empty = PLaMo not needed this time
+        fetch_models(f'{WORK}/src')
     for slug in filter(None, os.environ.get('TPU_EXTRA', '').split(',')):   # other private datasets (e.g. magi-tpu-speaker), saved as <slug>/<file>
         sh('kaggle', 'datasets', 'download', f'{user()}/{slug}', '-p', f'{WORK}/src/{slug}', '--unzip', '-o', '-q', timeout=1800)
     for url in filter(None, os.environ.get('TPU_URLS', '').split(',')):   # public models (e.g. PP-OCRv5 tflite), saved as url/<name>
@@ -140,6 +147,7 @@ def run(max_hours: float) -> int:
         log(json.dumps(s, ensure_ascii=False, indent=1))
     json.dump(summary, open(f'{out}/summary.json', 'w'), ensure_ascii=False, indent=1)
     save(out)
+    open('/content/asr_saved', 'w').close() if os.path.isdir('/content') else None   # colab_cell: saved, do not run again
     return 0 if summary and all(v['rc'] == 0 for v in summary.values()) else 1
 
 

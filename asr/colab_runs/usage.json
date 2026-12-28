@@ -1,5 +1,5 @@
 {
- "n": 2,
+ "n": 3,
  "branch": "claude/project-thread-stneeq",
  "action": "usage",
  "program": "colab_ja.py",

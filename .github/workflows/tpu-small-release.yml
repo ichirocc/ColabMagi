@@ -21,7 +21,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: 取り出す
         run: |
-          pip install -q kaggle
+          pip install -q kaggle ai-edge-litert numpy
           mkdir -p /tmp/c /tmp/s /tmp/r
           for D in magi-tpu-compiled-small:/tmp/c magi-tpu-speaker:/tmp/s; do
             S=${D%%:*}; P=${D##*:}
@@ -32,7 +32,9 @@ jobs:
           for z in $(find /tmp/c /tmp/s -name '*.zip'); do unzip -qo "$z" -d "${z%.zip}" && rm "$z"; done
           find /tmp/c /tmp/s -type f | head -60
           python - <<'PY'
-          import glob, hashlib, json, os, shutil
+          import glob, hashlib, json, os, shutil, urllib.request
+          import numpy as np
+          from ai_edge_litert.interpreter import Interpreter
           R = '/tmp/r'
           OCR = 'https://github.com/ichirocc/ColabMagi/releases/download/ppocrv5-tflite-1/'
           ENC = 'https://github.com/ichirocc/ColabMagi/releases/download/gpu-encoder-speedtest-2/'
@@ -49,6 +51,16 @@ jobs:
               with open(p, 'rb') as f:
                   for b in iter(lambda: f.read(1 << 20), b''): h.update(b)
               return {'name': os.path.basename(p), 'size': os.path.getsize(p), 'sha256': h.hexdigest()}
+          def sigs(path):
+              # per signature: input names with element counts and types, output names (the app feeds by name)
+              it = Interpreter(model_path=path)
+              out = []
+              for sig, io in it.get_signature_list().items():
+                  r = it.get_signature_runner(sig)
+                  ins = [{'name': n, 'n': int(np.prod(d['shape'])), 'shape': [int(x) for x in d['shape']], 'dtype': np.dtype(d['dtype']).name}
+                         for n, d in r.get_input_details().items()]
+                  out.append({'sig': sig, 'inputs': ins, 'outputs': list(io['outputs'])})
+              return out
           models = []
           for name, own, url in want:
               c = one('/tmp/c', f'{name}*Google_Tensor_G5.tflite')
@@ -60,8 +72,14 @@ jobs:
                   o = one('/tmp/s', f'{name}.tflite')
                   if o:
                       shutil.copy(o, f'{R}/{name}.tflite'); m['cpu'] = meta(f'{R}/{name}.tflite')
+                      m['signatures'] = sigs(o)
               else:
-                  m['cpu_url'] = url
+                  o = f'/tmp/{name}.tflite'
+                  urllib.request.urlretrieve(url, o)
+                  m['cpu_url'] = url; m['cpu'] = meta(o)
+                  m['signatures'] = sigs(o)
+              if not m.get('signatures'):
+                  print('NO SIGNATURE', name); continue
               models.append(m); print(json.dumps(m))
           assert models, 'nothing compiled found'
           json.dump({'models': models}, open(f'{R}/manifest.json', 'w'), indent=1)

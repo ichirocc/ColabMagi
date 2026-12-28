@@ -1,5 +1,5 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# magi-phone-runner: 8
+# magi-phone-runner: 9
 # スマホ（Termux）で、署名つきの仕事を 1 つ取りに行って回す。Android の予約（termux-job-scheduler）が 15 分ごとに起こす。
 # 仕事 = ColabMagi の仕事の枝 の jobs/<id>.sh と、その ed25519 署名 jobs/<id>.sh.sig。署名が合わないものは動かさない。
 # 結果 = 出力とログを age で暗号にして、非公開リポジトリ magi-phone-results の main の results/<id>.age へ。秘密鍵はスマホに置かない。
@@ -52,6 +52,25 @@ ok_to_run() {
   [ "${temp%.*}" -lt "$([ -n "${pid:-}" ] && echo "$MAX_C" || echo "$START_C")" ] || { echo "温度 $temp"; return 1; }
 }
 
+# 途中経過：回している仕事・電池・最近の記録を、結果と同じ鍵で暗号にして status の枝へ置く（毎回 1 つだけ残す）。失敗しても仕事は止めない
+report() {
+  [ -s "$H/token" ] || return 0
+  local d; d=$(mktemp -d) || return 0
+  {
+    date '+%F %T'
+    if [ -s "$H/running" ]; then read -r _ i t < "$H/running"; echo "running $i $(( ($(date +%s) - t) / 60 ))"
+      grep -E '^== ' "$H/work/$i/out/job.log" | tail -n 1; tail -n 3 "$H/work/$i/out/job.log"
+    else echo idle; fi
+    termux-battery-status 2>/dev/null | jq -c '{plugged,percentage,temperature}'
+    echo "runner $(sed -n 's/^# magi-phone-runner: //p' "$H/tick.sh" | head -n 1)"; ls "$H/done" | tr '\n' ' '; echo
+    tail -n 6 "$H/tick.log"
+  } 2>/dev/null | age -r "$(cat "$H/results_age_pub.txt")" > "$d/status.age"
+  ( cd "$d" && git init -q && git add status.age && git -c user.name=magi-phone -c user.email=magi-phone@users.noreply.github.com commit -qm status \
+    && GIT_TERMINAL_PROMPT=0 timeout 60 git -c "$(auth)" push -qf "$PUSH" HEAD:refs/heads/status ) >/dev/null 2>&1
+  rm -rf "$d"; return 0
+}
+trap report EXIT
+
 why=$(UNPLUG_OK=1 ok_to_run) || { log "待つ: $why"; exit 0; }   # 仕事ごとの判定は下で
 
 # 仕事の一覧（公開の枝。読むだけなので鍵は要らない）
@@ -84,16 +103,20 @@ for s in $(ls "$J"/jobs/*.sh 2>/dev/null | sort); do
   if [ "$(head -n 1 "$s")" != "# magi-phone-job: $id" ]; then
     log "$id: 署名の中の ID が違う。動かさない"; touch "$H/done/$id"; continue
   fi
-  UNPLUG_OK=0; head -n 5 "$s" | grep -qx '# magi-phone-unplugged: ok' && UNPLUG_OK=1
+  UNPLUG_OK=0; head -n 5 "$s" | grep -qxE '# magi-phone-unplugged: (ok|only)' && UNPLUG_OK=1
   why=$(ok_to_run) || { log "$id: 待つ: $why"; continue; }
+  # only = ふだん使うときの速さを測る仕事。充電中は始めない（始めたあとに充電しても止めない）
+  if head -n 5 "$s" | grep -qx '# magi-phone-unplugged: only' && [ "$(battery .plugged)" != UNPLUGGED ]; then log "$id: 待つ: 充電中"; continue; fi
   W=$H/work/$id; rm -rf "$W"; mkdir -p "$W/out"; cp "$s" "$W/job.sh"
   log "$id: 始める"
   termux-wake-lock 2>/dev/null
   start=$(date +%s)
   ( cd "$W" && OUT="$W/out" exec setsid nice -n 10 bash job.sh ) > "$W/out/job.log" 2>&1 &
   pid=$!; stop=""; echo "$pid $id $start" > "$H/running"; rm -f "$H/stopreason"; touch "$H/heartbeat"
+  k=0
   while kill -0 $pid 2>/dev/null; do
-    sleep 20
+    [ $((k % 30)) != 3 ] || ( trap - EXIT; report ) 9>&- &    # 始めて 1 分後と、その後 10 分ごと
+    k=$((k+1)); sleep 20
     why=$(ok_to_run) || { stop="$why"; kill -TERM -- -$pid 2>/dev/null; sleep 5; kill -KILL -- -$pid 2>/dev/null; break; }
   done
   wait $pid; rc=$?

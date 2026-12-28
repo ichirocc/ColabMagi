@@ -1,0 +1,69 @@
+# Kaggle GPU の 1 セッション（T4×2）に、GPU 1 枚で足りる学習を何本か同居させて動かす（runner/gpu_share.py）。
+# 起動: share/RUN を書き換えて push。書き方は share/RUN の説明。台帳は 1 セッション＝1 予約（owner=asr）。DDP の学習は載せない。
+name: Kaggle GPU に学習を同居させる
+on:
+  push:
+    branches: ['claude/project-thread-0opwwx']
+    paths: ['share/RUN']
+  workflow_dispatch:
+
+permissions:
+  contents: write  # GPU 枠の共有台帳（ブランチ kaggle-ledger）を書くため
+
+concurrency: gpu-share
+
+env:
+  KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+  KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -q -U kaggle six numpy
+      - name: 各担当の枝で kernel を作ってまとめる
+        run: |
+          python share/plan.py share/RUN > /tmp/plan.sh
+          cat /tmp/plan.sh
+          bash -e /tmp/plan.sh
+          H=$(python share/plan.py share/RUN --hours)
+          echo "HOURS=$H" >> "$GITHUB_ENV"
+          echo "K=$KAGGLE_USERNAME/magi-gpu-share" >> "$GITHUB_ENV"
+          python runner/gpu_share.py build /tmp/share $(cat /tmp/jobs.txt)
+      - name: 枠を予約して動かす
+        run: |
+          python runner/gpu_ledger.py reserve --owner asr --hours "$(python -c "print($HOURS + 0.4)")" --run "$GITHUB_RUN_ID" --kernel "$K"
+          kaggle kernels push -p /tmp/share || { python runner/gpu_ledger.py release --owner asr --run "$GITHUB_RUN_ID" --used 0; exit 1; }
+          sleep 20; kaggle kernels status "$K" || true
+      - name: 終わるのを待つ
+        run: |
+          for i in $(seq 340); do
+            S=$(kaggle kernels status "$K" 2>&1 || true)
+            if echo "$S" | grep -qiE 'complete|error|cancel'; then echo "$S"; exit 0; fi
+            sleep 60
+          done
+          echo "まだ動いています（kernel は Kaggle で続きます。終わったら share/RUN を read にして push）: $S"
+      - name: 記録を読む・台帳を確定する
+        if: always()
+        run: |
+          mkdir -p out && kaggle kernels output "$K" -p out -o -q --file-pattern '(\.log|\.json|\.txt|\.onnx)$' > /dev/null 2>&1 || true
+          cat out/share.json 2>/dev/null || echo 'share.json がまだありません'
+          for d in out/*/; do n=$(basename "$d"); echo "===== $n（job.log の最後）"; tail -n 30 "$d/job.log" 2>/dev/null || true; done
+          if [ "$(head -1 share/RUN | cut -d' ' -f1)" != read ] && [ -f out/share.json ]; then
+            U=$(python -c "import json;r=json.load(open('out/share.json'));print(round(max(v['start_h']+v['hours'] for v in r.values())+0.1,2))")
+            python runner/gpu_ledger.py release --owner asr --run "$GITHUB_RUN_ID" --used "$U" || true
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gpu-share-out
+          path: out/
+          if-no-files-found: ignore

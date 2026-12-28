@@ -1,0 +1,34 @@
+name: phone-dummy
+# 中身の無いモデル（phone/make_dummy.py）で測った速さが、本物のモデルと同じかを ARM で確かめる
+on:
+  push:
+    branches: [claude/project-thread-gsdg8a-phone]
+    paths: [.github/workflows/phone-dummy.yml, phone/make_dummy.py]
+  workflow_dispatch:
+jobs:
+  arm:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          git init -q src && cd src && git remote add origin https://github.com/ichirocc/MagiTranslator
+          git sparse-checkout set rtranslator-native magi-text app/src/main/resources/jane
+          git fetch -q --depth 1 --filter=blob:none origin f296e91b6822a5cc792fdbddbe97ee7d3419b591 && git checkout -q FETCH_HEAD
+          cd rtranslator-native && cargo build --release --example both_bench --example parakeet_bench --example plamo_speed
+      - name: Models
+        run: |
+          pip install -q --break-system-packages onnx gguf
+          curl -fsSL -o p.zip https://github.com/ichirocc/ColabMagi/releases/download/parakeet-ja-v5/Parakeet_ja_v5.zip && unzip -q p.zip -d real
+          curl -fsSL -o plamo.gguf https://huggingface.co/pfnet/plamo-3-translate-0.8b-GGUF/resolve/main/plamo-3-translate-0.8b-Q4_K_M.gguf
+          python3 phone/make_dummy.py real/Parakeet_ja plamo.gguf dummy
+      - name: Compare
+        run: |
+          E=src/rtranslator-native/target/release/examples
+          for i in 1 2; do
+            for th in 1 4; do for d in real/Parakeet_ja dummy; do echo "== hear $d th=$th"; RTRANSLATOR_THREADS=$th ENC_HASH=1 $E/parakeet_bench $d 10 10; done; done
+            for m in plamo.gguf dummy/plamo.gguf; do echo "== plamo $m"; $E/plamo_speed $m 4 6; done
+          done
+          echo "== both real"; $E/both_bench real/Parakeet_ja plamo.gguf 4 6
+          echo "== both dummy"; $E/both_bench dummy dummy/plamo.gguf 4 6

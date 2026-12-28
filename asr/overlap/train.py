@@ -19,6 +19,7 @@ from asr.overlap.model import Detector, frames20, SLOTS
 SR, HOP20 = 16000, 320
 KINDS = ['overlap', 'overlap', 'overlap3', 'nopause', 'backchannel', 'short', 'one', 'tv', 'free', 'free']
 TV_P = 0.1  # share of the other scenes that also get a TV (--tv-p)
+TV_REAL = 0  # 1: a TV as it sounds in a room: gentle slopes (no cut-off band), voices of the talk's own languages too (--tv-real)
 TV_FULL = 0.0  # share of TVs with their low and high sound kept (real TVs play below 200 Hz; --tv-full)
 
 
@@ -104,7 +105,15 @@ def plan_scene(pool, rng, L):
     shift = rng.randrange(0, max(1, end - L + SR)) if end > L else 0
     tv = kind == 'tv' or rng.random() < TV_P
     snr = rng.choice([None, 20.0, 10.0, 5.0, rng.uniform(0, 25)])
-    return {'segs': segs, 'shift': shift, 'tv': tv, 'snr': snr, 'kind': kind,
+    real = {'tv_recs': []}
+    if TV_REAL:  # drawn only for --tv-real, so that the scenes without it stay the ones of the earlier runs
+        if tv and rng.random() < 0.6:  # the TV speaks one of the talk's languages: recordings of people not in the scene
+            t = 0
+            while t < L:
+                i = pool.pick(rng, langs[rng.randrange(len(langs))], spk, 20); real['tv_recs'].append(i); t += int(pool.idx[i, 1])
+        real.update(tv_lo=rng.uniform(50, 300), tv_hi=rng.uniform(3000, 7500), tv_ord=(rng.choice([1, 2]), rng.choice([1, 2])),
+                    tv_flat=rng.random() < 0.2, tv_db_real=15 * rng.random())
+    return {**real, 'segs': segs, 'shift': shift, 'tv': tv, 'snr': snr, 'kind': kind,
             'tv_k': rng.randrange(len(pool.tvi)), 'tv_db': 3 + 9 * rng.random(), 'color': rng.random(),
             'tv_band': (40 + 160 * rng.random(), 5000 + 3000 * rng.random()) if rng.random() < TV_FULL else (200, 5000)}
 
@@ -174,16 +183,36 @@ def build(pool, plans, L, dev, gen):
     fr = torch.fft.rfftfreq(L, 1 / SR, device=dev)
     tvb = [b for b, p in enumerate(plans) if p['tv']]
     if tvb:  # a TV: a small speaker's band in a room, 3-12 dB under the people
-        ks = [pool.tvi[plans[b]['tv_k']] for b in tvb]
-        v, lens = gather_runs(pool.tv, [k[0] for k in ks], [min(k[1], L) for k in ks], dev)
         s = torch.zeros(len(tvb) * L, device=dev)
-        dst, _ = gather_runs(torch.arange(len(tvb) * L, device=dev), [j * L for j in range(len(tvb))], lens.tolist(), dev)
-        s[dst] = v.float() / 32768.0
-        lo = torch.tensor([plans[b]['tv_band'][0] for b in tvb], device=dev)[:, None]
-        hi = torch.tensor([plans[b]['tv_band'][1] for b in tvb], device=dev)[:, None]
-        s = torch.fft.irfft(torch.fft.rfft(s.view(len(tvb), L)) * ((fr > lo) & (fr < hi)), L)
+        own = [j for j, b in enumerate(tvb) if not plans[b]['tv_recs']]
+        if own:  # the pack's TV recordings
+            ks = [pool.tvi[plans[tvb[j]]['tv_k']] for j in own]
+            v, lens = gather_runs(pool.tv, [k[0] for k in ks], [min(k[1], L) for k in ks], dev)
+            dst, _ = gather_runs(torch.arange(len(tvb) * L, device=dev), [j * L for j in own], lens.tolist(), dev)
+            s[dst] = v.float() / 32768.0
+        ss, sd, sl = [], [], []
+        for j, b in enumerate(tvb):
+            t = 0
+            for i in plans[b]['tv_recs']:
+                n = min(int(pool.idx[i, 1]), L - t)
+                if n > 0: ss.append(int(pool.idx[i, 0])); sd.append(j * L + t); sl.append(n); t += n
+        if ss:
+            v, lens = gather_runs(pool.audio, ss, sl, dev)
+            dst, _ = gather_runs(torch.arange(len(tvb) * L, device=dev), sd, lens.tolist(), dev)
+            s[dst] = v.float() / 32768.0
+        if TV_REAL:  # gentle slopes of a small speaker (first or second order), one TV in five untouched
+            lo = torch.tensor([plans[b]['tv_lo'] for b in tvb], device=dev)[:, None]; hi = torch.tensor([plans[b]['tv_hi'] for b in tvb], device=dev)[:, None]
+            k = torch.tensor([plans[b]['tv_ord'][0] for b in tvb], device=dev)[:, None]; m = torch.tensor([plans[b]['tv_ord'][1] for b in tvb], device=dev)[:, None]
+            x = (fr.clamp_min(1.0)[None] / lo) ** k
+            h = x / torch.sqrt(1 + x * x) / torch.sqrt(1 + (fr[None] / hi) ** (2 * m))
+            flat_tv = torch.tensor([plans[b]['tv_flat'] for b in tvb], device=dev)[:, None]
+            s = torch.fft.irfft(torch.fft.rfft(s.view(len(tvb), L)) * torch.where(flat_tv, torch.ones_like(h), h), L)
+        else:
+            lo = torch.tensor([plans[b]['tv_band'][0] for b in tvb], device=dev)[:, None]
+            hi = torch.tensor([plans[b]['tv_band'][1] for b in tvb], device=dev)[:, None]
+            s = torch.fft.irfft(torch.fft.rfft(s.view(len(tvb), L)) * ((fr > lo) & (fr < hi)), L)
         s = fftconv(s, rooms(len(tvb), dev, gen))
-        db = torch.tensor([plans[b]['tv_db'] for b in tvb], device=dev)
+        db = torch.tensor([plans[b].get('tv_db_real', plans[b]['tv_db']) for b in tvb], device=dev)
         idx = torch.tensor(tvb, device=dev)
         y[idx] += s / s.pow(2).mean(1, keepdim=True).sqrt().clamp_min(1e-6) * (level[idx] * 10 ** (-db / 20))[:, None]
     nb = [b for b, p in enumerate(plans) if p['snr'] is not None]
@@ -230,10 +259,10 @@ def main():
     ap.add_argument('--seconds', type=float, default=6.0); ap.add_argument('--lr', type=float, default=1e-3)
     ap.add_argument('--dim', type=int, default=256); ap.add_argument('--arch', default='gru'); ap.add_argument('--steps', type=int, default=0)
     ap.add_argument('--tv-p', type=float, default=0.1); ap.add_argument('--tv-kinds', type=int, default=1)
-    ap.add_argument('--tv-full', type=float, default=0.0)
+    ap.add_argument('--tv-full', type=float, default=0.0); ap.add_argument('--tv-real', type=int, default=0)
     args = ap.parse_args()
-    global TV_P, TV_FULL
-    TV_P, TV_FULL = args.tv_p, args.tv_full; KINDS.extend(['tv'] * (args.tv_kinds - 1))  # more scenes with a TV that is not a person
+    global TV_P, TV_FULL, TV_REAL
+    TV_P, TV_FULL, TV_REAL = args.tv_p, args.tv_full, args.tv_real; KINDS.extend(['tv'] * (args.tv_kinds - 1))  # more scenes with a TV that is not a person
     ddp = 'RANK' in os.environ
     if ddp:
         dist.init_process_group('nccl'); rank = dist.get_rank(); world = dist.get_world_size()

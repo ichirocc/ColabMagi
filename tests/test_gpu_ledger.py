@@ -33,3 +33,24 @@ def test_running_reservation_counts_until_released():
     assert L._active(doc['entries'][0], now)
     can_t, _ = L.allowance(doc, 'translation', now)
     assert can_t == 12.0
+
+
+def _fake(monkeypatch, entries):
+    doc = {'policy': L.DEFAULT_POLICY, 'entries': entries}
+    monkeypatch.setattr(L, '_ensure_branch', lambda: None)
+    monkeypatch.setattr(L, 'load', lambda: (doc, 'sha'))
+    monkeypatch.setattr(L, 'save', lambda d, s, m: True)
+    monkeypatch.setattr(L, 'kaggle_remaining', lambda: None)
+    return doc
+
+
+def test_same_owner_other_kernel_can_reserve_beside_running_one(monkeypatch):
+    start = dt.datetime.now(UTC).isoformat()
+    exp = (dt.datetime.now(UTC) + dt.timedelta(hours=4)).isoformat()
+    run = {'owner': 'asr', 'run': '1', 'kernel': 'u/magi-gpu-share', 'hours': 3.7, 'used': None, 'start': start, 'expires': exp}
+    _fake(monkeypatch, [dict(run)])
+    assert L.reserve('asr', 3.0, '2', 'u/magi-asr-ne-gpu') == 0
+    _fake(monkeypatch, [dict(run)])
+    assert L.reserve('asr', 3.0, '3', 'u/magi-gpu-share') == L.EXIT_DUP  # 同じ kernel の二重起動は止める
+    _fake(monkeypatch, [dict(run)])
+    assert L.reserve('asr', 3.0, '4') == L.EXIT_DUP  # kernel 名の無い予約は従来どおり 1 つまで

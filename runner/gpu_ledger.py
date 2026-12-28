@@ -158,7 +158,8 @@ def reserve(owner: str, hours: float, run: str, kernel: str = '', min_hours: flo
         doc, sha = load()
         doc.setdefault('policy', DEFAULT_POLICY)
         doc.setdefault('entries', [])
-        dup = [e for e in doc['entries'] if e['owner'] == owner and _active(e, now) and e.get('run') != run]
+        dup = [e for e in doc['entries'] if e['owner'] == owner and _active(e, now) and e.get('run') != run
+               and (not kernel or not e.get('kernel') or e.get('kernel') == kernel)]
         if dup:
             print(f'⛔ {owner} には実行中の予約があります（run {dup[0].get("run")}、期限 {dup[0]["expires"]}）。二重起動しません')
             return EXIT_DUP

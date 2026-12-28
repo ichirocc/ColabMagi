@@ -1,0 +1,21 @@
+# ベトナム語の学習の結果（result.json。数字だけ）を、Kaggle のノートブックの出力と、Colab で並べた組の置き場から読む
+name: ベトナム語の学習の結果を読む
+on:
+  push:
+    branches: ['claude/project-thread-1ko3rt']
+    paths: ['.github/workflows/asr-vi-results.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+      KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+    steps:
+      - run: |
+          pip install -q kaggle six
+          kaggle kernels output "$KAGGLE_USERNAME/magi-asr-vi-gpu" -p k -o --file-pattern 'result\.json$' > /dev/null && echo "KAGGLE $(cat k/result.json)"
+          for s in vi-v3-half; do kaggle datasets download "$KAGGLE_USERNAME/magi-asr-vi-trained-$s" -f result.json -p c_$s -q && (cd c_$s; [ -f result.json ] || unzip -oq *.zip); echo "COLAB $s $(cat c_$s/result.json)"; done
+          kaggle datasets files "$KAGGLE_USERNAME/magi-asr-vi-trained-vi-v3-half" || true

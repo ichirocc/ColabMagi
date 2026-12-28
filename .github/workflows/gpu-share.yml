@@ -58,7 +58,10 @@ jobs:
           # 公開リポジトリなので、ログには終了コードと時間（share.json）だけを出す。記録と出力は案ごとに暗号化して渡す
           cat out/share.json 2>/dev/null || echo 'share.json がまだありません'
           mkdir -p enc
-          for d in out/*/; do [ -d "$d" ] && python asr/handoff.py pack "$d" "enc/$(basename "$d").bin" --pub asr/HANDOFF_PUB.pem; done
+          for d in out/*/; do
+            [ -d "$d" ] || continue; n=$(basename "$d"); P=asr/HANDOFF_PUB.pem; [ -f "/tmp/pub_$n.pem" ] && P="/tmp/pub_$n.pem"
+            python asr/handoff.py pack "$d" "enc/$n.bin" --pub "$P"
+          done
           cp out/share.json enc/ 2>/dev/null || true
           if [ "$(head -1 share/RUN | cut -d' ' -f1)" != read ] && [ -f out/share.json ]; then
             U=$(python -c "import json;r=json.load(open('out/share.json'));print(round(max(v['start_h']+v['hours'] for v in r.values())+0.1,2))")

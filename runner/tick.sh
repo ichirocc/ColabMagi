@@ -1,5 +1,5 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# magi-phone-runner: 2
+# magi-phone-runner: 3
 # スマホ（Termux）で、署名つきの仕事を 1 つ取りに行って回す。Android の予約（termux-job-scheduler）が 15 分ごとに起こす。
 # 仕事 = ColabMagi の仕事の枝 の jobs/<id>.sh と、その ed25519 署名 jobs/<id>.sh.sig。署名が合わないものは動かさない。
 # 結果 = 出力とログを age で暗号にして、非公開リポジトリ magi-phone-results の main の results/<id>.age へ。秘密鍵はスマホに置かない。
@@ -12,10 +12,16 @@ MIN_PCT=${MAGI_PHONE_MIN_PCT:-50}  # 電池の残り（%）がこれ未満なら
 mkdir -p "$H/done" "$H/work"
 if [ "${1:-}" = stop ]; then        # ラッパーアプリから：動いている仕事を止める（やり直しは次の回）
   echo "${2:-止める指示}" > "$H/stopreason"
-  [ -s "$H/running" ] && { kill -TERM -- -"$(cat "$H/running")" 2>/dev/null; sleep 5; kill -KILL -- -"$(cat "$H/running")" 2>/dev/null; }
+  if [ -s "$H/running" ]; then read -r p _ < "$H/running"; kill -TERM -- -"$p" 2>/dev/null; sleep 5; kill -KILL -- -"$p" 2>/dev/null; fi
   echo "止めた"; exit 0
 fi
 if [ "${1:-}" = status ]; then tail -n "${2:-5}" "$H/tick.log" 2>/dev/null; exit 0; fi
+if [ "${1:-}" = state ]; then                 # ラッパーアプリの表示用：「回している ID 分」か「待っている」と、仕組みの版
+  if [ -s "$H/running" ] && read -r p i t < "$H/running" && kill -0 "$p" 2>/dev/null; then
+    echo "running $i $(( ($(date +%s) - t) / 60 ))"; else echo idle; fi
+  sed -n 's/^# magi-phone-runner: //p' "$0" | head -n 1; exit 0
+fi
+[ -z "${1:-}" ] || { echo "知らない指示: $1"; exit 2; }   # 仕事を回すのは引数なしのときだけ
 command -v flock >/dev/null && command -v setsid >/dev/null || pkg install -y util-linux < /dev/null > /dev/null 2>&1
 exec 9>"$H/lock"
 flock -n 9 || { echo "前の回がまだ動いている"; exit 0; }
@@ -62,7 +68,7 @@ for s in $(ls "$J"/jobs/*.sh 2>/dev/null | sort); do
   termux-wake-lock 2>/dev/null
   start=$(date +%s)
   ( cd "$W" && OUT="$W/out" exec setsid nice -n 10 bash job.sh ) > "$W/out/job.log" 2>&1 &
-  pid=$!; stop=""; echo $pid > "$H/running"; rm -f "$H/stopreason"
+  pid=$!; stop=""; echo "$pid $id $start" > "$H/running"; rm -f "$H/stopreason"
   while kill -0 $pid 2>/dev/null; do
     sleep 20
     why=$(ok_to_run) || { stop="$why"; kill -TERM -- -$pid 2>/dev/null; sleep 5; kill -KILL -- -$pid 2>/dev/null; break; }

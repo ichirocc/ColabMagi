@@ -5,6 +5,7 @@
   python -m asr.web_vi report c*.json x*.json
   python -m asr.web_vi confirm --shard 0/4 --out z0 --new DIR    v3 の確かめ（下の決まり。DIR = 書き出した新しいモデル）
   python -m asr.web_vi cut --shard 0/8 --out y0                 学習の材料を切り出す（下の決まり。音と文は Kaggle の非公開データセットへ）
+  python -m asr.web_vi pieces --shard 0/4 --out p0 --new DIR     cut の学ぶ文から 1〜3 語の切れ端を作る（DIR = magi-asr-vi-yodas、下の決まり）
 
 なぜ: 12-27 の追加学習は人が書き起こした医療の会話（VietMed、9.8 時間）だけで、ふだんの会話の正解文が足りない。人が付けた字幕なら量がある。
 ただし字幕は、別の言葉への訳、要約、時刻のずれ、歌のことがある。考え方と線は asr/web_ne.py と同じ（モデルの答えに近い字幕は声と合う、動画ごとの
@@ -15,6 +16,10 @@
 CUT_STEP 塊に 1 つ（hear と重ならない位置）から、動画ごとに CHECK 本をモデルに聞かせ、食い違いの真ん中の値が VIDEO_OK 未満の動画だけを、まるごと使う。
 1 本ずつの食い違いでは選ばない（モデルが間違える声ほど捨てることになるため）。1 本の動画から KEEP 本まで、始めから終わりまで均等に。
 動画の 1/20（crc32 で決める）は学ばずに、ふだんの会話の試験に回す（字幕が正解なので、合否には使わず、目安にだけ使う）。
+
+切れ端の決まり（12-28、v3 が 1 語の返事に何も書かないことが多い＝asr/vi_short.py で 77 本中 23 本、のため）: cut の学ぶ動画の文（held でないもの）
+だけを公開中の v3 に聞かせ、字幕とまったく同じに書けた 4 語以上の文を、語の始まりの時刻で 1〜3 語に切り、前後に 0.25 秒の無音を足す。1 文から 1 本。
+試験の動画（held）と FLEURS（asr/vi_short.py の試験）からは作らない。
 """
 from __future__ import annotations
 
@@ -36,7 +41,8 @@ from asr.ne_real import distance
 from asr.web_ne import VIDEO, curl, times
 
 BASE, API = (f'https://huggingface.co/{a}datasets/espnet/yodas2/{b}/main/data/vi000{c}' for a, b, c in (('', 'resolve', ''), ('api/', 'tree', '/text')))
-MODEL = 'https://github.com/ichirocc/ColabMagi/releases/download/vietasr-v2/VietASR_v2.zip'      # いまアプリに入っているモデル
+MODEL = 'https://github.com/ichirocc/ColabMagi/releases/download/vietasr-v2/VietASR_v2.zip'      # 材料を選んだときのモデル（v2）
+MODEL_V3 = 'https://github.com/ichirocc/ColabMagi/releases/download/vietasr-v3/VietASR_v3.zip'   # いまアプリに入っているモデル
 SR, PER, NEAR, STEP = 16000, 6, 0.3, 16     # 1 本の動画から測る数、1 文として合う線、聞く塊の間隔
 CUT_STEP, CHECK, VIDEO_OK, KEEP, HELD = 4, 6, 0.3, 40, 20
 VI = set('àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ')
@@ -105,9 +111,9 @@ def fetch(shard: int, of: int):
         p.wait()
 
 
-def model():
+def model(url: str = MODEL):
     import sherpa_onnx
-    zipfile.ZipFile(io.BytesIO(curl(MODEL))).extractall('vi_model')
+    zipfile.ZipFile(io.BytesIO(curl(url))).extractall('vi_model')
     f = [f'vi_model/VietASR/VietASR_{x}' for x in ('encoder.int8.onnx', 'decoder.int8.onnx', 'joiner.int8.onnx', 'tokens.txt')]
     return sherpa_onnx.OfflineRecognizer.from_transducer(encoder=f[0], decoder=f[1], joiner=f[2], tokens=f[3], num_threads=4, decoding_method='greedy_search')
 
@@ -174,6 +180,50 @@ def cut(shard: int, of: int, out: str) -> None:
     learn = [x for x in rows if not x['held']]
     print(f'動画 {seen["動画"]} 本のうち {seen["使う動画"]} 本を使う。学ぶ {len(learn)} 本 {sum(x["n"] for x in learn) / SR / 3600:.1f} 時間'
           f'（3 語まで {sum(len(x["text"].split()) <= 3 for x in learn)} 本）、試験 {len(rows) - len(learn)} 本')
+
+
+def pieces(shard: int, of: int, out: str, src: str) -> None:
+    """上の切れ端の決まりで {out}/audio.npy と {out}/rows.json（cut と同じ形、piece = True）を書く。src = magi-asr-vi-yodas を置いた場所。"""
+    import glob
+    import os
+    import random
+    r, g, audio, rows, seen, pos = model(MODEL_V3), random.Random(11 + shard), [], [], collections.Counter(), 0
+    os.makedirs(out, exist_ok=True)
+    pad = np.zeros(SR // 4, np.int16)
+    k = 0
+    for f in sorted(glob.glob(f'{src}/rows_*.json')):
+        a = np.load(f.replace('rows_', 'audio_').replace('.json', '.npy'), mmap_mode='r')
+        for row in json.load(open(f, encoding='utf-8')):
+            k += 1
+            if row['held'] or k % of != shard:
+                continue
+            seen['文'] += 1
+            x = np.asarray(a[row['at']:row['at'] + row['n']])
+            ref = vi_text.norm(row['text']).split()
+            s = r.create_stream()
+            s.accept_waveform(SR, np.concatenate([x.astype(np.float32) / 32768, np.zeros(SR // 2, np.float32)]))
+            r.decode_stream(s)
+            if len(ref) < 4 or vi_text.norm(s.result.text).split() != ref:
+                continue
+            starts = [t for tok, t in zip(s.result.tokens, s.result.timestamps) if tok.startswith((' ', '▁'))]
+            said = s.result.text.lower().split()                          # 文はモデルの書き方のまま（norm は声調の位置を動かすため）
+            if len(starts) != len(ref) or len(said) != len(ref):
+                seen['時刻が合わない'] += 1
+                continue
+            n = 1 + seen['切れ端'] % 3
+            i = g.randrange(1, len(ref) - n)
+            lo, hi = int((starts[i] - .05) * SR), int((starts[i + n] - .02) * SR)
+            if hi - lo < SR // 10:
+                continue
+            y = np.concatenate([pad, x[lo:hi], pad])
+            audio.append(y)
+            rows.append({'text': ' '.join(said[i:i + n]), 'at': pos, 'n': len(y), 'video': row['video'], 'held': False, 'piece': True})
+            pos += len(y)
+            seen['切れ端'] += 1
+            seen[f'{n} 語'] += 1
+    np.save(f'{out}/audio.npy', np.concatenate(audio) if audio else np.zeros(0, np.int16))
+    json.dump(rows, open(f'{out}/rows.json', 'w'), ensure_ascii=False)
+    print('切れ端', dict(seen), f'{pos / SR / 3600:.2f} 時間')
 
 
 def confirm(shard: int, of: int, out: str, new: str) -> None:
@@ -256,7 +306,7 @@ def report(files: list[str]) -> None:
 
 if __name__ == '__main__':
     ap = argparse.ArgumentParser()
-    ap.add_argument('what', choices=['count', 'hear', 'cut', 'confirm', 'report', 'confirm_report'])
+    ap.add_argument('what', choices=['count', 'hear', 'cut', 'pieces', 'confirm', 'report', 'confirm_report'])
     ap.add_argument('--new', default='')
     ap.add_argument('files', nargs='*')
     ap.add_argument('--shard', default='0/1')
@@ -264,7 +314,7 @@ if __name__ == '__main__':
     a = ap.parse_args()
     if a.what in ('report', 'confirm_report'):
         (report if a.what == 'report' else confirm_report)(a.files)
-    elif a.what == 'confirm':
-        confirm(*map(int, a.shard.split('/')), a.out, a.new)
+    elif a.what in ('confirm', 'pieces'):
+        (confirm if a.what == 'confirm' else pieces)(*map(int, a.shard.split('/')), a.out, a.new)
     else:
         {'count': count, 'hear': hear, 'cut': cut}[a.what](*map(int, a.shard.split('/')), a.out)

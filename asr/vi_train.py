@@ -20,6 +20,11 @@ v3 の合格の決まり（12-28、学ぶ前に決めた。公開中の v2 が�
 方言かふだんの会話（YODAS の学ばない動画）の誤りが v2 より確かに減り（95% の幅が 0 より下）、声の無い音に書く数が v2 より増えず、数のつづりのくずれの増えが 3 か所まで。
 混ぜる割合は、学ばない話し手・FLEURS の dev・YODAS の学ばない動画の半分の誤りの平均で決める。このあと書き出したファイルで、1〜2 語の返事と日本語との聞き分けを
 GitHub で測り、v2 より悪ければ入れない（asr-vi-next.yml）。
+
+v4 の決まり（12-28、学ぶ前に決めた。--pieces で 1〜3 語の切れ端 magi-asr-vi-short を足し、--prev に v3 の重みを置いたとき）: 比べる相手は v3。
+ねらいは短い返事なので、ここでは悪くならないことだけを見る: 医療の会話・読み上げ・方言・ふだんの会話の誤りの増えがどれも 0.3 ポイントまで、
+声の無い音に書く数が v3 より増えず、数のつづりのくずれの増えが 3 か所まで。良くなったかは書き出したファイルで asr/vi_short.py が決める
+（1 語で何も書かない数が v3 より 6 本以上減り、1〜3 語の正しさが下がらない）。
 """
 from __future__ import annotations
 
@@ -56,6 +61,7 @@ WRONG = ('wrong', 'marks', 'tone', 'missing', 'extra')
 EPOCHS, LR, BATCH_S, LONGEST = 6, .002, 240, 20
 LIMIT = 0.3                                                             # 読み上げと方言の、誤りの増えの上限（ポイント）
 YODAS, V2 = 'magi-asr-vi-yodas', 'magi-asr-vi-v2'                     # Kaggle の非公開データセット。ない（v2 まで）ときは使わない
+SHORT, V3 = 'magi-asr-vi-short', 'magi-asr-vi-trained-vi-v3-half'       # 1〜3 語の切れ端（asr/web_vi.py pieces）、v3 の重み（v4 で比べる相手）
 YODAS_HOURS, TALK = 20, 600                                             # YODAS から学ぶ時間、ふだんの会話の試験の本数（割合を決める分も同じ数）
 
 
@@ -123,7 +129,7 @@ def fleurs(part: str, work: str, limit: int) -> list[tuple[np.ndarray, str]]:
     return out
 
 
-def material(work: str, short: bool, yodas_hours: float = YODAS_HOURS) -> dict[str, list]:
+def material(work: str, short: bool, yodas_hours: float = YODAS_HOURS, pieces: int = 0) -> dict[str, list]:
     """{組: [(音, 文)]}。learn と、割合を決める pick_*、合否を決める test_*。"""
     from asr import augment
     n = 24 if short else 10**9
@@ -160,6 +166,13 @@ def material(work: str, short: bool, yodas_hours: float = YODAS_HOURS) -> dict[s
         half = [[x for x in held if zlib.crc32((x[1]['video'] + '/half').encode()) % 2 == h] for h in (0, 1)]      # 試験に回す動画も crc32 % 20 == 0 で選んだので、別の鍵で分ける
         d['pick_talk'] = [take(a, r) for a, r in half[0][:min(n, TALK)]]
         d['test_talk'] = [take(a, r) for a, r in half[1][:min(n, TALK)]]
+    if pieces and (y := attached(SHORT, 'rows_0.json')):
+        got, g = [], random.Random(8)
+        for f in sorted(glob.glob(y + '/rows_*.json')):
+            a = np.load(f.replace('rows_', 'audio_').replace('.json', '.npy'), mmap_mode='r')
+            got += [(np.asarray(a[r['at']:r['at'] + r['n']], np.float32) / 32768, r['text']) for r in json.load(open(f, encoding='utf-8')) if not r['held']]
+        g.shuffle(got)
+        d['learn'] += got[:min(n, pieces)]
     rng = np.random.default_rng(99)
     d['test_silence'] = [(augment.silence_chunk(rng), '') for _ in range(min(n, 300))]
     return {k: [(x, t) for x, t in v if .3 * SR < len(x) < (LONGEST if k == 'learn' else 29) * SR] for k, v in d.items()}
@@ -350,6 +363,10 @@ def spread(a: list, b: list) -> list[float]:
 
 def judge(r: dict) -> list[str]:
     """通らない理由。空なら合格。v2 と比べた数があれば、v3 の決まり（説明の先頭）。"""
+    if r.get('prev') == V3 and 'v2' in r['care']:
+        bad = [f'{k} の誤りが v3 より増えた' for k in ('care', 'read', 'dialect', 'talk') if k in r and r[k]['new'] - r[k]['v2'] > LIMIT]
+        bad += ['数のつづりのくずれが増えた'] if r['spelt']['new'] > r['spelt']['v2'] + 3 else []
+        return bad + (['声の無い音に書く数が v3 より増えた'] if r['silence']['new'] > r['silence']['v2'] else [])
     if 'v2' in r['care']:
         bad = [f'{k} の誤りが v2 より増えた' for k in ('care', 'read', 'dialect') if r[k]['new'] - r[k]['v2'] > LIMIT]
         bad += [] if any(k in r and r[k]['spread_v2'][1] < 0 for k in ('dialect', 'talk')) else ['方言もふだんの会話も、v2 より確かには減っていない']
@@ -361,13 +378,13 @@ def judge(r: dict) -> list[str]:
     return bad + (['声の無い音に書く数が増えた'] if r['silence']['new'] > r['silence']['old'] else [])
 
 
-def run(work: str, out: str, short: bool, until: float = 0., yodas_hours: float = YODAS_HOURS) -> None:
+def run(work: str, out: str, short: bool, until: float = 0., yodas_hours: float = YODAS_HOURS, pieces: int = 0, prev: str = V2) -> None:
     import torch
     from concurrent.futures import ThreadPoolExecutor
     os.makedirs(work, exist_ok=True)
     os.makedirs(out, exist_ok=True)
     t0, dev = time.time(), 'cuda' if torch.cuda.is_available() else 'cpu'
-    d = material(work, short, yodas_hours)
+    d = material(work, short, yodas_hours, pieces)
     print({k: (len(v), round(sum(len(x) for x, _ in v) / SR / 3600, 2)) for k, v in d.items()}, round(time.time() - t0), '秒', flush=True)
     model, recipe = build(work)
     model.to(dev)
@@ -377,7 +394,7 @@ def run(work: str, out: str, short: bool, until: float = 0., yodas_hours: float 
     # 2 枚目の GPU（Kaggle T4×2）: 学習に関係しない測定（元のモデル・v2）を学習と同時に、割合選びを半分ずつ。数は 1 枚のときと同じ
     dev2 = os.environ.get('VI_DEV2') or ('cuda:1' if dev == 'cuda' and torch.cuda.device_count() > 1 else '')
     model2 = copy.deepcopy(model).to(dev2) if dev2 else None
-    v2dir = attached(V2, 'new.pt')                                      # 公開中の v2 で聞く（比べる相手）
+    v2dir = attached(prev, 'new.pt')                                    # 公開中の前の版（v2、v4 では v3）で聞く（比べる相手）
 
     def measure_old(m, md) -> tuple[dict, dict]:
         base = {k: hear(m, v, tokens, md) for k, v in d.items() if k != 'learn'}
@@ -430,6 +447,7 @@ def run(work: str, out: str, short: bool, until: float = 0., yodas_hours: float 
     if v2:
         res['silence']['v2'] = sum(bool(h) for h in v2['silence'])
         res['spelt']['v2'] = spelt[2]
+    res.update(prev=prev, pieces=pieces)
     res.update(bad=judge(res), elapsed_h=round((time.time() - t0) / 3600, 2), short=short)
     json.dump(res, open(out + '/result.json', 'w'), ensure_ascii=False)
     print('RESULT', json.dumps(res, ensure_ascii=False), flush=True)
@@ -494,12 +512,14 @@ if __name__ == '__main__':
     p2.add_argument('--short', action='store_true')
     p2.add_argument('--until', type=float, default=0., help='学習を終える時刻（UNIX 時刻。0 = 決めない）')
     p2.add_argument('--yodas-hours', type=float, default=YODAS_HOURS, help='YODAS から学ぶ時間（Colab で別の組を並べるとき）')
+    p2.add_argument('--pieces', type=int, default=0, help='1〜3 語の切れ端を学ぶ本数（v4 から）')
+    p2.add_argument('--prev', default=V2, help='比べる相手の重みのデータセット（v4 は magi-asr-vi-trained-vi-v3-half）')
     p3 = sub.add_parser('show')
     p3.add_argument('out')
     a = ap.parse_args()
     if a.cmd == 'kernel':
         kernel(a.dir, a.sha, a.short)
     elif a.cmd == 'run':
-        run(a.work, a.out, a.short, a.until, a.yodas_hours)
+        run(a.work, a.out, a.short, a.until, a.yodas_hours, a.pieces, a.prev)
     else:
         sys.exit(show(a.out))

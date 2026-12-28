@@ -22,5 +22,6 @@
   "newq": 100000
  },
  "run": "nn-1",
- "metricx": false
+ "metricx": false,
+ "retry": 2
 }

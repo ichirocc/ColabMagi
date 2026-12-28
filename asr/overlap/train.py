@@ -121,23 +121,44 @@ def fftconv(x, h):
     return torch.fft.irfft(torch.fft.rfft(x, n) * torch.fft.rfft(h, n), n)[..., :x.shape[-1]]
 
 
+def gather_runs(src, starts, lengths, dev):
+    """the runs src[starts[i] : starts[i] + lengths[i]] one after another, by one gather on the device"""
+    lengths = torch.as_tensor(lengths, device=dev, dtype=torch.long)
+    starts = torch.as_tensor(starts, device=dev, dtype=torch.long)
+    if lengths.numel() == 0 or int(lengths.sum()) == 0:
+        return torch.zeros(0, device=dev, dtype=src.dtype), lengths
+    first = torch.cumsum(lengths, 0) - lengths
+    pos = torch.arange(int(lengths.sum()), device=dev) - torch.repeat_interleave(first, lengths)
+    return src[torch.repeat_interleave(starts, lengths) + pos], lengths
+
+
 def build(pool, plans, L, dev, gen):
+    """the batch of scenes: every recording is cut and placed by one gather and one scatter on the device"""
     B = len(plans); Fr = L // HOP20
-    tr = torch.zeros(B, SLOTS, L, device=dev)
-    act = torch.zeros(B, SLOTS, Fr, device=dev)
+    xs, xd, xl, fs, fd, fl = [], [], [], [], [], []  # audio: source start, target start, length; the same for 20 ms frames
     for b, p in enumerate(plans):
         for t, i, a, e, at in p['segs']:
             st, ln, _, _, _, so = pool.idx[i]
-            x = pool.audio[st + a * HOP20: st + min(e * HOP20, ln)].float() / 32768.0
-            sp = pool.speech[so + a: so + e].float()
+            n = min(e * HOP20, ln) - a * HOP20
             at -= p['shift']
-            lo = max(0, -at); hi = min(len(x), L - at)
+            lo = max(0, -at); hi = min(n, L - at)
             if hi > lo:
-                tr[b, t, at + lo: at + hi] += x[lo:hi]
+                xs.append(st + a * HOP20 + lo); xd.append((b * SLOTS + t) * L + at + lo); xl.append(hi - lo)
             f0 = at // HOP20
-            flo = max(0, -f0); fhi = min(len(sp), Fr - f0)
+            flo = max(0, -f0); fhi = min(e - a, Fr - f0)
             if fhi > flo:
-                act[b, t, f0 + flo: f0 + fhi] = torch.maximum(act[b, t, f0 + flo: f0 + fhi], sp[flo:fhi])
+                fs.append(so + a + flo); fd.append((b * SLOTS + t) * Fr + f0 + flo); fl.append(fhi - flo)
+    tr = torch.zeros(B * SLOTS * L, device=dev)
+    v, lens = gather_runs(pool.audio, xs, xl, dev)
+    if v.numel():
+        dst, _ = gather_runs(torch.arange(B * SLOTS * L, device=dev), xd, xl, dev)
+        tr.index_add_(0, dst, v.float() / 32768.0)
+    act = torch.zeros(B * SLOTS * Fr, device=dev)
+    v, _ = gather_runs(pool.speech, fs, fl, dev)
+    if v.numel():
+        dst, _ = gather_runs(torch.arange(B * SLOTS * Fr, device=dev), fd, fl, dev)
+        act.index_put_((dst,), v.float(), accumulate=True)
+    act = act.clamp(max=1.0).view(B, SLOTS, Fr)
     # rooms on half of the tracks, levels -6..0 dB around a common level
     flat = tr.view(B * SLOTS, L)
     wet = torch.rand(B * SLOTS, device=dev, generator=gen) < 0.5
@@ -146,21 +167,28 @@ def build(pool, plans, L, dev, gen):
     r = flat.pow(2).mean(1).sqrt().clamp_min(1e-5)
     g = 0.05 / r * 10 ** (-(torch.rand(B * SLOTS, device=dev, generator=gen) * 6) / 20)
     y = (flat * g[:, None]).view(B, SLOTS, L).sum(1)
-    for b, p in enumerate(plans):
-        if p['tv']:
-            k = pool.tvi[p['tv_k']]
-            s = pool.tv[k[0]: k[0] + min(k[1], L)].float() / 32768.0
-            s = F.pad(s, (0, L - len(s)))
-            S = torch.fft.rfft(s); fr = torch.fft.rfftfreq(L, 1 / SR, device=dev)
-            s = torch.fft.irfft(S * ((fr > 200) & (fr < 5000)), L)
-            s = fftconv(s[None], rooms(1, dev, gen))[0]
-            lvl = y[b].pow(2).mean().sqrt().clamp_min(1e-4) * 10 ** (-p['tv_db'] / 20)
-            y[b] += s / s.pow(2).mean().sqrt().clamp_min(1e-6) * lvl
-        if p['snr'] is not None:
-            w = torch.randn(L, device=dev, generator=gen)
-            fr = torch.fft.rfftfreq(L, 1 / SR, device=dev).clamp_min(20)
-            n = torch.fft.irfft(torch.fft.rfft(w) / fr.pow(p['color']), L)
-            y[b] += n / n.pow(2).mean().sqrt() * y[b].pow(2).mean().sqrt() / 10 ** (p['snr'] / 20)
+    level = y.pow(2).mean(1).sqrt().clamp_min(1e-4)
+    fr = torch.fft.rfftfreq(L, 1 / SR, device=dev)
+    tvb = [b for b, p in enumerate(plans) if p['tv']]
+    if tvb:  # a TV: a small speaker's band in a room, 3-12 dB under the people
+        ks = [pool.tvi[plans[b]['tv_k']] for b in tvb]
+        v, lens = gather_runs(pool.tv, [k[0] for k in ks], [min(k[1], L) for k in ks], dev)
+        s = torch.zeros(len(tvb) * L, device=dev)
+        dst, _ = gather_runs(torch.arange(len(tvb) * L, device=dev), [j * L for j in range(len(tvb))], lens.tolist(), dev)
+        s[dst] = v.float() / 32768.0
+        s = torch.fft.irfft(torch.fft.rfft(s.view(len(tvb), L)) * ((fr > 200) & (fr < 5000)), L)
+        s = fftconv(s, rooms(len(tvb), dev, gen))
+        db = torch.tensor([plans[b]['tv_db'] for b in tvb], device=dev)
+        idx = torch.tensor(tvb, device=dev)
+        y[idx] += s / s.pow(2).mean(1, keepdim=True).sqrt().clamp_min(1e-6) * (level[idx] * 10 ** (-db / 20))[:, None]
+    nb = [b for b, p in enumerate(plans) if p['snr'] is not None]
+    if nb:  # noise from white to brown, at the scene's SNR against the people
+        w = torch.randn(len(nb), L, device=dev, generator=gen)
+        color = torch.tensor([plans[b]['color'] for b in nb], device=dev)
+        n = torch.fft.irfft(torch.fft.rfft(w) / fr.clamp_min(20)[None].pow(color[:, None]), L)
+        snr = torch.tensor([plans[b]['snr'] for b in nb], device=dev)
+        idx = torch.tensor(nb, device=dev)
+        y[idx] += n / n.pow(2).mean(1, keepdim=True).sqrt() * (level[idx] / 10 ** (snr / 20))[:, None]
     y = y / y.abs().amax(1, keepdim=True).clamp_min(1.0) * 0.99
     # labels: activity, count, the start of a voice while or soon after another voice
     count = act.sum(1).clamp(max=3).long()

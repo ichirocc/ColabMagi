@@ -64,7 +64,7 @@ jobs:
           done
           cp out/share.json enc/ 2>/dev/null || true
           if [ "$(head -1 share/RUN | cut -d' ' -f1)" != read ] && [ -f out/share.json ]; then
-            U=$(python -c "import json;r=json.load(open('out/share.json'));print(round(max(v['start_h']+v['hours'] for v in r.values())+0.1,2))")
+            U=$(python -c "import json;r=json.load(open('out/share.json'));print(round(max(v['start_h']+v['hours'] for v in r.values() if 'start_h' in v)+0.1,2))")
             python runner/gpu_ledger.py release --owner asr --run "$GITHUB_RUN_ID" --used "$U" || true
           fi
       - uses: actions/upload-artifact@v4

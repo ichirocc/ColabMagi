@@ -73,6 +73,7 @@ def edit(src: str, train: bool) -> str:
     swap("'--out', f'{ADOPTED}/eval.json']", "'--out', f'{ADOPTED}/eval.json', '--limit', '6']")
     swap("start] + extra + count_args + talk_args + more\n", f"start] + extra + count_args + talk_args + more + {short}\n")
     swap("'--prev-out', prev3]", "'--prev-out', prev3, '--limit', '4']")
+    swap("if old3 and old3 != rl_id:", "if old3:")  # 保管場所で済んでいる段も、写しの上で最初から学ぶ（済んだ段は飛ばされ、何も確かめないまま不合格になる）
     swap("    if (status == 'trained' and os.path.exists(f'{STATE}/best.ckpt')", "    if (False and os.path.exists(f'{STATE}/best.ckpt')")
     return src
 

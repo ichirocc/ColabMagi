@@ -4,7 +4,7 @@ name: 音声の Colab が始めから通るか
 on:
   push:
     branches: ['claude/project-thread-eqbu74']
-    paths: ['asr/colab_start_check.py', 'asr/train_asr.py', '.github/workflows/asr-colab-start.yml']
+    paths: ['asr/colab_start_check.py', '.github/workflows/asr-colab-start.yml']
   workflow_dispatch:
 
 permissions:

@@ -17,5 +17,5 @@ jobs:
       - run: |
           pip install -q kaggle six
           kaggle kernels output "$KAGGLE_USERNAME/magi-asr-vi-gpu" -p k -o --file-pattern 'result\.json$' > /dev/null && echo "KAGGLE $(cat k/result.json)"
-          for s in vi-v3-half; do kaggle datasets download "$KAGGLE_USERNAME/magi-asr-vi-trained-$s" -f result.json -p c_$s -q && (cd c_$s; [ -f result.json ] || unzip -oq *.zip); echo "COLAB $s $(cat c_$s/result.json)"; done
+          for s in vi-v3-half vi-v4-p1200 vi-v4-pall; do kaggle datasets download "$KAGGLE_USERNAME/magi-asr-vi-trained-$s" -f result.json -p c_$s -q && (cd c_$s; [ -f result.json ] || unzip -oq *.zip); echo "COLAB $s $(cat c_$s/result.json)"; done
           kaggle datasets files "$KAGGLE_USERNAME/magi-asr-vi-trained-vi-v3-half" || true

@@ -1,0 +1,135 @@
+"""PLaMo（TPU 向けに書き直した形）を Pixel 10 の TPU（Tensor G5）向けに前もってコンパイルする（Colab の CPU 機）。
+
+  python asr/tpu_compile.py run --max-hours 1     # asr/colab_cell.py が条件の program を見て呼ぶ
+
+コンパイラ（Google Tensor SDK ベータ、非公開）は、ご本人の非公開の置き場 magi-private-drop の tensor-sdk から取る（runner/private_drop.py）。
+コンパイルするモデル（本人用の学習を混ぜた重み、非公開）は、非公開のデータセット SRC_SLUG から取る。
+できたもの（G5 向けの .tflite と報告）は、非公開のデータセット OUT_SLUG へ置く。記録（ログ）には、層の数・TPU に載った割合・時間・大きさだけを書き、
+重みもコンパイラの中身も書かない。
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+SRC_SLUG = os.environ.get('TPU_SRC_SLUG', 'magi-tpu-src')
+OUT_SLUG = os.environ.get('TPU_OUT_SLUG', 'magi-tpu-compiled')
+WORK = '/content/tpu_io'
+LITERT = '2.4.1'      # Google の手順書（SDK v2.3、2026-12-03）と同じ版
+MODELS = os.environ.get('TPU_MODELS', 'tiny2/model_quantized.tflite,w8/model_quantized.tflite').split(',')
+FLAGS = json.loads(os.environ.get('TPU_FLAGS', '{"google_tensor_enable_large_model_support": "true"}'))
+
+
+def log(*a) -> None:
+    print(time.strftime('%H:%M:%S'), *a, flush=True)
+
+
+def sh(*a: str, timeout: int = 3600) -> str:
+    r = subprocess.run(a, capture_output=True, text=True, timeout=timeout)
+    if r.returncode:
+        raise RuntimeError(f'{a[0]} {a[1] if len(a) > 1 else ""}: {(r.stdout + r.stderr)[-400:]}')
+    return r.stdout
+
+
+def user() -> str:
+    u = os.environ.get('KAGGLE_USERNAME')
+    if not u:
+        raise SystemExit('KAGGLE_USERNAME がありません')
+    return u
+
+
+def fetch_models(dst: str) -> None:
+    """非公開のデータセットから、分けて置いた model を元に戻して sha256 を確かめる。"""
+    sh('kaggle', 'datasets', 'download', f'{user()}/{SRC_SLUG}', '-p', dst, '--unzip', '-o', '-q', timeout=3600)
+    for d in sorted({os.path.dirname(p) for p in glob.glob(f'{dst}/**/*.part*', recursive=True)}):
+        for base in sorted({p.rsplit('.part', 1)[0] for p in glob.glob(f'{d}/*.part*')}):
+            with open(base, 'wb') as out:
+                for part in sorted(glob.glob(base + '.part*')):
+                    with open(part, 'rb') as f:
+                        shutil.copyfileobj(f, out)
+                    os.remove(part)
+    for s in glob.glob(f'{dst}/**/SHA256SUMS', recursive=True):
+        subprocess.run(['sha256sum', '-c', '--quiet', 'SHA256SUMS'], cwd=os.path.dirname(s), check=True)
+    log('モデル:', ', '.join(f'{os.path.relpath(p, dst)} {os.path.getsize(p) >> 20} MB' for p in glob.glob(f'{dst}/**/*.tflite', recursive=True)))
+
+
+def install(tar: str) -> None:
+    os.environ['GOOGLE_TENSOR_SDK_BETA'] = tar
+    subprocess.run([sys.executable, '-m', 'pip', 'uninstall', '-y', '-q', 'tensorflow', 'ai-edge-litert'], check=False)
+    sh(sys.executable, '-m', 'pip', 'install', '-q', '--force-reinstall', '--no-cache-dir', f'ai-edge-litert-sdk-google-tensor=={LITERT}')
+    sh(sys.executable, '-m', 'pip', 'install', '-q', f'ai-edge-litert=={LITERT}')
+    log('コンパイラを入れました（版', LITERT, '）')
+
+
+def compile_one(src: str, out_dir: str) -> dict:
+    code = f'''
+import json, sys, time
+from ai_edge_litert.aot import aot_compile as aot
+from ai_edge_litert.aot.core import aot_types as t
+from ai_edge_litert.aot.vendors.google_tensor import target as gt
+cfg = t.CompilationConfig(gt.Target(gt.SocModel.TENSOR_G5), **json.loads(sys.argv[3]))
+t0 = time.time()
+r = aot.aot_compile(sys.argv[1], output_dir=sys.argv[2], config=cfg, keep_going=True)
+print('REPORT_BEGIN'); print(r.compilation_report()); print('REPORT_END')
+r.export(sys.argv[2], model_name='plamo')
+print('SECONDS', round(time.time() - t0))
+'''
+    os.makedirs(out_dir, exist_ok=True)
+    r = subprocess.run([sys.executable, '-c', code, src, out_dir, json.dumps(FLAGS)], capture_output=True, text=True, timeout=3 * 3600)
+    text = r.stdout + r.stderr
+    with open(f'{out_dir}/compile_log.txt', 'w', encoding='utf-8') as f:
+        f.write(text)
+    rep = text.split('REPORT_BEGIN', 1)[-1].split('REPORT_END', 1)[0] if 'REPORT_BEGIN' in text else ''
+    outs = {os.path.basename(p): os.path.getsize(p) >> 20 for p in glob.glob(f'{out_dir}/**/*.tflite', recursive=True)}
+    jsons = glob.glob(f'{out_dir}/**/*.json', recursive=True)
+    return {'rc': r.returncode, 'report': rep.strip()[-3000:], 'outputs_mb': outs, 'json': [os.path.basename(j) for j in jsons],
+            'tail': '' if r.returncode == 0 else text[-1500:]}
+
+
+def save(out: str) -> None:
+    json.dump({'title': OUT_SLUG, 'id': f'{user()}/{OUT_SLUG}', 'licenses': [{'name': 'other'}]}, open(f'{out}/dataset-metadata.json', 'w'))
+    try:
+        sh('kaggle', 'datasets', 'version', '-p', out, '-m', 'G5 compile', '-r', 'zip', '-q', timeout=3600)
+    except RuntimeError:
+        sh('kaggle', 'datasets', 'create', '-p', out, '-r', 'zip', '-q', timeout=3600)   # create は、何も付けなければ非公開
+    log('できたものを非公開のデータセット', OUT_SLUG, 'に置きました')
+
+
+def run(max_hours: float) -> int:
+    log('▶️ G5 向けコンパイル')
+    shutil.rmtree(WORK, ignore_errors=True)
+    os.makedirs(f'{WORK}/src')
+    tar = f'{WORK}/litert_plugin_compiler.tar.gz'
+    subprocess.run([sys.executable, f'{ROOT}/runner/private_drop.py', 'get', 'tensor-sdk', tar], check=True)
+    install(tar)
+    fetch_models(f'{WORK}/src')
+    out = f'{WORK}/out'
+    summary = {}
+    for m in MODELS:
+        src = f'{WORK}/src/{m}'
+        if not os.path.exists(src):
+            log('無い:', m)
+            continue
+        log('コンパイル:', m)
+        s = compile_one(src, f'{out}/{os.path.dirname(m) or "model"}')
+        summary[m] = s
+        log(json.dumps(s, ensure_ascii=False, indent=1))
+    json.dump(summary, open(f'{out}/summary.json', 'w'), ensure_ascii=False, indent=1)
+    save(out)
+    return 0 if summary and all(v['rc'] == 0 for v in summary.values()) else 1
+
+
+if __name__ == '__main__':
+    p = argparse.ArgumentParser()
+    p.add_argument('cmd', choices=['run'])
+    p.add_argument('--max-hours', type=float, default=1.0)
+    a = p.parse_args()
+    sys.exit(run(a.max_hours))

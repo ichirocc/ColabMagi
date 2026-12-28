@@ -1,0 +1,35 @@
+name: phone-dummy-lang
+# ベトナム語・ネパール語の中身の無いモデル（phone/make_dummy_lang.py）の速さが、本物と同じかを ARM で確かめる
+on:
+  push:
+    branches: [claude/project-thread-gsdg8a-phone]
+    paths: [.github/workflows/phone-dummy-lang.yml, phone/make_dummy_lang.py]
+  workflow_dispatch:
+jobs:
+  arm:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Models
+        run: |
+          pip install -q --break-system-packages onnx gguf
+          B=https://github.com/ichirocc/ColabMagi/releases/download
+          curl -fsSL -o vi.zip $B/vietasr-v3/VietASR_v3.zip & curl -fsSL -o ne.zip $B/parakeet-ne-v2/Parakeet_ne_v2.zip & wait
+          unzip -q vi.zip -d real && unzip -q ne.zip -d real
+          python3 phone/make_dummy_lang.py real/VietASR real/Parakeet_ne dummy
+      - name: Build
+        run: |
+          git init -q src && cd src && git remote add origin https://github.com/ichirocc/MagiTranslator
+          git sparse-checkout set rtranslator-native magi-text app/src/main/resources/jane
+          git fetch -q --depth 1 --filter=blob:none origin dab037a9fe28f9e83d7a083cbf669fefc4cf3e0e && git checkout -q FETCH_HEAD
+          cd rtranslator-native && cargo build --release --example zipformer_check --example parakeet_bench --example parakeet_memory
+      - name: Compare
+        run: |
+          E=src/rtranslator-native/target/release/examples
+          for i in 1 2 3 4; do echo dummy/5s.f32; echo dummy/10s.f32; done > list.txt
+          for r in 1 2; do for th in 1 4; do
+            for m in real/VietASR dummy/vi; do echo "== $m th=$th"; RTRANSLATOR_THREADS=$th $E/zipformer_check $m list.txt o.tsv VietASR_ 1.5 2>&1 | head -2; done
+            for m in real/Parakeet_ne dummy/ne; do echo "== $m th=$th"; RTRANSLATOR_THREADS=$th ENC_HASH=1 $E/parakeet_bench $m 10 10; done
+          done; done
+          for m in real/Parakeet_ne dummy/ne; do echo "== memory $m"; $E/parakeet_memory $m 1 dummy/10s.f32; done

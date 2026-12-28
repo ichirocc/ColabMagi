@@ -1,0 +1,65 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# スマホ（Termux）で、署名つきの仕事を 1 つ取りに行って回す。Android の予約（termux-job-scheduler）が 15 分ごとに起こす。
+# 仕事 = ColabMagi の仕事の枝 の jobs/<id>.sh と、その ed25519 署名 jobs/<id>.sh.sig。署名が合わないものは動かさない。
+# 結果 = 出力とログを age で暗号にして、枝 claude/project-thread-gsdg8a-phone-results の results/<id>.age へ。秘密鍵はスマホに置かない。
+set -u
+H=$HOME/.magi-phone
+REPO=${MAGI_PHONE_REPO:-https://github.com/ichirocc/ColabMagi}
+PUSH=${MAGI_PHONE_PUSH:-https://x-access-token:$(cat "$H/token" 2>/dev/null)@github.com/ichirocc/ColabMagi}
+MAX_C=${MAGI_PHONE_MAX_C:-40}      # 電池の温度（℃）がこれ以上なら始めない・止める
+MIN_PCT=${MAGI_PHONE_MIN_PCT:-50}  # 電池の残り（%）がこれ未満なら始めない
+mkdir -p "$H/done" "$H/work"
+exec 9>"$H/lock"
+flock -n 9 || exit 0               # 前の回がまだ動いている
+log() { echo "$(date '+%F %T') $*" >> "$H/tick.log"; }
+
+battery() { termux-battery-status 2>/dev/null | jq -r "$1"; }
+ok_to_run() {
+  local plug pct temp
+  plug=$(battery .plugged); pct=$(battery .percentage); temp=$(battery .temperature)
+  [ "$plug" != UNPLUGGED ] && [ -n "$plug" ] || { echo "充電していない"; return 1; }
+  [ "${pct%.*}" -ge "$MIN_PCT" ] || { echo "電池 $pct%"; return 1; }
+  [ "${temp%.*}" -lt "$MAX_C" ] || { echo "温度 $temp"; return 1; }
+}
+
+why=$(ok_to_run) || { log "待つ: $why"; exit 0; }
+
+# 仕事の一覧（公開の枝。読むだけなので鍵は要らない）
+J=$H/jobs
+if [ -d "$J/.git" ]; then git -C "$J" fetch -q --depth 1 origin claude/project-thread-gsdg8a-phone-jobs && git -C "$J" reset -q --hard FETCH_HEAD
+else git clone -q --depth 1 -b claude/project-thread-gsdg8a-phone-jobs "$REPO" "$J"; fi || { log "仕事の一覧を取れない"; exit 0; }
+
+for s in $(ls "$J"/jobs/*.sh 2>/dev/null | sort); do
+  id=$(basename "$s" .sh)
+  [ -e "$H/done/$id" ] && continue
+  if ! openssl pkeyutl -verify -rawin -pubin -inkey "$H/jobs_sign_pub.pem" -in "$s" -sigfile "$s.sig" >/dev/null 2>&1; then
+    log "$id: 署名が合わない。動かさない"; touch "$H/done/$id"; continue
+  fi
+  W=$H/work/$id; rm -rf "$W"; mkdir -p "$W/out"; cp "$s" "$W/job.sh"
+  log "$id: 始める"
+  termux-wake-lock
+  start=$(date +%s)
+  ( cd "$W" && OUT="$W/out" exec setsid nice -n 10 bash job.sh ) > "$W/out/job.log" 2>&1 &
+  pid=$!; stop=""
+  while kill -0 $pid 2>/dev/null; do
+    sleep 20
+    why=$(ok_to_run) || { stop="$why"; kill -TERM -- -$pid 2>/dev/null; sleep 5; kill -KILL -- -$pid 2>/dev/null; break; }
+  done
+  wait $pid; rc=$?
+  termux-wake-unlock
+  end=$(date +%s)
+  if [ -n "$stop" ]; then log "$id: 止めた（$stop）。次に条件がそろったらやり直す"; exit 0; fi
+  printf '{"id":"%s","rc":%d,"start":%d,"end":%d,"model":"%s","cores":%d}\n' "$id" "$rc" "$start" "$end" \
+    "$(getprop ro.product.model)" "$(nproc)" > "$W/out/run.json"
+  tar -C "$W" -czf - out | age -r "$(cat "$H/results_age_pub.txt")" > "$W/$id.age"
+  R=$H/results
+  rm -rf "$R"; git clone -q --depth 1 -b claude/project-thread-gsdg8a-phone-results "$PUSH" "$R" \
+    || { log "$id: 結果の枝を取れない"; exit 0; }
+  mkdir -p "$R/results"; cp "$W/$id.age" "$R/results/"
+  git -C "$R" add results && git -C "$R" -c user.name=magi-phone -c user.email=magi-phone@users.noreply.github.com commit -qm "phone: $id rc=$rc"
+  for i in 1 2 3 4; do git -C "$R" push -q origin HEAD:claude/project-thread-gsdg8a-phone-results && break; sleep $((i*10)); git -C "$R" pull -q --rebase origin claude/project-thread-gsdg8a-phone-results; done \
+    || { log "$id: 結果を送れない"; exit 0; }
+  touch "$H/done/$id"; rm -rf "$W"
+  log "$id: 終わり rc=$rc $((end-start)) 秒"
+  exit 0                            # 1 回に 1 つ。次は次の予約で
+done

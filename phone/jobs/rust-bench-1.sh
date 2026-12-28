@@ -1,0 +1,13 @@
+# Rust の書き直しの担当から（12-28）：Pixel の大小のコアで、量子化の行列積と Parakeet のエンコーダーを測る。録音は使わない。
+set -eux
+git clone -q --depth 1 -b claude/project-thread-kwiqya https://github.com/ichirocc/MagiTranslator src
+git -C src log -1 --format='%H %ci'
+cd src/rtranslator-native
+cargo build --release --example qgemm_bench --example parakeet_bench
+cargo test --release --lib 2>&1 | tail -5
+curl -fsSL -o m.zip https://github.com/ichirocc/ColabMagi/releases/download/parakeet-ja-v5/Parakeet_ja_v5.zip
+mkdir -p m && unzip -qo m.zip -d m
+md=$(dirname "$(find m -name encoder.int8.onnx | head -1)")
+E=target/release/examples
+for th in 1 2 4 6 7 8; do echo "== qgemm th=$th"; RTRANSLATOR_THREADS=$th $E/qgemm_bench 126; sleep 30; done
+for th in 1 2 4 6 7 8; do echo "== parakeet th=$th"; RT_PROFILE=1 RTRANSLATOR_THREADS=$th ENC_HASH=1 $E/parakeet_bench "$md" 10 10; sleep 30; done

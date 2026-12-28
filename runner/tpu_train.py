@@ -137,6 +137,7 @@ def read_plan(root: str = ROOT) -> dict:
 def supervise() -> int:
     """run を順番に子で動かす。直したコードや足した計画は、動いている間でも GitHub から取り直して続ける。
     TPU が使えない・run が失敗したときは、直す時間として fix_min 分だけ枠を手放さずに待つ（並び直すと 1 日以上かかるため）。"""
+    import lab_share
     import tpu_boot
     t0, fake = float(os.environ.setdefault('TPU_T0', str(time.time()))), bool(os.environ.get('TPU_FAKE'))
     limit = float(os.environ.get('TPU_LIMIT_H', '7.6')) * 3600
@@ -156,6 +157,10 @@ def supervise() -> int:
     while time.time() - t0 < limit - 600:
         plan = read_plan(root)
         todo = [r for r in plan.get('runs', []) if r['id'] not in state['done'] and state['failed'].get(r['id']) != plan.get('n')] if env else []
+        if todo and lab_share.share() and lab_share.needs(todo[0]):  # 前の run の、ほかの台の分がそろってから選ぶ
+            lack = lab_share.wait_for(OUT, lab_share.needs(todo[0]), lab_share.tag(plan), 60 * float(plan.get('share_wait_min', 120)))
+            if lack:
+                log(f'⚠️ ほかの台の結果が届かないまま進みます（選ぶ条件が 1 台のときと違うかもしれない）: {lack}')
         if todo:
             rid, began = todo[0]['id'], time.time()
             log(f'===== run {rid} を始めます')
@@ -173,6 +178,11 @@ def supervise() -> int:
             log(f'===== run {rid} 終了コード {rc}')
             if rc == 0:
                 state['done'].append(rid)
+                if lab_share.share():
+                    try:
+                        lab_share.publish(OUT, state['done'], lab_share.tag(plan))
+                    except Exception as e:  # noqa: BLE001  渡せなくても学習は続ける（次の run のあとに全部まとめて渡し直す）
+                        log(f'⚠️ ほかの台へ結果を渡せませんでした: {type(e).__name__}: {str(e)[:300]}')
                 bundle(state['done'])
             elif time.time() - began < 1800 and state.setdefault('again', {}).get(rid) != plan.get('n'):
                 state['again'][rid] = plan.get('n')  # 早い失敗は、通信や TPU の後片付けの遅れかもしれないので 1 回だけやり直す
@@ -644,10 +654,10 @@ def merged(v: dict) -> dict:
 
 def ranking(runs: list, by: str = 'score') -> list:
     """終わった run の条件を点の高い順に。[(点, run の id, 条件の中身), ...]。by = plain なら、致命の数を引く前の点で並べる。"""
+    import lab_share
     cands = []
     for rid in runs:
-        p = os.path.join(OUT, rid, 'result.json')
-        if os.path.exists(p):
+        for p in lab_share.results(os.path.join(OUT, rid)):  # 何台かで分けて回したときは、ほかの台の点も（runner/lab_share.py）
             with open(p, encoding='utf-8') as f:
                 x = json.load(f)
             for v in x['run']['variants']:
@@ -1504,6 +1514,15 @@ def main(argv: list) -> int:
     LANES, LENGTH = int(run.get('lanes', LANES)), int(run.get('length', LENGTH))
     prepare()
     run = resolve(run)
+    import lab_share
+    if lab_share.share():
+        run = {**run, 'variants': lab_share.mine(run['variants'])}
+        log(f"台 {os.environ['TPU_SHARE']}: この台の条件 {[v['name'] for v in run['variants']]}")
+        if not run['variants']:  # この台の分が無い run は、空の点を残して次へ（ほかの台が待てるように）
+            os.makedirs(os.path.join(OUT, run['id']), exist_ok=True)
+            with open(os.path.join(OUT, run['id'], 'result.json'), 'w', encoding='utf-8') as f:
+                json.dump({'run': run, 'result': {}}, f, ensure_ascii=False)
+            return 0
     fetch_wanted(run)
     s = Session(run)
     s.regrade() if run.get('regrade') else s.go()

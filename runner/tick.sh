@@ -1,5 +1,5 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# magi-phone-runner: 9
+# magi-phone-runner: 10
 # スマホ（Termux）で、署名つきの仕事を 1 つ取りに行って回す。Android の予約（termux-job-scheduler）が 15 分ごとに起こす。
 # 仕事 = ColabMagi の仕事の枝 の jobs/<id>.sh と、その ed25519 署名 jobs/<id>.sh.sig。署名が合わないものは動かさない。
 # 結果 = 出力とログを age で暗号にして、非公開リポジトリ magi-phone-results の main の results/<id>.age へ。秘密鍵はスマホに置かない。
@@ -109,9 +109,11 @@ for s in $(ls "$J"/jobs/*.sh 2>/dev/null | sort); do
   if head -n 5 "$s" | grep -qx '# magi-phone-unplugged: only' && [ "$(battery .plugged)" != UNPLUGGED ]; then log "$id: 待つ: 充電中"; continue; fi
   W=$H/work/$id; rm -rf "$W"; mkdir -p "$W/out"; cp "$s" "$W/job.sh"
   log "$id: 始める"
+  # ふだんの速さを測る仕事（only）は、アプリと同じ優先度で動かす。ほかの仕事は譲る
+  NICE=10; head -n 5 "$s" | grep -qx '# magi-phone-unplugged: only' && NICE=0
   termux-wake-lock 2>/dev/null
   start=$(date +%s)
-  ( cd "$W" && OUT="$W/out" exec setsid nice -n 10 bash job.sh ) > "$W/out/job.log" 2>&1 &
+  ( cd "$W" && OUT="$W/out" exec setsid nice -n $NICE bash job.sh ) > "$W/out/job.log" 2>&1 &
   pid=$!; stop=""; echo "$pid $id $start" > "$H/running"; rm -f "$H/stopreason"; touch "$H/heartbeat"
   k=0
   while kill -0 $pid 2>/dev/null; do

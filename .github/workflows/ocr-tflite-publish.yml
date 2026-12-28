@@ -1,0 +1,40 @@
+# 利用者が公開を承認した（12-28 13:39 JST カード「公開リリースする」、16:50 JST カード「Actions で公開する」）OCR モデルの変換ファイルを Releases に置く。
+# 中身は PaddleOCR PP-OCRv5 mobile（Apache-2.0）を形固定の TFLite にしたものと文字表だけ（個人の情報・独自の学習は入らない）。
+# 起動: このブランチで ocr/tflite/ を push。SHA256SUMS.txt と 1 つでも違えば公開しない。
+name: OCR の TFLite を公開する（利用者の承認の後だけ）
+on:
+  push:
+    branches: ['claude/project-thread-lduugf']
+    paths: ['ocr/tflite/**']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ocr-tflite-publish
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      TAG: ppocrv5-tflite-1
+    steps:
+      - uses: actions/checkout@v4
+      - name: 公開して、取り直して確かめる
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: ocr/tflite
+        run: |
+          sha256sum -c SHA256SUMS.txt
+          FILES="$(awk '{print $2}' SHA256SUMS.txt) SHA256SUMS.txt"
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then echo 'もう公開されています'; else
+            # 目印は main に付ける（--target を書かない。このブランチに付けると GitHub が断る）
+            gh release create "$TAG" $FILES -R "$GITHUB_REPOSITORY" --latest=false --title 'PP-OCRv5 mobile TFLite (fixed shapes) 1' --notes-file RELEASE_NOTES.md
+          fi
+          mkdir back && cd back
+          for f in $(awk '{print $2}' ../SHA256SUMS.txt); do
+            curl -sSfL --retry 30 --retry-delay 10 --retry-all-errors -o "$f" "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$f"
+          done
+          sha256sum -c ../SHA256SUMS.txt
+          echo "RESULT https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"

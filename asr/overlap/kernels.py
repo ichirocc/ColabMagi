@@ -48,19 +48,23 @@ print('elapsed_h', (time.time() - t0) / 3600)
 '''
 
 GPU = r'''
-import json, os, subprocess, sys, time, glob
+import json, os, subprocess, sys, time, glob, tempfile
 HOURS, ARGS = __HOURS__, __ARGS__
+# where this run writes: OVL_ROOT (two runs sharing one session get their own), else /kaggle/working
+ROOT = os.environ.get('OVL_ROOT', '/kaggle/working')
+os.makedirs(ROOT, exist_ok=True)
+CM = tempfile.mkdtemp(prefix='cm-')
 t0 = time.time()
 def sh(c): print('$', c, flush=True); subprocess.run(c, shell=True, check=True)
-sh(f"git clone -q {__REPO__} /kaggle/tmp/cm && cd /kaggle/tmp/cm && git checkout -q {__SHA__}")
+sh(f"git clone -q {__REPO__} {CM}/cm && cd {CM}/cm && git checkout -q {__SHA__}")
 sh("pip install -q onnx")
 pack = os.path.dirname(glob.glob('/kaggle/input/**/index.npy', recursive=True)[0])
-os.chdir('/kaggle/tmp/cm')
+os.chdir(f'{CM}/cm')
 import torch
 n = max(1, torch.cuda.device_count())  # the GPUs this process may use (CUDA_VISIBLE_DEVICES counts)
-r = subprocess.run(f"{sys.executable} -m torch.distributed.run --nproc_per_node={n} -m asr.overlap.train --pack {pack} --out /kaggle/working/out --hours {HOURS} {ARGS}", shell=True)
+r = subprocess.run(f"{sys.executable} -m torch.distributed.run --nproc_per_node={n} -m asr.overlap.train --pack {pack} --out {ROOT}/out --hours {HOURS} {ARGS}", shell=True)
 res = {'elapsed_h': (time.time() - t0) / 3600, 'exit': r.returncode, 'gpus': n}
-json.dump(res, open('/kaggle/working/run.json', 'w')); print(res)
+json.dump(res, open(f'{ROOT}/run.json', 'w')); print(res)
 '''
 
 

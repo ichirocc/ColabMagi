@@ -56,8 +56,9 @@ sh(f"git clone -q {__REPO__} /kaggle/tmp/cm && cd /kaggle/tmp/cm && git checkout
 sh("pip install -q onnx")
 pack = os.path.dirname(glob.glob('/kaggle/input/**/index.npy', recursive=True)[0])
 os.chdir('/kaggle/tmp/cm')
-n = max(1, int(subprocess.run("nvidia-smi -L | wc -l", shell=True, capture_output=True, text=True).stdout.strip() or 1))
-r = subprocess.run(f"torchrun --nproc_per_node={n} -m asr.overlap.train --pack {pack} --out /kaggle/working/out --hours {HOURS} {ARGS}", shell=True)
+import torch
+n = max(1, torch.cuda.device_count())  # the GPUs this process may use (CUDA_VISIBLE_DEVICES counts)
+r = subprocess.run(f"{sys.executable} -m torch.distributed.run --nproc_per_node={n} -m asr.overlap.train --pack {pack} --out /kaggle/working/out --hours {HOURS} {ARGS}", shell=True)
 res = {'elapsed_h': (time.time() - t0) / 3600, 'exit': r.returncode, 'gpus': n}
 json.dump(res, open('/kaggle/working/run.json', 'w')); print(res)
 '''

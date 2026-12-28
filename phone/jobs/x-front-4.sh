@@ -33,6 +33,10 @@ for n in 1 2; do
 done
 unset BOOST RTRANSLATOR_THREADS
 state
-echo "== both th=4"; $E/both_bench "$md" plamo.gguf 4 3 || rc=1
+# 5 本と 6 本：聞き取りの既定を、翻訳と同時のときの値で決めるため。録音はしないので、音の取りこぼしは分からない
+for th in 4 5 6; do
+  echo "== both th=$th"; RTRANSLATOR_THREADS=$th $E/both_bench "$md" plamo.gguf $th 3 || rc=1
+  termux-battery-status | grep temperature || true
+done
 state
 exit $rc

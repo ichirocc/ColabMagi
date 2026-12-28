@@ -1,0 +1,18 @@
+{
+ "n": 1,
+ "branch": "claude/project-thread-1ko3rt",
+ "program": "colab_vi.py",
+ "machines": [
+  "--gpu L4",
+  "--gpu T4 --high-mem",
+  "--gpu T4"
+ ],
+ "wait_min": 180,
+ "max_hours": 2.0,
+ "env": {
+  "VI_PIECES": "4000",
+  "VI_YODAS_HOURS": "10"
+ },
+ "key": "MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAxGzBrtVErAYoiM4xcV_Bwk7lxop0Tcuu29Qj6u8roEgnm1GC2XxVys0HaZU_B_gdhTMj-PyJp7mZjLAQ2QDQygnRXo5z2mUqpMa--JwqZeUG6KK31DLtBbQZqmwDrX5bxbd-wYlwvk1RpWPW6BPZhB4i79ZltNJRSc8zgYbMlSEGGE4S5HFRKq-AAF0tYSxWdj2kGfx0x2ah3W829vbwwICSFKw9ne18qsY37a8ooDB2ZQZ0etRhPlUVVxGaNNBTgGlZ5H8kaSHgVvUaDsSWNWSCq03XoaNXiK4hLObViLrrWS3I4-aF77PTS0ahp3YZQU6aB_7xZG0HHRJQrhS470RgItWNQKA1b3BjSXgahQlA5dAB_755fdG9TRq3hZ11mjlCavH5RZ9Be17xImSRyNESxtgFSmlrUHDp6ePyoDRdjpmHcNjbiymo98Sc4xvso5RKj6FtxcT_9KMoSm1SIkNx82bdNHmreskkD-f5P2BxDUmcVDV-gj6Iosc4Wbm5vlUc_zNxiagOf2cxBEz86vonCQNssG4fovJpFalDBkK-2HHunXXPfEdP2-MX38wg-ILOA_D12b_jffxQ6pKADoqiEoASpXimHjUxHRcXyvcToU5dODV_GECQ5k4yOCHHcCji6jPU-P9lQ1cbB05341o3pjVvFpFgFkrqT4jbG1ECAwEAAQ",
+ "note": "ベトナム語 v4: 1〜3 語の切れ端 4000 本（全部で 3,667）＋YODAS 10 時間。合格の線は asr/vi_train.py の v4 の決まり"
+}

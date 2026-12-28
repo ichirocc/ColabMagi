@@ -1,1 +1,1 @@
-gpu 3 --arch gru --batch 96 --tv-p 0.3 --tv-kinds 3
+gpu 3 --arch conv --batch 96 --tv-p 0.5 --tv-kinds 4

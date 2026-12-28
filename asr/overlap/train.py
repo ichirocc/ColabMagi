@@ -24,10 +24,16 @@ class Pool:
     def __init__(self, pack, split, dev):
         idx = np.load(f'{pack}/index.npy')  # start, length, speaker, lang, split(0 train 1 dev 2 test), speech offset
         self.audio = torch.from_numpy(np.load(f'{pack}/audio.npy', mmap_mode='r')[:]).to(dev)
-        self.speech = torch.from_numpy(np.load(f'{pack}/speech.npy')).to(dev)
+        sp = np.load(f'{pack}/speech.npy')
+        self.speech = torch.from_numpy(sp).to(dev)
         keep = idx[:, 4] == split
         self.idx = idx[keep]
-        self.talk = np.array([int(self.speech[o:o + l // HOP20].sum()) for _, l, _, _, _, o in self.idx])
+        # counted on the CPU once: on the GPU every int()/nonzero() here waits for the GPU (thousands of waits per step)
+        self.talk = np.array([int(sp[o:o + l // HOP20].sum()) for _, l, _, _, _, o in self.idx])
+        self.fl = []
+        for _, l, _, _, _, o in self.idx:
+            s = np.flatnonzero(sp[o:o + l // HOP20])
+            self.fl.append((int(s[0]), int(s[-1]) + 1) if len(s) else (0, int(l) // HOP20))
         self.by_lang = {lg: np.nonzero(self.idx[:, 3] == lg)[0] for lg in np.unique(self.idx[:, 3])}
         tvi = np.load(f'{pack}/tv_index.npy')
         self.tv = torch.from_numpy(np.load(f'{pack}/tv.npy', mmap_mode='r')[:]).to(dev)
@@ -42,9 +48,7 @@ class Pool:
         return int(c[rng.randrange(len(c))])
 
     def first_last(self, i):
-        _, l, _, _, _, o = self.idx[i]
-        s = self.speech[o:o + l // HOP20].nonzero()
-        return (int(s[0]), int(s[-1]) + 1) if len(s) else (0, l // HOP20)
+        return self.fl[i]
 
 
 def plan_scene(pool, rng, L):
@@ -209,7 +213,16 @@ def main():
     t0 = time.time(); step = 0; wait = busy = 0.0; best = -1.0; log = []
     total = args.steps or 10 ** 9
     os.makedirs(args.out, exist_ok=True)
-    while step < total and time.time() - t0 < args.hours * 3600:
+    if dev.type == 'cuda':
+        torch.backends.cudnn.benchmark = True  # the input length is fixed, so the fastest kernels are picked once
+    stop = torch.zeros(1, device=dev)
+    while step < total:
+        if step % 20 == 0:  # rank 0's clock decides for every rank; a rank that stops alone leaves the other waiting forever
+            stop.fill_(float(time.time() - t0 >= args.hours * 3600))
+            if ddp:
+                dist.broadcast(stop, 0)
+            if stop.item():
+                break
         a = time.time()
         with torch.no_grad():
             y, act, count, change = build(pool, [plan_scene(pool, rng, L) for _ in range(args.batch)], L, dev, gen)

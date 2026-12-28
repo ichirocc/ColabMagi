@@ -1,0 +1,79 @@
+# G5 の TPU 向けにコンパイルした小さいモデル（話者 2 種・OCR 2 種・音声エンコーダの速さ見本。非公開 Kaggle の magi-tpu-compiled-small）と、
+# 比べる相手の元の話者モデル（magi-tpu-speaker、公開の LibriSpeech から作り直した試作の重み）を、アプリの「TPU で音声と写真を測る」が取る
+# 公開の Release（tpu-g5-small-N）に置く。OCR と音声エンコーダの元は既に公開の Release にあるので manifest に URL だけ書く。
+# 起動: tools/tpu_small_release.json の n を上げて push
+name: TPU 版の小さいモデルを公開する
+on:
+  push:
+    branches: ['claude/project-thread-8bpmxw']
+    paths: ['tools/tpu_small_release.json']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+      KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: 取り出す
+        run: |
+          pip install -q kaggle
+          mkdir -p /tmp/c /tmp/s /tmp/r
+          for D in magi-tpu-compiled-small:/tmp/c magi-tpu-speaker:/tmp/s; do
+            S=${D%%:*}; P=${D##*:}
+            kaggle datasets files "$KAGGLE_USERNAME/$S" --page-size 200 --csv | tail -n +2 | cut -d, -f1 | grep -v apply_plugin > /tmp/list || true
+            cat /tmp/list
+            while read -r f; do kaggle datasets download "$KAGGLE_USERNAME/$S" -f "$f" -p "$P" -o -q; done < /tmp/list
+          done
+          for z in $(find /tmp/c /tmp/s -name '*.zip'); do unzip -qo "$z" -d "${z%.zip}" && rm "$z"; done
+          find /tmp/c /tmp/s -type f | head -60
+          python - <<'PY'
+          import glob, hashlib, json, os, shutil
+          R = '/tmp/r'
+          OCR = 'https://github.com/ichirocc/ColabMagi/releases/download/ppocrv5-tflite-1/'
+          ENC = 'https://github.com/ichirocc/ColabMagi/releases/download/gpu-encoder-speedtest-2/'
+          # name, original (None = already public at url), public url of the original
+          want = [('detector_gru_trial_b1_fp16', True, None), ('detector_gru_trial_b4_fp16', True, None),
+                  ('campplus_b1_fp16', True, None), ('campplus_b4_fp16', True, None),
+                  ('det_1024_fp32', False, OCR + 'det_1024_fp32.tflite'), ('rec_48x320_fp32', False, OCR + 'rec_48x320_fp32.tflite'),
+                  ('encoder_speedtest_random', False, ENC + 'encoder_speedtest_random.tflite')]
+          def one(root, pat):
+              g = [p for p in glob.glob(f'{root}/**/{pat}', recursive=True) if os.path.isfile(p)]
+              return g[0] if g else None
+          def meta(p):
+              h = hashlib.sha256()
+              with open(p, 'rb') as f:
+                  for b in iter(lambda: f.read(1 << 20), b''): h.update(b)
+              return {'name': os.path.basename(p), 'size': os.path.getsize(p), 'sha256': h.hexdigest()}
+          models = []
+          for name, own, url in want:
+              c = one('/tmp/c', f'{name}*Google_Tensor_G5.tflite')
+              if not c:
+                  print('MISSING compiled', name); continue
+              dst = f'{R}/{name}_Google_Tensor_G5.tflite'; shutil.copy(c, dst)
+              m = {'name': name, 'tpu': meta(dst)}
+              if own:
+                  o = one('/tmp/s', f'{name}.tflite')
+                  if o:
+                      shutil.copy(o, f'{R}/{name}.tflite'); m['cpu'] = meta(f'{R}/{name}.tflite')
+              else:
+                  m['cpu_url'] = url
+              models.append(m); print(json.dumps(m))
+          assert models, 'nothing compiled found'
+          json.dump({'models': models}, open(f'{R}/manifest.json', 'w'), indent=1)
+          PY
+          ls -la /tmp/r
+      - name: 公開する
+        run: |
+          N=$(python -c "import json;r=json.load(open('tools/tpu_small_release.json'));print(r.get('tag', r['n']))")
+          cat > /tmp/notes.md <<'MD'
+          Small models compiled for the Google Tensor G5 TPU, used only by MagiTranslator's trial screen that measures speed
+          and agreement with the CPU: a trial speaker-change detector and CAM++ speaker embedding (window 1.5 s, batch 1 and 4;
+          trial weights rebuilt from public LibriSpeech; CAM++ from 3D-Speaker, Apache-2.0), PP-OCRv5 detection and
+          recognition (PaddleOCR, Apache-2.0) and a speech encoder with random weights (speed only).
+          MD
+          gh release create "tpu-g5-small-$N" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" -t "Small models for the Tensor G5 TPU ($N)" -F /tmp/notes.md /tmp/r/*

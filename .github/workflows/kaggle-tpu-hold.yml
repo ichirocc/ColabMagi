@@ -35,8 +35,14 @@ jobs:
           python tools/tpu_ctl.py delete "$OLD"
           kaggle kernels status "$KAGGLE_USERNAME/$OLD" 2>&1 | tee old.txt || true
           if grep -Eq 'QUEUED|RUNNING' old.txt; then echo '取り消せていないので、並びません'; exit 1; fi
+      - name: 順番待ちを取り消すだけ（並び直さない）
+        if: ${{ env.ACTION == 'cancel' }}
+        run: |
+          python tools/tpu_ctl.py delete "$KERNEL"
+          kaggle kernels status "$KAGGLE_USERNAME/$KERNEL" 2>&1 | tee now.txt || true
+          if grep -Eq 'QUEUED|RUNNING' now.txt; then echo '取り消せていません'; exit 1; fi
       - name: 並ぶ（TPU は 1 人 1 つ。並んでいるか動いているときは何もしない）
-        if: ${{ env.ACTION != 'status' }}
+        if: ${{ env.ACTION != 'status' && env.ACTION != 'cancel' }}
         run: |
           for k in magi-tpu-train "$KERNEL"; do kaggle kernels status "$KAGGLE_USERNAME/$k" 2>&1 | tee -a state.txt || true; done
           if grep -Eq 'QUEUED|RUNNING' state.txt; then echo 'もう並んでいます'; exit 1; fi

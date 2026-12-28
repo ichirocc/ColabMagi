@@ -19,3 +19,13 @@
 ## Claude の側
 - 置く：`bash phone/sign_job.sh ID SCRIPT`（仕事の中では `$OUT` に結果を書く）。
 - 読む：`bash phone/open_result.sh ID DIR`（`run.json` に終了コード・時間・機種・コア数）。
+
+## Google Play 版の Termux で回す（計算係のアプリなし）
+
+Play 版の Termux には、ほかのアプリから呼んでもらう仕組み（RUN_COMMAND）がありません。代わりに Termux に内蔵の予約
+（`termux-job-scheduler`）が 15 分ごとに `tick.sh` を起こします。予約の条件は充電中・電池が少なくないこと。電池 50% 未満と
+温度（38℃ 以上なら始めない、40℃ で止める）は `tick.sh` が見ます。`setup.sh` は Play 版を見分けて予約まで入れます。
+
+- 予約を入れる: `bash ~/.magi-phone/schedule.sh on`
+- 予約を消し、動いている仕事も止める: `bash ~/.magi-phone/schedule.sh off`
+- 予約と最近の記録: `bash ~/.magi-phone/schedule.sh state`

@@ -102,7 +102,8 @@ def plan_scene(pool, rng, L):
     shift = rng.randrange(0, max(1, end - L + SR)) if end > L else 0
     tv = kind == 'tv' or rng.random() < 0.1
     snr = rng.choice([None, 20.0, 10.0, 5.0, rng.uniform(0, 25)])
-    return {'segs': segs, 'shift': shift, 'tv': tv, 'snr': snr, 'kind': kind}
+    return {'segs': segs, 'shift': shift, 'tv': tv, 'snr': snr, 'kind': kind,
+            'tv_k': rng.randrange(len(pool.tvi)), 'tv_db': 3 + 9 * rng.random(), 'color': rng.random()}
 
 
 def rooms(n, dev, gen):
@@ -147,18 +148,18 @@ def build(pool, plans, L, dev, gen):
     y = (flat * g[:, None]).view(B, SLOTS, L).sum(1)
     for b, p in enumerate(plans):
         if p['tv']:
-            k = pool.tvi[random.randrange(len(pool.tvi))]
+            k = pool.tvi[p['tv_k']]
             s = pool.tv[k[0]: k[0] + min(k[1], L)].float() / 32768.0
             s = F.pad(s, (0, L - len(s)))
             S = torch.fft.rfft(s); fr = torch.fft.rfftfreq(L, 1 / SR, device=dev)
             s = torch.fft.irfft(S * ((fr > 200) & (fr < 5000)), L)
             s = fftconv(s[None], rooms(1, dev, gen))[0]
-            lvl = y[b].pow(2).mean().sqrt().clamp_min(1e-4) * 10 ** (-(3 + 9 * random.random()) / 20)
+            lvl = y[b].pow(2).mean().sqrt().clamp_min(1e-4) * 10 ** (-p['tv_db'] / 20)
             y[b] += s / s.pow(2).mean().sqrt().clamp_min(1e-6) * lvl
         if p['snr'] is not None:
             w = torch.randn(L, device=dev, generator=gen)
             fr = torch.fft.rfftfreq(L, 1 / SR, device=dev).clamp_min(20)
-            n = torch.fft.irfft(torch.fft.rfft(w) / fr.pow(0.5 * random.random() * 2), L)
+            n = torch.fft.irfft(torch.fft.rfft(w) / fr.pow(p['color']), L)
             y[b] += n / n.pow(2).mean().sqrt() * y[b].pow(2).mean().sqrt() / 10 ** (p['snr'] / 20)
     y = y / y.abs().amax(1, keepdim=True).clamp_min(1.0) * 0.99
     # labels: activity, count, the start of a voice while or soon after another voice
@@ -248,6 +249,8 @@ def main():
                 best = ev['ov_f1']; torch.save((model.module if ddp else model).state_dict(), f'{args.out}/best.pt')
             json.dump({'best_ov_f1': best, 'log': log, 'args': vars(args)}, open(f'{args.out}/result.json', 'w'))
     if rank == 0:
+        if not os.path.exists(f'{args.out}/best.pt'):
+            torch.save((model.module if ddp else model).state_dict(), f'{args.out}/best.pt')
         m = Detector(args.dim); m.load_state_dict(torch.load(f'{args.out}/best.pt', map_location='cpu')); m.eval()
         export(m, f'{args.out}/overlap_detector.onnx')
     if ddp: dist.destroy_process_group()

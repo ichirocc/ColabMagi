@@ -11,8 +11,8 @@ permissions:
   contents: read
 
 env:
-  SRC: magi-asr-vi-trained-vi-v3-half      # 学んだ重みの置き場（Colab で並べた組）。空なら Kaggle のノートブック magi-asr-vi-gpu の出力
-  PHONE: magi-asr-vi-phone-v3              # 書き出したファイルの置き場（v2 の magi-asr-vi-phone は替えない）
+  SRC: magi-asr-vi-trained-vi-v4-p1200     # 学んだ重みの置き場（Colab で並べた組）。空なら Kaggle のノートブック magi-asr-vi-gpu の出力
+  PHONE: magi-asr-vi-phone-v4              # 書き出したファイルの置き場（v2 の magi-asr-vi-phone は替えない）
 
 concurrency:
   group: asr-vi-next
@@ -61,5 +61,5 @@ jobs:
     needs: export
     uses: ./.github/workflows/asr-lang-vi.yml
     with:
-      vi_model: magi-asr-vi-phone-v3
+      vi_model: magi-asr-vi-phone-v4
     secrets: inherit

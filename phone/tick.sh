@@ -62,8 +62,8 @@ for s in $(ls "$J"/jobs/*.sh 2>/dev/null | sort); do
     "$(getprop ro.product.model)" "$(nproc)" > "$W/out/run.json"
   tar -C "$W" -czf - out | age -r "$(cat "$H/results_age_pub.txt")" > "$W/$id.age"
   R=$H/results
-  rm -rf "$R"; git clone -q --depth 1 -b main "$PUSH" "$R" \
-    || { log "$id: 結果の枝を取れない"; exit 0; }
+  rm -rf "$R"; git clone -q --depth 1 "$PUSH" "$R" || { log "$id: 結果の置き場を取れない"; exit 0; }
+  git -C "$R" checkout -q -B main                 # 作ったばかりの空のリポジトリでも始められる
   mkdir -p "$R/results"; cp "$W/$id.age" "$R/results/"
   git -C "$R" add results && git -C "$R" -c user.name=magi-phone -c user.email=magi-phone@users.noreply.github.com commit -qm "phone: $id rc=$rc"
   for i in 1 2 3 4; do git -C "$R" push -q origin HEAD:main && break; sleep $((i*10)); git -C "$R" pull -q --rebase origin main; done \

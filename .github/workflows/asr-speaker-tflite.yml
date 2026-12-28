@@ -24,7 +24,7 @@ jobs:
       - run: pip install -q torch==2.16.0 litert-torch==0.12.0 litert-quantizer==0.13.0 ai-edge-litert==2.5.0 onnx==1.24.0 onnx2torch==1.5.15 onnxruntime==1.32.0 onnxsim==0.9.0 soundfile==0.14.0 kaggle six
       - name: 材料（検出器の ONNX・CAM++・公開の音声）
         run: |
-          read -r RUNID SLUG NAME < asr/overlap/tflite/RUN
+          read -r RUNID SLUG NAME _ < asr/overlap/tflite/RUN
           mkdir -p /tmp/w/det /tmp/w/cam /tmp/w/out /tmp/w/audio
           A=$(gh api "repos/${{ github.repository }}/actions/runs/$RUNID/artifacts" --jq '.artifacts[0].id')
           gh api "repos/${{ github.repository }}/actions/artifacts/$A/zip" > /tmp/w/det/a.zip && (cd /tmp/w/det && unzip -q a.zip)
@@ -33,7 +33,7 @@ jobs:
           curl -sSfL https://www.openslr.org/resources/12/dev-clean.tar.gz | tar -xz -C /tmp/w/audio
       - name: 変換と確認
         run: |
-          read -r RUNID SLUG NAME < asr/overlap/tflite/RUN
+          read -r RUNID SLUG NAME _ < asr/overlap/tflite/RUN
           cd asr/overlap/tflite
           python recover.py /tmp/w/det/out/overlap_detector.onnx /tmp/w/det.pt
           for B in 1 4; do python camprep.py /tmp/w/campplus.onnx $B /tmp/w/cam/cam_b$B.onnx; done
@@ -41,7 +41,7 @@ jobs:
           cp README.md /tmp/w/out/ && cat /tmp/w/out/check.json && ls -la /tmp/w/out
       - name: 非公開の Kaggle データセットへ（平らに置く）
         run: |
-          read -r RUNID SLUG NAME < asr/overlap/tflite/RUN
+          read -r RUNID SLUG NAME _ < asr/overlap/tflite/RUN
           printf '{"title":"%s","id":"%s/%s","licenses":[{"name":"other"}]}' "$SLUG" "$KAGGLE_USERNAME" "$SLUG" > /tmp/w/out/dataset-metadata.json
           if kaggle datasets status "$KAGGLE_USERNAME/$SLUG" > /dev/null 2>&1; then
             kaggle datasets version -p /tmp/w/out -m "run $GITHUB_RUN_ID"

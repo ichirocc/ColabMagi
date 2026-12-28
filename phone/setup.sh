@@ -10,8 +10,8 @@ B=https://raw.githubusercontent.com/ichirocc/ColabMagi/$SHA/phone
 for f in tick.sh jobs_sign_pub.pem results_age_pub.txt; do curl -fsSL "$B/$f" -o "$H/$f"; done
 chmod 700 "$H/tick.sh"
 if [ ! -s "$H/token" ]; then
-  printf '結果を返すための GitHub のトークン（ColabMagi の Contents 書き込みだけ）を貼って Enter: '
-  read -r t < /dev/tty; umask 077; printf '%s' "$t" > "$H/token"
+  printf '結果を返すための GitHub のトークン（magi-phone-results の Contents 書き込みだけ）を貼って Enter（画面には出ません）: '
+  read -rs t < /dev/tty; echo; umask 077; printf '%s' "$t" > "$H/token"
 fi
 # ラッパーアプリ（MAGI 計算係）から tick.sh を呼べるようにする。呼べるのは RUN_COMMAND の許可をもらったアプリだけ
 mkdir -p ~/.termux

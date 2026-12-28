@@ -195,7 +195,7 @@ def main():
     ap.add_argument('--pack', required=True); ap.add_argument('--out', required=True)
     ap.add_argument('--hours', type=float, default=2.0); ap.add_argument('--batch', type=int, default=96)
     ap.add_argument('--seconds', type=float, default=6.0); ap.add_argument('--lr', type=float, default=1e-3)
-    ap.add_argument('--dim', type=int, default=256); ap.add_argument('--steps', type=int, default=0)
+    ap.add_argument('--dim', type=int, default=256); ap.add_argument('--arch', default='gru'); ap.add_argument('--steps', type=int, default=0)
     args = ap.parse_args()
     ddp = 'RANK' in os.environ
     if ddp:
@@ -206,7 +206,7 @@ def main():
     if dev.type == 'cuda': torch.cuda.set_device(dev)
     L = int(args.seconds * SR)
     pool, dpool = Pool(args.pack, 0, dev), Pool(args.pack, 1, dev)
-    model = Detector(args.dim).to(dev)
+    model = Detector(args.dim, arch=args.arch).to(dev)
     if ddp: model = torch.nn.parallel.DistributedDataParallel(model, device_ids=[rank])
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-2)
     scaler = torch.amp.GradScaler(enabled=dev.type == 'cuda')
@@ -251,7 +251,7 @@ def main():
     if rank == 0:
         if not os.path.exists(f'{args.out}/best.pt'):
             torch.save((model.module if ddp else model).state_dict(), f'{args.out}/best.pt')
-        m = Detector(args.dim); m.load_state_dict(torch.load(f'{args.out}/best.pt', map_location='cpu')); m.eval()
+        m = Detector(args.dim, arch=args.arch); m.load_state_dict(torch.load(f'{args.out}/best.pt', map_location='cpu')); m.eval()
         export(m, f'{args.out}/overlap_detector.onnx')
     if ddp: dist.destroy_process_group()
 

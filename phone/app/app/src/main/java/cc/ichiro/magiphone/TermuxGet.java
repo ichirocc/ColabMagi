@@ -61,8 +61,19 @@ final class TermuxGet {
         return new Versions(installedCode(c), installedName(c), want, name.isEmpty() ? String.valueOf(want) : name);
     }
 
-    /** 取ってきて、Android の「インストールしますか」を出す。progress には進み具合の文を渡す。 */
+    /** 取ってきて、Android の「インストールしますか」を出す。通信が切れたら 3 回までやり直す。 */
     static void install(Context c, long versionCode, Consumer<String> progress) throws IOException {
+        for (int i = 1; ; i++) {
+            try { installOnce(c, versionCode, progress); return; }
+            catch (IOException e) {
+                if (i >= 3) throw e;
+                progress.accept("通信が切れたので、やり直します（" + i + " 回目）");
+                try { Thread.sleep(5000L * i); } catch (InterruptedException x) { throw new IOException(x); }
+            }
+        }
+    }
+
+    private static void installOnce(Context c, long versionCode, Consumer<String> progress) throws IOException {
         PackageInstaller pi = c.getPackageManager().getPackageInstaller();
         PackageInstaller.SessionParams sp = new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
         sp.setAppPackageName(Termux.PKG);

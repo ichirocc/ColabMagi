@@ -1,5 +1,5 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# magi-phone-runner: 7
+# magi-phone-runner: 8
 # スマホ（Termux）で、署名つきの仕事を 1 つ取りに行って回す。Android の予約（termux-job-scheduler）が 15 分ごとに起こす。
 # 仕事 = ColabMagi の仕事の枝 の jobs/<id>.sh と、その ed25519 署名 jobs/<id>.sh.sig。署名が合わないものは動かさない。
 # 結果 = 出力とログを age で暗号にして、非公開リポジトリ magi-phone-results の main の results/<id>.age へ。秘密鍵はスマホに置かない。
@@ -52,9 +52,6 @@ ok_to_run() {
   [ "${temp%.*}" -lt "$([ -n "${pid:-}" ] && echo "$MAX_C" || echo "$START_C")" ] || { echo "温度 $temp"; return 1; }
 }
 
-# 仕事は数百 MB を取り込むことがあるので、始めるのは Wi-Fi のときだけ。wlan0 の住所を読めないときも、Wi-Fi でないとみなす
-on_wifi() { { ifconfig wlan0 || ip -4 addr show wlan0; } 2>/dev/null | grep -q 'inet '; }
-
 why=$(UNPLUG_OK=1 ok_to_run) || { log "待つ: $why"; exit 0; }   # 仕事ごとの判定は下で
 
 # 仕事の一覧（公開の枝。読むだけなので鍵は要らない）
@@ -89,7 +86,6 @@ for s in $(ls "$J"/jobs/*.sh 2>/dev/null | sort); do
   fi
   UNPLUG_OK=0; head -n 5 "$s" | grep -qx '# magi-phone-unplugged: ok' && UNPLUG_OK=1
   why=$(ok_to_run) || { log "$id: 待つ: $why"; continue; }
-  if ! on_wifi && ! head -n 5 "$s" | grep -qx '# magi-phone-net: any'; then log "$id: 待つ: Wi-Fi でない"; continue; fi
   W=$H/work/$id; rm -rf "$W"; mkdir -p "$W/out"; cp "$s" "$W/job.sh"
   log "$id: 始める"
   termux-wake-lock 2>/dev/null

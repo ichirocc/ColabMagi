@@ -17,7 +17,8 @@ gzip -dc "$B/plamo.gz" > plamo.gguf
 mkdir -p m; unzip -qo "$HOME/.magi-phone/cache/Parakeet_ja_v5.zip" -d m
 md=$(dirname "$(find m -name encoder.int8.onnx | head -1)")
 rc=0
-hear() { ENC_HASH=1 $E/parakeet_bench "$md" 10 10 10 10 | tee hear.txt || rc=1
+# RT_PROFILE=1：演算ごとの時間を出す（結果は変わらない）
+hear() { RT_PROFILE=1 ENC_HASH=1 $E/parakeet_bench "$md" 10 10 10 10 | tee hear.txt || rc=1
   [ "$(grep -c 'hash 8dbb0ac349625a95' hear.txt)" = 4 ] || rc=1; sleep 5; }
 for n in 1 2; do
   state

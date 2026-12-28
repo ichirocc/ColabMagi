@@ -207,13 +207,14 @@ def _granted(h: float):
             f.write(f'granted={h}\n')
 
 
-def release(owner: str, run: str | None, used: float | None) -> int:
-    """実績で確定。run を省くと、その持ち主の未確定の予約すべて（attach で別の実行が回収した場合）。"""
+def release(owner: str, run: str | None, used: float | None, kernel: str = '') -> int:
+    """実績で確定。run を省くと、その持ち主の未確定の予約すべて（attach で別の実行が回収した場合）。
+    kernel を渡すと、その kernel の予約だけ（同じ持ち主で別の kernel が並んで動いているとき）。"""
     for attempt in range(8):
         now = dt.datetime.now(dt.timezone.utc)
         doc, sha = load()
         hit = [e for e in doc.get('entries', []) if e['owner'] == owner and (not run or e.get('run') == run)
-               and e.get('used') is None]
+               and (not kernel or e.get('kernel') == kernel) and e.get('used') is None]
         if not hit:
             print('（確定する予約なし）')
             return 0
@@ -250,7 +251,7 @@ def main():
     r.add_argument('--run', required=True); r.add_argument('--kernel', default='')
     r.add_argument('--min-hours', type=float, default=None)
     rl = sub.add_parser('release'); rl.add_argument('--owner', required=True); rl.add_argument('--run', default='')
-    rl.add_argument('--used', type=float, default=None)
+    rl.add_argument('--used', type=float, default=None); rl.add_argument('--kernel', default='')
     sub.add_parser('status')
     sd = sub.add_parser('seed', help='台帳を使い始める前の今週の使用時間を記録する')
     sd.add_argument('--owner', required=True); sd.add_argument('--used', type=float, required=True); sd.add_argument('--note', default='')
@@ -274,7 +275,7 @@ def main():
     if a.cmd == 'reserve':
         sys.exit(reserve(a.owner, a.hours, a.run, a.kernel, a.min_hours))
     if a.cmd == 'release':
-        sys.exit(release(a.owner, a.run or None, a.used))
+        sys.exit(release(a.owner, a.run or None, a.used, a.kernel))
     sys.exit(status())
 
 

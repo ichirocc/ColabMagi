@@ -54,3 +54,13 @@ def test_same_owner_other_kernel_can_reserve_beside_running_one(monkeypatch):
     assert L.reserve('asr', 3.0, '3', 'u/magi-gpu-share') == L.EXIT_DUP  # 同じ kernel の二重起動は止める
     _fake(monkeypatch, [dict(run)])
     assert L.reserve('asr', 3.0, '4') == L.EXIT_DUP  # kernel 名の無い予約は従来どおり 1 つまで
+
+
+def test_release_without_run_closes_only_that_kernel(monkeypatch):
+    start = dt.datetime.now(UTC).isoformat()
+    exp = (dt.datetime.now(UTC) + dt.timedelta(hours=4)).isoformat()
+    doc = _fake(monkeypatch, [
+        {'owner': 'asr', 'run': '1', 'kernel': 'u/magi-gpu-share', 'hours': 3.7, 'used': None, 'start': start, 'expires': exp},
+        {'owner': 'asr', 'run': '2', 'kernel': 'u/magi-asr-ne-gpu', 'hours': 3.0, 'used': None, 'start': start, 'expires': exp}])
+    assert L.release('asr', None, 1.5, 'u/magi-asr-ne-gpu') == 0
+    assert [e['used'] for e in doc['entries']] == [None, 1.5]

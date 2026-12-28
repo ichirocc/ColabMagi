@@ -56,21 +56,29 @@ class Hear:
 
 def pieces(work: str, cut: Hear) -> list[tuple[np.ndarray, list[str]]]:
     """読み上げのうち、元の公開モデルが正しく書けた文を、語の始まりの時刻で 1〜3 語に切る。"""
-    g, out = random.Random(3), []
+    g, out, seen = random.Random(3), [], {'clips': 0, 'text': 0, 'starts': 0}
     for x, text in vt.fleurs('test', work, 10_000):
+        seen['clips'] += 1
         ref = vi_text.norm(text).split()
         r = cut.result(x, again=False)
         if vi_text.norm(r.text).split() != ref or len(ref) < 4:
             continue
+        seen['text'] += 1
         starts = [t for tok, t in zip(r.tokens, r.timestamps) if tok.startswith('▁')]
         if len(starts) != len(ref):
+            if seen['text'] <= 3:
+                print('語の始まりが合わない', len(ref), len(starts), list(r.tokens)[:12], list(r.timestamps)[:5])
             continue
+        seen['starts'] += 1
         n = 1 + len(out) % 3
         i = g.randrange(1, len(ref) - n)                                  # 文の初めと終わりは避ける（前後の声を切りやすい）
         a, b = int((starts[i] - .05) * SR), int((starts[i + n] - .02) * SR)
         out.append((np.concatenate([np.zeros(SR // 4, np.float32), x[a:b], np.zeros(SR // 4, np.float32)]), ref[i:i + n]))
         if len(out) >= 3 * PIECES:
             break
+    print('切り出し', seen, '切れ端', len(out))
+    if not out:
+        raise SystemExit('切れ端が 1 本もできない（測れていない）')
     return out
 
 

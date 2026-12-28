@@ -29,4 +29,4 @@ jobs:
           curl -sSfL --retry 5 -o v2.zip https://github.com/ichirocc/ColabMagi/releases/download/vietasr-v2/VietASR_v2.zip && unzip -q v2.zip -d v2
           kaggle datasets download "$KAGGLE_USERNAME/$NEW" -p new --unzip -q
           ls public v2/* new
-      - run: python -u -m asr.vi_short --public public --v2 v2/VietASR --new new --work w | grep -E "^(RESULT|✅|❌)|Error|Traceback"
+      - run: set -o pipefail; python -u -m asr.vi_short --public public --v2 v2/VietASR --new new --work w | grep -E "^(RESULT|✅|❌|切り出し|語の始まり)|Error|Traceback|切れ端"

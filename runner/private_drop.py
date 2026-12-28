@@ -59,7 +59,7 @@ def _download(d: str) -> None:
     try:
         _kaggle('datasets', 'download', _dataset(), '-p', d, '--unzip', '-o', '-q')
     except RuntimeError as e:
-        if '404' not in str(e) and 'not found' not in str(e).lower():
+        if not any(x in str(e).lower() for x in ('404', '403', 'not found', 'forbidden')):   # まだ無い置き場は 403 で返る
             raise
 
 

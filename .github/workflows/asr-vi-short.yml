@@ -1,0 +1,32 @@
+# ベトナム語の 1〜3 語の短い声で、公開中の v2 と新しいモデルを比べる（asr/vi_short.py の決まり）。数字だけ
+name: ベトナム語の短い返事を v2 と比べる
+on:
+  push:
+    branches: ['claude/project-thread-1ko3rt']
+    paths: ['asr/vi_short.py', '.github/workflows/asr-vi-short.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  short:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+      KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+      NEW: magi-asr-vi-phone-v3
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          pip install -q numpy scipy soundfile sherpa-onnx kaggle six
+          Z=https://huggingface.co/zzasdf/viet_iter3_pseudo_label/resolve/main
+          mkdir public
+          for f in encoder decoder joiner; do curl -sSfL --retry 5 --retry-all-errors -o public/$f.int8.onnx $Z/exp/$f-epoch-12-avg-8.int8.onnx; done
+          curl -sSfL --retry 5 -o public/tokens.txt $Z/data/Vietnam_bpe_2000_new/tokens.txt
+          curl -sSfL --retry 5 -o v2.zip https://github.com/ichirocc/ColabMagi/releases/download/vietasr-v2/VietASR_v2.zip && unzip -q v2.zip -d v2
+          kaggle datasets download "$KAGGLE_USERNAME/$NEW" -p new --unzip -q
+          ls public v2/* new
+      - run: python -u -m asr.vi_short --public public --v2 v2/VietASR --new new --work w | grep -E "^(RESULT|✅|❌)|Error|Traceback"

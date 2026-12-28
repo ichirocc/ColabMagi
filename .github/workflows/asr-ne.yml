@@ -147,7 +147,7 @@ jobs:
             tail -n 80 /tmp/out/*.log 2>/dev/null || true
             U=$(python -c "import json;print(json.load(open('/tmp/out/result.json')).get('elapsed_h',''))" 2>/dev/null || true)
             # 台帳を実績で確定（結果が無ければ予約からの経過時間）。attach で回収した場合も持ち主単位で確定する。保存の成否より先に行う
-            python runner/gpu_ledger.py release --owner asr ${U:+--used $(python -c "print(round($U + 0.15, 2))")} | tee -a "$GITHUB_STEP_SUMMARY"
+            python runner/gpu_ledger.py release --owner asr --kernel "$K" ${U:+--used $(python -c "print(round($U + 0.15, 2))")} | tee -a "$GITHUB_STEP_SUMMARY"
             # 今の保管場所を取ってきて、回収した結果が「その続き」であることを確かめてから置き換える（巻き戻り防止）
             set +e; CUR=$(python asr/kaggle_asr.py fetch-store /tmp/cur | tail -n1); FR=$?; set -e
             if [ "$FR" != 0 ]; then echo "🛑 今の保管場所を取ってこられないので、保存を見送ります（結果は Kaggle のノートブック出力に残っています）" | tee -a "$GITHUB_STEP_SUMMARY"; exit 1; fi

@@ -21,7 +21,9 @@ def copy(src: str, dst: Path, real: tuple[str, ...]) -> None:
             shutil.copy(f, dst)
             continue
         m = onnx.load(str(f))
-        for t in m.graph.initializer:
+        big = list(m.graph.initializer) + [a.t for n in m.graph.node if n.op_type == 'Constant' for a in n.attribute
+                                           if a.type == onnx.AttributeProto.TENSOR and a.t.data_type == onnx.TensorProto.FLOAT]   # 位置の表
+        for t in big:
             if len(t.raw_data) > KEEP:
                 t.raw_data = tile(t.raw_data, 8)
         onnx.save(m, str(dst / f.name))

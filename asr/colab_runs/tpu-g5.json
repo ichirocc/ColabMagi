@@ -1,5 +1,5 @@
 {
- "n": 1,
+ "n": 2,
  "branch": "claude/project-thread-mv7aen-tpu",
  "program": "tpu_compile.py",
  "machines": [

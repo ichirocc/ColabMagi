@@ -1,5 +1,5 @@
 {
- "n": 7,
+ "n": 8,
  "branch": "claude/project-thread-8bpmxw",
  "program": "tpu_compile.py",
  "machines": [
@@ -7,14 +7,14 @@
   ""
  ],
  "wait_min": 30,
- "max_hours": 0.3,
+ "max_hours": 0.5,
  "env": {
   "TPU_SRC_SLUG": "",
-  "TPU_EXTRA": "",
-  "TPU_URLS": "",
-  "TPU_MODELS": "repo/asr/tpu_bisect/conv_a16w8.tflite,repo/asr/tpu_bisect/conv_dyn8.tflite,repo/asr/tpu_bisect/conv_fp16.tflite,repo/asr/tpu_bisect/conv_fp32.tflite,repo/asr/tpu_bisect/conv_int8.tflite,repo/asr/tpu_bisect/dw_fp32.tflite,repo/asr/tpu_bisect/fc_a16w8.tflite,repo/asr/tpu_bisect/fc_dyn8.tflite,repo/asr/tpu_bisect/fc_fp16.tflite,repo/asr/tpu_bisect/fc_fp32.tflite,repo/asr/tpu_bisect/fc_int8.tflite,repo/asr/tpu_bisect/gru_fp16.tflite,repo/asr/tpu_bisect/gru_fp32.tflite,repo/asr/tpu_bisect/misc_fp32.tflite",
-  "TPU_FLAGS": "{}"
+  "TPU_EXTRA": "magi-tpu-speaker",
+  "TPU_URLS": "https://github.com/ichirocc/ColabMagi/releases/download/ppocrv5-tflite-1/det_1024_fp16.tflite,https://github.com/ichirocc/ColabMagi/releases/download/ppocrv5-tflite-1/rec_48x320_fp16.tflite,https://github.com/ichirocc/ColabMagi/releases/download/ppocrv5-tflite-1/det_1024_int16act.tflite,https://github.com/ichirocc/ColabMagi/releases/download/ppocrv5-tflite-1/rec_48x320_int16act.tflite,https://github.com/ichirocc/ColabMagi/releases/download/gpu-encoder-speedtest-2/encoder_speedtest_random.tflite",
+  "TPU_FLAGS": "{}",
+  "TPU_MODELS": "magi-tpu-speaker/detector_gru_trial_b1_fp16.tflite,magi-tpu-speaker/detector_gru_trial_b4_fp16.tflite,magi-tpu-speaker/detector_gru_trial_b1_a16w8.tflite,magi-tpu-speaker/campplus_b1_fp16.tflite,magi-tpu-speaker/campplus_b4_fp16.tflite,magi-tpu-speaker/campplus_b1_a16w8.tflite,url/det_1024_fp16.tflite,url/rec_48x320_fp16.tflite,url/det_1024_int16act.tflite,url/rec_48x320_int16act.tflite,url/encoder_speedtest_random.tflite"
  },
  "key": "MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAnDUQ8GXzIGmsYD5liITWZ5BT5fPZf70CRYWBXlooSppRC172J7uCzBc_wd1tc2Owds-gBrOO_l4YlEoJlTO7ReXqjXEgY7JRLadQHoqiAxUP-yuFutb6BoahpZ_QC0tb4ustgyW6WIL36eA9Yf0czhrIKVdgY95ypnC_3ZIi9RWyhQX7Sc0Zrmbr7nudUpjmILylqGCC_BK_KlQIG9WQ_-9woxZHFBfoJCaNApAS1C04b52gyIZ_nbbdi_eBLQ5At6a4CG41UVN5G6Tw5Y721-0sLbGgYvAKHzDzWsy2GHs1lv5OmVCdVyIn2rHzzLpdWRS1xBIt17PdEI8GqVEjPmiDASvs-Zi-gDD6Xs4d7eNXKFyI80DxkSATHJJul3BcIt6hsKPIaq3yPAqoXoOgqjheDojgOX2JpKxx7Wok-bhA-McWh2LQ6k54LQtwHi07Kh7rzyTRNiJ902y5aukshtEdyqWpmZoRqDf6sMqg3ncCLyzWRzqzDv0IZg4POqPOrT9OaBl60twPKJd2hQ9lqynyUsnDWFBdsUZIac0Cu8WWHoiEuptIyAaDIqkA32HGFkJcf8SqBKAbcKI0ugJm8890rRJiTtL3eaZWcCKPwHrrjRk-4FS2UlO8IBUrOoiDGReXpAsndt7lPdRIW9PAZCiLqtC3HVNTCkYPOjg_ziMCAwEAAQ",
- "note": "G5 コンパイル 7 回目: 6 回目と同じ小さい模型 14 本を、大きいモデル用の設定（large_model_support）なしで"
+ "note": "G5 コンパイル 8 回目: 話者・写真・聞き取りの本物のモデルを、大きいモデル用の設定なしで（7 回目でこの設定が小さいモデルを落とすと判明）"
 }

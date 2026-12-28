@@ -1,5 +1,5 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# magi-phone-runner: 4
+# magi-phone-runner: 5
 # スマホ（Termux）で、署名つきの仕事を 1 つ取りに行って回す。Android の予約（termux-job-scheduler）が 15 分ごとに起こす。
 # 仕事 = ColabMagi の仕事の枝 の jobs/<id>.sh と、その ed25519 署名 jobs/<id>.sh.sig。署名が合わないものは動かさない。
 # 結果 = 出力とログを age で暗号にして、非公開リポジトリ magi-phone-results の main の results/<id>.age へ。秘密鍵はスマホに置かない。
@@ -9,7 +9,8 @@ REPO=${MAGI_PHONE_REPO:-https://github.com/ichirocc/ColabMagi}
 PUSH=${MAGI_PHONE_PUSH:-https://github.com/ichirocc/magi-phone-results}   # 中身も鍵も無い非公開の置き場
 # トークンは URL に入れない（git のエラー文や画面に出ないように）。ヘッダーで渡す
 auth() { [ -s "$H/token" ] && echo "http.extraHeader=Authorization: Basic $(printf 'x-access-token:%s' "$(cat "$H/token")" | base64 | tr -d '\n')" || echo "core.askPass=true"; }
-MAX_C=${MAGI_PHONE_MAX_C:-40}      # 電池の温度（℃）がこれ以上なら始めない・止める
+MAX_C=${MAGI_PHONE_MAX_C:-40}      # 電池の温度（℃）がこれ以上なら止める
+START_C=${MAGI_PHONE_START_C:-38}  # 始めるのはこれ未満のときだけ（止めてすぐ再開を繰り返さない）
 MIN_PCT=${MAGI_PHONE_MIN_PCT:-50}  # 電池の残り（%）がこれ未満なら始めない
 mkdir -p "$H/done" "$H/work"
 if [ "${1:-}" = stop ]; then        # ラッパーアプリから：動いている仕事を止める（やり直しは次の回）
@@ -37,10 +38,11 @@ ok_to_run() {
     return 0
   fi
   local plug pct temp
+  command -v termux-battery-status >/dev/null || { echo "termux-battery-status が無い"; return 1; }
   plug=$(battery .plugged); pct=$(battery .percentage); temp=$(battery .temperature)
   [ "$plug" != UNPLUGGED ] && [ -n "$plug" ] || { echo "充電していない"; return 1; }
   [ "${pct%.*}" -ge "$MIN_PCT" ] || { echo "電池 $pct%"; return 1; }
-  [ "${temp%.*}" -lt "$MAX_C" ] || { echo "温度 $temp"; return 1; }
+  [ "${temp%.*}" -lt "$([ -n "${pid:-}" ] && echo "$MAX_C" || echo "$START_C")" ] || { echo "温度 $temp"; return 1; }
 }
 
 why=$(ok_to_run) || { log "待つ: $why"; exit 0; }

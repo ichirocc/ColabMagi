@@ -18,6 +18,7 @@ from asr.overlap.model import Detector, frames20, SLOTS
 
 SR, HOP20 = 16000, 320
 KINDS = ['overlap', 'overlap', 'overlap3', 'nopause', 'backchannel', 'short', 'one', 'tv', 'free', 'free']
+TV_P = 0.1  # share of the other scenes that also get a TV (--tv-p)
 
 
 class Pool:
@@ -100,7 +101,7 @@ def plan_scene(pool, rng, L):
     # a random window of L samples around the scene's middle part
     end = max(s[4] + (s[3] - s[2]) * HOP20 for s in segs)
     shift = rng.randrange(0, max(1, end - L + SR)) if end > L else 0
-    tv = kind == 'tv' or rng.random() < 0.1
+    tv = kind == 'tv' or rng.random() < TV_P
     snr = rng.choice([None, 20.0, 10.0, 5.0, rng.uniform(0, 25)])
     return {'segs': segs, 'shift': shift, 'tv': tv, 'snr': snr, 'kind': kind,
             'tv_k': rng.randrange(len(pool.tvi)), 'tv_db': 3 + 9 * rng.random(), 'color': rng.random()}
@@ -224,7 +225,10 @@ def main():
     ap.add_argument('--hours', type=float, default=2.0); ap.add_argument('--batch', type=int, default=96)
     ap.add_argument('--seconds', type=float, default=6.0); ap.add_argument('--lr', type=float, default=1e-3)
     ap.add_argument('--dim', type=int, default=256); ap.add_argument('--arch', default='gru'); ap.add_argument('--steps', type=int, default=0)
+    ap.add_argument('--tv-p', type=float, default=0.1); ap.add_argument('--tv-kinds', type=int, default=1)
     args = ap.parse_args()
+    global TV_P
+    TV_P = args.tv_p; KINDS.extend(['tv'] * (args.tv_kinds - 1))  # more scenes with a TV that is not a person
     ddp = 'RANK' in os.environ
     if ddp:
         dist.init_process_group('nccl'); rank = dist.get_rank(); world = dist.get_world_size()

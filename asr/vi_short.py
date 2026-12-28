@@ -64,7 +64,7 @@ def pieces(work: str, cut: Hear) -> list[tuple[np.ndarray, list[str]]]:
         if vi_text.norm(r.text).split() != ref or len(ref) < 4:
             continue
         seen['text'] += 1
-        starts = [t for tok, t in zip(r.tokens, r.timestamps) if tok.startswith('▁')]
+        starts = [t for tok, t in zip(r.tokens, r.timestamps) if tok.startswith((' ', '▁'))]
         if len(starts) != len(ref):
             if seen['text'] <= 3:
                 print('語の始まりが合わない', len(ref), len(starts), list(r.tokens)[:12], list(r.timestamps)[:5])

@@ -1,5 +1,5 @@
 {
- "n": 1,
+ "n": 2,
  "branch": "claude/project-thread-qxoyx9",
  "program": "colab_asr.py",
  "machines": [
@@ -8,7 +8,7 @@
   "--gpu A100",
   "--gpu T4"
  ],
- "wait_min": 60,
+ "wait_min": 120,
  "max_hours": 4.5,
  "env": {
   "ASR_STAGE": "s3hc"

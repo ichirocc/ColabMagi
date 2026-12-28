@@ -18,8 +18,18 @@ git -C src log -1 --format='%H %ci'
 cd src/rtranslator-native
 cargo build --release --example qgemm_bench --example parakeet_bench
 cargo test --release --lib 2>&1 | tail -5
-curl -fsSL -o m.zip https://github.com/ichirocc/ColabMagi/releases/download/parakeet-ja-v5/Parakeet_ja_v5.zip
-mkdir -p m && unzip -qo m.zip -d m
+# モデル（474 MB）はスマホに残して使い回す。途中で切れたら続きから取る
+C=$HOME/.magi-phone/cache; mkdir -p "$C" m
+Z=$C/Parakeet_ja_v5.zip
+if [ ! -s "$Z" ]; then
+  for i in 1 2 3 4 5; do
+    curl -fsSL -C - -o "$Z.part" https://github.com/ichirocc/ColabMagi/releases/download/parakeet-ja-v5/Parakeet_ja_v5.zip && break
+    sleep $((i*15))
+  done
+  unzip -tq "$Z.part" || { rm -f "$Z.part"; exit 1; }
+  mv "$Z.part" "$Z"
+fi
+unzip -qo "$Z" -d m
 md=$(dirname "$(find m -name encoder.int8.onnx | head -1)")
 E=target/release/examples
 for th in 1 2 4 6 7 8; do echo "== qgemm th=$th"; RTRANSLATOR_THREADS=$th $E/qgemm_bench 126; sleep 30; done

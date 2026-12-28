@@ -35,11 +35,12 @@ jobs:
         run: |
           SEC=$(sed -n 2p asr/GPU_ENCODER); [[ "${SEC:-10 20 30}" =~ ^[0-9\ ]+$ ]] || { echo 'asr/GPU_ENCODER の 2 行目は、秒の数字だけにしてください'; exit 1; }
           python -m asr.litert_encoder --random --seconds ${SEC:-10 20 30} --out encoder_speedtest_random.tflite 2>&1 | grep -v NeMo | tail -8
-          python - <<'P'
+          SEC="${SEC:-10 20 30}" python - <<'P'
+          import os
           import numpy as np
           from ai_edge_litert.interpreter import Interpreter
           i = Interpreter('encoder_speedtest_random.tflite', num_threads=4)
-          for s in (10, 20, 30):
+          for s in map(int, os.environ['SEC'].split()):
               r = i.get_signature_runner(f'enc{s}')
               o = r(features=np.random.randn(1, s * 100, 80).astype('f'), mask=np.ones((1, s * 100), 'f'))
               (name, y), = o.items()

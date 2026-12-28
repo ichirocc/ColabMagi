@@ -3,7 +3,7 @@
 set -eu
 SHA=${1:?ColabMagi の版}
 H=$HOME/.magi-phone; mkdir -p "$H"
-pkg install -y git openssl-tool age jq termux-api rust clang make cmake curl unzip >/dev/null
+pkg install -y git openssl-tool age jq rust clang make cmake curl unzip >/dev/null
 B=https://raw.githubusercontent.com/ichirocc/ColabMagi/$SHA/phone
 for f in tick.sh jobs_sign_pub.pem results_age_pub.txt; do curl -fsSL "$B/$f" -o "$H/$f"; done
 chmod 700 "$H/tick.sh"
@@ -11,6 +11,8 @@ if [ ! -s "$H/token" ]; then
   printf '結果を返すための GitHub のトークン（ColabMagi の Contents 書き込みだけ）を貼って Enter: '
   read -r t; umask 077; printf '%s' "$t" > "$H/token"
 fi
-termux-battery-status >/dev/null   # 初回は Termux:API の許可を聞かれる
-termux-job-scheduler --job-id 7101 --script "$H/tick.sh" --period-ms 900000 --charging true --persisted true
-echo "入りました。充電中に 15 分ごとに仕事を取りに行きます。止めるとき: termux-job-scheduler --cancel --job-id 7101"
+# ラッパーアプリ（MAGI 計算係）から tick.sh を呼べるようにする。呼べるのは RUN_COMMAND の許可をもらったアプリだけ
+mkdir -p ~/.termux
+grep -q '^allow-external-apps *= *true' ~/.termux/termux.properties 2>/dev/null || echo 'allow-external-apps = true' >> ~/.termux/termux.properties
+termux-reload-settings || true
+echo "入りました。あとは MAGI 計算係のアプリが、充電中に 15 分ごとに仕事を取りに行かせます。"

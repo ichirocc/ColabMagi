@@ -9,12 +9,19 @@ PUSH=${MAGI_PHONE_PUSH:-https://x-access-token:$(cat "$H/token" 2>/dev/null)@git
 MAX_C=${MAGI_PHONE_MAX_C:-40}      # 電池の温度（℃）がこれ以上なら始めない・止める
 MIN_PCT=${MAGI_PHONE_MIN_PCT:-50}  # 電池の残り（%）がこれ未満なら始めない
 mkdir -p "$H/done" "$H/work"
+if [ "${1:-}" = stop ]; then        # ラッパーアプリから：動いている仕事を止める（やり直しは次の回）
+  echo "${2:-止める指示}" > "$H/stopreason"
+  [ -s "$H/running" ] && { kill -TERM -- -"$(cat "$H/running")" 2>/dev/null; sleep 5; kill -KILL -- -"$(cat "$H/running")" 2>/dev/null; }
+  echo "止めた"; exit 0
+fi
+if [ "${1:-}" = status ]; then tail -n "${2:-5}" "$H/tick.log" 2>/dev/null; exit 0; fi
 exec 9>"$H/lock"
 flock -n 9 || exit 0               # 前の回がまだ動いている
-log() { echo "$(date '+%F %T') $*" >> "$H/tick.log"; }
+log() { echo "$(date '+%F %T') $*" | tee -a "$H/tick.log"; }
 
 battery() { termux-battery-status 2>/dev/null | jq -r "$1"; }
 ok_to_run() {
+  [ "${MAGI_PHONE_EXT:-}" = 1 ] && return 0   # ラッパーアプリ（phone/app）が電池と温度を見ている
   local plug pct temp
   plug=$(battery .plugged); pct=$(battery .percentage); temp=$(battery .temperature)
   [ "$plug" != UNPLUGGED ] && [ -n "$plug" ] || { echo "充電していない"; return 1; }
@@ -37,16 +44,18 @@ for s in $(ls "$J"/jobs/*.sh 2>/dev/null | sort); do
   fi
   W=$H/work/$id; rm -rf "$W"; mkdir -p "$W/out"; cp "$s" "$W/job.sh"
   log "$id: 始める"
-  termux-wake-lock
+  termux-wake-lock 2>/dev/null
   start=$(date +%s)
   ( cd "$W" && OUT="$W/out" exec setsid nice -n 10 bash job.sh ) > "$W/out/job.log" 2>&1 &
-  pid=$!; stop=""
+  pid=$!; stop=""; echo $pid > "$H/running"; rm -f "$H/stopreason"
   while kill -0 $pid 2>/dev/null; do
     sleep 20
     why=$(ok_to_run) || { stop="$why"; kill -TERM -- -$pid 2>/dev/null; sleep 5; kill -KILL -- -$pid 2>/dev/null; break; }
   done
   wait $pid; rc=$?
-  termux-wake-unlock
+  rm -f "$H/running"
+  [ -s "$H/stopreason" ] && { stop=$(cat "$H/stopreason"); rm -f "$H/stopreason"; }
+  termux-wake-unlock 2>/dev/null
   end=$(date +%s)
   if [ -n "$stop" ]; then log "$id: 止めた（$stop）。次に条件がそろったらやり直す"; exit 0; fi
   printf '{"id":"%s","rc":%d,"start":%d,"end":%d,"model":"%s","cores":%d}\n' "$id" "$rc" "$start" "$end" \
@@ -63,3 +72,4 @@ for s in $(ls "$J"/jobs/*.sh 2>/dev/null | sort); do
   log "$id: 終わり rc=$rc $((end-start)) 秒"
   exit 0                            # 1 回に 1 つ。次は次の予約で
 done
+log "仕事なし"

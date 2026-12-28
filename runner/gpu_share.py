@@ -28,6 +28,7 @@ GPUS = __GPUS__
 t0, res, lock = time.time(), {}, threading.Lock()
 free = list(range(GPUS))
 todo = list(JOBS)
+spares, spare_used = list(__SPARES__), 0  # 予備: 並べた学習が 5 分未満で抜けて GPU が空いたときだけ入れる
 
 
 def one(job, gpu):
@@ -71,7 +72,11 @@ def one(job, gpu):
 
 
 threads = []
-while todo or any(t.is_alive() for t in threads):
+def spare_due():
+    return spares and sum(1 for v in res.values() if v.get('short')) > spare_used
+
+
+while todo or any(t.is_alive() for t in threads) or spare_due():
     with lock:
         while todo and free:
             job, gpu = todo.pop(0), free.pop(0)
@@ -79,7 +84,17 @@ while todo or any(t.is_alive() for t in threads):
             t = threading.Thread(target=one, args=(job, gpu), daemon=False)
             t.start()
             threads.append(t)
+        while free and spare_due():
+            job, gpu = spares.pop(0), free.pop(0)
+            spare_used += 1
+            print(f'===== 予備 {job["name"]} を GPU {gpu} で始めます', flush=True)
+            t = threading.Thread(target=one, args=(job, gpu), daemon=False)
+            t.start()
+            threads.append(t)
     time.sleep(5)
+for job in spares:
+    res[job['name']] = {'exit': None, 'skipped': True}
+json.dump(res, open(f'{ROOT}/working/share.json', 'w'), indent=1)
 print('share', json.dumps(res, ensure_ascii=False), flush=True)
 '''
 
@@ -93,11 +108,11 @@ def merge_meta(metas: list[dict], slug: str, user: str) -> dict:
     return out
 
 
-def build(out: str, jobs: list[tuple[str, str]], slug: str = 'magi-gpu-share', gpus: int = 2) -> dict:
-    names = [n for n, _ in jobs]
+def build(out: str, jobs: list[tuple[str, str]], slug: str = 'magi-gpu-share', gpus: int = 2, spares: list[tuple[str, str]] = ()) -> dict:
+    names = [n for n, _ in list(jobs) + list(spares)]
     assert len(set(names)) == len(names) and all(n.replace('-', '').replace('_', '').isalnum() for n in names), '名前は英数字・-・_ で、重ならないこと'
     js, metas = [], []
-    for name, d in jobs:
+    for name, d in list(jobs) + list(spares):
         meta = json.load(open(os.path.join(d, 'kernel-metadata.json'), encoding='utf-8'))
         code = open(os.path.join(d, meta.get('code_file', 'entry.py')), encoding='utf-8').read()
         if meta.get('kernel_type', 'script') != 'script':
@@ -106,7 +121,7 @@ def build(out: str, jobs: list[tuple[str, str]], slug: str = 'magi-gpu-share', g
         metas.append(meta)
     user = metas[0]['id'].split('/')[0]
     m = merge_meta(metas, slug, user)
-    code = RUNNER.replace('__JOBS__', repr(js)).replace('__GPUS__', repr(gpus))
+    code = RUNNER.replace('__JOBS__', repr(js[:len(jobs)])).replace('__SPARES__', repr(js[len(jobs):])).replace('__GPUS__', repr(gpus))
     compile(code, 'entry.py', 'exec')
     os.makedirs(out, exist_ok=True)
     with open(os.path.join(out, 'entry.py'), 'w', encoding='utf-8') as f:
@@ -122,9 +137,10 @@ def main(argv: list | None = None) -> int:
     b = sub.add_parser('build')
     b.add_argument('out')
     b.add_argument('--job', action='append', required=True, help='NAME=DIR（並べた順に空いた GPU へ）')
+    b.add_argument('--spare', action='append', default=[], help='NAME=DIR（--job が 5 分未満で抜けて GPU が空いたときだけ入れる）')
     b.add_argument('--slug', default='magi-gpu-share')
     a = ap.parse_args(argv)
-    m = build(a.out, [tuple(j.split('=', 1)) for j in a.job], a.slug)
+    m = build(a.out, [tuple(j.split('=', 1)) for j in a.job], a.slug, spares=[tuple(j.split('=', 1)) for j in a.spare])
     print(json.dumps(m, ensure_ascii=False, indent=1))
     return 0
 

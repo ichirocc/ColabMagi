@@ -1,4 +1,5 @@
 hours 3.3
-# グループ会話の重なり検出器 本番 2 案（予定管理の決定 12-28 10:33 JST、担当の sha 4b6f74d）2 回目: venv 直し 875a5c5
+# グループ会話の重なり検出器 3 回目（担当の sha 2bb0c3d: 各学習が空いた口を取る・失敗を失敗で返す）。c は a か b が早く抜けたときだけ
 job a claude/project-thread-hsho9c python -m asr.overlap.kernels gpu {DIR} --sha {SHA} --hours 3 --args "--arch gru --batch 96"
-job b claude/project-thread-hsho9c python -m asr.overlap.kernels gpu {DIR} --sha {SHA} --hours 3 --args "--arch conv --batch 96"
+job b claude/project-thread-hsho9c python -m asr.overlap.kernels gpu {DIR} --sha {SHA} --hours 3 --args "--arch gru --batch 96 --dim 384"
+spare c claude/project-thread-hsho9c python -m asr.overlap.kernels gpu {DIR} --sha {SHA} --hours 3 --args "--arch conv --batch 96 --seconds 8"

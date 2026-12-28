@@ -164,7 +164,7 @@ public final class MainActivity extends Activity {
         Step st = step();
         String tv = termux() ? TermuxGet.installedName(this) : "なし";
         steps.setText("準備\n"
-                + mark(termux()) + " Termux " + tv + (latestName.isEmpty() || latestName.equals(tv) ? "" : "（最新 " + latestName + "）") + "\n"
+                + mark(termux()) + " Termux " + tv + (tv.startsWith("googleplay") ? "（Google Play 版）" : latestName.isEmpty() || latestName.equals(tv) ? "" : "（F-Droid の最新 " + latestName + "）") + "\n"
                 + mark(allowed()) + " Termux を呼ぶ許可\n"
                 + mark(ready()) + " Termux の中の準備" + (runnerVersion.isEmpty() ? "" : "（版 " + runnerVersion + "）") + "\n"
                 + mark(batteryFree()) + " 電池の最適化を外す\n"
@@ -218,6 +218,7 @@ public final class MainActivity extends Activity {
             try {
                 TermuxGet.Versions v = TermuxGet.check(this);
                 latestName = v.latestName;
+                if (v.installedName.startsWith("googleplay")) { say("Google Play 版の Termux です。更新は Play ストアでしてください"); return; }
                 if (!v.needed()) { say("Termux は最新です（" + v.installedName + "）"); return; }
                 TermuxGet.install(this, v.latest, this::say);
             } catch (Exception e) { say("失敗: " + e.getMessage()); }

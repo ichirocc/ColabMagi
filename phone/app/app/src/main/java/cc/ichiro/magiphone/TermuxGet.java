@@ -30,7 +30,8 @@ final class TermuxGet {
             this.installed = installed; this.installedName = installedName; this.latest = latest; this.latestName = latestName;
         }
 
-        boolean needed() { return latest > 0 && installed < latest; }
+        /** Google Play 版は作り手の署名が F-Droid 版と違い上書きできないので、Play ストアに任せる。 */
+        boolean needed() { return latest > 0 && installed < latest && !installedName.startsWith("googleplay"); }
     }
 
     private TermuxGet() {}

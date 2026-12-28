@@ -54,6 +54,12 @@ public final class TickWorker extends Worker {
         WorkManager.getInstance(c).cancelUniqueWork(PERIODIC);
     }
 
+    /** 充電が外れたなどで WorkManager がこの回を止めたとき、Termux の仕事も止める。 */
+    @Override
+    public void onStopped() {
+        try { Termux.tick(getApplicationContext(), "stop", "WorkManager が止めた（" + getStopReason() + "）"); } catch (Exception ignored) { }
+    }
+
     static SharedPreferences prefs(Context c) { return c.getSharedPreferences("state", Context.MODE_PRIVATE); }
 
     static void note(Context c, String s) {

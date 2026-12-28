@@ -1,0 +1,18 @@
+{
+ "n": 1,
+ "branch": "claude/project-thread-mv7aen-tpu",
+ "program": "tpu_compile.py",
+ "machines": [
+  "--high-mem",
+  ""
+ ],
+ "wait_min": 30,
+ "max_hours": 1.5,
+ "env": {
+  "TPU_EXTRA": "magi-tpu-speaker",
+  "TPU_URLS": "https://github.com/ichirocc/ColabMagi/releases/download/gpu-encoder-speedtest-2/encoder_speedtest_random.tflite",
+  "TPU_MODELS": "tiny2/model_quantized.tflite,url/encoder_speedtest_random.tflite,magi-tpu-speaker/detector_gru_trial_b1_fp16.tflite,magi-tpu-speaker/campplus_b1_fp16.tflite,magi-tpu-speaker/campplus_b4_fp16.tflite,magi-tpu-speaker/detector_gru_trial_b4_fp16.tflite,magi-tpu-speaker/campplus_b1_a16w8.tflite,magi-tpu-speaker/detector_gru_trial_b1_a16w8.tflite,w8/model_quantized.tflite"
+ },
+ "key": "MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAnDUQ8GXzIGmsYD5liITWZ5BT5fPZf70CRYWBXlooSppRC172J7uCzBc_wd1tc2Owds-gBrOO_l4YlEoJlTO7ReXqjXEgY7JRLadQHoqiAxUP-yuFutb6BoahpZ_QC0tb4ustgyW6WIL36eA9Yf0czhrIKVdgY95ypnC_3ZIi9RWyhQX7Sc0Zrmbr7nudUpjmILylqGCC_BK_KlQIG9WQ_-9woxZHFBfoJCaNApAS1C04b52gyIZ_nbbdi_eBLQ5At6a4CG41UVN5G6Tw5Y721-0sLbGgYvAKHzDzWsy2GHs1lv5OmVCdVyIn2rHzzLpdWRS1xBIt17PdEI8GqVEjPmiDASvs-Zi-gDD6Xs4d7eNXKFyI80DxkSATHJJul3BcIt6hsKPIaq3yPAqoXoOgqjheDojgOX2JpKxx7Wok-bhA-McWh2LQ6k54LQtwHi07Kh7rzyTRNiJ902y5aukshtEdyqWpmZoRqDf6sMqg3ncCLyzWRzqzDv0IZg4POqPOrT9OaBl60twPKJd2hQ9lqynyUsnDWFBdsUZIac0Cu8WWHoiEuptIyAaDIqkA32HGFkJcf8SqBKAbcKI0ugJm8890rRJiTtL3eaZWcCKPwHrrjRk-4FS2UlO8IBUrOoiDGReXpAsndt7lPdRIW9PAZCiLqtC3HVNTCkYPOjg_ziMCAwEAAQ",
+ "note": "Tensor G5 の TPU 向けコンパイル（PLaMo 読み込み・聞き取りの encoder・話者の検出器）。どれだけ TPU に載るかを見るだけ。tensor-sdk が届くまで 30 分待つ"
+}

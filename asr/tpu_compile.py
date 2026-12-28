@@ -113,7 +113,13 @@ def run(max_hours: float) -> int:
     shutil.rmtree(WORK, ignore_errors=True)
     os.makedirs(f'{WORK}/src')
     tar = f'{WORK}/litert_plugin_compiler.tar.gz'
-    subprocess.run([sys.executable, f'{ROOT}/runner/private_drop.py', 'get', 'tensor-sdk', tar], check=True)
+    for i in range(12):   # the user may still be dropping the tar: wait up to ~30 min
+        if subprocess.run([sys.executable, f'{ROOT}/runner/private_drop.py', 'get', 'tensor-sdk', tar]).returncode == 0 and os.path.exists(tar):
+            break
+        log('tensor-sdk がまだ無い、2.5 分待つ')
+        time.sleep(150)
+    else:
+        raise SystemExit('tensor-sdk が届かない')
     install(tar)
     fetch_models(f'{WORK}/src')
     for slug in filter(None, os.environ.get('TPU_EXTRA', '').split(',')):   # other private datasets (e.g. magi-tpu-speaker), saved as <slug>/<file>

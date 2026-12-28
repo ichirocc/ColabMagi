@@ -75,7 +75,27 @@ d = Detector(256, arch='gru'); d.load_state_dict(torch.load(sys.argv[2], map_loc
 for B in (1, 4): build(DET_NAME, FromMel(d).eval(), melx, B, report)
 # CAM++ from the sherpa-onnx copy of 3D-Speaker (Apache-2.0); input = 80 log-mel-like frames, mean taken off by the caller
 
+# Kaldi's fbank as the app computes it (rtranslator-native Fbank: povey window, pre-emphasis 0.97, snip_edges = false, mel 20-8000 Hz),
+# 150 frames for the 1.5 s window of speaker.rs (47 x 512 samples), the window's mean taken off
+K_WIN = (0.5 - 0.5 * np.cos(2 * np.pi * np.arange(400) / 399)) ** 0.85
+def k_mel():
+    mel = lambda f: 1127.0 * np.log(1.0 + f / 700.0); lo = mel(20.0); step = (mel(8000.0) - lo) / 81
+    mm = mel(np.arange(256) * 16000 / 512); W = np.zeros((80, 256))
+    for b in range(80):
+        l, c, r = lo + b * step, lo + (b + 1) * step, lo + (b + 2) * step
+        W[b] = np.where((mm <= l) | (mm >= r), 0, np.where(mm <= c, (mm - l) / (c - l), (r - mm) / (r - c)))
+    return W
+K_MEL = k_mel(); CAM_N = 47 * 512
+def kaldi(p):
+    n = len(p); frames = (n + 80) // 160
+    idx = (np.arange(frames) * 160 + 80 - 200)[:, None] + np.arange(400)[None]
+    idx = np.where(idx < 0, -idx - 1, idx); idx = np.where(idx >= n, 2 * n - 1 - idx, idx)
+    x = p[idx].astype(np.float64); x -= x.mean(1, keepdims=True)
+    y = x.copy(); y[:, 1:] = x[:, 1:] - 0.97 * x[:, :-1]; y[:, 0] = x[:, 0] - 0.97 * x[:, 0]
+    S = np.fft.rfft(y * K_WIN, 512); P = (S.real ** 2 + S.imag ** 2)[:, :256]
+    f = np.log(np.maximum(P @ K_MEL.T, np.finfo(np.float32).eps)).astype(np.float32)
+    return f - f.mean(0, keepdims=True)
 def fb(w):
-    m = melx(w); return m - m.mean(1, keepdim=True)
+    return torch.tensor(np.stack([kaldi(np.pad(x.numpy(), (0, CAM_N - x.shape[0]))) for x in w]))
 for B in (1, 4): build('campplus', camfx.load(f'{CAM}/cam_b{B}.onnx'), fb, B, report)
 json.dump(report, open(f'{OUT}/check.json', 'w'), indent=1, ensure_ascii=False)

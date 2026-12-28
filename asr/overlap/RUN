@@ -1,1 +1,1 @@
-gpu 2.2 --arch conv --batch 96 --tv-p 0.5 --tv-kinds 4
+gpu 2.1 --arch conv --batch 96 --tv-p 0.3 --tv-kinds 3 --tv-real 1

@@ -5,7 +5,7 @@
 | ファイル | 入力 | 出力 |
 |---|---|---|
 | detector_gru_trial_b{1,4}_* | log-mel (B, 148, 80)。1.5 秒＝24,000 サンプル、Hann 400・hop 160・mel 80（20〜8000 Hz）、log(x+1e-6)。計算は CPU 側で ColabMagi asr/overlap/model.Features と同じ式 | 20 ms ごと（B, 74, ·）: count 4（0/1/2/3 人以上、logit）、activity 3（枠ごとの話し中、logit）、change 1（logit） |
-| campplus_b{1,4}_* | fbank (B, 148, 80)。窓の時間平均は呼ぶ側で引く（speaker.rs と同じ） | 声の特徴 (B, 192) |
+| campplus_b{1,4}_* | Kaldi の fbank (B, 150, 80)。1.5 秒＝speaker.rs の窓 47×512 サンプル。窓の時間平均は呼ぶ側で引く（speaker.rs と同じ） | 声の特徴 (B, 192) |
 
 種類: fp32、fp16（重みだけ 16 ビット、計算は float）、a16w8（重み 8 ビット・活動 16 ビット、公開の音声 64 窓で較正）。
 

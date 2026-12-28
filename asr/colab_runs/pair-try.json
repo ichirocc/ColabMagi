@@ -1,0 +1,31 @@
+{
+ "n": 1,
+ "branch": "claude/project-thread-gsdg8a-pair",
+ "program": "colab_pair.py",
+ "pair": [
+  {
+   "name": "a",
+   "program": "colab_ja.py",
+   "env": {
+    "JA_HARD": "soft",
+    "JA_VRAM": "0.42"
+   }
+  },
+  {
+   "name": "b",
+   "program": "colab_ja.py",
+   "env": {
+    "JA_HARD": "far",
+    "JA_VRAM": "0.42"
+   }
+  }
+ ],
+ "machines": [
+  "--gpu L4",
+  "--gpu T4 --high-mem"
+ ],
+ "wait_min": 60,
+ "max_hours": 1.0,
+ "key": "MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAtywWnJixn3mj4qmqYQXVI1FuN-1ZnN3im8XUWtYaWOgavThFhXDvY0-pWxjJaR0zVObaVRa-7xqUPPIg7kwocufh5rYm5ZHcXFHR7oFxAVJnDNNbSbKMQkhAePVdsMG2EZ9_Q8DQOQbCD1NZsF3o7i1meJBgEpvVWuXut4yAcWsdFXVm2Z5lLXbBL1Dck8ekZYIx8XIZY-xUHHw59Ag0MWikAGFu8t5f9GOZzhzp9-5YdErmSMy6p7OZLWMvJxMwNmVE3-Lw2-DkaXKtOLEy6Mrn1pWup2yy2DUFB8nju5PaNyci4LeijbHesEana9lqVEQKpUuyNCdVR-PSWly6WXoHeHOXlC3qQcoeHk8tD1Vhw1u_l22VzsKNStf5H_2ON_pOS4IXOCa2qAfkBRqFSVo2ZezZPbbaGKn1Or6xDm1AqDoKVda2bABNQuLAlM0xC-RM4iTpD1v8TzgSGwFck9osUy1XfIkV3QNwxcNvR1k5WD1qt5MEHJ3fFOeEQqHRn4MCBa_UKWvUZjwq0sYr0sjfrMUfo5Oig0vRBt5j8NIvHxa4YUiodRpr5XM5XZVXLoiY0_i08O_kx5yrwVFnPfBdeKsC228ZcE7-uIQ7sZ62PMaF-iJo6seyXaDCffAU0FH_mO7icVIGEu6itUy3JFJvWnDj8SoCUoMjR9ihPf0CAwEAAQ",
+ "note": "1 台で 2 本を動かす形の試し。締切で途中まで。採用の判定には使わない"
+}

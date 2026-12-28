@@ -28,6 +28,10 @@ def load(name: str) -> dict:
     lost = [k for k in ('branch', 'program', 'machines', 'max_hours', 'key') if not c.get(k)]
     if lost or 'max_units' in c or not 0 < c['max_hours'] <= LONGEST_H or not os.path.exists(f'{HERE}/{c["program"]}'):
         raise SystemExit(f'{name} の条件が正しくありません（無いもの: {lost}。max_hours は {LONGEST_H} まで。max_units は書かない）')
+    pair = c.get('pair', [])
+    if (c['program'] == 'colab_pair.py') != bool(pair) or pair and (len(pair) != 2 or len({p.get('name') for p in pair}) != 2 or any(
+            not re.fullmatch(r'[a-z0-9]{1,4}', p.get('name') or '') or p.get('program') != 'colab_ja.py' or not set(p) <= {'name', 'program', 'env'} for p in pair)):
+        raise SystemExit(f'{name} の pair が正しくありません（名前の違う 2 本。name は小文字と数字で 4 字まで、program は colab_ja.py、env）')
     return c
 
 

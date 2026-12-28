@@ -47,6 +47,8 @@ TRAIN_ARGS = ['--keep-vocab', '--epochs', '3', '--train-layers', str(LAYERS), '-
 if os.environ.get('JA_HARD'):
     TRAIN_ARGS[TRAIN_ARGS.index('--p-behind') + 1], TRAIN_ARGS[TRAIN_ARGS.index('--behind-db') + 1] = '0.25', '5,20'
     TRAIN_ARGS += ['--hard', os.environ['JA_HARD']]
+if os.environ.get('JA_VRAM'):     # 1 台で 2 本を動かすとき: 1 本が使ってよい GPU の記憶の割合（バッチを測って決めるときの上限）
+    TRAIN_ARGS += ['--vram-frac', os.environ['JA_VRAM']]
 
 END = r'''
     res['ok'] = True

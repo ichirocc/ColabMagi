@@ -7,6 +7,8 @@ DIR は各担当の今の作り方（例 python asr/vi_train.py kernel DIR、pyt
   - 各学習は CUDA_VISIBLE_DEVICES で GPU を 1 枚だけ見る。空いた GPU に、並べた順で次の学習を入れる（3 本目以降は待つ）。
   - pip の入れ物は学習ごとに分ける（venv --system-site-packages。NeMo の入れる torch と k2 などがぶつからない）。
   - 出力は /kaggle/working/<NAME>/ に分ける（entry.py の '/kaggle/working' をそこへ置き換える）。記録は <NAME>/job.log。
+  - 5 分未満で抜けた学習は share.json に short: true（GPU を空けたまま終わった印）。抜けた GPU には並べた次の学習が入るので、
+    予備の学習は --job を 3 本目以降に並べておけばよい。
   - 片方が落ちても、もう片方は止めない。全部の終わり方は /kaggle/working/share.json。
   - データセット・kernel の入力は全部の学習の分をつなぐ。
 Kaggle の週の GPU の枠はセッションの時間で減るので、1 枚ずつの学習を 2 本同居させると、同じ枠で 2 本進む。
@@ -61,7 +63,8 @@ def one(job, gpu):
             print(f'[{name}] gpu_share: {type(e).__name__}: {e}', flush=True)
             rc, err = -1, f'{type(e).__name__}: {str(e)[:300]}'
     with lock:
-        res[name] = {'exit': rc, 'gpu': gpu, 'start_h': round((began - t0) / 3600, 3), 'hours': round((time.time() - began) / 3600, 3), **({'error': err} if err else {})}
+        res[name] = {'exit': rc, 'gpu': gpu, 'start_h': round((began - t0) / 3600, 3), 'hours': round((time.time() - began) / 3600, 3),
+                     **({'short': True} if time.time() - began < 300 else {}), **({'error': err} if err else {})}
         json.dump(res, open(f'{ROOT}/working/share.json', 'w'), indent=1)
         free.append(gpu)
     print(f'===== {name} 終わり（GPU {gpu}、終了コード {rc}、{res[name]["hours"]} 時間）', flush=True)

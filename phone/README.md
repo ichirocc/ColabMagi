@@ -4,16 +4,17 @@
 
 - 仕事：枝 `claude/project-thread-gsdg8a-phone-jobs` の `jobs/<id>.sh` と ed25519 署名 `<id>.sh.sig`。署名の公開鍵は `jobs_sign_pub.pem`。
   署名が合わない仕事は動かさない（公開リポジトリに誰かが置いても走らない）。秘密鍵は project files の `phone-runner/` だけ。
-- 結果：`out/`（`$OUT`）とログを age で暗号にして、枝 `claude/project-thread-gsdg8a-phone-results` の `results/<id>.age` へ。復号の鍵はスマホに置かない。
+- 結果：`out/`（`$OUT`）とログを age で暗号にして、非公開リポジトリ `ichirocc/magi-phone-results`（中身は暗号の結果だけ、鍵も自動処理も無い）の `results/<id>.age` へ。
+  スマホのトークンはこのリポジトリだけに書ける。漏れても ColabMagi（Kaggle の鍵を使う自動処理）には届かない。復号の鍵はスマホに置かない。
 - 条件：充電中・電池 50% 以上・電池の温度 40℃ 未満。途中で外れたら仕事ごと止め、次に条件がそろったら最初からやり直す。`nice 10` で、使っているアプリより後に回る。
 - 1 回に 1 つ。一度終えた ID は二度と動かない。
 
 ## 入れ方（利用者、1 回だけ）
 1. F-Droid から Termux と Termux:API を入れる。
-2. GitHub で fine-grained トークンを作る（リポジトリ ColabMagi だけ、Contents: Read and write）。
+2. GitHub で fine-grained トークンを作る（Only select repositories = magi-phone-results だけ、Contents: Read and write、期限 90 日）。
 3. Termux で `curl -fsSL https://raw.githubusercontent.com/ichirocc/ColabMagi/<版>/phone/setup.sh | bash -s <版>` を貼り、トークンを貼る。
    Termux にストレージの許可は出さない（写真・録音に届かないように）。
-止める：`termux-job-scheduler --cancel --job-id 7101`。ログ：`~/.magi-phone/tick.log`。
+やめる：アプリで「止める」→ アプリと Termux を消す → GitHub の Settings → Developer settings → Fine-grained tokens でトークンを Delete。ログ：`~/.magi-phone/tick.log`。
 
 ## Claude の側
 - 置く：`bash phone/sign_job.sh ID SCRIPT`（仕事の中では `$OUT` に結果を書く）。

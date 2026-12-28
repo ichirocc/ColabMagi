@@ -1,1 +1,1 @@
-{"action": "status", "kernel": "magi-tpu-hold2", "old": "magi-tpu-hold", "n": 7, "note": "action: status=枠と状態を見る / queue=kernel の名前で並ぶ / requeue=old を消してから並ぶ（保管場所の材料を替えたとき）。n を変えて push すると動く"}
+{"action": "status", "kernel": "magi-tpu-hold2", "old": "magi-tpu-hold", "n": 8, "note": "action: status=枠と状態を見る / queue=kernel の名前で並ぶ / requeue=old を消してから並ぶ（保管場所の材料を替えたとき）。n を変えて push すると動く"}

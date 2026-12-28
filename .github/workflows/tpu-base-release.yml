@@ -21,9 +21,9 @@ jobs:
       - name: 取り出す
         run: |
           pip install -q kaggle
-          sleep 60   # a dataset version is readable only some minutes after it was saved
           mkdir -p /tmp/c /tmp/s /tmp/r
-          kaggle datasets download "$KAGGLE_USERNAME/magi-tpu-compiled-base" -p /tmp/c --unzip -o -q
+          # a new dataset version is downloadable only some minutes after it was saved (403/404 before)
+          for i in $(seq 1 30); do kaggle datasets download "$KAGGLE_USERNAME/magi-tpu-compiled-base" -p /tmp/c --unzip -o -q && break; [ $i = 30 ] && exit 1; sleep 60; done
           kaggle datasets download "$KAGGLE_USERNAME/magi-tpu-src-base" -p /tmp/s --unzip -o -q
           for z in $(find /tmp/c /tmp/s -name '*.zip'); do unzip -qo "$z" -d "${z%.zip}" && rm "$z"; done
           M=$(find /tmp/c -path '*w8*' -name 'model_quantized_Google_Tensor_G5.tflite' | head -1)

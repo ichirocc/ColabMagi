@@ -62,9 +62,11 @@ pack = os.path.dirname(glob.glob('/kaggle/input/**/index.npy', recursive=True)[0
 os.chdir(f'{CM}/cm')
 import torch
 n = max(1, torch.cuda.device_count())  # the GPUs this process may use (CUDA_VISIBLE_DEVICES counts)
-r = subprocess.run(f"{sys.executable} -m torch.distributed.run --nproc_per_node={n} -m asr.overlap.train --pack {pack} --out {ROOT}/out --hours {HOURS} {ARGS}", shell=True)
+# --standalone: a free port of its own, so two runs sharing one session do not both take 29500
+r = subprocess.run(f"{sys.executable} -m torch.distributed.run --standalone --nproc_per_node={n} -m asr.overlap.train --pack {pack} --out {ROOT}/out --hours {HOURS} {ARGS}", shell=True)
 res = {'elapsed_h': (time.time() - t0) / 3600, 'exit': r.returncode, 'gpus': n}
 json.dump(res, open(f'{ROOT}/run.json', 'w')); print(res)
+sys.exit(r.returncode)
 '''
 
 

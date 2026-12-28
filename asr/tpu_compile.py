@@ -49,6 +49,11 @@ def user() -> str:
 def fetch_models(dst: str) -> None:
     """非公開のデータセットから、分けて置いた model を元に戻して sha256 を確かめる。"""
     sh('kaggle', 'datasets', 'download', f'{user()}/{SRC_SLUG}', '-p', dst, '--unzip', '-o', '-q', timeout=3600)
+    import zipfile
+    for z in glob.glob(f'{dst}/*.zip'):   # --dir-mode zip: w8/ and tiny2/ arrive as w8.zip and tiny2.zip
+        with zipfile.ZipFile(z) as zf:
+            zf.extractall(z[:-4] if not any(n.startswith(os.path.basename(z[:-4]) + '/') for n in zf.namelist()) else dst)
+        os.remove(z)
     for d in sorted({os.path.dirname(p) for p in glob.glob(f'{dst}/**/*.part*', recursive=True)}):
         for base in sorted({p.rsplit('.part', 1)[0] for p in glob.glob(f'{d}/*.part*')}):
             with open(base, 'wb') as out:

@@ -8,7 +8,7 @@ w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
 repo=$(git config --get remote.origin.url)
 git clone -q --depth 1 -b claude/project-thread-gsdg8a-phone-jobs "$repo" "$w" 2>/dev/null || { git -C "$w" init -q; git -C "$w" checkout -q -b claude/project-thread-gsdg8a-phone-jobs; git -C "$w" remote add origin "$repo"; }
 mkdir -p "$w/jobs"; [ ! -e "$w/jobs/$id.sh" ] || { echo "$id は使用済み"; exit 1; }
-cp "$src" "$w/jobs/$id.sh"
+{ echo "# magi-phone-job: $id"; cat "$src"; } > "$w/jobs/$id.sh"   # 署名に ID を含める（古い仕事を別の名前で置き直しても動かない）
 openssl pkeyutl -sign -rawin -inkey "$key" -in "$w/jobs/$id.sh" -out "$w/jobs/$id.sh.sig"
 git -C "$w" add jobs && git -C "$w" commit -qm "phone job $id" && git -C "$w" push -q origin HEAD:claude/project-thread-gsdg8a-phone-jobs
 echo "置きました: jobs/$id.sh"

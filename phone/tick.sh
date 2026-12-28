@@ -16,7 +16,7 @@ if [ "${1:-}" = stop ]; then        # ラッパーアプリから：動いてい
 fi
 if [ "${1:-}" = status ]; then tail -n "${2:-5}" "$H/tick.log" 2>/dev/null; exit 0; fi
 exec 9>"$H/lock"
-flock -n 9 || exit 0               # 前の回がまだ動いている
+flock -n 9 || { echo "前の回がまだ動いている"; exit 0; }
 log() { echo "$(date '+%F %T') $*" | tee -a "$H/tick.log"; }
 
 battery() { termux-battery-status 2>/dev/null | jq -r "$1"; }
@@ -42,6 +42,9 @@ for s in $(ls "$J"/jobs/*.sh 2>/dev/null | sort); do
   if ! openssl pkeyutl -verify -rawin -pubin -inkey "$H/jobs_sign_pub.pem" -in "$s" -sigfile "$s.sig" >/dev/null 2>&1; then
     log "$id: 署名が合わない。動かさない"; touch "$H/done/$id"; continue
   fi
+  if [ "$(head -n 1 "$s")" != "# magi-phone-job: $id" ]; then
+    log "$id: 署名の中の ID が違う。動かさない"; touch "$H/done/$id"; continue
+  fi
   W=$H/work/$id; rm -rf "$W"; mkdir -p "$W/out"; cp "$s" "$W/job.sh"
   log "$id: 始める"
   termux-wake-lock 2>/dev/null
@@ -57,7 +60,11 @@ for s in $(ls "$J"/jobs/*.sh 2>/dev/null | sort); do
   [ -s "$H/stopreason" ] && { stop=$(cat "$H/stopreason"); rm -f "$H/stopreason"; }
   termux-wake-unlock 2>/dev/null
   end=$(date +%s)
-  if [ -n "$stop" ]; then log "$id: 止めた（$stop）。次に条件がそろったらやり直す"; exit 0; fi
+  if [ -n "$stop" ]; then
+    n=$(( $(cat "$H/stops.$id" 2>/dev/null || echo 0) + 1 )); echo $n > "$H/stops.$id"
+    if [ $n -lt 3 ]; then log "$id: 止めた（$stop）。次に条件がそろったらやり直す（$n 回目）"; exit 0; fi
+    log "$id: 3 回止まったので、ここまでの出力を返す（$stop）"; rc=-1
+  fi
   printf '{"id":"%s","rc":%d,"start":%d,"end":%d,"model":"%s","cores":%d}\n' "$id" "$rc" "$start" "$end" \
     "$(getprop ro.product.model)" "$(nproc)" > "$W/out/run.json"
   tar -C "$W" -czf - out | age -r "$(cat "$H/results_age_pub.txt")" > "$W/$id.age"

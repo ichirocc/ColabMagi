@@ -24,6 +24,7 @@ public final class MainActivity extends Activity {
             + "claude/project-thread-gsdg8a-phone/phone/setup.sh | bash -s claude/project-thread-gsdg8a-phone";
 
     private TextView status, log;
+    private volatile String latestName = "";
     private Button toggle;
 
     @Override
@@ -36,10 +37,14 @@ public final class MainActivity extends Activity {
         status = new TextView(this);
         status.setTextSize(16);
         col.addView(status);
-        col.addView(button("1. Termux を入れる（F-Droid）", v -> open("https://f-droid.org/packages/com.termux/")));
+        col.addView(button("1. Termux を入れる・新しくする", v -> getTermux()));
         col.addView(button("2. Termux に貼る 1 行をコピーして Termux を開く", v -> copySetup()));
-        col.addView(button("3. Termux を呼ぶ許可と通知の許可", v -> requestPermissions(
-                new String[]{Termux.PERMISSION, "android.permission.POST_NOTIFICATIONS"}, 1)));
+        col.addView(button("3. Termux を呼ぶ許可・通知・電池の最適化を外す", v -> {
+            requestPermissions(new String[]{Termux.PERMISSION, "android.permission.POST_NOTIFICATIONS"}, 1);
+            // 裏から通知つきで動き始めるには、このアプリが電池の最適化の対象外である必要がある（Android 12 以降）
+            if (!getSystemService(android.os.PowerManager.class).isIgnoringBatteryOptimizations(getPackageName()))
+                startActivity(new Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + getPackageName())));
+        }));
         toggle = button("", v -> {
             boolean on = TickWorker.prefs(this).getBoolean("on", false);
             if (on) TickWorker.stop(this); else TickWorker.start(this);
@@ -61,7 +66,13 @@ public final class MainActivity extends Activity {
     }
 
     @Override
-    protected void onResume() { super.onResume(); refresh(); }
+    protected void onResume() {
+        super.onResume();
+        refresh();
+        if (latestName.isEmpty()) Executors.newSingleThreadExecutor().execute(() -> {   // 最新の版を一度だけ尋ねて並べる
+            try { latestName = TermuxGet.check(this).latestName; runOnUiThread(this::refresh); } catch (Exception ignored) { }
+        });
+    }
 
     @Override
     public void onRequestPermissionsResult(int code, String[] p, int[] r) { refresh(); }
@@ -70,11 +81,32 @@ public final class MainActivity extends Activity {
         boolean termux = installed();
         boolean allowed = checkSelfPermission(Termux.PERMISSION) == PackageManager.PERMISSION_GRANTED;
         boolean on = TickWorker.prefs(this).getBoolean("on", false);
-        status.setText("Termux: " + (termux ? "あり" : "なし") + "\n呼ぶ許可: " + (allowed ? "あり" : "なし")
+        status.setText("Termux: " + (termux ? TermuxGet.installedName(this) : "なし") + (latestName.isEmpty() ? "" : "（最新 " + latestName + "）") + "\n呼ぶ許可: " + (allowed ? "あり" : "なし")
+                + "\n電池の最適化: " + (getSystemService(android.os.PowerManager.class).isIgnoringBatteryOptimizations(getPackageName()) ? "外した" : "かかっている（裏で始められないことがある）")
                 + "\n" + (on ? "回している（充電中に 15 分ごと）" : "止めている")
                 + "\nいま: " + Battery.now(this) + "\n最後: " + TickWorker.prefs(this).getString("last", "まだ"));
         toggle.setText(on ? "止める" : "回し始める");
     }
+
+    /** F-Droid の版と比べ、古いか無ければ取ってきて入れる。 */
+    private void getTermux() {
+        if (!getPackageManager().canRequestPackageInstalls()) {
+            toast("このアプリに「不明なアプリのインストール」を許可して、もう一度押してください");
+            startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName())));
+            return;
+        }
+        log.setText("F-Droid に版を尋ねています…");
+        Executors.newSingleThreadExecutor().execute(() -> {
+            try {
+                TermuxGet.Versions v = TermuxGet.check(this);
+                latestName = v.latestName;
+                if (!v.needed()) { say("Termux は最新です（" + v.installedName + "）"); return; }
+                TermuxGet.install(this, v.latest, this::say);
+            } catch (Exception e) { say("失敗: " + e.getMessage()); }
+        });
+    }
+
+    private void say(String s) { runOnUiThread(() -> { log.setText(s); refresh(); }); }
 
     private boolean installed() {
         try { getPackageManager().getPackageInfo(Termux.PKG, 0); return true; }
@@ -108,8 +140,6 @@ public final class MainActivity extends Activity {
         b.setOnClickListener(l);
         return b;
     }
-
-    private void open(String url) { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url))); }
 
     private void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_LONG).show(); }
 }

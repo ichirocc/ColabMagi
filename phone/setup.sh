@@ -3,13 +3,13 @@
 set -eu
 SHA=${1:?ColabMagi の版}
 H=$HOME/.magi-phone; mkdir -p "$H"
-pkg install -y git openssl-tool age jq rust clang make cmake curl unzip >/dev/null
+pkg install -y git openssl-tool age jq rust clang make cmake curl unzip ndk-sysroot >/dev/null
 B=https://raw.githubusercontent.com/ichirocc/ColabMagi/$SHA/phone
 for f in tick.sh jobs_sign_pub.pem results_age_pub.txt; do curl -fsSL "$B/$f" -o "$H/$f"; done
 chmod 700 "$H/tick.sh"
 if [ ! -s "$H/token" ]; then
   printf '結果を返すための GitHub のトークン（ColabMagi の Contents 書き込みだけ）を貼って Enter: '
-  read -r t; umask 077; printf '%s' "$t" > "$H/token"
+  read -r t < /dev/tty; umask 077; printf '%s' "$t" > "$H/token"
 fi
 # ラッパーアプリ（MAGI 計算係）から tick.sh を呼べるようにする。呼べるのは RUN_COMMAND の許可をもらったアプリだけ
 mkdir -p ~/.termux

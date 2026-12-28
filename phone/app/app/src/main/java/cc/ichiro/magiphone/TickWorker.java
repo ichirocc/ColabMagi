@@ -66,7 +66,7 @@ public final class TickWorker extends Worker {
     public Result doWork() {
         Context c = getApplicationContext();
         Battery b = Battery.now(c);
-        String why = b.whyNot();
+        String why = b.whyNot(false);
         if (why != null) { note(c, "待つ: " + why); return Result.success(); }
         if (c.checkSelfPermission(Termux.PERMISSION) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
             note(c, "Termux を呼ぶ許可がない"); return Result.success();
@@ -74,17 +74,16 @@ public final class TickWorker extends Worker {
         try {
             setForegroundAsync(foreground(c, "仕事を取りに行っています")).get();
             Termux.Pending p = Termux.tick(c);
-            long waited = 0;
-            String stopped = null;
+            long waited = 0, stoppedAt = -1;
             while (!p.await(20)) {
                 waited += 20;
-                String w = Battery.now(c).whyNot();
+                String w = Battery.now(c).whyNot(true);
                 if (w == null && waited >= MAX_RUN_SEC) w = "6 時間を超えた";
-                if (w != null && stopped == null) {
-                    stopped = w;
+                if (w != null && stoppedAt < 0) {
+                    stoppedAt = waited;
                     Termux.tick(c, "stop", w);
                 }
-                if (stopped != null && waited >= MAX_RUN_SEC + 300) break;
+                if (stoppedAt >= 0 && waited - stoppedAt >= 300) { note(c, "止めたが Termux から返事がない"); return Result.success(); }
             }
             String out = p.text();
             int nl = out.lastIndexOf('\n');

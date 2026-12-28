@@ -23,8 +23,12 @@
 ## Google Play 版の Termux で回す（計算係のアプリなし）
 
 Play 版の Termux には、ほかのアプリから呼んでもらう仕組み（RUN_COMMAND）がありません。代わりに Termux に内蔵の予約
-（`termux-job-scheduler`）が 15 分ごとに `tick.sh` を起こします。予約の条件は充電中・電池が少なくないこと。電池 50% 未満と
-温度（38℃ 以上なら始めない、40℃ で止める）は `tick.sh` が見ます。`setup.sh` は Play 版を見分けて予約まで入れます。
+（`termux-job-scheduler`）が 15 分ごとに `tick.sh` を起こします。始めてよいかは `tick.sh` が仕事ごとに見ます。
+- 充電中で電池 50% 以上。先頭の 5 行に `# magi-phone-unplugged: ok` がある仕事は、充電なしでも 60% 以上で始め、40% 未満で止める。
+- 電池の温度が 38℃ 未満（40℃ で止める）。
+- Wi-Fi につながっている（始めるときだけ見る）。`# magi-phone-net: any` がある仕事は問わない。
+
+`setup.sh` は Play 版を見分けて予約まで入れます。
 
 - 予約を入れる: `bash ~/.magi-phone/schedule.sh on`
 - 予約を消し、動いている仕事も止める: `bash ~/.magi-phone/schedule.sh off`

@@ -10,10 +10,12 @@
 
 ## 入れ方（利用者、1 回だけ）
 1. F-Droid から Termux と Termux:API を入れる。
-2. GitHub で fine-grained トークンを作る（リポジトリ ColabMagi だけ、Contents: Read and write）。
+2. GitHub で fine-grained トークンを作る（Only select repositories = ColabMagi だけ、Contents: Read and write、Workflows は付けない、期限 90 日）。
+   Workflows が無いので、トークンが漏れても `.github/workflows/` は書き換えられない。ただし ColabMagi の他のファイルは書けるので、
+   自動処理が動かすスクリプトを書き換えられるおそれは残る（利用者の選択 12-28、専用リポジトリは作らない）。
 3. Termux で `curl -fsSL https://raw.githubusercontent.com/ichirocc/ColabMagi/<版>/phone/setup.sh | bash -s <版>` を貼り、トークンを貼る。
    Termux にストレージの許可は出さない（写真・録音に届かないように）。
-止める：`termux-job-scheduler --cancel --job-id 7101`。ログ：`~/.magi-phone/tick.log`。
+やめる：アプリで「止める」→ アプリと Termux を消す → GitHub の Settings → Developer settings → Fine-grained tokens でトークンを Delete。ログ：`~/.magi-phone/tick.log`。
 
 ## Claude の側
 - 置く：`bash phone/sign_job.sh ID SCRIPT`（仕事の中では `$OUT` に結果を書く）。

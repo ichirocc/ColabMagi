@@ -96,12 +96,12 @@ print('SECONDS', round(time.time() - t0))
     rep = text.split('REPORT_BEGIN', 1)[-1].split('REPORT_END', 1)[0] if 'REPORT_BEGIN' in text else ''
     for e in re.findall(r'See (/tmp/\S+?\.error)', rep):   # the compiler's own reason for a failure
         try:
-            rep += '\n--- ' + e + '\n' + open(e, encoding='utf-8', errors='replace').read()[-2500:]
+            rep += '\n--- ' + e + '\n' + (lambda t: t[:4000] + ('\n...\n' + '\n'.join(l for l in t.splitlines() if not re.match(r'^\s*[0-9a-f]+-[0-9a-f]+ ', l))[-2500:] if len(t) > 4000 else ''))(open(e, encoding='utf-8', errors='replace').read())
         except OSError:
             pass
     outs = {os.path.basename(p): os.path.getsize(p) >> 20 for p in glob.glob(f'{out_dir}/**/*.tflite', recursive=True)}
     jsons = glob.glob(f'{out_dir}/**/*.json', recursive=True)
-    return {'rc': r.returncode, 'report': rep.strip()[-5000:], 'outputs_mb': outs, 'json': [os.path.basename(j) for j in jsons],
+    return {'rc': r.returncode, 'report': rep.strip()[:9000], 'outputs_mb': outs, 'json': [os.path.basename(j) for j in jsons],
             'tail': '' if r.returncode == 0 else text[-1500:]}
 
 

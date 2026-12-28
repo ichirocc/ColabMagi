@@ -1,11 +1,13 @@
 {
- "n": 16,
+ "n": 17,
  "action": "start",
  "stages": "lab",
  "machines": [
-  "--tpu v5e1"
+  "--tpu v5e1",
+  "--gpu A100",
+  "--gpu L4"
  ],
- "wait_min": 60,
+ "wait_min": 90,
  "max_hours": 4.0,
  "max_units": 15,
  "key": "MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAvpW56lqIiaf7SorFvZzMTKCGIPvySD2DCz2Emo2gPEN2NLPNP0NE0_JTsHZUrnZDyCl3A-Nf2utTogcp_i-8zVT49RMI2qkbFO9H1cuXtIbaByB_UI8lq-mhRXya3fjAmnEpDYJOuqKNu4KQSvSiey-0MLnYf89gc1uKORCPh_vzPIYpviOeW_KouwIOrlMaN0Wcp1Bmy-lvlREDbMtGRfXVCzW8j52i1MNjcUI6y0SwODiF025_w78AC-IlHskNDf_oEC8yOyxzhet7VrC0SusgRmdOiuYCTyxQvl7UzNLirKpLnoWRR69hPxfyZz7Xnq32PRB95UurBJWZnku_DKVh_cqCwNZxn0nzqN5qSBD2PIeOHsM_k8LDwR5LOZX5vt6t5FZGGAGtG7aprJxkaf1zojGVZDDYDi3orvn00aH0X-OQCRiUkMM1oVoAFlb5ORkO8T-dJ1A30rDSS3QjrgXx33CjYXkGZnfTFxGPtq5okZHCvvpbx35ID4-Hi_Z5AgMBAAE",

@@ -3,12 +3,16 @@
 name: ベトナム語の新しいモデルをアプリの形にして測る
 on:
   push:
-    branches: ['claude/project-thread-eqbu74']
+    branches: ['claude/project-thread-1ko3rt']
     paths: ['asr/vi_export.py', '.github/workflows/asr-vi-next.yml']
   workflow_dispatch:
 
 permissions:
   contents: read
+
+env:
+  SRC: magi-asr-vi-trained-vi-v3-half      # 学んだ重みの置き場（Colab で並べた組）。空なら Kaggle のノートブック magi-asr-vi-gpu の出力
+  PHONE: magi-asr-vi-phone-v3              # 書き出したファイルの置き場（v2 の magi-asr-vi-phone は替えない）
 
 concurrency:
   group: asr-vi-next
@@ -31,7 +35,7 @@ jobs:
           pip install -q torch==2.9.1 torchaudio==2.9.1 --index-url https://download.pytorch.org/whl/cpu
           K2=$(curl -fsSL --retry 5 https://k2-fsa.github.io/k2/cpu.html | grep -oE 'https[^"<> ]+cpu\.torch2\.9\.1-cp311-cp311-[^"<> ]*x86_64[^"<> ]*\.whl' | sort | tail -1)
           pip install -q "$K2" numpy scipy soundfile pyarrow lhotse kaldialign kaldifst sentencepiece tensorboard pypinyin onnx onnxruntime sherpa-onnx cryptography kaggle six
-          kaggle kernels output "$KAGGLE_USERNAME/magi-asr-vi-gpu" -p got -o --file-pattern '(new\.pt|result\.json)$' > /dev/null && ls -la got
+          if [ -n "$SRC" ]; then kaggle datasets download "$KAGGLE_USERNAME/$SRC" -p got --unzip -q; else kaggle kernels output "$KAGGLE_USERNAME/magi-asr-vi-gpu" -p got -o --file-pattern '(new\.pt|result\.json)$' > /dev/null; fi && ls -la got
       - name: 書き出す
         run: |
           S=$(python -c "import json; r = json.load(open('got/result.json')); assert not r['bad'] and not r['short']; print(r['share'])")
@@ -44,9 +48,9 @@ jobs:
           sha256sum new/*
       - name: 非公開の場所へ置く
         run: |
-          echo "{\"title\": \"magi-asr-vi-phone\", \"id\": \"$KAGGLE_USERNAME/magi-asr-vi-phone\", \"licenses\": [{\"name\": \"other\"}]}" > new/dataset-metadata.json
-          if kaggle datasets status "$KAGGLE_USERNAME/magi-asr-vi-phone" > /dev/null 2>&1; then kaggle datasets version -p new -m "$GITHUB_SHA" -q; else kaggle datasets create -p new -q; fi
-          for i in $(seq 30); do sleep 10; S=$(kaggle datasets status "$KAGGLE_USERNAME/magi-asr-vi-phone" 2>&1 || true); echo "$S" | grep -q ready && break; done; echo "$S"
+          echo "{\"title\": \"$PHONE\", \"id\": \"$KAGGLE_USERNAME/$PHONE\", \"licenses\": [{\"name\": \"other\"}]}" > new/dataset-metadata.json
+          if kaggle datasets status "$KAGGLE_USERNAME/$PHONE" > /dev/null 2>&1; then kaggle datasets version -p new -m "$GITHUB_SHA" -q; else kaggle datasets create -p new -q; fi
+          for i in $(seq 30); do sleep 10; S=$(kaggle datasets status "$KAGGLE_USERNAME/$PHONE" 2>&1 || true); echo "$S" | grep -q ready && break; done; echo "$S"
           python asr/handoff.py pack texts texts.bin --pub asr/HANDOFF_PUB.pem
       - uses: actions/upload-artifact@v4
         with:
@@ -57,5 +61,5 @@ jobs:
     needs: export
     uses: ./.github/workflows/asr-lang-vi.yml
     with:
-      vi_model: magi-asr-vi-phone
+      vi_model: magi-asr-vi-phone-v3
     secrets: inherit

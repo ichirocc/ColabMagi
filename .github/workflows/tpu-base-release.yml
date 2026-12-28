@@ -23,7 +23,13 @@ jobs:
           pip install -q kaggle
           mkdir -p /tmp/c /tmp/s /tmp/r
           # a new dataset version is downloadable only some minutes after it was saved (403/404 before)
-          for i in $(seq 1 30); do kaggle datasets download "$KAGGLE_USERNAME/magi-tpu-compiled-base" -p /tmp/c --unzip -o -q && break; [ $i = 30 ] && exit 1; sleep 60; done
+          kaggle datasets status "$KAGGLE_USERNAME/magi-tpu-compiled-base" || true
+          kaggle datasets files "$KAGGLE_USERNAME/magi-tpu-compiled-base" --page-size 50 || true
+          # a whole-dataset download of a large new version can stay 404: take the files one by one
+          kaggle datasets files "$KAGGLE_USERNAME/magi-tpu-compiled-base" --page-size 200 --csv | tail -n +2 | cut -d, -f1 | grep -v apply_plugin > /tmp/clist || true
+          [ -s /tmp/clist ] || kaggle datasets download "$KAGGLE_USERNAME/magi-tpu-compiled-base" -p /tmp/c --unzip -o -q
+          while read -r f; do kaggle datasets download "$KAGGLE_USERNAME/magi-tpu-compiled-base" -f "$f" -p /tmp/c -o -q; done < /tmp/clist
+          ls -laR /tmp/c | head -30
           kaggle datasets download "$KAGGLE_USERNAME/magi-tpu-src-base" -p /tmp/s --unzip -o -q
           for z in $(find /tmp/c /tmp/s -name '*.zip'); do unzip -qo "$z" -d "${z%.zip}" && rm "$z"; done
           M=$(find /tmp/c -path '*w8*' -name 'model_quantized_Google_Tensor_G5.tflite' | head -1)

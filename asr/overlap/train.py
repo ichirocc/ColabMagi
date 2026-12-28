@@ -19,6 +19,7 @@ from asr.overlap.model import Detector, frames20, SLOTS
 SR, HOP20 = 16000, 320
 KINDS = ['overlap', 'overlap', 'overlap3', 'nopause', 'backchannel', 'short', 'one', 'tv', 'free', 'free']
 TV_P = 0.1  # share of the other scenes that also get a TV (--tv-p)
+TV_FULL = 0.0  # share of TVs with their low and high sound kept (real TVs play below 200 Hz; --tv-full)
 
 
 class Pool:
@@ -104,7 +105,8 @@ def plan_scene(pool, rng, L):
     tv = kind == 'tv' or rng.random() < TV_P
     snr = rng.choice([None, 20.0, 10.0, 5.0, rng.uniform(0, 25)])
     return {'segs': segs, 'shift': shift, 'tv': tv, 'snr': snr, 'kind': kind,
-            'tv_k': rng.randrange(len(pool.tvi)), 'tv_db': 3 + 9 * rng.random(), 'color': rng.random()}
+            'tv_k': rng.randrange(len(pool.tvi)), 'tv_db': 3 + 9 * rng.random(), 'color': rng.random(),
+            'tv_band': (40 + 160 * rng.random(), 5000 + 3000 * rng.random()) if rng.random() < TV_FULL else (200, 5000)}
 
 
 def rooms(n, dev, gen):
@@ -177,7 +179,9 @@ def build(pool, plans, L, dev, gen):
         s = torch.zeros(len(tvb) * L, device=dev)
         dst, _ = gather_runs(torch.arange(len(tvb) * L, device=dev), [j * L for j in range(len(tvb))], lens.tolist(), dev)
         s[dst] = v.float() / 32768.0
-        s = torch.fft.irfft(torch.fft.rfft(s.view(len(tvb), L)) * ((fr > 200) & (fr < 5000)), L)
+        lo = torch.tensor([plans[b]['tv_band'][0] for b in tvb], device=dev)[:, None]
+        hi = torch.tensor([plans[b]['tv_band'][1] for b in tvb], device=dev)[:, None]
+        s = torch.fft.irfft(torch.fft.rfft(s.view(len(tvb), L)) * ((fr > lo) & (fr < hi)), L)
         s = fftconv(s, rooms(len(tvb), dev, gen))
         db = torch.tensor([plans[b]['tv_db'] for b in tvb], device=dev)
         idx = torch.tensor(tvb, device=dev)
@@ -226,9 +230,10 @@ def main():
     ap.add_argument('--seconds', type=float, default=6.0); ap.add_argument('--lr', type=float, default=1e-3)
     ap.add_argument('--dim', type=int, default=256); ap.add_argument('--arch', default='gru'); ap.add_argument('--steps', type=int, default=0)
     ap.add_argument('--tv-p', type=float, default=0.1); ap.add_argument('--tv-kinds', type=int, default=1)
+    ap.add_argument('--tv-full', type=float, default=0.0)
     args = ap.parse_args()
-    global TV_P
-    TV_P = args.tv_p; KINDS.extend(['tv'] * (args.tv_kinds - 1))  # more scenes with a TV that is not a person
+    global TV_P, TV_FULL
+    TV_P, TV_FULL = args.tv_p, args.tv_full; KINDS.extend(['tv'] * (args.tv_kinds - 1))  # more scenes with a TV that is not a person
     ddp = 'RANK' in os.environ
     if ddp:
         dist.init_process_group('nccl'); rank = dist.get_rank(); world = dist.get_world_size()

@@ -116,6 +116,9 @@ def run(max_hours: float) -> int:
     subprocess.run([sys.executable, f'{ROOT}/runner/private_drop.py', 'get', 'tensor-sdk', tar], check=True)
     install(tar)
     fetch_models(f'{WORK}/src')
+    for url in filter(None, os.environ.get('TPU_URLS', '').split(',')):   # public models (e.g. PP-OCRv5 tflite), saved as url/<name>
+        os.makedirs(f'{WORK}/src/url', exist_ok=True)
+        sh('curl', '-sSfL', '-o', f'{WORK}/src/url/{url.rsplit("/", 1)[-1]}', url, timeout=900)
     out = f'{WORK}/out'
     summary = {}
     for m in MODELS:

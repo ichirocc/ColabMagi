@@ -1,0 +1,57 @@
+# G5 の TPU 向けにコンパイルした音声 encoder の速さ見本（10 秒の形だけ、重みは乱数。非公開 Kaggle の magi-tpu-compiled-enc10）を、
+# アプリの「TPU で聞き取りを測る」が取る公開の Release（tpu-g5-enc10-N）に置く。TPU だけで測るので、元のファイルは入れない（入力の形だけ manifest に書く）。
+# 起動: tools/tpu_enc10_release.json の n を上げて push
+name: TPU 版の音声 encoder の見本を公開する
+on:
+  push:
+    branches: ['claude/project-thread-8bpmxw']
+    paths: ['tools/tpu_enc10_release.json']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+      KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: 取り出す
+        run: |
+          pip install -q kaggle ai-edge-litert numpy
+          mkdir -p /tmp/c /tmp/r
+          kaggle datasets files "$KAGGLE_USERNAME/magi-tpu-compiled-enc10" --page-size 200 --csv | tail -n +2 | cut -d, -f1 | grep -v apply_plugin > /tmp/list || true
+          cat /tmp/list
+          while read -r f; do kaggle datasets download "$KAGGLE_USERNAME/magi-tpu-compiled-enc10" -f "$f" -p /tmp/c -o -q; done < /tmp/list
+          for z in $(find /tmp/c -name '*.zip'); do unzip -qo "$z" -d "${z%.zip}" && rm "$z"; done
+          find /tmp/c -type f | head
+          curl -fsSL -o /tmp/orig.tflite https://github.com/ichirocc/ColabMagi/releases/download/gpu-encoder-speedtest-enc10-1/encoder_speedtest_enc10_random.tflite
+          python - <<'PY'
+          import glob, hashlib, json, os, shutil
+          import numpy as np
+          from ai_edge_litert.interpreter import Interpreter
+          R = '/tmp/r'
+          c = [p for p in glob.glob('/tmp/c/**/encoder_speedtest_enc10_random_Google_Tensor_G5.tflite', recursive=True)][0]
+          dst = f'{R}/encoder_speedtest_enc10_random_Google_Tensor_G5.tflite'; shutil.copy(c, dst)
+          h = hashlib.sha256()
+          with open(dst, 'rb') as f:
+              for b in iter(lambda: f.read(1 << 20), b''): h.update(b)
+          it = Interpreter(model_path='/tmp/orig.tflite')
+          sigs = []
+          for sig, io in it.get_signature_list().items():
+              r = it.get_signature_runner(sig)
+              ins = [{'name': n, 'n': int(np.prod(d['shape'])), 'shape': [int(x) for x in d['shape']], 'dtype': np.dtype(d['dtype']).name}
+                     for n, d in r.get_input_details().items()]
+              sigs.append({'sig': sig, 'inputs': ins, 'outputs': list(io['outputs'])})
+          m = {'name': 'encoder_speedtest_enc10_random', 'tpu': {'name': os.path.basename(dst), 'size': os.path.getsize(dst), 'sha256': h.hexdigest()}, 'signatures': sigs}
+          print(json.dumps(m))
+          json.dump({'models': [m]}, open(f'{R}/manifest.json', 'w'), indent=1)
+          PY
+          ls -la /tmp/r
+      - name: 公開する
+        run: |
+          N=$(python -c "import json;r=json.load(open('tools/tpu_enc10_release.json'));print(r.get('tag', r['n']))")
+          gh release create "tpu-g5-enc10-$N" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false -t "Speed test encoder for the Tensor G5 TPU, 10 s ($N, random weights)" \
+            --notes 'Random weights with the shape of a speech encoder (one 10-second signature), compiled for the Google Tensor G5 TPU, only for measuring speed on a phone. It recognises nothing.' /tmp/r/*

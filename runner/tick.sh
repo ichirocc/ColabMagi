@@ -1,5 +1,5 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# magi-phone-runner: 5
+# magi-phone-runner: 6
 # スマホ（Termux）で、署名つきの仕事を 1 つ取りに行って回す。Android の予約（termux-job-scheduler）が 15 分ごとに起こす。
 # 仕事 = ColabMagi の仕事の枝 の jobs/<id>.sh と、その ed25519 署名 jobs/<id>.sh.sig。署名が合わないものは動かさない。
 # 結果 = 出力とログを age で暗号にして、非公開リポジトリ magi-phone-results の main の results/<id>.age へ。秘密鍵はスマホに置かない。
@@ -10,7 +10,9 @@ PUSH=${MAGI_PHONE_PUSH:-https://github.com/ichirocc/magi-phone-results}   # 中�
 # トークンは URL に入れない（git のエラー文や画面に出ないように）。ヘッダーで渡す
 auth() { [ -s "$H/token" ] && echo "http.extraHeader=Authorization: Basic $(printf 'x-access-token:%s' "$(cat "$H/token")" | base64 | tr -d '\n')" || echo "core.askPass=true"; }
 MAX_C=${MAGI_PHONE_MAX_C:-40}      # 電池の温度（℃）がこれ以上なら止める
-START_C=${MAGI_PHONE_START_C:-38}  # 始めるのはこれ未満のときだけ（止めてすぐ再開を繰り返さない）
+START_C=${MAGI_PHONE_START_C:-38}
+UNPLUG_START=${MAGI_PHONE_UNPLUG_START:-60}  # 充電していないときも動いてよい仕事（先頭近くに「# magi-phone-unplugged: ok」）は、電池がこれ以上で始め
+UNPLUG_STOP=${MAGI_PHONE_UNPLUG_STOP:-40}    # これ未満で止める  # 始めるのはこれ未満のときだけ（止めてすぐ再開を繰り返さない）
 MIN_PCT=${MAGI_PHONE_MIN_PCT:-50}  # 電池の残り（%）がこれ未満なら始めない
 mkdir -p "$H/done" "$H/work"
 if [ "${1:-}" = stop ]; then        # ラッパーアプリから：動いている仕事を止める（やり直しは次の回）
@@ -40,12 +42,17 @@ ok_to_run() {
   local plug pct temp
   command -v termux-battery-status >/dev/null || { echo "termux-battery-status が無い"; return 1; }
   plug=$(battery .plugged); pct=$(battery .percentage); temp=$(battery .temperature)
-  [ "$plug" != UNPLUGGED ] && [ -n "$plug" ] || { echo "充電していない"; return 1; }
-  [ "${pct%.*}" -ge "$MIN_PCT" ] || { echo "電池 $pct%"; return 1; }
+  [ -n "$plug" ] || { echo "電池の状態を読めない"; return 1; }
+  if [ "$plug" = UNPLUGGED ]; then
+    [ "${UNPLUG_OK:-0}" = 1 ] || { echo "充電していない"; return 1; }
+    [ "${pct%.*}" -ge "$([ -n "${pid:-}" ] && echo "$UNPLUG_STOP" || echo "$UNPLUG_START")" ] || { echo "充電なしで電池 $pct%"; return 1; }
+  else
+    [ "${pct%.*}" -ge "$MIN_PCT" ] || { echo "電池 $pct%"; return 1; }
+  fi
   [ "${temp%.*}" -lt "$([ -n "${pid:-}" ] && echo "$MAX_C" || echo "$START_C")" ] || { echo "温度 $temp"; return 1; }
 }
 
-why=$(ok_to_run) || { log "待つ: $why"; exit 0; }
+why=$(UNPLUG_OK=1 ok_to_run) || { log "待つ: $why"; exit 0; }   # 仕事ごとの判定は下で
 
 # 仕事の一覧（公開の枝。読むだけなので鍵は要らない）
 J=$H/jobs
@@ -62,6 +69,12 @@ if [ -f "$N" ] && [ "$(ver "$N")" -gt "$(ver "$H/tick.sh")" ] 2>/dev/null \
   exec 9>&-; exec bash "$H/tick.sh" "$@"
 fi
 
+# 版 6 から、予約は充電していなくても起こす（充電なしで動いてよいかは仕事ごと）。古い予約を一度だけ入れ直す
+if [ -z "${MAGI_PHONE_EXT:-}" ] && [ ! -e "$H/sched.6" ] && [ -x "$H/schedule.sh" -o -f "$H/schedule.sh" ] && command -v termux-job-scheduler >/dev/null; then
+  termux-job-scheduler --job-id 4711 --script "$H/tick.sh" --period-ms 900000 --battery-not-low true --persisted true >/dev/null 2>&1 \
+    && touch "$H/sched.6" && log "予約を入れ直した（充電していなくても 15 分ごと）"
+fi
+
 for s in $(ls "$J"/jobs/*.sh 2>/dev/null | sort); do
   id=$(basename "$s" .sh)
   [ -e "$H/done/$id" ] && continue
@@ -71,6 +84,8 @@ for s in $(ls "$J"/jobs/*.sh 2>/dev/null | sort); do
   if [ "$(head -n 1 "$s")" != "# magi-phone-job: $id" ]; then
     log "$id: 署名の中の ID が違う。動かさない"; touch "$H/done/$id"; continue
   fi
+  UNPLUG_OK=0; head -n 5 "$s" | grep -qx '# magi-phone-unplugged: ok' && UNPLUG_OK=1
+  why=$(ok_to_run) || { log "$id: 待つ: $why"; continue; }
   W=$H/work/$id; rm -rf "$W"; mkdir -p "$W/out"; cp "$s" "$W/job.sh"
   log "$id: 始める"
   termux-wake-lock 2>/dev/null
@@ -91,8 +106,8 @@ for s in $(ls "$J"/jobs/*.sh 2>/dev/null | sort); do
     if [ $n -lt 3 ]; then log "$id: 止めた（$stop）。次に条件がそろったらやり直す（$n 回目）"; exit 0; fi
     log "$id: 3 回止まったので、ここまでの出力を返す（$stop）"; rc=-1
   fi
-  printf '{"id":"%s","rc":%d,"start":%d,"end":%d,"model":"%s","cores":%d}\n' "$id" "$rc" "$start" "$end" \
-    "$(getprop ro.product.model)" "$(nproc)" > "$W/out/run.json"
+  printf '{"id":"%s","rc":%d,"start":%d,"end":%d,"model":"%s","cores":%d,"plugged":"%s","pct":"%s"}\n' "$id" "$rc" "$start" "$end" \
+    "$(getprop ro.product.model)" "$(nproc)" "$(battery .plugged)" "$(battery .percentage)" > "$W/out/run.json"
   tar -C "$W" -czf - out | age -r "$(cat "$H/results_age_pub.txt")" > "$W/$id.age"
   R=$H/results
   rm -rf "$R"; git -c "$(auth)" clone -q --depth 1 "$PUSH" "$R" || { log "$id: 結果の置き場を取れない"; exit 0; }

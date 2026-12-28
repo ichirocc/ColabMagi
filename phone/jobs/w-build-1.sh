@@ -1,8 +1,5 @@
-# magi-phone-unplugged: only
-# クロックを上げる頼み方（BOOST=clamp は uclamp、hint は ADPF）で聞き取りが速くなるか。翻訳を止める時間の上限（合計 0.5 秒）が効くか。
-# 正しさのテストやスレッド数の細かい比較は GitHub の ARM 機で済むので、ここではしない。録音は使わない（作った音と決まった 4 文）。
-# 版は PR 363 の 8492ef98。聞き取りは保存済みの本物、翻訳は中身の無いモデル（phone/make_dummy.py、
-# 訳は意味をなさないので、聞き取りの時間と、方式どうしの 1 文の時間の比だけを見る）。Android が頼みを断っても、結果として残す。
+# magi-phone-unplugged: ok
+# x-front-1（前面での速さ）の準備：PR 363 の 8492ef98 を組み立て、中身の無い翻訳モデルと一緒に ~/.magi-phone/cache に残す。測らない。
 set -euxo pipefail
 for t in git cargo curl unzip gzip tee sha256sum taskset; do command -v $t; done   # 足りない道具は、組み立てる前に分かるように
 state() {
@@ -28,35 +25,15 @@ for i in 1 2 3; do
 done
 git -C src log -1 --format='%H %ci'
 ( cd src/rtranslator-native && cargo build --release --example both_bench --example parakeet_bench )
+B=$HOME/.magi-phone/cache/bin-8492ef98; mkdir -p "$B"
+cp src/rtranslator-native/target/release/examples/{both_bench,parakeet_bench} "$B/"
 # 鍵が記録に残らないように、ここだけ set +x
 { set +x; } 2>/dev/null
 for i in 1 2 3 4; do
-  curl -fsSL -H "Authorization: Bearer $(cat "$HOME/.magi-phone/token")" -H 'Accept: application/vnd.github.raw' -o plamo.gz \
+  curl -fsSL -H "Authorization: Bearer $(cat "$HOME/.magi-phone/token")" -H 'Accept: application/vnd.github.raw' -o "$B/plamo.gz" \
     'https://api.github.com/repos/ichirocc/magi-phone-results/contents/plamo-dummy.gz?ref=assets' && break
   sleep $((i*15))
 done
 set -x
-echo "b5963283152a3f69bd358ebc45490ca9e36de81b87eb92625187f53e827e866b  plamo.gz" | sha256sum -c -
-gzip -dc plamo.gz > plamo.gguf
-unzip -qo "$Z" -d m
-md=$(dirname "$(find m -name encoder.int8.onnx | head -1)")
-E=src/rtranslator-native/target/release/examples
-rc=0
-hear() { ENC_HASH=1 $E/parakeet_bench "$md" 10 10 10 10 | tee hear.txt || rc=1
-  [ "$(grep -c 'hash 8dbb0ac349625a95' hear.txt)" = 4 ] || rc=1; sleep 10; }
-for n in 1 2; do
-  state
-  for th in 1 4; do
-    export RTRANSLATOR_THREADS=$th
-    for b in none clamp hint; do
-      echo "== hear $n th=$th boost=$b"
-      if [ $b = none ]; then unset BOOST; else export BOOST=$b; fi
-      hear
-    done
-  done
-done
-unset BOOST RTRANSLATOR_THREADS
-state
-echo "== both th=4"; $E/both_bench "$md" plamo.gguf 4 6 || rc=1
-state
-exit $rc
+echo "b5963283152a3f69bd358ebc45490ca9e36de81b87eb92625187f53e827e866b  $B/plamo.gz" | sha256sum -c -
+ls -l "$B"

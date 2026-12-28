@@ -1,5 +1,5 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# magi-phone-runner: 10
+# magi-phone-runner: 11
 # スマホ（Termux）で、署名つきの仕事を 1 つ取りに行って回す。Android の予約（termux-job-scheduler）が 15 分ごとに起こす。
 # 仕事 = ColabMagi の仕事の枝 の jobs/<id>.sh と、その ed25519 署名 jobs/<id>.sh.sig。署名が合わないものは動かさない。
 # 結果 = 出力とログを age で暗号にして、非公開リポジトリ magi-phone-results の main の results/<id>.age へ。秘密鍵はスマホに置かない。
@@ -107,6 +107,8 @@ for s in $(ls "$J"/jobs/*.sh 2>/dev/null | sort); do
   why=$(ok_to_run) || { log "$id: 待つ: $why"; continue; }
   # only = ふだん使うときの速さを測る仕事。充電中は始めない（始めたあとに充電しても止めない）
   if head -n 5 "$s" | grep -qx '# magi-phone-unplugged: only' && [ "$(battery .plugged)" != UNPLUGGED ]; then log "$id: 待つ: 充電中"; continue; fi
+  # front = 画面が点いて Termux が前面にあるときの速さを測る仕事。前面でなければ始めない
+  if head -n 5 "$s" | grep -qx '# magi-phone-front: only' && ! grep -q 'cpuset:/top-app' "${MAGI_PHONE_CGROUP:-/proc/self/cgroup}"; then log "$id: 待つ: Termux が前面でない"; continue; fi
   W=$H/work/$id; rm -rf "$W"; mkdir -p "$W/out"; cp "$s" "$W/job.sh"
   log "$id: 始める"
   # ふだんの速さを測る仕事（only）は、アプリと同じ優先度で動かす。ほかの仕事は譲る

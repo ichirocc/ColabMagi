@@ -7,7 +7,7 @@
 name: ASR ネパール語（Kaggle）
 on:
   push:
-    branches: ['claude/project-thread-eqbu74']      # main に入れたときに、勝手に始まらないように
+    branches: ['claude/project-thread-eqbu74', 'claude/project-thread-qxoyx9']      # main に入れたときに、勝手に始まらないように（後者はネパール語の担当の枝）
     paths: ['asr/RUN']
   workflow_dispatch:
     inputs:

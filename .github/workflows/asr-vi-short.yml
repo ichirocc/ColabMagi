@@ -14,7 +14,7 @@ jobs:
     env:
       KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
       KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
-      NEW: magi-asr-vi-phone-v3
+      NEW: magi-asr-vi-phone-v4
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -26,7 +26,7 @@ jobs:
           mkdir public
           for f in encoder decoder joiner; do curl -sSfL --retry 5 --retry-all-errors -o public/$f.int8.onnx $Z/exp/$f-epoch-12-avg-8.int8.onnx; done
           curl -sSfL --retry 5 -o public/tokens.txt $Z/data/Vietnam_bpe_2000_new/tokens.txt
-          curl -sSfL --retry 5 -o v2.zip https://github.com/ichirocc/ColabMagi/releases/download/vietasr-v2/VietASR_v2.zip && unzip -q v2.zip -d v2
+          curl -sSfL --retry 5 -o v2.zip https://github.com/ichirocc/ColabMagi/releases/download/vietasr-v3/VietASR_v3.zip && unzip -q v2.zip -d v2   # v4 からは比べる相手を v3 に（「v2」の欄が v3）
           kaggle datasets download "$KAGGLE_USERNAME/$NEW" -p new --unzip -q
           ls public v2/* new
       - run: set -o pipefail; python -u -m asr.vi_short --public public --v2 v2/VietASR --new new --work w | grep -E "^(RESULT|✅|❌|切り出し|語の始まり)|Error|Traceback|切れ端"

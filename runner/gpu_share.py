@@ -32,10 +32,18 @@ def one(job, gpu):
     name, out = job['name'], f"{ROOT}/working/{job['name']}"
     os.makedirs(out, exist_ok=True)
     env_dir = f"{ROOT}/tmp/venv_{name}"
-    began, rc = time.time(), None
+    began, rc, err = time.time(), None, ''
     with open(f'{out}/job.log', 'w', encoding='utf-8') as log:
         try:
-            subprocess.run([sys.executable, '-m', 'venv', '--system-site-packages', env_dir], check=True, stdout=log, stderr=subprocess.STDOUT)
+            os.makedirs(f'{ROOT}/tmp', exist_ok=True)
+            mk = [sys.executable, '-m', 'venv', '--system-site-packages', env_dir]
+            if subprocess.run(mk, stdout=log, stderr=subprocess.STDOUT).returncode != 0:
+                # ensurepip の無い Python（Kaggle）では pip 抜きで作り、pip は venv の python -m pip へ向ける
+                subprocess.run(mk[:-1] + ['--clear', '--without-pip', env_dir], check=True, stdout=log, stderr=subprocess.STDOUT)
+                for exe in ('pip', 'pip3'):
+                    with open(f'{env_dir}/bin/{exe}', 'w') as f:
+                        f.write(f'#!/bin/sh\nexec {env_dir}/bin/python -m pip "$@"\n')
+                    os.chmod(f'{env_dir}/bin/{exe}', 0o755)
             code = f'{ROOT}/tmp/entry_{name}.py'
             with open(code, 'w', encoding='utf-8') as f:
                 f.write(job['code'].replace('/kaggle/working', out))
@@ -50,9 +58,10 @@ def one(job, gpu):
             rc = p.wait()
         except Exception as e:  # noqa: BLE001  片方が落ちても、もう片方は止めない
             log.write(f'gpu_share: {type(e).__name__}: {e}\n')
-            rc = -1
+            print(f'[{name}] gpu_share: {type(e).__name__}: {e}', flush=True)
+            rc, err = -1, f'{type(e).__name__}: {str(e)[:300]}'
     with lock:
-        res[name] = {'exit': rc, 'gpu': gpu, 'start_h': round((began - t0) / 3600, 3), 'hours': round((time.time() - began) / 3600, 3)}
+        res[name] = {'exit': rc, 'gpu': gpu, 'start_h': round((began - t0) / 3600, 3), 'hours': round((time.time() - began) / 3600, 3), **({'error': err} if err else {})}
         json.dump(res, open(f'{ROOT}/working/share.json', 'w'), indent=1)
         free.append(gpu)
     print(f'===== {name} 終わり（GPU {gpu}、終了コード {rc}、{res[name]["hours"]} 時間）', flush=True)

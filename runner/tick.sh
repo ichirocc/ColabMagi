@@ -1,0 +1,94 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# magi-phone-runner: 2
+# スマホ（Termux）で、署名つきの仕事を 1 つ取りに行って回す。Android の予約（termux-job-scheduler）が 15 分ごとに起こす。
+# 仕事 = ColabMagi の仕事の枝 の jobs/<id>.sh と、その ed25519 署名 jobs/<id>.sh.sig。署名が合わないものは動かさない。
+# 結果 = 出力とログを age で暗号にして、非公開リポジトリ magi-phone-results の main の results/<id>.age へ。秘密鍵はスマホに置かない。
+set -u
+H=$HOME/.magi-phone
+REPO=${MAGI_PHONE_REPO:-https://github.com/ichirocc/ColabMagi}
+PUSH=${MAGI_PHONE_PUSH:-https://x-access-token:$(cat "$H/token" 2>/dev/null)@github.com/ichirocc/magi-phone-results}   # 中身も鍵も無い非公開の置き場
+MAX_C=${MAGI_PHONE_MAX_C:-40}      # 電池の温度（℃）がこれ以上なら始めない・止める
+MIN_PCT=${MAGI_PHONE_MIN_PCT:-50}  # 電池の残り（%）がこれ未満なら始めない
+mkdir -p "$H/done" "$H/work"
+if [ "${1:-}" = stop ]; then        # ラッパーアプリから：動いている仕事を止める（やり直しは次の回）
+  echo "${2:-止める指示}" > "$H/stopreason"
+  [ -s "$H/running" ] && { kill -TERM -- -"$(cat "$H/running")" 2>/dev/null; sleep 5; kill -KILL -- -"$(cat "$H/running")" 2>/dev/null; }
+  echo "止めた"; exit 0
+fi
+if [ "${1:-}" = status ]; then tail -n "${2:-5}" "$H/tick.log" 2>/dev/null; exit 0; fi
+command -v flock >/dev/null && command -v setsid >/dev/null || pkg install -y util-linux < /dev/null > /dev/null 2>&1
+exec 9>"$H/lock"
+flock -n 9 || { echo "前の回がまだ動いている"; exit 0; }
+log() { echo "$(date '+%F %T') $*" | tee -a "$H/tick.log"; }
+
+battery() { termux-battery-status 2>/dev/null | jq -r "$1"; }
+ok_to_run() {
+  [ "${MAGI_PHONE_EXT:-}" = 1 ] && return 0   # ラッパーアプリ（phone/app）が電池と温度を見ている
+  local plug pct temp
+  plug=$(battery .plugged); pct=$(battery .percentage); temp=$(battery .temperature)
+  [ "$plug" != UNPLUGGED ] && [ -n "$plug" ] || { echo "充電していない"; return 1; }
+  [ "${pct%.*}" -ge "$MIN_PCT" ] || { echo "電池 $pct%"; return 1; }
+  [ "${temp%.*}" -lt "$MAX_C" ] || { echo "温度 $temp"; return 1; }
+}
+
+why=$(ok_to_run) || { log "待つ: $why"; exit 0; }
+
+# 仕事の一覧（公開の枝。読むだけなので鍵は要らない）
+J=$H/jobs
+if [ -d "$J/.git" ]; then git -C "$J" fetch -q --depth 1 origin claude/project-thread-gsdg8a-phone-jobs && git -C "$J" reset -q --hard FETCH_HEAD
+else git clone -q --depth 1 -b claude/project-thread-gsdg8a-phone-jobs "$REPO" "$J"; fi || { log "仕事の一覧を取れない"; exit 0; }
+
+# 仕組みそのものの更新：仕事の枝の runner/tick.sh（署名つき・版の番号が今より大きいもの）に入れ替えて、やり直す
+N=$J/runner/tick.sh
+ver() { v=$(sed -n 's/^# magi-phone-runner: \([0-9]*\)$/\1/p' "$1" | head -n 1); echo "${v:-0}"; }
+if [ -f "$N" ] && [ "$(ver "$N")" -gt "$(ver "$H/tick.sh")" ] 2>/dev/null \
+   && openssl pkeyutl -verify -rawin -pubin -inkey "$H/jobs_sign_pub.pem" -in "$N" -sigfile "$N.sig" >/dev/null 2>&1; then
+  cp "$N" "$H/tick.sh.new" && chmod 700 "$H/tick.sh.new" && mv "$H/tick.sh.new" "$H/tick.sh"
+  log "仕組みを版 $(ver "$H/tick.sh") に入れ替えた"
+  exec 9>&-; exec bash "$H/tick.sh" "$@"
+fi
+
+for s in $(ls "$J"/jobs/*.sh 2>/dev/null | sort); do
+  id=$(basename "$s" .sh)
+  [ -e "$H/done/$id" ] && continue
+  if ! openssl pkeyutl -verify -rawin -pubin -inkey "$H/jobs_sign_pub.pem" -in "$s" -sigfile "$s.sig" >/dev/null 2>&1; then
+    log "$id: 署名が合わない。動かさない"; touch "$H/done/$id"; continue
+  fi
+  if [ "$(head -n 1 "$s")" != "# magi-phone-job: $id" ]; then
+    log "$id: 署名の中の ID が違う。動かさない"; touch "$H/done/$id"; continue
+  fi
+  W=$H/work/$id; rm -rf "$W"; mkdir -p "$W/out"; cp "$s" "$W/job.sh"
+  log "$id: 始める"
+  termux-wake-lock 2>/dev/null
+  start=$(date +%s)
+  ( cd "$W" && OUT="$W/out" exec setsid nice -n 10 bash job.sh ) > "$W/out/job.log" 2>&1 &
+  pid=$!; stop=""; echo $pid > "$H/running"; rm -f "$H/stopreason"
+  while kill -0 $pid 2>/dev/null; do
+    sleep 20
+    why=$(ok_to_run) || { stop="$why"; kill -TERM -- -$pid 2>/dev/null; sleep 5; kill -KILL -- -$pid 2>/dev/null; break; }
+  done
+  wait $pid; rc=$?
+  rm -f "$H/running"
+  [ -s "$H/stopreason" ] && { stop=$(cat "$H/stopreason"); rm -f "$H/stopreason"; }
+  termux-wake-unlock 2>/dev/null
+  end=$(date +%s)
+  if [ -n "$stop" ]; then
+    n=$(( $(cat "$H/stops.$id" 2>/dev/null || echo 0) + 1 )); echo $n > "$H/stops.$id"
+    if [ $n -lt 3 ]; then log "$id: 止めた（$stop）。次に条件がそろったらやり直す（$n 回目）"; exit 0; fi
+    log "$id: 3 回止まったので、ここまでの出力を返す（$stop）"; rc=-1
+  fi
+  printf '{"id":"%s","rc":%d,"start":%d,"end":%d,"model":"%s","cores":%d}\n' "$id" "$rc" "$start" "$end" \
+    "$(getprop ro.product.model)" "$(nproc)" > "$W/out/run.json"
+  tar -C "$W" -czf - out | age -r "$(cat "$H/results_age_pub.txt")" > "$W/$id.age"
+  R=$H/results
+  rm -rf "$R"; git clone -q --depth 1 "$PUSH" "$R" || { log "$id: 結果の置き場を取れない"; exit 0; }
+  git -C "$R" checkout -q -B main                 # 作ったばかりの空のリポジトリでも始められる
+  mkdir -p "$R/results"; cp "$W/$id.age" "$R/results/"
+  git -C "$R" add results && git -C "$R" -c user.name=magi-phone -c user.email=magi-phone@users.noreply.github.com commit -qm "phone: $id rc=$rc"
+  for i in 1 2 3 4; do git -C "$R" push -q origin HEAD:main && break; sleep $((i*10)); git -C "$R" pull -q --rebase origin main; done \
+    || { log "$id: 結果を送れない"; exit 0; }
+  touch "$H/done/$id"; rm -rf "$W"
+  log "$id: 終わり rc=$rc $((end-start)) 秒"
+  exit 0                            # 1 回に 1 つ。次は次の予約で
+done
+log "仕事なし"

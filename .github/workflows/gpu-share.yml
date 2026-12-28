@@ -28,7 +28,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: pip install -q -U kaggle six numpy
+      - run: pip install -q -U kaggle six numpy cryptography
       - name: 各担当の枝で kernel を作ってまとめる
         run: |
           python share/plan.py share/RUN > /tmp/plan.sh
@@ -55,8 +55,11 @@ jobs:
         if: always()
         run: |
           mkdir -p out && kaggle kernels output "$K" -p out -o -q --file-pattern '(\.log|\.json|\.txt|\.onnx)$' > /dev/null 2>&1 || true
+          # 公開リポジトリなので、ログには終了コードと時間（share.json）だけを出す。記録と出力は案ごとに暗号化して渡す
           cat out/share.json 2>/dev/null || echo 'share.json がまだありません'
-          for d in out/*/; do n=$(basename "$d"); echo "===== $n（job.log の最後）"; tail -n 30 "$d/job.log" 2>/dev/null || true; done
+          mkdir -p enc
+          for d in out/*/; do [ -d "$d" ] && python asr/handoff.py pack "$d" "enc/$(basename "$d").bin" --pub asr/HANDOFF_PUB.pem; done
+          cp out/share.json enc/ 2>/dev/null || true
           if [ "$(head -1 share/RUN | cut -d' ' -f1)" != read ] && [ -f out/share.json ]; then
             U=$(python -c "import json;r=json.load(open('out/share.json'));print(round(max(v['start_h']+v['hours'] for v in r.values())+0.1,2))")
             python runner/gpu_ledger.py release --owner asr --run "$GITHUB_RUN_ID" --used "$U" || true
@@ -65,5 +68,5 @@ jobs:
         if: always()
         with:
           name: gpu-share-out
-          path: out/
+          path: enc/
           if-no-files-found: ignore

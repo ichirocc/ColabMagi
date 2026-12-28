@@ -84,11 +84,11 @@ cfg = t.CompilationConfig(gt.Target(gt.SocModel.TENSOR_G5), **json.loads(sys.arg
 t0 = time.time()
 r = aot.aot_compile(sys.argv[1], output_dir=sys.argv[2], config=cfg, keep_going=True)
 print('REPORT_BEGIN'); print(r.compilation_report()); print('REPORT_END')
-r.export(sys.argv[2], model_name='plamo')
+r.export(sys.argv[2], model_name=sys.argv[4])
 print('SECONDS', round(time.time() - t0))
 '''
     os.makedirs(out_dir, exist_ok=True)
-    r = subprocess.run([sys.executable, '-c', code, src, out_dir, json.dumps(FLAGS)], capture_output=True, text=True, timeout=3 * 3600)
+    r = subprocess.run([sys.executable, '-c', code, src, out_dir, json.dumps(FLAGS), os.path.basename(src)[:-len('.tflite')]], capture_output=True, text=True, timeout=3 * 3600)
     text = r.stdout + r.stderr
     with open(f'{out_dir}/compile_log.txt', 'w', encoding='utf-8') as f:
         f.write(text)
@@ -116,6 +116,8 @@ def run(max_hours: float) -> int:
     subprocess.run([sys.executable, f'{ROOT}/runner/private_drop.py', 'get', 'tensor-sdk', tar], check=True)
     install(tar)
     fetch_models(f'{WORK}/src')
+    for slug in filter(None, os.environ.get('TPU_EXTRA', '').split(',')):   # other private datasets (e.g. magi-tpu-speaker), saved as <slug>/<file>
+        sh('kaggle', 'datasets', 'download', f'{user()}/{slug}', '-p', f'{WORK}/src/{slug}', '--unzip', '-o', '-q', timeout=1800)
     for url in filter(None, os.environ.get('TPU_URLS', '').split(',')):   # public models (e.g. PP-OCRv5 tflite), saved as url/<name>
         os.makedirs(f'{WORK}/src/url', exist_ok=True)
         sh('curl', '-sSfL', '-o', f'{WORK}/src/url/{url.rsplit("/", 1)[-1]}', url, timeout=900)
@@ -127,7 +129,7 @@ def run(max_hours: float) -> int:
             log('無い:', m)
             continue
         log('コンパイル:', m)
-        s = compile_one(src, f'{out}/{os.path.dirname(m) or "model"}')
+        s = compile_one(src, f'{out}/{m[:-len(".tflite")]}')
         summary[m] = s
         log(json.dumps(s, ensure_ascii=False, indent=1))
     json.dump(summary, open(f'{out}/summary.json', 'w'), ensure_ascii=False, indent=1)

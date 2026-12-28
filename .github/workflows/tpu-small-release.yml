@@ -81,6 +81,13 @@ jobs:
               if not m.get('signatures'):
                   print('NO SIGNATURE', name); continue
               models.append(m); print(json.dumps(m))
+          # real pages for the detection model (made-up notices, already preprocessed to its input, gzip of float32):
+          # the app runs them on both sides and compares where the text was found
+          checks = []
+          for p in sorted(glob.glob('asr/tpu_check/det_*.f32.gz')):
+              shutil.copy(p, R); checks.append(meta(f'{R}/{os.path.basename(p)}'))
+          for m in models:
+              if m['name'].startswith('det_'): m['check'] = {'threshold': 0.3, 'inputs': checks}
           assert models, 'nothing compiled found'
           json.dump({'models': models}, open(f'{R}/manifest.json', 'w'), indent=1)
           PY

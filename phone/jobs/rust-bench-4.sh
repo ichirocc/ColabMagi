@@ -3,7 +3,7 @@ set -eux
 # リポジトリは 2.1 GB（大半が models/ と app/）。要る 2 つのフォルダ（約 6 MB）だけを取る。切れたらやり直す
 for i in 1 2 3; do
   rm -rf src
-  git clone -q --depth 1 --filter=blob:none --sparse -b claude/project-thread-kwiqya https://github.com/ichirocc/MagiTranslator src \
+  git clone -q --depth 1 --filter=blob:none --sparse -b v3.0.0-magi.574 https://github.com/ichirocc/MagiTranslator src \
     && git -C src sparse-checkout set rtranslator-native magi-text app/src/main/resources/jane && break
   sleep $((i*30))
 done

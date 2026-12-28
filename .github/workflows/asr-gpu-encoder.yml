@@ -27,7 +27,8 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
           sudo fallocate -l 16G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 > /dev/null && sudo swapon /swap2
           pip install -q --extra-index-url https://download.pytorch.org/whl/cpu torch==2.9.1+cpu torchaudio==2.9.1+cpu "nemo_toolkit[asr]==3.0.0" \
-            litert-torch==0.12.0 ai-edge-litert==2.5.0 litert-quantizer==0.13.0 litert-converter==0.7.0 torchao==0.14.1 pytest
+            litert-torch==0.12.0 ai-edge-litert==2.5.0 litert-quantizer==0.13.0 litert-converter==0.7.0 pytest
+          pip install -q --no-deps torchao==0.14.1  # litert-torch はもっと新しい版を求めるが、それは torch 2.9.1 では動かない
       - name: 書き直した計算が NeMo と同じ値か
         run: python -m pytest -q tests/test_asr_litert.py
       - name: 変換する

@@ -1,12 +1,12 @@
 {
- "n": 12,
+ "n": 13,
  "branch": "claude/project-thread-8bpmxw",
  "program": "tpu_compile.py",
  "machines": [
   "--high-mem",
   ""
  ],
- "wait_min": 30,
+ "wait_min": 120,
  "max_hours": 0.4,
  "env": {
   "TPU_SRC_SLUG": "",

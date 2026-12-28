@@ -1,0 +1,267 @@
+"""Train the frame-level group-talk detector (asr/overlap/model.py) on the GPU, mixing the scenes on the GPU too.
+
+  torchrun --nproc_per_node=N -m asr.overlap.train --pack DIR --out DIR [--hours H] [--batch B]
+
+DIR of --pack holds what asr/overlap/pack.py wrote: audio.npy (int16, all single-speaker recordings one after another),
+index.npy (start, length, speaker, language, split, speech offset), speech.npy (1/0 every 20 ms), tv.npy / tv_index.npy.
+Only the CPU decides which recordings go where (a few numbers per scene); cutting, rooms, levels, TV, noise and the
+labels are made on the GPU, so the GPU does not wait for the CPU. The log shows the GPU's data wait and VRAM peak.
+Voices of the dev split are never trained on; the best step by the dev overlap F1 is kept and exported to ONNX.
+"""
+import argparse, json, math, os, random, time
+import numpy as np
+import torch
+import torch.distributed as dist
+import torch.nn.functional as F
+from itertools import permutations
+from asr.overlap.model import Detector, frames20, SLOTS
+
+SR, HOP20 = 16000, 320
+KINDS = ['overlap', 'overlap', 'overlap3', 'nopause', 'backchannel', 'short', 'one', 'tv', 'free', 'free']
+
+
+class Pool:
+    def __init__(self, pack, split, dev):
+        idx = np.load(f'{pack}/index.npy')  # start, length, speaker, lang, split(0 train 1 dev 2 test), speech offset
+        self.audio = torch.from_numpy(np.load(f'{pack}/audio.npy', mmap_mode='r')[:]).to(dev)
+        self.speech = torch.from_numpy(np.load(f'{pack}/speech.npy')).to(dev)
+        keep = idx[:, 4] == split
+        self.idx = idx[keep]
+        self.talk = np.array([int(self.speech[o:o + l // HOP20].sum()) for _, l, _, _, _, o in self.idx])
+        self.by_lang = {lg: np.nonzero(self.idx[:, 3] == lg)[0] for lg in np.unique(self.idx[:, 3])}
+        tvi = np.load(f'{pack}/tv_index.npy')
+        self.tv = torch.from_numpy(np.load(f'{pack}/tv.npy', mmap_mode='r')[:]).to(dev)
+        self.tvi = tvi[tvi[:, 2] == (0 if split == 0 else 1)]
+
+    def pick(self, rng, lang, not_spk, talk):
+        c = self.by_lang[lang]
+        for _ in range(200):
+            i = int(c[rng.randrange(len(c))])
+            if self.idx[i, 2] not in not_spk and self.talk[i] >= talk:
+                return i
+        return int(c[rng.randrange(len(c))])
+
+    def first_last(self, i):
+        _, l, _, _, _, o = self.idx[i]
+        s = self.speech[o:o + l // HOP20].nonzero()
+        return (int(s[0]), int(s[-1]) + 1) if len(s) else (0, l // HOP20)
+
+
+def plan_scene(pool, rng, L):
+    """the segments of one scene: (track, recording, from frame, to frame, at sample), and its TV / SNR choice"""
+    langs = list(pool.by_lang)
+    ja = langs[0]
+    other = langs[rng.randrange(len(langs))]
+    lang_of = [ja, other, ja if rng.random() < 0.5 else other]
+    kind = KINDS[rng.randrange(len(KINDS))]
+    segs, spk = [], []
+    def rec(t, talk):
+        if t < len(spk):
+            return pool.pick(rng, lang_of[t], [s for k, s in enumerate(spk) if k != t], talk) if rng.random() < 0.3 else pool.pick(rng, lang_of[t], spk[:t], talk)
+        i = pool.pick(rng, lang_of[t], spk, talk); spk.append(int(pool.idx[i, 2])); return i
+    def put(t, i, at, crop=None):
+        a, b = crop or (0, int(pool.idx[i, 1]) // HOP20)
+        segs.append((t, i, a, b, max(0, at)))
+        return max(0, at) + (b - a) * HOP20
+    if kind in ('overlap', 'overlap3', 'nopause'):
+        n = 3 if kind == 'overlap3' else 2
+        ov = rng.choice([0.2, 0.5, 1.0, 2.0, rng.uniform(0.1, 2.5)])
+        prev_end = rng.randrange(0, SR)
+        for t in range(n):
+            i = rec(t, 40); f, l = pool.first_last(i)
+            start = prev_end if t == 0 else (prev_end - int(ov * SR) if kind != 'nopause' else prev_end + rng.randrange(0, SR // 10))
+            at = start - f * HOP20
+            put(t, i, at)
+            prev_end = max(0, at) + l * HOP20
+    elif kind == 'backchannel':
+        i = rec(0, 100); f, l = pool.first_last(i); put(0, i, 0)
+        j = rec(1, 10); a, _ = pool.first_last(j); n = int(rng.uniform(0.2, 0.6) * 50)
+        put(1, j, ((f + l) // 2) * HOP20, (a, a + n))
+    elif kind == 'short':
+        i = rec(0, 40); f, l = pool.first_last(i); put(0, i, 0)
+        j = rec(1, 10); a, _ = pool.first_last(j); n = int(rng.uniform(0.15, 0.5) * 50)
+        s = l * HOP20 + int(rng.uniform(0.1, 0.4) * SR)
+        e = put(1, j, s, (a, a + n))
+        k = rec(0, 20); f2, _ = pool.first_last(k); put(0, k, e + int(rng.uniform(0.1, 0.4) * SR) - f2 * HOP20)
+    elif kind in ('one', 'tv'):
+        t = 0
+        while t < L:
+            i = rec(0, 20); f, l = pool.first_last(i)
+            t = put(0, i, t - f * HOP20) - (int(pool.idx[i, 1]) // HOP20 - l) * HOP20 + int(rng.uniform(0.2, 0.8) * SR)
+    else:  # free: up to 3 people, gaps from -1 to 1 s
+        n = rng.choice([1, 2, 2, 3]); t = 0
+        while t < L:
+            p = rng.randrange(n); i = rec(p, 20); f, l = pool.first_last(i)
+            t = put(p, i, t - f * HOP20) - (int(pool.idx[i, 1]) // HOP20 - l) * HOP20 + int(rng.uniform(-1.0, 1.0) * SR)
+    # a random window of L samples around the scene's middle part
+    end = max(s[4] + (s[3] - s[2]) * HOP20 for s in segs)
+    shift = rng.randrange(0, max(1, end - L + SR)) if end > L else 0
+    tv = kind == 'tv' or rng.random() < 0.1
+    snr = rng.choice([None, 20.0, 10.0, 5.0, rng.uniform(0, 25)])
+    return {'segs': segs, 'shift': shift, 'tv': tv, 'snr': snr, 'kind': kind}
+
+
+def rooms(n, dev, gen):
+    """n room responses (direct sound + exponentially dying noise, RT60 0.2-0.7 s)"""
+    R = int(0.7 * SR)
+    rt = torch.rand(n, 1, device=dev, generator=gen) * 0.5 + 0.2
+    t = torch.arange(R, device=dev)[None] / SR
+    h = torch.randn(n, R, device=dev, generator=gen) * torch.exp(-6.9 * t / rt) * 0.2
+    h[:, 0] = 1.0
+    return h / h.norm(dim=1, keepdim=True)
+
+
+def fftconv(x, h):
+    n = 1 << math.ceil(math.log2(x.shape[-1] + h.shape[-1]))
+    return torch.fft.irfft(torch.fft.rfft(x, n) * torch.fft.rfft(h, n), n)[..., :x.shape[-1]]
+
+
+def build(pool, plans, L, dev, gen):
+    B = len(plans); Fr = L // HOP20
+    tr = torch.zeros(B, SLOTS, L, device=dev)
+    act = torch.zeros(B, SLOTS, Fr, device=dev)
+    for b, p in enumerate(plans):
+        for t, i, a, e, at in p['segs']:
+            st, ln, _, _, _, so = pool.idx[i]
+            x = pool.audio[st + a * HOP20: st + min(e * HOP20, ln)].float() / 32768.0
+            sp = pool.speech[so + a: so + e].float()
+            at -= p['shift']
+            lo = max(0, -at); hi = min(len(x), L - at)
+            if hi > lo:
+                tr[b, t, at + lo: at + hi] += x[lo:hi]
+            f0 = at // HOP20
+            flo = max(0, -f0); fhi = min(len(sp), Fr - f0)
+            if fhi > flo:
+                act[b, t, f0 + flo: f0 + fhi] = torch.maximum(act[b, t, f0 + flo: f0 + fhi], sp[flo:fhi])
+    # rooms on half of the tracks, levels -6..0 dB around a common level
+    flat = tr.view(B * SLOTS, L)
+    wet = torch.rand(B * SLOTS, device=dev, generator=gen) < 0.5
+    if wet.any():
+        flat[wet] = fftconv(flat[wet], rooms(int(wet.sum()), dev, gen))
+    r = flat.pow(2).mean(1).sqrt().clamp_min(1e-5)
+    g = 0.05 / r * 10 ** (-(torch.rand(B * SLOTS, device=dev, generator=gen) * 6) / 20)
+    y = (flat * g[:, None]).view(B, SLOTS, L).sum(1)
+    for b, p in enumerate(plans):
+        if p['tv']:
+            k = pool.tvi[random.randrange(len(pool.tvi))]
+            s = pool.tv[k[0]: k[0] + min(k[1], L)].float() / 32768.0
+            s = F.pad(s, (0, L - len(s)))
+            S = torch.fft.rfft(s); fr = torch.fft.rfftfreq(L, 1 / SR, device=dev)
+            s = torch.fft.irfft(S * ((fr > 200) & (fr < 5000)), L)
+            s = fftconv(s[None], rooms(1, dev, gen))[0]
+            lvl = y[b].pow(2).mean().sqrt().clamp_min(1e-4) * 10 ** (-(3 + 9 * random.random()) / 20)
+            y[b] += s / s.pow(2).mean().sqrt().clamp_min(1e-6) * lvl
+        if p['snr'] is not None:
+            w = torch.randn(L, device=dev, generator=gen)
+            fr = torch.fft.rfftfreq(L, 1 / SR, device=dev).clamp_min(20)
+            n = torch.fft.irfft(torch.fft.rfft(w) / fr.pow(0.5 * random.random() * 2), L)
+            y[b] += n / n.pow(2).mean().sqrt() * y[b].pow(2).mean().sqrt() / 10 ** (p['snr'] / 20)
+    y = y / y.abs().amax(1, keepdim=True).clamp_min(1.0) * 0.99
+    # labels: activity, count, the start of a voice while or soon after another voice
+    count = act.sum(1).clamp(max=3).long()
+    on = (act[:, :, 1:] > act[:, :, :-1]).float()
+    others = act.sum(1, keepdim=True) - act
+    recent = F.max_pool1d(others, 25, 1, 12)[:, :, 1:]  # another voice within 0.25 s each side
+    change = F.pad(((on * (recent > 0)).sum(1) > 0).float(), (1, 0))
+    change = F.max_pool1d(change[:, None], 3, 1, 1)[:, 0]
+    return y, act, count, change
+
+
+def pit_bce(logits, act):
+    """the activity loss under the best order of the 3 slots"""
+    best = None
+    for perm in permutations(range(SLOTS)):
+        l = F.binary_cross_entropy_with_logits(logits, act[:, list(perm)].transpose(1, 2), reduction='none').mean((1, 2))
+        best = l if best is None else torch.minimum(best, l)
+    return best.mean()
+
+
+def losses(model, y, act, count, change):
+    c, a, ch = model(y)
+    n = min(c.shape[1], count.shape[1])
+    lc = F.cross_entropy(c[:, :n].reshape(-1, 4).float(), count[:, :n].reshape(-1))
+    la = pit_bce(a[:, :n].float(), act[:, :, :n])
+    lch = F.binary_cross_entropy_with_logits(ch[:, :n].float(), change[:, :n], pos_weight=torch.tensor(5.0, device=y.device))
+    return lc + la + 0.5 * lch, (c[:, :n].argmax(-1), count[:, :n])
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--pack', required=True); ap.add_argument('--out', required=True)
+    ap.add_argument('--hours', type=float, default=2.0); ap.add_argument('--batch', type=int, default=96)
+    ap.add_argument('--seconds', type=float, default=6.0); ap.add_argument('--lr', type=float, default=1e-3)
+    ap.add_argument('--dim', type=int, default=256); ap.add_argument('--steps', type=int, default=0)
+    args = ap.parse_args()
+    ddp = 'RANK' in os.environ
+    if ddp:
+        dist.init_process_group('nccl'); rank = dist.get_rank(); world = dist.get_world_size()
+    else:
+        rank, world = 0, 1
+    dev = torch.device(f'cuda:{rank}' if torch.cuda.is_available() else 'cpu')
+    if dev.type == 'cuda': torch.cuda.set_device(dev)
+    L = int(args.seconds * SR)
+    pool, dpool = Pool(args.pack, 0, dev), Pool(args.pack, 1, dev)
+    model = Detector(args.dim).to(dev)
+    if ddp: model = torch.nn.parallel.DistributedDataParallel(model, device_ids=[rank])
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-2)
+    scaler = torch.amp.GradScaler(enabled=dev.type == 'cuda')
+    rng = random.Random(1000 + rank); gen = torch.Generator(device=dev); gen.manual_seed(1000 + rank)
+    t0 = time.time(); step = 0; wait = busy = 0.0; best = -1.0; log = []
+    total = args.steps or 10 ** 9
+    os.makedirs(args.out, exist_ok=True)
+    while step < total and time.time() - t0 < args.hours * 3600:
+        a = time.time()
+        with torch.no_grad():
+            y, act, count, change = build(pool, [plan_scene(pool, rng, L) for _ in range(args.batch)], L, dev, gen)
+        if dev.type == 'cuda': torch.cuda.synchronize()
+        b = time.time(); wait += b - a
+        lr = args.lr * min(1.0, (step + 1) / 500)
+        for g_ in opt.param_groups: g_['lr'] = lr
+        with torch.autocast(dev.type, dtype=torch.float16, enabled=dev.type == 'cuda'):
+            loss, _ = losses(model, y, act, count, change)
+        opt.zero_grad(set_to_none=True)
+        scaler.scale(loss).backward(); scaler.unscale_(opt)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+        scaler.step(opt); scaler.update()
+        if dev.type == 'cuda': torch.cuda.synchronize()
+        busy += time.time() - b; step += 1
+        if step % 200 == 0 and rank == 0:
+            mem = torch.cuda.max_memory_allocated() / 2 ** 30 if dev.type == 'cuda' else 0
+            ev = evaluate(model.module if ddp else model, dpool, L, dev)
+            line = {'step': step, 'loss': round(float(loss), 4), 'h': round((time.time() - t0) / 3600, 3), **ev}
+            print(json.dumps(line) + f'  VRAMピーク {mem:.1f}GiB データ待ち {100 * wait / max(1e-6, wait + busy):.0f}%', flush=True)
+            log.append(line); wait = busy = 0.0
+            if ev['ov_f1'] > best:
+                best = ev['ov_f1']; torch.save((model.module if ddp else model).state_dict(), f'{args.out}/best.pt')
+            json.dump({'best_ov_f1': best, 'log': log, 'args': vars(args)}, open(f'{args.out}/result.json', 'w'))
+    if rank == 0:
+        m = Detector(args.dim); m.load_state_dict(torch.load(f'{args.out}/best.pt', map_location='cpu')); m.eval()
+        export(m, f'{args.out}/overlap_detector.onnx')
+    if ddp: dist.destroy_process_group()
+
+
+@torch.no_grad()
+def evaluate(model, dpool, L, dev, n=8, batch=64):
+    """overlap F1 and count accuracy on dev voices (the same scenes every time)"""
+    model.eval()
+    rng = random.Random(7); gen = torch.Generator(device=dev); gen.manual_seed(7)
+    tp = fp = fn = right = tot = 0
+    for _ in range(n):
+        y, act, count, change = build(dpool, [plan_scene(dpool, rng, L) for _ in range(batch)], L, dev, gen)
+        _, (said, true) = losses(model, y, act, count, change)
+        tp += int(((said >= 2) & (true >= 2)).sum()); fp += int(((said >= 2) & (true < 2)).sum()); fn += int(((said < 2) & (true >= 2)).sum())
+        right += int((said == true).sum()); tot += true.numel()
+    model.train()
+    p, r = tp / max(1, tp + fp), tp / max(1, tp + fn)
+    return {'ov_p': round(p, 3), 'ov_r': round(r, 3), 'ov_f1': round(2 * p * r / max(1e-9, p + r), 4), 'count_acc': round(right / tot, 4)}
+
+
+def export(m, path):
+    x = torch.randn(1, SR * 4)
+    torch.onnx.export(m, (x,), path, input_names=['wav'], output_names=['count', 'activity', 'change'],
+                      dynamic_axes={'wav': {1: 'T'}, 'count': {1: 'N'}, 'activity': {1: 'N'}, 'change': {1: 'N'}},
+                      opset_version=17, dynamo=False)
+
+
+if __name__ == '__main__':
+    main()

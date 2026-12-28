@@ -57,7 +57,7 @@ def inputs() -> dict:
     return {**os.environ, 'MAGI_INPUT': root}
 
 
-def run(max_hours: float, sha: str, yodas_hours: float) -> int:
+def run(max_hours: float, sha: str, yodas_hours: float = vt.YODAS_HOURS / 2) -> int:
     end = time.time() + max_hours * 3600
     gpu = ca.gpu_name()
     ca.log(f'▶️ ベトナム語の追加学習 {sha[:7]} / GPU: {gpu or "なし"}')

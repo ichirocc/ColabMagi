@@ -1,4 +1,5 @@
 #!/data/data/com.termux/files/usr/bin/bash
+# magi-phone-runner: 2
 # スマホ（Termux）で、署名つきの仕事を 1 つ取りに行って回す。Android の予約（termux-job-scheduler）が 15 分ごとに起こす。
 # 仕事 = ColabMagi の仕事の枝 の jobs/<id>.sh と、その ed25519 署名 jobs/<id>.sh.sig。署名が合わないものは動かさない。
 # 結果 = 出力とログを age で暗号にして、非公開リポジトリ magi-phone-results の main の results/<id>.age へ。秘密鍵はスマホに置かない。
@@ -15,6 +16,7 @@ if [ "${1:-}" = stop ]; then        # ラッパーアプリから：動いてい
   echo "止めた"; exit 0
 fi
 if [ "${1:-}" = status ]; then tail -n "${2:-5}" "$H/tick.log" 2>/dev/null; exit 0; fi
+command -v flock >/dev/null && command -v setsid >/dev/null || pkg install -y util-linux < /dev/null > /dev/null 2>&1
 exec 9>"$H/lock"
 flock -n 9 || { echo "前の回がまだ動いている"; exit 0; }
 log() { echo "$(date '+%F %T') $*" | tee -a "$H/tick.log"; }
@@ -35,6 +37,16 @@ why=$(ok_to_run) || { log "待つ: $why"; exit 0; }
 J=$H/jobs
 if [ -d "$J/.git" ]; then git -C "$J" fetch -q --depth 1 origin claude/project-thread-gsdg8a-phone-jobs && git -C "$J" reset -q --hard FETCH_HEAD
 else git clone -q --depth 1 -b claude/project-thread-gsdg8a-phone-jobs "$REPO" "$J"; fi || { log "仕事の一覧を取れない"; exit 0; }
+
+# 仕組みそのものの更新：仕事の枝の runner/tick.sh（署名つき・版の番号が今より大きいもの）に入れ替えて、やり直す
+N=$J/runner/tick.sh
+ver() { v=$(sed -n 's/^# magi-phone-runner: \([0-9]*\)$/\1/p' "$1" | head -n 1); echo "${v:-0}"; }
+if [ -f "$N" ] && [ "$(ver "$N")" -gt "$(ver "$H/tick.sh")" ] 2>/dev/null \
+   && openssl pkeyutl -verify -rawin -pubin -inkey "$H/jobs_sign_pub.pem" -in "$N" -sigfile "$N.sig" >/dev/null 2>&1; then
+  cp "$N" "$H/tick.sh.new" && chmod 700 "$H/tick.sh.new" && mv "$H/tick.sh.new" "$H/tick.sh"
+  log "仕組みを版 $(ver "$H/tick.sh") に入れ替えた"
+  exec 9>&-; exec bash "$H/tick.sh" "$@"
+fi
 
 for s in $(ls "$J"/jobs/*.sh 2>/dev/null | sort); do
   id=$(basename "$s" .sh)

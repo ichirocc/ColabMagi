@@ -5,7 +5,7 @@ SHA=${1:?ColabMagi の版}
 H=$HOME/.magi-phone; mkdir -p "$H"
 echo "道具を入れます（1 GB ほど、Wi-Fi で 10〜15 分）"
 yes | pkg upgrade -y -o Dpkg::Options::=--force-confold   # 設定ファイルの質問には「今のまま」と答える
-pkg install -y -o Dpkg::Options::=--force-confold git openssl-tool age jq rust clang make cmake curl unzip ndk-sysroot < /dev/null
+pkg install -y -o Dpkg::Options::=--force-confold git openssl-tool age jq rust clang make cmake curl unzip ndk-sysroot util-linux < /dev/null
 B=https://raw.githubusercontent.com/ichirocc/ColabMagi/$SHA/phone
 for f in tick.sh jobs_sign_pub.pem results_age_pub.txt; do curl -fsSL "$B/$f" -o "$H/$f"; done
 chmod 700 "$H/tick.sh"

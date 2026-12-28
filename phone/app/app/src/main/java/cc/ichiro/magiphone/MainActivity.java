@@ -40,6 +40,7 @@ public final class MainActivity extends Activity {
         col.addView(button("1. Termux を入れる・新しくする", v -> getTermux()));
         col.addView(button("2. Termux に貼る 1 行をコピーして Termux を開く", v -> copySetup()));
         col.addView(button("3. Termux を呼ぶ許可・通知・電池の最適化を外す", v -> {
+            TickWorker.prefs(this).edit().putBoolean("asked", true).apply();
             requestPermissions(new String[]{Termux.PERMISSION, "android.permission.POST_NOTIFICATIONS"}, 1);
             // 裏から通知つきで動き始めるには、このアプリが電池の最適化の対象外である必要がある（Android 12 以降）
             if (!getSystemService(android.os.PowerManager.class).isIgnoringBatteryOptimizations(getPackageName()))
@@ -62,6 +63,12 @@ public final class MainActivity extends Activity {
         col.addView(log);
         ScrollView sv = new ScrollView(this);
         sv.addView(col);
+        // Android 15 は画面の端まで描くので、上の時計の帯と下の操作の帯の分だけ空ける
+        sv.setOnApplyWindowInsetsListener((v, in) -> {
+            android.graphics.Insets b = in.getInsets(android.view.WindowInsets.Type.systemBars());
+            v.setPadding(b.left, b.top, b.right, b.bottom);
+            return in;
+        });
         setContentView(sv);
     }
 
@@ -86,6 +93,10 @@ public final class MainActivity extends Activity {
                 + "\n" + (on ? "回している（充電中に 15 分ごと）" : "止めている")
                 + "\nいま: " + Battery.now(this) + "\n最後: " + TickWorker.prefs(this).getString("last", "まだ"));
         toggle.setText(on ? "止める" : "回し始める");
+        if (termux && !allowed && getPackageManager().checkPermission(Termux.PERMISSION, getPackageName()) != PackageManager.PERMISSION_GRANTED
+                && TickWorker.prefs(this).getBoolean("asked", false))
+            log.setText("Termux を呼ぶ許可が出せない状態です。計算係を Termux より先に入れたときに起きます。"
+                    + "計算係をアンインストールして入れ直し、ボタン 3 を押してください（Termux とトークンはそのまま）。");
     }
 
     /** F-Droid の版と比べ、古いか無ければ取ってきて入れる。 */

@@ -16,7 +16,8 @@
     <application
         android:label="@string/app_name"
         android:icon="@android:drawable/ic_menu_manage"
-        android:allowBackup="false">
+        android:allowBackup="false"
+        android:theme="@android:style/Theme.Material.Light.NoActionBar">
         <activity android:name=".MainActivity" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

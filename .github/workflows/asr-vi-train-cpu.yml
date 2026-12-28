@@ -3,7 +3,7 @@
 name: ベトナム語の学習を CPU で試す
 on:
   push:
-    branches: ['claude/project-thread-1ko3rt']
+    branches: ['claude/project-thread-1ko3rt', 'claude/project-thread-gsdg8a']
     paths: ['.github/workflows/asr-vi-train-cpu.yml', 'asr/vi_train.py']
   workflow_dispatch:
 permissions:
@@ -34,3 +34,16 @@ jobs:
           python -u asr/vi_train.py run --work w --out o --short 2>&1 | grep -E "^(学ぶ|epoch|元のモデル|割合|RESULT|\{)|Error|error|Traceback|File " | cut -c1-600
       - run: |
           test -s o/result.json && python -c "import json; r = json.load(open('o/result.json')); print({k: v for k, v in r.items()})"
+      # 速さの直し（裏で次の束を作る・2 台目で測る）の前と後で、合否に使う数が同じか（2 台目は CPU で代わりに試す）
+      - if: github.ref_name == 'claude/project-thread-gsdg8a'
+        run: |
+          git fetch -q origin claude/project-thread-1ko3rt
+          git show FETCH_HEAD:asr/vi_train.py > asr/vi_train_before.py
+          python -u asr/vi_train_before.py run --work w --out o_before --short > /dev/null 2>&1
+          VI_DEV2=cpu python -u asr/vi_train.py run --work w --out o_two --short > /dev/null 2>&1
+          python - <<'PY'
+          import json
+          r = {n: {k: v for k, v in json.load(open(f'{n}/result.json')).items() if k != 'elapsed_h'} for n in ('o_before', 'o', 'o_two')}
+          print('前と同じ（1 台）:', r['o'] == r['o_before'], ' 前と同じ（2 台）:', r['o_two'] == r['o_before'])
+          assert r['o'] == r['o_before'] and r['o_two'] == r['o_before'], {n: (x.get('pick'), x.get('share')) for n, x in r.items()}
+          PY

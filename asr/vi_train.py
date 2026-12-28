@@ -24,6 +24,7 @@ GitHub で測り、v2 より悪ければ入れない（asr-vi-next.yml）。
 from __future__ import annotations
 
 import argparse
+import copy
 import csv
 import glob
 import io
@@ -256,10 +257,18 @@ def learn(model, recipe, rows: list, work: str, short: bool, dev, until: float =
     total = epochs * len(batches(rows, random.Random(1), lambda t: []))
     recipe.set_batch_count(model, 200000.)                                # 学び終えたモデルの、正則化の強さ
     model.train()
-    with ThreadPoolExecutor(4) as ex:
+    ncpu = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else (os.cpu_count() or 4)
+
+    def feats(ex, b):
+        """束の特徴を裏で作り始める（乱数はここで引くので、引く順は前と同じ）。"""
+        return b, [ex.submit(lambda j, s: fbank(j[0] if j[2] else changed(j[0], rows, random.Random(s))), j, s)
+                   for j, s in zip(b, [g.randrange(1 << 30) for _ in b])]
+    with ThreadPoolExecutor(max(4, ncpu)) as ex:
         for ep in range(epochs):
-            for b in batches(rows, g, lambda t: sp.encode(written(t))):
-                fs = list(ex.map(lambda j, s: fbank(j[0] if j[2] else changed(j[0], rows, random.Random(s))), b, [g.randrange(1 << 30) for _ in b]))
+            todo = iter(batches(rows, g, lambda t: sp.encode(written(t))))
+            nxt = feats(ex, b) if (b := next(todo, None)) is not None else None
+            while nxt is not None:
+                b, fs = nxt[0], [f.result() for f in nxt[1]]
                 n = torch.tensor([len(f) for f in fs])
                 x = torch.nn.utils.rnn.pad_sequence(fs, batch_first=True, padding_value=math.log(1e-10))
                 for i, f in enumerate(fs):                              # SpecAugment
@@ -268,6 +277,7 @@ def learn(model, recipe, rows: list, work: str, short: bool, dev, until: float =
                         x[i, :, a:a + w] = f.mean()
                         a, w = g.randrange(max(1, len(f) - 10)), g.randrange(1, max(2, min(40, len(f) // 8)))
                         x[i, a:a + w] = f.mean()
+                nxt = feats(ex, b2) if (b2 := next(todo, None)) is not None else None  # GPU が今の束を計算している間に、CPU で次の束を作る
                 with torch.autocast('cuda', dtype=torch.float16, enabled=dev == 'cuda'):
                     simple, pruned = model(x=x.to(dev), x_lens=n.to(dev), y=k2.RaggedTensor([j[1] for j in b]), prune_range=5, am_scale=0., lm_scale=.25)[:2]
                     loss = .5 * simple + pruned
@@ -353,6 +363,7 @@ def judge(r: dict) -> list[str]:
 
 def run(work: str, out: str, short: bool, until: float = 0., yodas_hours: float = YODAS_HOURS) -> None:
     import torch
+    from concurrent.futures import ThreadPoolExecutor
     os.makedirs(work, exist_ok=True)
     os.makedirs(out, exist_ok=True)
     t0, dev = time.time(), 'cuda' if torch.cuda.is_available() else 'cpu'
@@ -362,26 +373,47 @@ def run(work: str, out: str, short: bool, until: float = 0., yodas_hours: float 
     model.to(dev)
     tokens = [x.split()[0] for x in open(get(MODEL + 'data/Vietnam_bpe_2000_new/tokens.txt', f'{work}/tokens.txt'), encoding='utf-8')]
     old = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-    base = {k: hear(model, v, tokens, dev) for k, v in d.items() if k != 'learn'}
-    print('元のモデル', {k: round(rate(wrong(d[k], h)), 2) for k, h in base.items() if k != 'test_silence'}, round(time.time() - t0), '秒', flush=True)
-    learn(model, recipe, d['learn'], work, short, dev, until)
+    sets = [k for k in ('care', 'read', 'dialect', 'talk') if 'test_' + k in d]
+    # 2 枚目の GPU（Kaggle T4×2）: 学習に関係しない測定（元のモデル・v2）を学習と同時に、割合選びを半分ずつ。数は 1 枚のときと同じ
+    dev2 = os.environ.get('VI_DEV2') or ('cuda:1' if dev == 'cuda' and torch.cuda.device_count() > 1 else '')
+    model2 = copy.deepcopy(model).to(dev2) if dev2 else None
+    v2dir = attached(V2, 'new.pt')                                      # 公開中の v2 で聞く（比べる相手）
+
+    def measure_old(m, md) -> tuple[dict, dict]:
+        base = {k: hear(m, v, tokens, md) for k, v in d.items() if k != 'learn'}
+        print('元のモデル', {k: round(rate(wrong(d[k], h)), 2) for k, h in base.items() if k != 'test_silence'}, round(time.time() - t0), '秒', flush=True)
+        if not v2dir:
+            return base, {}
+        w, s2 = torch.load(v2dir + '/new.pt', map_location='cpu')['model'], json.load(open(v2dir + '/result.json'))['share']
+        m.load_state_dict({k: (1 - s2) * old[k] + s2 * w[k].float() if v.is_floating_point() else v for k, v in old.items()})
+        return base, {k: hear(m, d['test_' + k], tokens, md) for k in sets + ['silence']}
+    with ThreadPoolExecutor(1) as side:
+        early = side.submit(measure_old, model2, dev2) if model2 is not None else None
+        if early is None:
+            base, v2 = measure_old(model, dev)
+            model.load_state_dict(old)
+        learn(model, recipe, d['learn'], work, short, dev, until)
+        if early is not None:
+            base, v2 = early.result()
     new = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     torch.save({'model': {k: v.half() if v.is_floating_point() else v for k, v in new.items()}}, out + '/new.pt')
 
-    def mixed(s: float):
-        model.load_state_dict({k: (1 - s) * old[k] + s * v if v.is_floating_point() else v for k, v in new.items()})
-    pick = {}
-    for s in SHARES:
-        mixed(s)
-        pick[s] = [round(rate(wrong(d[k], hear(model, d[k], tokens, dev))), 2) for k in ('pick_care', 'pick_read', 'pick_talk') if k in d]
+    def mixed(s: float, m=model):
+        m.load_state_dict({k: (1 - s) * old[k] + s * v if v.is_floating_point() else v for k, v in new.items()})
+
+    def pick_at(s: float, m, md) -> list:
+        mixed(s, m)
+        return [round(rate(wrong(d[k], hear(m, d[k], tokens, md))), 2) for k in ('pick_care', 'pick_read', 'pick_talk') if k in d]
+    if model2 is not None:
+        with ThreadPoolExecutor(1) as side:
+            half = side.submit(lambda: {s: pick_at(s, model2, dev2) for s in SHARES[1::2]})
+            pick = {s: pick_at(s, model, dev) for s in SHARES[::2]}
+            pick = {s: {**pick, **half.result()}[s] for s in SHARES}
+        del model2
+    else:
+        pick = {s: pick_at(s, model, dev) for s in SHARES}
     share = min(SHARES, key=lambda s: sum(pick[s]))
     print('割合', pick, '→', share, round(time.time() - t0), '秒', flush=True)
-    sets = [k for k in ('care', 'read', 'dialect', 'talk') if 'test_' + k in d]
-    v2 = {}
-    if v2dir := attached(V2, 'new.pt'):                                 # 公開中の v2 で聞く（比べる相手）
-        w, s2 = torch.load(v2dir + '/new.pt', map_location='cpu')['model'], json.load(open(v2dir + '/result.json'))['share']
-        model.load_state_dict({k: (1 - s2) * old[k] + s2 * w[k].float() if v.is_floating_point() else v for k, v in old.items()})
-        v2 = {k: hear(model, d['test_' + k], tokens, dev) for k in sets + ['silence']}
     mixed(share)
     res: dict = {'share': share, 'pick': pick}
     spelt = [0, 0, 0]

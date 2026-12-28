@@ -3,7 +3,7 @@ name: web のベトナム語の字幕を測る
 on:
   push:      # 押したときは hear（count は済み、12-28 実行 52146360495）
     branches: ['claude/project-thread-1ko3rt']
-    paths: ['asr/web_vi.py', '.github/workflows/asr-web-vi.yml']
+    paths: ['.github/workflows/asr-web-vi.yml']
   workflow_dispatch:
     inputs:
       what:

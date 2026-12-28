@@ -3,6 +3,7 @@
   python -m asr.web_vi count --shard 0/4 --out c.json     字幕だけを数える（音は取らない）
   python -m asr.web_vi hear --shard 0/4 --out x.json      字幕と、アプリのモデル（vietasr-v2）の答えの食い違いを測る
   python -m asr.web_vi report c*.json x*.json
+  python -m asr.web_vi confirm --shard 0/4 --out z0 --new DIR    v3 の確かめ（下の決まり。DIR = 書き出した新しいモデル）
   python -m asr.web_vi cut --shard 0/8 --out y0                 学習の材料を切り出す（下の決まり。音と文は Kaggle の非公開データセットへ）
 
 なぜ: 12-27 の追加学習は人が書き起こした医療の会話（VietMed、9.8 時間）だけで、ふだんの会話の正解文が足りない。人が付けた字幕なら量がある。
@@ -175,6 +176,51 @@ def cut(shard: int, of: int, out: str) -> None:
           f'（3 語まで {sum(len(x["text"].split()) <= 3 for x in learn)} 本）、試験 {len(rows) - len(learn)} 本')
 
 
+def confirm(shard: int, of: int, out: str, new: str) -> None:
+    """v3 の確かめ（12-28、測る前に決めた）: 学習の材料（cut）にも、2 組から選ぶのにも使っていない塊（hear と同じ STEP 塊に 1 つ。cut の 1::4 とは重ならない）の
+    動画で、公開中の v2 と新しいモデルを同じ字幕で比べる。動画は v2 の食い違いの真ん中の値が VIDEO_OK 未満のものだけ（v2 に有利な選び方。新しいモデルには厳しい側）。
+    新しいモデルの語の誤りが、動画ごとに引き直した 95% の幅で 0 より下なら、確かめられたとする。"""
+    import sherpa_onnx
+    def rec(f: list[str]):
+        return sherpa_onnx.OfflineRecognizer.from_transducer(encoder=f[0], decoder=f[1], joiner=f[2], tokens=f[3], num_threads=4, decoding_method='greedy_search')
+    old = model()
+    nf = [f'{new}/{x}' for x in ('encoder.int8.onnx', 'decoder.int8.onnx', 'joiner.int8.onnx', 'tokens.txt')]
+    if not all(__import__('os').path.exists(f) for f in nf):
+        nf = [f'{new}/VietASR_{x}' for x in ('encoder.int8.onnx', 'decoder.int8.onnx', 'joiner.int8.onnx', 'tokens.txt')]
+    nw = rec(nf)
+
+    def said(r, x: np.ndarray) -> list[str]:
+        st = r.create_stream()
+        st.accept_waveform(SR, np.concatenate([x, np.zeros(SR // 2, np.float32)]))
+        r.decode_stream(st)
+        return vi_text.norm(st.result.text).split()
+    res, cur = [], {}
+    for x, text, video, _ in fetch(shard, of):
+        a = vi_text.norm(text).split()
+        if a:
+            cur.setdefault(video, []).append((a, said(old, x), x))
+    for video, rows in cur.items():
+        if float(np.median([distance(a, b) / len(a) for a, b, _ in rows])) >= VIDEO_OK:
+            continue
+        for a, b, x in rows:
+            res.append({'video': video, 'words': len(a), 'old': distance(a, b), 'new': distance(a, said(nw, x)), 'old_empty': not b})
+    json.dump(res, open(out, 'w'))
+    print(len(res), '本', len({r['video'] for r in res}), '動画')
+
+
+def confirm_report(files: list[str]) -> None:
+    import random
+    rows = [r for f in files for r in json.load(open(f))]
+    by = collections.defaultdict(list)
+    for r in rows:
+        by[r['video']].append(r)
+    vids, g = list(by), random.Random(5)
+    rate = lambda rs, k: 100 * sum(r[k] for r in rs) / max(1, sum(r['words'] for r in rs))  # noqa: E731
+    d = sorted(rate(x, 'new') - rate(x, 'old') for x in ([r for v in g.choices(vids, k=len(vids)) for r in by[v]] for _ in range(2000)))
+    print(f'動画 {len(vids)} 本、字幕 {len(rows)} 本: 語の誤り v2 {rate(rows, "old"):.2f}% → 新しい {rate(rows, "new"):.2f}%、'
+          f'差の 95% の幅 [{d[50]:.2f}, {d[1949]:.2f}] → {"確かめられた" if d[1949] < 0 else "確かめられない"}')
+
+
 def report(files: list[str]) -> None:
     import statistics
     why, videos, short, rows = collections.Counter(), collections.Counter(), 0, []
@@ -210,12 +256,15 @@ def report(files: list[str]) -> None:
 
 if __name__ == '__main__':
     ap = argparse.ArgumentParser()
-    ap.add_argument('what', choices=['count', 'hear', 'cut', 'report'])
+    ap.add_argument('what', choices=['count', 'hear', 'cut', 'confirm', 'report', 'confirm_report'])
+    ap.add_argument('--new', default='')
     ap.add_argument('files', nargs='*')
     ap.add_argument('--shard', default='0/1')
     ap.add_argument('--out')
     a = ap.parse_args()
-    if a.what == 'report':
-        report(a.files)
+    if a.what in ('report', 'confirm_report'):
+        (report if a.what == 'report' else confirm_report)(a.files)
+    elif a.what == 'confirm':
+        confirm(*map(int, a.shard.split('/')), a.out, a.new)
     else:
         {'count': count, 'hear': hear, 'cut': cut}[a.what](*map(int, a.shard.split('/')), a.out)

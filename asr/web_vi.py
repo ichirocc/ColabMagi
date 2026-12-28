@@ -210,7 +210,7 @@ def pieces(shard: int, of: int, out: str, src: str) -> None:
             if len(starts) != len(ref) or len(said) != len(ref):
                 seen['時刻が合わない'] += 1
                 continue
-            n = 1 + seen['切れ端'] % 3
+            n = min(1 + seen['切れ端'] % 3, len(ref) - 2)                    # 文の初めと終わりの語は避ける
             i = g.randrange(1, len(ref) - n)
             lo, hi = int((starts[i] - .05) * SR), int((starts[i + n] - .02) * SR)
             if hi - lo < SR // 10:

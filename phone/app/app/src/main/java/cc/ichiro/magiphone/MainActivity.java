@@ -115,7 +115,9 @@ public final class MainActivity extends Activity {
 
     private enum Step { TERMUX, SETUP, PERMISSION, BATTERY, AUTO, DONE }
 
-    private boolean termux() { return TermuxGet.installedCode(this) >= 0; }
+    private boolean termux() { return TermuxGet.installedCode(this) >= 0 && !playTermux(); }
+    /** Google Play 版の Termux には RUN_COMMAND が無く、ほかのアプリから呼べない（F-Droid 版が要る）。 */
+    private boolean playTermux() { return TermuxGet.installedName(this).startsWith("googleplay"); }
     private boolean allowed() { return checkSelfPermission(Termux.PERMISSION) == PackageManager.PERMISSION_GRANTED; }
     private boolean batteryFree() { return getSystemService(PowerManager.class).isIgnoringBatteryOptimizations(getPackageName()); }
     private boolean ready() { return !runnerVersion.isEmpty() || prefs().getBoolean("ready", false); }
@@ -131,7 +133,10 @@ public final class MainActivity extends Activity {
 
     private void doNext() {
         switch (step()) {
-            case TERMUX: getTermux(); break;
+            case TERMUX:
+                if (playTermux()) startActivity(new Intent(Intent.ACTION_DELETE, Uri.parse("package:" + Termux.PKG)));
+                else getTermux();
+                break;
             case PERMISSION:
                 prefs().edit().putBoolean("asked", true).apply();
                 requestPermissions(new String[]{Termux.PERMISSION, "android.permission.POST_NOTIFICATIONS"}, 1);
@@ -162,16 +167,16 @@ public final class MainActivity extends Activity {
         if (auto.isChecked() != on) auto.setChecked(on);
 
         Step st = step();
-        String tv = termux() ? TermuxGet.installedName(this) : "なし";
+        String tv = TermuxGet.installedCode(this) >= 0 ? TermuxGet.installedName(this) : "なし";
         steps.setText("準備\n"
-                + mark(termux()) + " Termux " + tv + (tv.startsWith("googleplay") ? "（Google Play 版）" : latestName.isEmpty() || latestName.equals(tv) ? "" : "（F-Droid の最新 " + latestName + "）") + "\n"
+                + mark(termux()) + " Termux " + tv + (tv.startsWith("googleplay") ? "（Google Play 版は呼べないので入れ替えが要る）" : latestName.isEmpty() || latestName.equals(tv) ? "" : "（F-Droid の最新 " + latestName + "）") + "\n"
                 + mark(allowed()) + " Termux を呼ぶ許可\n"
                 + mark(ready()) + " Termux の中の準備" + (runnerVersion.isEmpty() ? "" : "（版 " + runnerVersion + "）") + "\n"
                 + mark(batteryFree()) + " 電池の最適化を外す\n"
                 + mark(on) + " 自動で回す");
         String label;
         switch (st) {
-            case TERMUX: label = "Termux を入れる"; break;
+            case TERMUX: label = playTermux() ? "Google Play 版の Termux を消す（次に F-Droid 版を入れる）" : "Termux を入れる（F-Droid、約 110 MB）"; break;
             case PERMISSION: label = "Termux を呼ぶ許可を出す"; break;
             case SETUP: label = "1 行をコピーして Termux を開く（貼って Enter）"; break;
             case BATTERY: label = "電池の最適化を外す"; break;
@@ -180,7 +185,9 @@ public final class MainActivity extends Activity {
         }
         next.setText(label);
         next.setVisibility(st == Step.DONE ? View.GONE : View.VISIBLE);
-        if (termux() && !allowed() && prefs().getBoolean("asked", false))
+        if (playTermux())
+            log.setText("Google Play 版の Termux は、ほかのアプリから呼ぶ仕組みがありません。消して F-Droid 版を入れ、そのあと計算係も入れ直してください。");
+        else if (termux() && !allowed() && prefs().getBoolean("asked", false))
             log.setText("Termux を呼ぶ許可が出ない状態です。計算係を Termux より先に入れたときに起きます。"
                     + "計算係をアンインストールして入れ直してください（Termux とトークンはそのまま）。");
     }

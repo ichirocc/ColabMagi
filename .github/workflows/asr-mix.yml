@@ -6,7 +6,7 @@
 name: 音声の重みを混ぜて測る（CPU）
 on:
   push:
-    branches: ['claude/project-thread-eqbu74']
+    branches: ['claude/project-thread-eqbu74', 'claude/project-thread-qxoyx9']
     paths: ['asr/MIX']
   workflow_dispatch:
 

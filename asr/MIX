@@ -1,9 +1,9 @@
 before_s3a trained_s3n 1.0 1
 before_s3a trained_s3n 1.0 1
-trained_s3n trained_s3t 1.0 0 1
-trained_s3n trained_s3t 0.75 0 1
-trained_s3n trained_s3t 0.5 0 1
-trained_s3n trained_s3t 0.25 0 1
-trained_s3y trained_s3t 0.5 0 1
-trained_s3t ailab 0.15 0 1
-10 回目の前の小さな試し（12-28）: 人が書き起こした声（講義・国会・IndicVoices）と台本の機械音声を少し足して学んだ s3t の向きを見る。割合と決まりは、測る前に決めた（asr/mix_eval.py の 10 回目）
+trained_s3n model 1.0 0 1
+trained_s3n model 0.5 0 1
+trained_s3n try_ne-s3hd 1.0 0 1
+trained_s3n try_ne-s3hd 0.5 0 1
+trained_s3n try_ne-s3hb 1.0 0 1
+trained_s3n try_ne-s3hc 1.0 0 1
+10 回目の判定（12-28）: 人が書き起こした声と台本の機械音声で学んだ 4 本（s3h=Kaggle の既定 / s3hd=回数の多い版 / s3hb=v2 から / s3hc=学習率半分）を v2 と比べる。割合と決まりは測る前に決めた（asr/mix_eval.py の 10 回目）

@@ -1,8 +1,8 @@
 {
- "n": 2,
- "action": "test",
+ "n": 3,
+ "action": "beside",
  "branch": "claude/project-thread-stneeq",
- "max_hours": 0.25,
- "wait_min": 180,
+ "max_hours": 1.5,
+ "wait_min": 100,
  "key": "MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAxPGlEJSZgJEQeyo2vUBFr670T_DXX0yzHcFepLi0dp7K6YuznlCDejMUCS2IQSTIHei93RnkhRkdrHOCeb3FxxN21bsR4H1S8gyb9F9Xt17L7ukZ8y53_C1Eos_Qgvje-gxbr6pyMjzIDVDhLktHL4bhog8SAGqIXoevIjK89qHUtptRslG5jUsyebCLg3LBYJwi3vfL-rrN-9twoaNACDhZ-LRr3mlMhQEN6yERFK5CdgHClAUVOxPJswWU7IAs6-YxVNzcs9wCre_yLoM1o_azoVrEekfLYnXp7Mp8fp0S-qjfoQbyAX3DFvNzGzSyXBBYDVihYuzTjjOC8sltXWXemMJ4QzkrSkuK2hT__WgweuVs5-rS39_1oaWvOE-KrNodD8I4TPaRzak8XrnJjS0RhW43_s6VYtY2EYhy0guc_f1UgLrX-Pt3D-QkliBD_8tNHRvpBJn1pmUz8nmcE2J_mfBowLn9iEkQ5MJogalr7Dz9rWBJ6A-oCkki_qT7RLpJkJewNbo68hj5Is6CDIomW4thMkze6ngP4syfQ5Pj6dHNno_DfjmnKubOg_CAeJ_cDbmezYUqo3DsQcnB4Zt2l5_tTEeY8SktYbUjHgh0tJrnaReQ4Lk0MgzOr5QRDwA1XeDNqXgrpGbYfkpSBREGVzPRcAwYGonTQax3x5cCAwEAAQ"
 }

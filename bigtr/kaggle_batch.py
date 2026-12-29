@@ -107,22 +107,50 @@ def libs_used(text=None, mark='/big/'):
     return {k: round(v / 1024, 1) for k, v in sorted(used.items())}
 
 
-def caches(side, limit_mb=64):
-    """エンジンが動かしながら作った物（GPU 向けに組み立てた計算の部品 = Triton の作り置き）の数と大きさを返し、小さければ出力に写す。
-    毎回作り直しているなら、次の回から持ち込めば、その時間を省ける。会話の文は入らない（計算の部品だけ）。"""
+# エンジンが動かしながら作る物の置き場（vLLM 0.36.0 の snapshot/runtime.py が挙げている場所と、CUDA のドライバーの作り置き）
+CACHE_ROOTS = (('vllm', 'VLLM_CACHE_ROOT', '~/.cache/vllm'), ('triton', 'TRITON_CACHE_DIR', '~/.triton/cache'),
+               ('flashinfer', 'FLASHINFER_CACHE_DIR', '~/.cache/flashinfer'), ('humming', None, '~/.humming'),
+               ('nv', 'CUDA_CACHE_PATH', '~/.nv/ComputeCache'), ('inductor', 'TORCHINDUCTOR_CACHE_DIR', None))
+
+
+def cache_roots():
+    import glob, tempfile
+    out = []
+    for key, env, dflt in CACHE_ROOTS:
+        d = (os.environ.get(env) if env else None) or dflt
+        if d:
+            out.append((key, os.path.expanduser(d)))
+    if not os.environ.get('TORCHINDUCTOR_CACHE_DIR'):
+        out += [('inductor%d' % n, d) for n, d in enumerate(sorted(glob.glob(os.path.join(tempfile.gettempdir(), 'torchinductor_*'))))]
+    return out
+
+
+def caches(side, limit_mb=64, top=8):
+    """エンジンが動かしながら作った物（GPU 向けに組み立てた計算の部品、測った記憶の割り当てなど）を、置き場ごとに数える: {置き場: [数, MB]}。
+    合計が小さければ caches.tar にまとめて出力へ写す。毎回作り直しているなら、次の回から持ち込めば、その時間を省ける。
+    会話の文は入らない（計算の部品と数字だけ）。"""
     import tarfile
-    d = os.environ.get('TRITON_CACHE_DIR') or os.path.join(os.path.expanduser('~'), '.triton', 'cache')
-    out = {'triton': None}
+    out, total, have = {'roots': {}, 'top': {}}, 0.0, []
     try:
-        n = mb = 0
-        for dp, _, fn in os.walk(d):
-            for f in fn:
-                n += 1
-                mb += os.path.getsize(os.path.join(dp, f)) / 1e6
-        out['triton'] = [n, round(mb, 1)]
-        if n and mb <= limit_mb:
-            with tarfile.open(os.path.join(side, 'triton_cache.tar'), 'w') as t:
-                t.add(d, arcname='cache')
+        for key, d in cache_roots():
+            rows = []
+            for dp, _, fn in os.walk(d):
+                for f in fn:
+                    try:
+                        rows.append((os.path.getsize(os.path.join(dp, f)), os.path.relpath(os.path.join(dp, f), d)))
+                    except OSError:
+                        pass
+            mb = sum(r[0] for r in rows) / 1e6
+            out['roots'][key] = [len(rows), round(mb, 1)]
+            if rows:
+                out['top'][key] = [[rel[-80:], round(size / 1000)] for size, rel in sorted(rows, reverse=True)[:top]]
+                total += mb
+                have.append((key, d))
+        out['mb'] = round(total, 1)
+        if have and total <= limit_mb:
+            with tarfile.open(os.path.join(side, 'caches.tar'), 'w') as t:
+                for key, d in have:
+                    t.add(d, arcname=key)
             out['saved'] = True
     except Exception as e:
         out['why'] = type(e).__name__

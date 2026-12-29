@@ -8,7 +8,11 @@ steps（どれも GPU を動かさない。訳すのは作り物の例文だけ�
   save-gpu … GPU 付きの本文を「置くだけ」で置き、設定が受け付けられたかを読む（save-cpu で動かないと分かったときだけ。終わったら消す）
   stream / stream-noout … 動いている途中に記録や出力が外から読めるか、終わりが見えるまで何秒か（出力のファイルあり / なし）
   engine … エンジンをしまう（CPU、10 分前後）    dry-<下見の種類> … しまったエンジンをつないだ下見（CPU）。種類は kaggle_dry.py の先頭
-  delete-check … 試しに使った物を消す"""
+  fail-out … スクリプトが失敗で終わった回でも、書いた出力が外から読めるかを見る（CPU）
+  model-<id> … 利用者が選んだモデルをしまう（CPU。落とすのは本人の合図があった回だけ = steps に書いた回だけ）
+  gpu-<id> … GPU を使う確かめ（本人の合図があった回だけ = steps に書いた回だけ。conf の gpu_ok に同じ id が要る）:
+             本番と同じ本文で作り物の例文を訳し、同じ機械でもう 1 度立ち上げて、作り置きが残っているときの差も測る
+  delete-check … 試しに使った物を消す    delete-batch … まとめ訳の置き場を消す（アプリが受け取ったあとに行う手順の確かめ）"""
 import io, json, os, sys, tarfile, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -214,6 +218,109 @@ def dry(api, user, ref, mode):
     return r, {'dry': d}
 
 
+FAIL = """import json, os
+OUT = os.environ.get("MAGI_OUT") or "/kaggle/working"
+json.dump({"job": "@@JOB@@"}, open(OUT + "/job.json", "w"))
+print("MAGI-FAIL @@JOB@@", flush=True)
+raise SystemExit("on purpose")
+"""
+
+
+def fetch_named(api, slug, names):
+    """出力のうち、名前の合う物を読む（again/ の中の同じ名前も）。失敗で終わった回でも、残った出力を読むために run とは別に持つ。"""
+    got = {}
+    files, raw = api.outputs(slug)
+    for name, url in files:
+        if name in names or (name.startswith('again/') and name[6:] in names):
+            code, data = api.fetch(url)
+            if code == 200:
+                got[name] = data.decode('utf-8', 'replace')
+    return got, sorted(n for n, _ in files)[:60], raw
+
+
+def fail_out(api, user):
+    """失敗で終わったスクリプトの出力が読めるか（読めないなら、失敗の理由は出力でなく状態からしか分からない）。"""
+    api.form = 'new'
+    job = 'f%d' % int(time.time())
+    r = kaggle_api.run(api, kaggle_job._body(user, SLUG, FAIL.replace('@@JOB@@', job), 10), want=('job.json',), poll_s=3, max_s=300)
+    r.pop('files', None)
+    got, names, raw = fetch_named(api, SLUG, ('job.json',))
+    log = raw.get('log') or ''
+    log = log if isinstance(log, str) else json.dumps(log)
+    r.update(ended=[x for _, x in r.get('seen', [])][-1:] , names=names[:10], kept=load(got, 'job.json').get('job') == job, log_kept=('MAGI-FAIL %s' % job) in log,
+             why_len=len(r.pop('why', '') or ''))
+    r['ok'] = bool(r['ended'] and kaggle_api.failed(r['ended'][0]))            # この段は「失敗で終わること」が正しい
+    return r, {'log_tail': log[-800:]}
+
+
+def model(api, user, ref, name):
+    api.form = 'new'
+    job = 'm%d' % int(time.time())
+    r = kaggle_api.run(api, kaggle_job.model_body(user, name, ref=ref, job=job), want=('store.json',), poll_s=15, max_s=5400)
+    files = texts(r)
+    st = load(files, 'store.json')
+    r['store'] = {k: st.get(k) for k in ('ok', 'why', 'gb', 'files', 'seconds', 'all_s', 'job', 'free_gb', 'size_gb') if k in st}
+    try:
+        r['start_after_push_s'] = st['t0'] - r['t_pushed']
+        r['save_after_end_s'] = round(r['done_s'] - r['push_s'] - (st['t0'] + st['all_s'] - r['t_pushed']), 1)   # 出力（モデル）を Kaggle が保存する時間
+    except Exception:
+        pass
+    r['names'] = len(r.get('names', []))
+    r['ok'] = bool(r.get('ok') and st.get('ok') and st.get('job') == job)
+    return r, {'store': st}
+
+
+def log_marks(text, limit=80):
+    """エンジンの記録から、時刻と「何秒かかった」の数字だけを拾う: [[時刻, 出どころのファイル名, 秒], …]（公開の記録に出せる形）。"""
+    import re
+    out, first, last = [], None, None
+    for ln in text.split('\n'):
+        m = re.search(r'(\d\d:\d\d:\d\d).*?\[([A-Za-z_0-9.]+):\d+\]', ln)
+        if not m:
+            continue
+        first, last = first or m.group(1), m.group(1)
+        sec = re.findall(r'(?<![\w.])([0-9]+\.?[0-9]*)\s*(?:s\b|sec)', ln[m.end():])
+        if sec and len(out) < limit:
+            out.append([m.group(1), m.group(2), float(sec[-1])])
+    return {'first': first, 'last': last, 'took': out}
+
+
+GPU_WANT = ('times.json', 'job.json', 'engine.json', 'warm.json', 'diag.json', 'batch_log.txt')
+TIME_KEYS = ('ok', 'bad', 'left', 'seconds', 'step', 'fast', 'loader', 'phase', 'error', 'times', 'warm')
+
+
+def gpu(api, user, ref, name, n=100, max_min=8, again=True):
+    """GPU を使う確かめ。訳すのは作り物の例文だけ。公開の記録には、段ごとの秒数と数だけを出す（記録の本文は暗号化した結果にだけ入れる）。"""
+    api.form = 'new'
+    job = 'x%d' % int(time.time())
+    body = kaggle_job.batch_body(user, kaggle_job.sample_lines(name, n), name, ref=ref, max_min=max_min, job=job, again=again)
+    r = kaggle_api.run(api, body, want=('job.json',), poll_s=5, max_s=(max_min + 12) * 60)
+    r.pop('files', None)
+    r['why'] = len(r.get('why') or '') or None           # Kaggle の失敗の文は公開しない（長さだけ）。本文は暗号化した結果に入れる
+    got, names, raw = ({}, [], {}) if (r.get('push') or {}).get('error') or 't_pushed' not in r else fetch_named(api, kaggle_job.SLUG, GPU_WANT)
+    jb, tm, eg, wm, dg, t2 = (load(got, k) for k in ('job.json', 'times.json', 'engine.json', 'warm.json', 'diag.json', 'again/times.json'))
+    mine = jb.get('job') == job
+    r.update(names=len(names), job_ok=mine, invalid_sources=len((r.get('push') or {}).get('invalidKernelSources') or []))
+    if mine:
+        r.update(stage=jb.get('stage'), at=jb.get('at'), failed=jb.get('why'), again=jb.get('again'))
+        r['engine'] = {k: eg.get(k) for k in ('ok', 'why', 'how', 'seconds', 'unpack_s', 'tar_s', 'libs', 'big_how', 'warm', 'at') if k in eg}
+        r['weights'] = {k: wm.get(k) for k in ('found', 'gb', 'seconds', 'mb_s', 't_start') if k in wm}
+        r['machine'] = {k: dg.get(k) for k in ('ram_gb', 'ram_free_gb', 'cores', 'tmp_free_gb', 'parts', 'input_fs', 'vram_gb') if k in dg}
+        r['machine']['gpus'] = len(dg.get('gpus') or []) if isinstance(dg.get('gpus'), list) else 0
+        for key, t, log in (('first', tm, got.get('batch_log.txt', '')), ('second', t2, got.get('again/batch_log.txt', ''))):
+            if t:
+                used = t.get('libs_used') or {}
+                c = t.get('caches') or {}
+                r[key] = dict({k: t.get(k) for k in TIME_KEYS if k in t}, libs_used=[len(used), round(sum(used.values()))],
+                              caches={'roots': c.get('roots'), 'mb': c.get('mb'), 'saved': c.get('saved', False)}, log=log_marks(log))
+        try:
+            r['start_after_push_s'] = jb['t0'] - r['t_pushed']
+        except Exception:
+            pass
+    r['ok'] = bool(mine and jb.get('stage') == 'done' and tm.get('left') == 0 and not tm.get('bad'))
+    return r, {'files': {k: v[:70000] for k, v in got.items()}, 'names': names, 'log_tail': str(raw.get('log') or '')[-3000:]}
+
+
 def main(conf, out):
     c = json.load(open(conf))
     user, token = os.environ.get('KAGGLE_USERNAME', ''), os.environ.get('KAGGLE_API_TOKEN', '')
@@ -243,9 +350,19 @@ def main(conf, out):
                 r, priv = engine(api, user, ref)
             elif step.startswith('dry-'):
                 r, priv = dry(api, user, ref, step[4:])
-            elif step == 'delete-check':
-                d = api.delete(SLUG)
-                r, priv = {'ok': not d.get('error'), 'http': d.get('_http')}, {'raw': d}
+            elif step == 'fail-out':
+                r, priv = fail_out(api, user)
+            elif step.startswith('model-'):
+                r, priv = model(api, user, ref, step[6:])
+            elif step.startswith('gpu-'):
+                if step[4:] not in (c.get('gpu_ok') or []):                    # 二重の歯止め: steps と gpu_ok の両方に書いた回だけ GPU を使う
+                    r, priv = {'ok': False, 'why': 'gpu not allowed'}, {}
+                else:
+                    r, priv = gpu(api, user, ref, step[4:], n=int(c.get('gpu_n', 100)), max_min=int(c.get('gpu_max_min', 8)), again=bool(c.get('gpu_again', True)))
+            elif step in ('delete-check', 'delete-batch'):
+                d = api.delete(SLUG if step == 'delete-check' else kaggle_job.SLUG)
+                gone = api.get(SLUG if step == 'delete-check' else kaggle_job.SLUG)
+                r, priv = {'ok': not d.get('error'), 'http': d.get('_http'), 'gone': bool(gone.get('error')), 'gone_http': gone.get('_http')}, {'raw': d}
             else:
                 r, priv = {'ok': False, 'why': 'unknown step'}, {}
         except Exception as e:

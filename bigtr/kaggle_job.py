@@ -37,10 +37,14 @@ def _ok(**kv):
         assert ID_OK.match(str(v)) or (k == 'ref' and re.match(r'^[A-Za-z0-9._/-]{1,100}$', str(v))), (k, v)
 
 
-def script(lines, echo=False, ref=REF, max_min=60, job='j0', online=False):
-    """まとめ訳の本文。lines = 用件の行（1 行目が prepare）。"""
+def script(lines, echo=False, ref=REF, max_min=60, job='j0', online=False, again=False):
+    """まとめ訳の本文。lines = 用件の行（1 行目が prepare）。again は確かめ用（同じ機械で 2 度立ち上げて差を測る。アプリは使わない）。"""
     _ok(ref=ref, job=job)
-    return fill('batch', REQ_B64=b64(list(lines)), ECHO=bool(echo), REF=ref, MAX_MIN=int(max_min), JOB=job, ONLINE=bool(online))
+    text = fill('batch', REQ_B64=b64(list(lines)), ECHO=bool(echo), REF=ref, MAX_MIN=int(max_min), JOB=job, ONLINE=bool(online))
+    if again:
+        assert text.count('\nAGAIN = 0 ') == 1
+        text = text.replace('\nAGAIN = 0 ', '\nAGAIN = 1 ')
+    return text
 
 
 def model_slug(model):
@@ -59,16 +63,16 @@ def _body(user, slug, text, minutes, gpu=False, stores=(), no_run=False):
     return b
 
 
-def push_body(user, lines, echo=False, stores=(), slug=SLUG, ref=REF, max_min=60, job='j0', online=False, no_run=False):
+def push_body(user, lines, echo=False, stores=(), slug=SLUG, ref=REF, max_min=60, job='j0', online=False, no_run=False, again=False):
     """まとめ訳を置いて動かす本文。stores = しまった物（モデル、エンジン）の名前 'user/slug' の並び。試し（echo）は GPU も stores も付けない。"""
-    return _body(user, slug, script(lines, echo, ref, max_min, job, online), int(max_min) + 10, gpu=not echo,
+    return _body(user, slug, script(lines, echo, ref, max_min, job, online, again), int(max_min) + 10, gpu=not echo,
                  stores=() if echo else stores, no_run=no_run)
 
 
-def batch_body(user, lines, model, ref=REF, max_min=15, job='j0', slug=SLUG, no_run=False):
+def batch_body(user, lines, model, ref=REF, max_min=15, job='j0', slug=SLUG, no_run=False, again=False):
     """本番のまとめ訳: しまったエンジンと、利用者が選んだモデルをつないで、T4 の 2 枚で動かす。"""
     return push_body(user, lines, stores=['%s/%s' % (user, ENGINE), '%s/%s' % (user, model_slug(model))], slug=slug, ref=ref,
-                     max_min=max_min, job=job, no_run=no_run)
+                     max_min=max_min, job=job, no_run=no_run, again=again)
 
 
 def engine_body(user, ref=REF, job='j0', slug=ENGINE):

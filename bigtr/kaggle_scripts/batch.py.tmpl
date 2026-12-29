@@ -4,6 +4,7 @@ import base64, json, os, signal, subprocess, sys, time
 T0 = time.time()
 REQ_B64 = "@@REQ_B64@@"
 ECHO, REF, MAX_MIN, JOB, ONLINE = @@ECHO@@, "@@REF@@", @@MAX_MIN@@, "@@JOB@@", @@ONLINE@@
+AGAIN = 0                                     # 確かめ用（アプリは触らない）: 1 なら、同じ機械でもう 1 度立ち上げて訳し、立ち上がりの差を again/ に残す
 LOCAL = os.environ.get("MAGI_LOCAL_SRC")      # 机上の試験のときだけ: 手元の写しを使う（Kaggle では無い）
 OUT, SRC = os.environ.get("MAGI_OUT") or "/kaggle/working", LOCAL or "/tmp/magi_src"
 REQ, ENV = os.path.join(os.environ.get("MAGI_TMP") or "/tmp", "requests.jsonl"), os.path.join(os.environ.get("MAGI_TMP") or "/tmp", "magi_env")
@@ -28,10 +29,11 @@ def source():                                # この保管庫の決めた版を
 
 if not source():
     mark("failed", why="source")
-    raise SystemExit("source")
+    raise SystemExit(0)                       # 失敗の理由は job.json に書いた。出力が必ず読めるように、スクリプトは普通に終える
 open(REQ, "wb").write(base64.b64decode(REQ_B64))
 env = dict(os.environ, MAGI_MAX_MIN=str(MAX_MIN), MAGI_STORE=os.environ.get("MAGI_STORE") or "/kaggle/input/*/models/{id}", MAGI_T0=str(T0), MAGI_JOB=JOB, MAGI_HARD_EXIT="1",
-           VLLM_NO_USAGE_STATS="1", DO_NOT_TRACK="1")     # エンジンが利用のようすを外へ送らないようにする（通信を待たない）
+           VLLM_NO_USAGE_STATS="1", DO_NOT_TRACK="1",     # エンジンが利用のようすを外へ送らないようにする（通信を待たない）
+           VLLM_ENABLE_STARTUP_PLAN="1")                  # エンジンが測った記憶の割り当てを控える（控えが残っていれば、次の立ち上げで測り直さない）
 py, warm = sys.executable, None
 if ECHO:
     env["MAGI_ECHO"] = "1"
@@ -44,35 +46,52 @@ else:
     json.dump(r, open(OUT + "/engine.json", "w"))
     if not r["ok"]:
         mark("failed", why="engine")
-        raise SystemExit("engine")
+        raise SystemExit(0)
     py = r["py"]
     # 重みを読む作業（別のプロセス）は、エンジンを読み終えてから始める。保管場所から読む速さは合計で頭打ちなので、先に要る物から読む。
     # エンジンが立ち上がる間（部品の読み込み、GPU の用意）に、重みがメモリに載っていく
     warm = subprocess.Popen([sys.executable, SRC + "/bigtr/engine_offline.py", "warm", REQ, OUT + "/warm.json"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     env["MAGI_WARM"] = "0"
-mark("batch")
-log = open(OUT + "/batch_log.txt", "wb")      # エンジンの記録（要求の中身は記録されない設定）。思わぬ失敗の手がかり
-p = subprocess.Popen([py, SRC + "/bigtr/kaggle_batch.py", REQ, OUT + "/replies.jsonl"], env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-try:
-    why = None if p.wait(timeout=MAX_MIN * 60 + 180) == 0 else "batch"
-except subprocess.TimeoutExpired:
-    why = "time"
-for kill in (lambda: os.killpg(p.pid, signal.SIGKILL), lambda: warm.kill()):   # 残ったプロセスを止める（GPU の時間を使わせない）
+
+
+def batch(out, left_s):
+    """訳すプロセスを 1 回動かす。記録は頭と末尾だけ残す（立ち上がりの段ごとの時刻は頭に、失敗の理由は末尾に出る）。失敗の理由か None を返す。"""
+    os.makedirs(out, exist_ok=True)
+    log = open(out + "/batch_log.txt", "wb")  # エンジンの記録（要求の中身は記録されない設定）。思わぬ失敗の手がかり
+    p = subprocess.Popen([py, SRC + "/bigtr/kaggle_batch.py", REQ, out + "/replies.jsonl"], env=dict(env, MAGI_MAX_MIN=str(max(1, int(left_s // 60)))),
+                         stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     try:
-        kill()
+        why = None if p.wait(timeout=left_s + 180) == 0 else "batch"
+    except subprocess.TimeoutExpired:
+        why = "time"
+    try:
+        os.killpg(p.pid, signal.SIGKILL)      # 残ったプロセスを止める（GPU の時間を使わせない）
     except Exception:
         pass
-log.close()
-try:                                          # 記録は頭と末尾だけ残す（立ち上がりの段ごとの時刻は頭に、失敗の理由は末尾に出る）
-    whole = open(OUT + "/batch_log.txt", "rb").read()
-    if len(whole) > 60000:
-        open(OUT + "/batch_log.txt", "wb").write(whole[:30000] + b"\n...\n" + whole[-30000:])
+    log.close()
+    try:
+        whole = open(out + "/batch_log.txt", "rb").read()
+        if len(whole) > 60000:
+            open(out + "/batch_log.txt", "wb").write(whole[:30000] + b"\n...\n" + whole[-30000:])
+    except Exception:
+        pass
+    try:
+        print(open(out + "/times.json").read()[:2000])      # 数だけ（会話の文は出さない）
+    except Exception:
+        why = why or "batch"
+    return why
+
+
+mark("batch")
+why = batch(OUT, MAX_MIN * 60)
+left = MAX_MIN * 60 - (time.time() - T0)
+if AGAIN and not ECHO and not why and left > 240:           # 確かめ用の 2 度目。作り置きとメモリの中身が残った状態での立ち上がりを測る
+    mark("again")
+    state["again"] = batch(OUT + "/again", left) or "done"
+try:
+    warm.kill()
 except Exception:
     pass
-try:
-    print(open(OUT + "/times.json").read()[:2000])          # 数だけ（会話の文は出さない）
-except Exception:
-    why = why or "batch"
 if why:
     mark("failed", why=why)
 else:

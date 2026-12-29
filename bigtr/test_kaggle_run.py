@@ -104,6 +104,58 @@ text = buf.getvalue()
 assert 'someone' not in text and 'KGAT' not in text and 'http://' not in text and '明日の朝' not in text and 'sig=' not in text   # 公開の記録に、利用者名・鍵・URL・文は出ない
 assert SEEN['auth'] == {'Bearer KGAT_secret'} and SEEN['signed_auth'] == {None}                        # 署名つきの URL には鍵を送らない
 assert open(out, 'rb').read()[:1] != b'{' and len(open(out, 'rb').read()) > 500                        # くわしい結果は暗号化した物だけ
+# 失敗で終わった回の出力、モデルをしまう段、GPU の確かめ（偽のエンジンと偽のモデルで、本番と同じ本文を端から端まで通す）
+import kaggle_env
+site = ROOT + '/site'; os.makedirs(site + '/vllm'); os.makedirs(site + '/torch/lib')
+open(site + '/vllm/__init__.py', 'w', encoding='utf-8').write('''
+import types
+__version__ = "0.0-fake"
+print("INFO 12-30 07:00:01 [gpu_worker.py:10] Model loading took 9.1 GiB and 12.5 seconds")
+print("INFO 12-30 07:00:09 [core.py:20] init engine (profile, create kv cache, warmup model) took 7.25 seconds")
+class _Tok:
+    def apply_chat_template(self, msg, tokenize=False, add_generation_prompt=True, enable_thinking=True): return "CHAT:" + msg[0]["content"]
+    def encode(self, text): return list(text)[::4]
+class LLM:
+    def __init__(self, **kw): self.kw = kw
+    def get_tokenizer(self): return _Tok()
+    def generate(self, prompts, sp, use_tqdm=False):
+        return [types.SimpleNamespace(outputs=[types.SimpleNamespace(text="[fake %d]" % len(p))]) for p in prompts]
+def SamplingParams(**kw): return kw
+''')
+open(site + '/torch/__init__.py', 'w').write('__version__ = "0.0-fake"\nclass cuda:\n    @staticmethod\n    def empty_cache(): pass\n')
+open(site + '/torch/lib/libbig.so', 'wb').write(b'L' * (9 << 20))
+store = ROOT + '/in/a/engine'; pk = kaggle_env.pack(site, store, shards=2)
+json.dump({'python': kaggle_env.PYV, 'form': 'tar', 'shards': pk['shards'], 'zst': False, 'files': pk['files'], 'pkgs': []}, open(store + '/ENGINE_OK', 'w'))
+md = ROOT + '/in/b/models/qwen32'; os.makedirs(md); open(md + '/config.json', 'w').write('{}'); open(md + '/STORED_OK', 'w').write('x'); open(md + '/w.safetensors', 'wb').write(b'w' * 70000)
+os.environ.update(MAGI_ENGINE_STORE=ROOT + '/in/*/engine', MAGI_STORE=ROOT + '/in/*/models/{id}', MAGI_VRAM_GB='30')
+K['someone/' + kaggle_job.model_slug('qwen32')] = {'version': 1, 'state': 'complete', 'out': ROOT, 'body': {}}
+before = len([c for c in SEEN['calls'] if c == 'SaveKernel'])
+json.dump({'steps': ['gpu-qwen32']}, open(conf, 'w'))                                                  # steps に書いただけでは GPU を使わない
+buf = io.StringIO(); sys.stdout = buf
+try:
+    kaggle_run.main(conf, out)
+finally:
+    sys.stdout = real_out
+assert json.loads(buf.getvalue())['why'] == 'gpu not allowed' and len([c for c in SEEN['calls'] if c == 'SaveKernel']) == before
+json.dump({'gpu_ok': ['qwen32'], 'gpu_n': 9, 'steps': ['fail-out', 'model-nai', 'gpu-qwen32', 'delete-batch']}, open(conf, 'w'))
+buf = io.StringIO(); sys.stdout = buf
+try:
+    kaggle_run.main(conf, out)
+finally:
+    sys.stdout = real_out
+pub = {r['step']: r for r in map(json.loads, buf.getvalue().strip().split('\n'))}
+f = pub['fail-out']; assert f['ok'] and f['ended'] == ['error'] and f['kept'] is True and f['log_kept'] is True and f['why_len'] > 0, f
+assert pub['model-nai']['ok'] is False and pub['model-nai']['store'].get('why') in (None, 'unknown'), pub['model-nai']
+g = pub['gpu-qwen32']
+assert g['ok'] and g['stage'] == 'done' and g['again'] == 'done' and g['job_ok'] and g['invalid_sources'] == 0, g
+assert g['engine']['big_how'] == 'link' and g['engine']['libs'] == 1 and g['weights']['found'] is True and g['machine']['gpus'] == 0, g
+assert g['first']['left'] == 0 and g['second']['left'] == 0 and g['first']['times']['calls'] >= 1 and 'roots' in g['first']['caches'], g
+assert g['first']['log']['took'] == [['07:00:01', 'gpu_worker.py', 12.5], ['07:00:09', 'core.py', 7.25]] and g['first']['log']['first'] == '07:00:01', g['first']['log']
+b = K.get('someone/' + kaggle_job.SLUG); assert b is None and pub['delete-batch']['ok'] and pub['delete-batch']['gone'] is True      # 受け取ったあとに消すと、置き場ごと無くなる
+text = buf.getvalue()
+assert 'someone' not in text and 'KGAT' not in text and 'http://' not in text and '明日の朝' not in text and 'sig=' not in text and 'fake' not in text
+for k in ('MAGI_ENGINE_STORE', 'MAGI_STORE', 'MAGI_VRAM_GB'):
+    os.environ.pop(k)
 # 「置くだけ」が効かない相手だった場合: GPU 付きは置かない
 real_start = start
 def always_run(slug, body):
@@ -140,4 +192,4 @@ assert r['ok'] and r['store']['gb'] == 9.87 and 'tail' not in r['store'] and r['
 r, priv = kaggle_run.dry(api, 'someone', kaggle_job.REF, 'install')
 assert r['ok'] and r['dry']['install']['unpack_s'] == 30.1 and 5 <= r['start_after_push_s'] <= 9, r
 srv.shutdown()
-print('kaggle_run: 31 件 OK')
+print('kaggle_run: 44 件 OK')

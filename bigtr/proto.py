@@ -52,6 +52,7 @@ class Hub:
         self.queue = 0
         self.error = None
         self.sticky = {}
+        self.inflight = {}            # 受け付けて、まだ訳し終えていない文（id -> 要求）
         self.pre = {}                 # 先に預かった固定のデータ（止めたら消す）
         self.psum = 0
 
@@ -105,6 +106,7 @@ class Hub:
         self.undelivered = {}
         self.done = {}
         self.pre, self.psum, self.sticky = {}, 0, {}
+        self.inflight = {}
 
     def advance_job(self, ok=True, error=None):
         """試験や実物が、落とす・読み込むの 1 段を終えたときに呼ぶ。"""
@@ -139,6 +141,25 @@ class Hub:
             if any(ch in out for ch in '०१२३४५६७८९') and tgt == 'ne':
                 bad += 1
         return {'ok': empty == 0 and bad == 0, 'n': len(self.own), 'empty': empty, 'bad_digits': bad}
+
+    def order(self, now):
+        """裏の訳す係が次に取る順: 急ぎ → 10 秒待った文 → 字数の短い順。"""
+        def key(q):
+            waited = now - q.get('sent_at', now)
+            return (0 if q.get('urgent') else 1, 0 if waited >= 10 else 1, len(q['text']))
+        return [q['id'] for q in sorted(self.inflight.values(), key=key)]
+
+    def finish(self, id_, now):
+        """裏の訳す係が 1 文を訳し終えたときに呼ぶ（できた順でよい）。"""
+        q = self.inflight.pop(id_, None)
+        if q is None:
+            return None
+        self.queue -= 1
+        saved, self.queue = self.queue, 0          # 受け付け済みの文は流れの加減で断らない
+        q.pop('ttl_ms', None)
+        res = self._translate(q, now)
+        self.queue = saved
+        return res
 
     def _model(self, mid):
         for m in self.models:
@@ -220,7 +241,8 @@ class Hub:
         if b.get('new_talk'):
             self.history = []
         if 'ack' in b:
-            for s in [s for s in self.undelivered if s <= b['ack']]:
+            a = b['ack']                 # 数なら「そこまで全部」、並びなら「その番号だけ」（できた順に届くため）
+            for s in [s for s in self.undelivered if (s in a if isinstance(a, list) else s <= a)]:
                 self.done.pop(self.undelivered[s]['id'], None)
                 del self.undelivered[s]
         if b['id'] in self.done:
@@ -239,6 +261,16 @@ class Hub:
             return self._err('expired', id=b['id'])
         if self.queue >= self.window and not b.get('urgent'):
             return self._err('busy', id=b['id'], retry_after_ms=1500)
+        if b.get('async'):
+            # 先頭詰まりを避ける形: 受け口はすぐ返し、訳は裏で進める。結果は pending で取る。
+            if 'seq' not in b:
+                return self._err('bad_request', missing='seq', id=b['id'])
+            if b['id'] not in self.inflight:
+                q = dict(b); del q['async']
+                self.inflight[b['id']] = q
+                self.queue += 1
+            self.last_use = now
+            return self._ok(id=b['id'], seq=b['seq'], state='accepted')
         caps = self._model(self.model)['caps']
         used = []
         gl = list(self.pre.get('glossary', [])) + list(self.glossary) + list(b.get('glossary', []))
@@ -423,6 +455,10 @@ class Hub:
         return self._ok(state='done')
 
     def c_pending(self, a, now):
+        for s_ in a.get('got', []):        # 受け取り済みの番号を消してから、残りを全部返す
+            r = self.undelivered.pop(s_, None)
+            if r:
+                self.done.pop(r['id'], None)
         since = a.get('since', 0)
         return self._ok(results=[r for s, r in sorted(self.undelivered.items()) if s > since])
 

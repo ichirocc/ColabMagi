@@ -378,6 +378,52 @@ def 返事の要らない用件と混み始めの印():
     h.queue = 2
     assert tr(h, 'u2')['st']['slow'] is True
 
+def atr(h, i, seq, text, now=0, **more):
+    return tr(h, i, text=text, now=now, seq=seq, **dict(more, **{'async': True}))
+
+@t
+def 先頭詰まりを避ける():
+    h = ready(hub())
+    long_ = 'ながい申し送り' * 20
+    assert atr(h, 'u1', 1, long_)['state'] == 'accepted'       # 受け口はすぐ返る
+    assert atr(h, 'u2', 2, 'はい', now=1)['state'] == 'accepted'
+    assert atr(h, 'u3', 3, '転倒です', now=1)['state'] == 'accepted'
+    assert h.order(2) == ['u2', 'u3', 'u1']                     # 短い文が先
+    # 長い文が訳している最中でも、様子・合図・印は待たされない
+    assert h.handle('/health', {'v': 1}, 2)['ready'] and cmd(h, 'ping', now=2)['ok']
+    assert cmd(h, 'pending', now=2)['results'] == []
+    h.finish('u2', 3); h.finish('u3', 4)
+    r = cmd(h, 'pending', now=4)['results']                     # 後から来た短い文を先に受け取れる
+    assert [x['id'] for x in r] == ['u2', 'u3'] and 'u1' in h.inflight
+    h.finish('u1', 9)
+    r = cmd(h, 'pending', {'got': [2, 3]}, now=9)['results']   # 受け取った番号だけ知らせる（抜けた 1 は残る）
+    assert [x['id'] for x in r] == ['u1']
+    assert cmd(h, 'pending', {'got': [1]}, now=9)['results'] == [] and h.undelivered == {}
+
+@t
+def 長く待った文は繰り上がる():
+    h = ready(hub())
+    atr(h, 'u1', 1, 'ながい申し送り' * 20, now=0, sent_at=0)
+    atr(h, 'u2', 2, 'はい', now=11, sent_at=11)
+    assert h.order(11) == ['u1', 'u2']
+    atr(h, 'u3', 3, 'そこそこの長さの文です', now=11, sent_at=11, urgent=True)
+    assert h.order(11)[0] == 'u3'
+
+@t
+def 訳している最中でも止められる():
+    h = ready(hub())
+    atr(h, 'u1', 1, 'ながい' * 50)
+    r = cmd(h, 'stop', by='user', now=1)
+    assert r['bye'] and h.inflight == {} and h.finish('u1', 2) is None
+
+@t
+def 同じ文を二度受け付けない():
+    h = ready(hub())
+    atr(h, 'u1', 1, 'a'); atr(h, 'u1', 1, 'a')
+    assert h.queue == 1
+    h.finish('u1', 1)
+    assert h.queue == 0 and atr(h, 'u1', 1, 'a')['text']        # 訳し終えた後の送り直しは結果が返る
+
 bad = 0
 for f in T:
     try:

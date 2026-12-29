@@ -44,6 +44,7 @@ def main(src, dst, engine=None, vram=None, wait_s=None):
     mid.close(); engine.unload()
     st['seconds'] = int(time.time() - t0)
     st['step'] = getattr(engine, 'step', 0)
+    st['fast'] = bool(getattr(engine, 'fast', False))
     print(json.dumps(st))                            # 数だけ（行の数、こわれた行、残り、かかった秒）
     return st
 

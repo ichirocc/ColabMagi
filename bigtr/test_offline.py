@@ -30,21 +30,22 @@ got = {r['id']: r for r in map(json.loads, open(out, encoding='utf-8')) if r.get
 assert st['bad'] == 0 and st['left'] == 0 and len(got) == 30, st
 assert got['t1']['text'] == 'नमस्ते 12' and got['t0']['text'] == 'Xin chào'   # ネパール語の数字は ASCII に
 k = seen['kw']
+assert k.get('load_format') == 'runai_streamer'
 assert k['tensor_parallel_size'] >= 1 and k['dtype'] == 'half' and k['enforce_eager'] is True and k['gpu_memory_utilization'] == 0.90 and k['model'] == m
 assert seen['think'] is False
 n = [0]
-def tight(path, spec, gpus, step):
+def tight(path, spec, gpus, step, fast=False):
     n[0] += 1
     if step['max_model_len'] > 512: raise RuntimeError('CUDA out of memory')
     return LLM(**step)
 e = engine_offline.OfflineEngine({'qwen32': {}}, make=tight); e.download('qwen32', None); e.load('qwen32', None)
-assert n[0] == 3 and e.step == 2                                               # 記憶が足りなければ 3 段目で載る
-def never(path, spec, gpus, step): raise RuntimeError('CUDA out of memory')
+assert n[0] == 3 and e.step == 2 and e.fast                                               # 記憶が足りなければ 3 段目で載る
+def never(path, spec, gpus, step, fast=False): raise RuntimeError('CUDA out of memory')
 e = engine_offline.OfflineEngine({'qwen32': {}}, make=never); e.download('qwen32', None)
 try: e.load('qwen32', None); raise AssertionError
 except MemoryError: pass
-def broken(path, spec, gpus, step): n.append(1); raise RuntimeError('no kernel image for this GPU')
+def broken(path, spec, gpus, step, fast=False): n.append(1); raise RuntimeError('no kernel image for this GPU')
 e = engine_offline.OfflineEngine({'qwen32': {}}, make=broken); e.download('qwen32', None)
 try: e.load('qwen32', None); raise AssertionError
-except RuntimeError: assert len(n) == 2                                        # 記憶以外の失敗はやり直さない
-print('offline: 11 件 OK')
+except RuntimeError: assert len(n) == 3 and not e.fast                                       # 記憶以外の失敗はやり直さない
+print('offline: 12 件 OK')

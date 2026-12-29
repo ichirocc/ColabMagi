@@ -4,7 +4,7 @@
 Kaggle に元からある部品は触らない（別の置き場 env に入れる）。先行の例（コンペの wheel 持ち込み）と同じやり方。"""
 import glob, json, os, shutil, subprocess, sys, time
 
-PKGS = ['vllm', 'numba', 'huggingface_hub']
+PKGS = ['vllm', 'numba', 'huggingface_hub', 'runai-model-streamer']
 PYV = '%d.%d' % sys.version_info[:2]
 
 

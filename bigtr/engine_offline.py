@@ -13,12 +13,33 @@ KAGGLE_T4 = dict(gpu_memory_utilization=0.90, dtype='half', enforce_eager=True, 
 LADDER = [dict(max_model_len=1024), dict(max_model_len=768, gpu_memory_utilization=0.95), dict(max_model_len=512, gpu_memory_utilization=0.97)]
 
 
-def make_llm(path, spec, gpus, step=None):
+FAST = dict(load_format='runai_streamer', model_loader_extra_config={'concurrency': 16})   # 重みを並べて読む（NVIDIA の測定で 48 秒 → 14 秒、15 GB のモデル）
+
+
+def warm(path):
+    """しまった重みを先に読んでおく（エンジンの立ち上がりと並べて進める）。失敗しても何もしない。"""
+    import threading
+    def go():
+        try:
+            for f in sorted(os.listdir(path)):
+                if f.endswith('.safetensors'):
+                    with open(os.path.join(path, f), 'rb') as h:
+                        while h.read(64 << 20):
+                            pass
+        except Exception:
+            pass
+    t = threading.Thread(target=go, daemon=True); t.start()
+    return t
+
+
+def make_llm(path, spec, gpus, step=None, fast=False):
     import vllm
     extra = dict(spec.get('vllm') or {})
     kw = dict(KAGGLE_T4, model=path, tensor_parallel_size=max(1, gpus), seed=0,
               trust_remote_code=bool(extra.get('trust_remote_code', False)))
     kw.update(step or LADDER[0])
+    if fast:
+        kw.update(FAST)
     return vllm.LLM(**kw)
 
 
@@ -26,12 +47,15 @@ class OfflineEngine:
     def __init__(self, specs, gpus=1, make=None, max_tokens=400, store=None):
         self.specs, self.gpus, self.make, self.max_tokens, self.store = specs, gpus, make or make_llm, max_tokens, store
         self.path, self.llm, self.model = {}, None, None
+        self.fast = os.environ.get('MAGI_FAST', '1') == '1'
 
     def download(self, model, progress):
         d = engine_vllm.stored(model, self.store)
         if not d:
             raise RuntimeError('not stored')         # しまっていないモデルは使わない（ここでは落とさない）
         self.path[model] = d
+        if os.environ.get('MAGI_WARM', '1') == '1':
+            warm(d)
 
     def load(self, model, progress):
         if self.model == model and self.llm is not None:
@@ -40,7 +64,17 @@ class OfflineEngine:
         err = None
         for n, step in enumerate(LADDER):            # 記憶が足りないときは、文の長さの上限を下げて載せ直す（3 段まで）
             try:
-                self.llm = self.make(self.path[model], self.specs[model], self.gpus, step)
+                try:
+                    if not self.fast:
+                        raise LookupError
+                    self.llm = self.make(self.path[model], self.specs[model], self.gpus, step, True)
+                except MemoryError:
+                    raise
+                except Exception as e:
+                    if 'memory' in str(e).lower():
+                        raise
+                    self.unload(); self.fast = False     # 速い読み方が使えなければ、ふつうの読み方に戻す
+                    self.llm = self.make(self.path[model], self.specs[model], self.gpus, step)
                 self.step, err = n, None
                 break
             except Exception as e:

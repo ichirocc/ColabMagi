@@ -346,6 +346,26 @@ def 再接続は待ちなしで訳せる():
     r = tr(h3, 'u4', boot='b1')
     assert r['error'] == 'not_ready' and r['st']['phase'] == 'idle'
 
+@t
+def 固定のデータを先に預ける():
+    h = hub()
+    cmd(h, 'prepare', {'model': 'plamo31'}, by='user')
+    # 落としている間に預けられる（待ち時間を使う）
+    r = cmd(h, 'preload', {'parts': {'glossary': [['インスリン', 'X']] * 3, 'keep': ['N1'],
+                                     'defaults': {'style': 'polite'}}})
+    ps = r['psum']; assert r['counts'] == {'glossary': 3, 'keep': 1, 'defaults': 1}
+    h.advance_job(); h.advance_job()
+    r = tr(h, 'u1', psum=ps)                      # 以後は文だけ送る
+    assert set(r['used']) == {'glossary', 'style'} and 'need' not in r and r['st']['psum'] == ps
+    assert calls[-1][1]['keep'] == ['N1'] and calls[-1][1]['options'] == {'style': 'polite'}
+    assert tr(h, 'u2', psum=ps, options={'style': 'plain'}) and calls[-1][1]['options'] == {'style': 'plain'}
+    # 作り直された Colab には預け直しが要ると 1 往復で分かる
+    h2 = ready(hub())
+    assert tr(h2, 'u1', psum=ps)['need'] == ['preload']
+    # 止めたら消える
+    cmd(h, 'stop', by='user'); assert h.pre == {} and h.psum == 0
+    assert cmd(hub(), 'preload', {'parts': {'rules': []}})['error'] == 'bad_request'
+
 bad = 0
 for f in T:
     try:

@@ -11,7 +11,7 @@ ERRORS = ('auth', 'not_ready', 'too_long', 'lang', 'busy', 'expired', 'bad_sum',
           'needs_user', 'too_big', 'internal', 'bad_request', 'unknown_cmd', 'too_many')
 NEEDS_USER = ('prepare', 'switch', 'stop', 'fetch', 'rekey', 'forget', 'extend', 'set')
 HEAVY = ('prepare', 'switch', 'fetch')
-CMDS = ('status', 'models', 'prepare', 'switch', 'set', 'cancel', 'ping', 'stop', 'help',
+CMDS = ('preload', 'status', 'models', 'prepare', 'switch', 'set', 'cancel', 'ping', 'stop', 'help',
         'fetch', 'selftest', 'glossary', 'reset', 'stats', 'rekey', 'forget', 'pending',
         'alt', 'mark', 'extend', 'clients', 'back', 'warm', 'term')
 LANGS = ('ja', 'ne', 'vi')
@@ -52,6 +52,8 @@ class Hub:
         self.queue = 0
         self.error = None
         self.sticky = {}
+        self.pre = {}                 # 先に預かった固定のデータ（止めたら消す）
+        self.psum = 0
 
     # ---- 共通 ----
     def _err(self, code, **more):
@@ -74,6 +76,7 @@ class Hub:
             st['warn'] = 'stop_soon'
         if self.job:
             st['job'] = self.job['id']
+        st['psum'] = self.psum
         return st
 
     def gsum(self):
@@ -99,6 +102,7 @@ class Hub:
         self.glossary, self.history = [], []
         self.undelivered = {}
         self.done = {}
+        self.pre, self.psum, self.sticky = {}, 0, {}
 
     def advance_job(self, ok=True, error=None):
         """試験や実物が、落とす・読み込むの 1 段を終えたときに呼ぶ。"""
@@ -232,7 +236,7 @@ class Hub:
             return self._err('busy', id=b['id'], retry_after_ms=1500)
         caps = self._model(self.model)['caps']
         used = []
-        gl = list(self.glossary) + list(b.get('glossary', []))
+        gl = list(self.pre.get('glossary', [])) + list(self.glossary) + list(b.get('glossary', []))
         if gl and 'glossary' in caps:
             used.append('glossary')
         hist = list(self.history)
@@ -241,7 +245,7 @@ class Hub:
             self.history = hist
         if (b.get('history') or hist) and 'history' in caps:
             used.append('history')
-        opts = b.get('options', {})
+        opts = dict(self.pre.get('defaults', {}), **b.get('options', {}))
         if 'style' in opts and 'style' in caps:
             used.append('style')
         alts = b.get('alts') or []
@@ -249,7 +253,8 @@ class Hub:
         out = self.translate(b['src'], b['tgt'], text,
                              {'glossary': gl if 'glossary' in used else [],
                               'history': hist if 'history' in used else [],
-                              'options': opts, 'keep': b.get('keep', [])})
+                              'options': opts,
+                              'keep': list(self.pre.get('keep', [])) + list(b.get('keep', []))})
         res = self._ok(id=b['id'], text=out, model=self.model, ms=0, used=used,
                        len=len(out), sum=crc(out))
         if 'seq' in b:
@@ -259,6 +264,8 @@ class Hub:
             res['picked'] = picked
         if 'gsum' in b and b['gsum'] != self.gsum():
             res['need'] = ['glossary']   # 用語集が手元と違う（作り直し後など）→ 次の便で置き直す
+        if 'psum' in b and b['psum'] != self.psum:
+            res.setdefault('need', []).append('preload')
         if b.get('boot') not in (None, self.boot):
             res['rebooted'] = True       # アプリの覚えと違う起動 → 覚えを捨てて置き直す（訳は止めない）
         if b.get('check') == 'back':
@@ -379,6 +386,19 @@ class Hub:
         self.glossary += items
         self.glossary = self.glossary[:50]
         return self._ok(count=len(self.glossary), gsum=self.gsum())
+
+    def c_preload(self, a, now):
+        # 固定のデータを先にまとめて預かる。準備中（落としている間）でも受ける。
+        # parts: glossary（ヒント表・自分の言葉）/ keep（名前）/ defaults（文体・相手）/ phrases（決まった言い方）
+        parts = a.get('parts') or {}
+        for k in parts:
+            if k not in ('glossary', 'keep', 'defaults', 'phrases'):
+                return self._err('bad_request', missing=k)
+        if a.get('mode', 'replace') == 'replace':
+            self.pre = {}
+        self.pre.update(parts)
+        self.psum = crc(repr(sorted(self.pre.items())))
+        return self._ok(psum=self.psum, counts={k: len(v) for k, v in self.pre.items()})
 
     def c_reset(self, a, now):
         n = len(self.history) + len(self.glossary)

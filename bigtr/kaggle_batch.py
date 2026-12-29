@@ -17,12 +17,24 @@ def gpus_and_vram():
         return 1, 0.0
 
 
+class Echo:
+    """試し用: モデルも GPU も使わない。通り道（置く、動かす、受け取る）だけを確かめる。"""
+    step = 0
+    def download(self, m, progress): pass
+    def load(self, m, progress): pass
+    def unload(self): pass
+    def translate_batch(self, items): return ['試し（%s→%s）: %s' % (s, t, x) for s, t, x, e in items]
+
+
 def main(src, dst, engine=None, vram=None, wait_s=None):
     wait_s = wait_s or 60 * float(os.environ.get('MAGI_MAX_MIN') or 660)   # ここまでに終わらなければ、訳せた分だけ書いて終わる
     specs = {m['id']: m for m in json.load(open(HERE + '/models.json', encoding='utf-8'))['models'] if m.get('vllm') is not None or m.get('prompt')}
     n, v = gpus_and_vram()
     v = float(os.environ.get('MAGI_VRAM_GB') or v)
-    engine = engine or engine_offline.OfflineEngine(specs, gpus=n)
+    echo = os.environ.get('MAGI_ECHO') == '1'
+    engine = engine or (Echo() if echo else engine_offline.OfflineEngine(specs, gpus=n))
+    if echo:
+        specs, v = {'echo': {'name': '試し（訳さない）', 'size_gb': 0}}, 99.0
     mid = middle.Middle([{'id': i, 'name': m.get('name', i), 'score': m.get('score'), 'size_gb': m.get('size_gb', 0), 'caps': []} for i, m in specs.items()],
                         engine, boot='k%d' % int(time.time()), own=[('ja', 'ne', 'こんにちは')], carriers=('file',),
                         vram_gb=v if vram is None else vram)

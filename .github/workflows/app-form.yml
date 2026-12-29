@@ -4,6 +4,7 @@
 # 起動: tools/app_form_run.json を push する
 #   key = 受け取る側の公開鍵、app = アプリのコミット（規則と辞書はこの版）、conds = 条件、jobs = 分ける数、par = 同時に動かす台数（書かなければ jobs と同じ）、sizes = 問題数
 #   part = choose か final（判定問題を、入れ替えの条件の分け方で片方だけにする。書かなければ choose。final は 1 候補に 1 回だけ）
+#   sha = 重みの sha256 の先頭 16 桁（lora = 本番の personal_lora.gguf、try_名前 = adapter_try_名前.safetensors）。書けば、違う重みのときに止まる
 #   ids = 番号のファイル（書けば、判定問題をその番号だけにする。tools/choose_A_ids.txt = choose の半分 2,456 問。候補選びで読むのはこの半分だけ）
 #   条件は「q4km-追加学習-appform」: 追加学習 lora（本番）/ none（なし）/ try_a1（保管場所の adapter_try_a1.safetensors）
 # 公開リポジトリなので、問題文と訳は出さない: 入力は秘密の値で暗号化してキャッシュに、訳は公開鍵で暗号化して成果物に置く。
@@ -94,10 +95,17 @@ jobs:
             for f in config.json generation_config.json model.safetensors modeling_plamo.py special_tokens_map.json tokenization_plamo.py tokenizer.jsonl tokenizer_config.json chat_template.jinja; do
               curl -fsSL --retry 5 -o "/tmp/hf/$f" "https://huggingface.co/$MODEL/resolve/$MODEL_REV/$f"; done
             for t in $TRY; do
+              # 重みの取り違えを防ぐ: sha256 の先頭 16 桁を出し、tools/app_form_run.json の sha に書いてあれば照らす（合わなければ止める）
+              S=$(sha256sum "$W/adapter_$t.safetensors" | cut -c1-16); echo "$t sha256 $S"
+              WANT=$(python -c "import json; print((json.load(open('tools/app_form_run.json')).get('sha') or {}).get('$t', ''))")
+              if [ -n "$WANT" ] && [ "$S" != "$WANT" ]; then echo "重みが違います: $t"; exit 1; fi
               mkdir -p "/tmp/try/$t" && cp "$W/adapter_$t.safetensors" "/tmp/try/$t/adapter_model.safetensors" && cp "$W/adapter_production_current/adapter_config.json" "/tmp/try/$t/"
               PYTHONPATH="$V/gguf-py" python "$V/convert_lora_to_gguf.py" "/tmp/try/$t" --base /tmp/hf --outtype f16 --outfile "$W/$t.gguf" > /dev/null 2>&1
               test -s "$W/$t.gguf"; done
           fi
+          S=$(sha256sum "$W/personal_lora.gguf" | cut -c1-16); echo "lora sha256 $S"
+          WANT=$(python -c "import json; print((json.load(open('tools/app_form_run.json')).get('sha') or {}).get('lora', ''))")
+          if [ -n "$WANT" ] && [ "$S" != "$WANT" ]; then echo "重みが違います: lora"; exit 1; fi
           rm -rf "$W"/adapter_try_* "$W/adapter_production_current"
       - name: 問題と追加学習を暗号化して渡す
         run: |

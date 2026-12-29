@@ -19,6 +19,7 @@ from asr.overlap.model import Detector, frames20, SLOTS
 SR, HOP20 = 16000, 320
 KINDS = ['overlap', 'overlap', 'overlap3', 'nopause', 'backchannel', 'short', 'one', 'tv', 'free', 'free']
 TV_P = 0.1  # share of the other scenes that also get a TV (--tv-p)
+SAME_SPK = 0  # 1: a track keeps one speaker for the whole scene (--same-spk); 0 = as trained before: later recordings of a track could be other people
 TV_REAL = 0  # 1: a TV as it sounds in a room: gentle slopes (no cut-off band), voices of the talk's own languages too (--tv-real)
 TV_FULL = 0.0  # share of TVs with their low and high sound kept (real TVs play below 200 Hz; --tv-full)
 
@@ -38,6 +39,8 @@ class Pool:
             s = np.flatnonzero(sp[o:o + l // HOP20])
             self.fl.append((int(s[0]), int(s[-1]) + 1) if len(s) else (0, int(l) // HOP20))
         self.by_lang = {lg: np.nonzero(self.idx[:, 3] == lg)[0] for lg in np.unique(self.idx[:, 3])}
+        o = np.argsort(self.idx[:, 2], kind='stable'); sp, st = np.unique(self.idx[o, 2], return_index=True)
+        self.by_spk = {int(k): v for k, v in zip(sp, np.split(o, st[1:]))}
         tvi = np.load(f'{pack}/tv_index.npy')
         self.tv = torch.from_numpy(np.load(f'{pack}/tv.npy', mmap_mode='r')[:]).to(dev)
         self.tvi = tvi[tvi[:, 2] == (0 if split == 0 else 1)]
@@ -47,6 +50,14 @@ class Pool:
         for _ in range(200):
             i = int(c[rng.randrange(len(c))])
             if self.idx[i, 2] not in not_spk and self.talk[i] >= talk:
+                return i
+        return int(c[rng.randrange(len(c))])
+
+    def pick_spk(self, rng, s, talk):
+        c = self.by_spk[s]
+        for _ in range(50):
+            i = int(c[rng.randrange(len(c))])
+            if self.talk[i] >= talk:
                 return i
         return int(c[rng.randrange(len(c))])
 
@@ -61,8 +72,12 @@ def plan_scene(pool, rng, L):
     other = langs[rng.randrange(len(langs))]
     lang_of = [ja, other, ja if rng.random() < 0.5 else other]
     kind = KINDS[rng.randrange(len(KINDS))]
-    segs, spk = [], []
+    segs, spk, who = [], [], {}
     def rec(t, talk):
+        if SAME_SPK:
+            if t not in who:
+                i = pool.pick(rng, lang_of[t], list(who.values()), talk); who[t] = int(pool.idx[i, 2]); return i
+            return pool.pick_spk(rng, who[t], talk)
         if t < len(spk):
             return pool.pick(rng, lang_of[t], [s for k, s in enumerate(spk) if k != t], talk) if rng.random() < 0.3 else pool.pick(rng, lang_of[t], spk[:t], talk)
         i = pool.pick(rng, lang_of[t], spk, talk); spk.append(int(pool.idx[i, 2])); return i
@@ -260,8 +275,9 @@ def main():
     ap.add_argument('--dim', type=int, default=256); ap.add_argument('--arch', default='gru'); ap.add_argument('--steps', type=int, default=0)
     ap.add_argument('--tv-p', type=float, default=0.1); ap.add_argument('--tv-kinds', type=int, default=1)
     ap.add_argument('--tv-full', type=float, default=0.0); ap.add_argument('--tv-real', type=int, default=0)
+    ap.add_argument('--same-spk', type=int, default=0)
     args = ap.parse_args()
-    global TV_P, TV_FULL, TV_REAL
+    global TV_P, TV_FULL, TV_REAL, SAME_SPK; SAME_SPK = args.same_spk
     TV_P, TV_FULL, TV_REAL = args.tv_p, args.tv_full, args.tv_real; KINDS.extend(['tv'] * (args.tv_kinds - 1))  # more scenes with a TV that is not a person
     ddp = 'RANK' in os.environ
     if ddp:

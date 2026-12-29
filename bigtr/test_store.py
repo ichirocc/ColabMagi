@@ -3,7 +3,9 @@ import io, json, os, sys, tempfile, contextlib
 TOP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, TOP + '/bigtr')
 import engine_vllm
+import re
 cell = ''.join(json.load(open(TOP + '/notebooks/bigtr_kaggle_store.ipynb', encoding='utf-8'))['cells'][0]['source'])
+cell = re.sub(r'^MODEL = "[^"]*"', 'MODEL = ""', cell, count=1, flags=re.M)   # 試験では空から始める
 out = tempfile.mkdtemp(); os.environ.update(MAGI_LOCAL=TOP, MAGI_OUT=out + '/models')
 calls = []
 def fake(repo, d):
@@ -24,4 +26,25 @@ open(d + '/STORED_OK', 'w').write('x')
 e = engine_vllm.VllmEngine({'plamo31': {'repo': 'r', 'size_gb': 1}}, work=out)
 os.environ['MAGI_STORE'] = pat; e._fetch = lambda *a: (_ for _ in ()).throw(AssertionError('落としてはいけない'))
 e.download('plamo31', lambda *a: None); assert e.path['plamo31'] == d
-print('store: 6 件 OK')
+n = [0]
+def flaky(repo, d):
+    n[0] += 1
+    if n[0] < 3: raise OSError('切れた')
+    fake(repo, d)
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    exec(compile(cell.replace('MODEL = ""', 'MODEL = "tg12"', 1), 'cell', 'exec'), {'MAGI_FETCH': flaky})
+assert buf.getvalue().count('失敗しました') == 2 and 'しまいました' in buf.getvalue()      # 2 回切れても 3 回目でしまう
+def full(repo, d): raise OSError(28, 'No space left on device')
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    exec(compile(cell.replace('MODEL = ""', 'MODEL = "tg27"', 1), 'cell', 'exec'), {'MAGI_FETCH': full})
+assert 'しまえませんでした' in buf.getvalue() and engine_vllm.stored('tg27', pat) is None   # 置き場がいっぱい: 印を付けない
+e.gpus = 2; seen = []
+import subprocess
+real = subprocess.Popen; subprocess.Popen = lambda cmd, **k: seen.append(cmd)
+try: e._spawn('plamo31', d)
+finally: subprocess.Popen = real
+assert seen[0][seen[0].index('--tensor-parallel-size') + 1] == '2'                          # 2 枚にまたがる
+assert 'free_gb' in e.diag()
+print('store: 10 件 OK')

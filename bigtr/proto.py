@@ -151,10 +151,10 @@ class Hub:
         return crc(repr(self.glossary)) if self.glossary else 0
 
     def stop_at(self):
-        return self.started + self.max_min * 60
+        return int(self.started + self.max_min * 60)
 
     def idle_stop_at(self):
-        return self.last_use + self.idle_min * 60
+        return int(self.last_use + self.idle_min * 60)
 
     def tick(self, now):
         """時計を進める。自動停止と、動いている job の完了を見る。"""
@@ -293,7 +293,7 @@ class Hub:
             out['job'] = self.job['id']
             out['progress'] = self.job.get('progress', 0)
         if self.error:
-            out['error'] = self.error
+            out['error_kind'] = self.error   # 'error' は失敗の返りだけに使う（様子の返りは成功）
         if self.stop_at() - now <= 300 or self.idle_stop_at() - now <= 300:
             out['warn'] = 'stop_soon'
         return out
@@ -496,7 +496,7 @@ class Hub:
 
     def c_status(self, a, now):
         out = self.health(now)
-        out['used_min'] = (now - self.started) / 60
+        out['used_min'] = int((now - self.started) // 60)
         return out
 
     def c_help(self, a, now):
@@ -572,7 +572,7 @@ class Hub:
         left = [] if a.get('mode') == 'now' else sorted(self.undelivered.values(), key=lambda r: r['seq'])
         self._stop()
         return self._ok(state='stopping', bye=True, results=left,
-                        used_min=(now - self.started) / 60)
+                        used_min=int((now - self.started) // 60))
 
     def c_selftest(self, a, now):
         if self.phase != 'ready':

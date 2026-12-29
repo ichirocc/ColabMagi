@@ -1,8 +1,15 @@
 {
- "n": 2,
+ "n": 3,
  "action": "run",
  "only": [
-  "tr-ne-neg"
+  "hear-0",
+  "hear-1",
+  "hear-2",
+  "hear-3",
+  "hear-4",
+  "hear-5",
+  "hear-6",
+  "hear-7"
  ],
  "jobs": [
   {
@@ -15,87 +22,6 @@
    "max_min": 300
   },
   {
-   "name": "chat-0",
-   "kind": "cmd",
-   "sha": "5530f5c8f47941a8d42a9454af7448fd1ab2007b",
-   "pip": "numpy scipy soundfile onnxruntime pyopenjtalk-plus",
-   "cmd": "python -m asr.chat_hear --count 20000 --out \"$OUT\" --shard 0/8",
-   "key": "same_sound.pub.pem",
-   "max_min": 660
-  },
-  {
-   "name": "chat-1",
-   "kind": "cmd",
-   "sha": "5530f5c8f47941a8d42a9454af7448fd1ab2007b",
-   "pip": "numpy scipy soundfile onnxruntime pyopenjtalk-plus",
-   "cmd": "python -m asr.chat_hear --count 20000 --out \"$OUT\" --shard 1/8",
-   "key": "same_sound.pub.pem",
-   "max_min": 660
-  },
-  {
-   "name": "chat-2",
-   "kind": "cmd",
-   "sha": "5530f5c8f47941a8d42a9454af7448fd1ab2007b",
-   "pip": "numpy scipy soundfile onnxruntime pyopenjtalk-plus",
-   "cmd": "python -m asr.chat_hear --count 20000 --out \"$OUT\" --shard 2/8",
-   "key": "same_sound.pub.pem",
-   "max_min": 660
-  },
-  {
-   "name": "chat-3",
-   "kind": "cmd",
-   "sha": "5530f5c8f47941a8d42a9454af7448fd1ab2007b",
-   "pip": "numpy scipy soundfile onnxruntime pyopenjtalk-plus",
-   "cmd": "python -m asr.chat_hear --count 20000 --out \"$OUT\" --shard 3/8",
-   "key": "same_sound.pub.pem",
-   "max_min": 660
-  },
-  {
-   "name": "chat-4",
-   "kind": "cmd",
-   "sha": "5530f5c8f47941a8d42a9454af7448fd1ab2007b",
-   "pip": "numpy scipy soundfile onnxruntime pyopenjtalk-plus",
-   "cmd": "python -m asr.chat_hear --count 20000 --out \"$OUT\" --shard 4/8",
-   "key": "same_sound.pub.pem",
-   "max_min": 660
-  },
-  {
-   "name": "chat-5",
-   "kind": "cmd",
-   "sha": "5530f5c8f47941a8d42a9454af7448fd1ab2007b",
-   "pip": "numpy scipy soundfile onnxruntime pyopenjtalk-plus",
-   "cmd": "python -m asr.chat_hear --count 20000 --out \"$OUT\" --shard 5/8",
-   "key": "same_sound.pub.pem",
-   "max_min": 660
-  },
-  {
-   "name": "chat-6",
-   "kind": "cmd",
-   "sha": "5530f5c8f47941a8d42a9454af7448fd1ab2007b",
-   "pip": "numpy scipy soundfile onnxruntime pyopenjtalk-plus",
-   "cmd": "python -m asr.chat_hear --count 20000 --out \"$OUT\" --shard 6/8",
-   "key": "same_sound.pub.pem",
-   "max_min": 660
-  },
-  {
-   "name": "chat-7",
-   "kind": "cmd",
-   "sha": "5530f5c8f47941a8d42a9454af7448fd1ab2007b",
-   "pip": "numpy scipy soundfile onnxruntime pyopenjtalk-plus",
-   "cmd": "python -m asr.chat_hear --count 20000 --out \"$OUT\" --shard 7/8",
-   "key": "same_sound.pub.pem",
-   "max_min": 660
-  },
-  {
-   "name": "test",
-   "kind": "cmd",
-   "sha": "462e19dcdc655a0230f31108ea8941ce8942e3ed",
-   "cmd": "ls tools | head -3 > $OUT/a.txt; cat $IN/x.txt >> $OUT/a.txt",
-   "input": "x.txt",
-   "key": "same_sound.pub.pem",
-   "max_min": 1
-  },
-  {
    "name": "tr-ne-neg",
    "kind": "translate",
    "sha": "462e19dcdc655a0230f31108ea8941ce8942e3ed",
@@ -103,6 +29,78 @@
    "part": "ne_neg_sweep_v1",
    "key": "colab_tr.pub.pem",
    "max_min": 300
+  },
+  {
+   "name": "hear-0",
+   "kind": "cmd",
+   "sha": "5530f5c8f47941a8d42a9454af7448fd1ab2007b",
+   "pip": "numpy scipy soundfile onnxruntime pyopenjtalk-plus",
+   "cmd": "python -m asr.chat_hear --count 13583 --out \"$OUT\" --shard 0/8",
+   "key": "same_sound.pub.pem",
+   "max_min": 660
+  },
+  {
+   "name": "hear-1",
+   "kind": "cmd",
+   "sha": "5530f5c8f47941a8d42a9454af7448fd1ab2007b",
+   "pip": "numpy scipy soundfile onnxruntime pyopenjtalk-plus",
+   "cmd": "python -m asr.chat_hear --count 13583 --out \"$OUT\" --shard 1/8",
+   "key": "same_sound.pub.pem",
+   "max_min": 660
+  },
+  {
+   "name": "hear-2",
+   "kind": "cmd",
+   "sha": "5530f5c8f47941a8d42a9454af7448fd1ab2007b",
+   "pip": "numpy scipy soundfile onnxruntime pyopenjtalk-plus",
+   "cmd": "python -m asr.chat_hear --count 13583 --out \"$OUT\" --shard 2/8",
+   "key": "same_sound.pub.pem",
+   "max_min": 660
+  },
+  {
+   "name": "hear-3",
+   "kind": "cmd",
+   "sha": "5530f5c8f47941a8d42a9454af7448fd1ab2007b",
+   "pip": "numpy scipy soundfile onnxruntime pyopenjtalk-plus",
+   "cmd": "python -m asr.chat_hear --count 13583 --out \"$OUT\" --shard 3/8",
+   "key": "same_sound.pub.pem",
+   "max_min": 660
+  },
+  {
+   "name": "hear-4",
+   "kind": "cmd",
+   "sha": "5530f5c8f47941a8d42a9454af7448fd1ab2007b",
+   "pip": "numpy scipy soundfile onnxruntime pyopenjtalk-plus",
+   "cmd": "python -m asr.chat_hear --count 13583 --out \"$OUT\" --shard 4/8",
+   "key": "same_sound.pub.pem",
+   "max_min": 660
+  },
+  {
+   "name": "hear-5",
+   "kind": "cmd",
+   "sha": "5530f5c8f47941a8d42a9454af7448fd1ab2007b",
+   "pip": "numpy scipy soundfile onnxruntime pyopenjtalk-plus",
+   "cmd": "python -m asr.chat_hear --count 13583 --out \"$OUT\" --shard 5/8",
+   "key": "same_sound.pub.pem",
+   "max_min": 660
+  },
+  {
+   "name": "hear-6",
+   "kind": "cmd",
+   "sha": "5530f5c8f47941a8d42a9454af7448fd1ab2007b",
+   "pip": "numpy scipy soundfile onnxruntime pyopenjtalk-plus",
+   "cmd": "python -m asr.chat_hear --count 13583 --out \"$OUT\" --shard 6/8",
+   "key": "same_sound.pub.pem",
+   "max_min": 660
+  },
+  {
+   "name": "hear-7",
+   "kind": "cmd",
+   "sha": "5530f5c8f47941a8d42a9454af7448fd1ab2007b",
+   "pip": "numpy scipy soundfile onnxruntime pyopenjtalk-plus",
+   "cmd": "python -m asr.chat_hear --count 13583 --out \"$OUT\" --shard 7/8",
+   "key": "same_sound.pub.pem",
+   "max_min": 660
   }
  ]
 }

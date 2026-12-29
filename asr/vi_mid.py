@@ -43,6 +43,8 @@ def streams(work: str) -> list:
 
 def run(h: vi_short.Hear, data: list, gap: float) -> dict:
     def hear(x):
+        if len(x) < .3 * SR:                   # アプリも 9 フレームより短い音は聞かない
+            return []
         r = h.result(x)
         return list(zip(r.tokens, r.timestamps))
 

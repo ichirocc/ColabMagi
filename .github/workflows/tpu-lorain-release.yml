@@ -1,0 +1,67 @@
+# 追加学習（LoRA）を実行のときに入力で渡す形の PLaMo を G5 の TPU 向けにコンパイルしたもの（非公開 Kaggle の magi-tpu-compiled-lorain と
+# magi-tpu-src-lorain）を、アプリの「TPU で翻訳を測る」が取る公開の Release（plamo-tpu-g5-lorain-N）に置く。
+# 中の重みは公開の PLaMo そのまま（tpu-src-base.yml が公開のモデルだけから作る。追加学習のファイルはどの手順にも入らない）。
+# 入力を全部 0 にすると plamo-tpu-g5-base-1 と同じ計算になる。公開は利用者の承認が出てから。
+# PLaMo Community License 第4条: 使用許諾の写し、"Built with PLaMo"、名前に PLaMo。
+# 起動: tools/tpu_lorain_release.json を {"n": 1, "tag": 1} で置いて push（作り直すときは n と tag を上げる）
+name: TPU 版の PLaMo（追加学習を入力で渡す形）を公開する
+on:
+  push:
+    branches: ['claude/project-thread-8bpmxw']
+    paths: ['tools/tpu_lorain_release.json']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+      KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: 取り出す
+        run: |
+          pip install -q kaggle ai-edge-litert==2.4.1
+          mkdir -p /tmp/c /tmp/s /tmp/r
+          # --dir-mode zip: each folder of a dataset is one zip; only the 16-layer set (w8) is taken, one file at a time
+          # (a whole-dataset download of a large new version can stay 404)
+          for pair in "magi-tpu-compiled-lorain /tmp/c" "magi-tpu-src-lorain /tmp/s"; do
+            set -- $pair
+            kaggle datasets files "$KAGGLE_USERNAME/$1" --page-size 200 --csv | tail -n +2 | cut -d, -f1 | grep -E '^w8(\.zip|/)' > /tmp/list || true
+            cat /tmp/list
+            [ -s /tmp/list ] || { echo "$1: no w8"; kaggle datasets files "$KAGGLE_USERNAME/$1" --page-size 200 | head -40; exit 1; }
+            while read -r f; do
+              mkdir -p "$2/$(dirname "$f")"
+              kaggle datasets download "$KAGGLE_USERNAME/$1" -f "$f" -p "$2/$(dirname "$f")" -o -q
+            done < /tmp/list
+          done
+          for pass in 1 2; do   # a zip can arrive inside a zip of the same name
+            for z in $(find /tmp/c /tmp/s -name '*.zip'); do unzip -qo "$z" -d "${z%.zip}" && rm "$z"; done
+          done
+          # big files are stored in parts beside a SHA256SUMS
+          for b in $(find /tmp/c /tmp/s -name '*.part*' | sed 's/\.part[^/]*$//' | sort -u); do cat "$b".part* > "$b" && rm "$b".part*; done
+          for s in $(find /tmp/c /tmp/s -name SHA256SUMS); do (cd "$(dirname "$s")" && sha256sum -c --quiet SHA256SUMS); done
+          M=$(find /tmp/c -name 'model_quantized_Google_Tensor_G5.tflite' | head -1)
+          E=$(find /tmp/s -name 'embedder_quantized.tflite' | head -1)
+          A=$(find /tmp/s -name 'auxiliary.tflite' | head -1)
+          [ -n "$M" ] && [ -n "$E" ] && [ -n "$A" ] || { find /tmp/c /tmp/s -maxdepth 4 | head -40; exit 1; }
+          cp "$M" "$E" "$A" /tmp/r/
+          curl -fsSL -o /tmp/r/LICENSE_PLaMo.txt https://huggingface.co/pfnet/plamo-3-translate-0.8b/raw/main/LICENSE/en
+          python tools/tpu/lorain_manifest.py /tmp/r 128
+      - name: 公開する
+        run: |
+          N=$(python -c "import json;r=json.load(open('tools/tpu_lorain_release.json'));print(r.get('tag', r['n']))")
+          T="plamo-tpu-g5-lorain-$N"
+          cat > /tmp/notes.md <<'MD'
+          Built with PLaMo.
+
+          PLaMo 3 Translate 0.8B (Preferred Networks, Inc., pfnet/plamo-3-translate-0.8b), without any additional training,
+          rewritten in the Gemma 3 layout (same arithmetic), exported with litert-torch (int8 weights) and compiled for the
+          Google Tensor G5 TPU. The model takes LoRA matrices as run-time inputs (rank 32, every layer; listed in
+          manifest.json): all zeros give the base model. No adapter is contained in these files.
+          Used only by MagiTranslator's trial screen "TPU で翻訳を測る" (speed and agreement check).
+          Licence: PLaMo Community License, copy in LICENSE_PLaMo.txt.
+          MD
+          gh release create "$T" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false -t "PLaMo 3 Translate 0.8B for the Tensor G5 TPU (LoRA as inputs, $N)" -F /tmp/notes.md /tmp/r/*

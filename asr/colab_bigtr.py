@@ -29,6 +29,8 @@ MODELS = {
     # 4 ビット済み（GPTQ W4A16、17 GB）: 作者の測定で bf16 と chrF++ がほぼ同じ（62.39 対 62.51）。元は Infomaniak-AI/vllm-translategemma-27b-it
     'tg27': ('upshift/infomaniak-translategemma-27b-it-W4A16', {'limit_mm_per_prompt': {'image': 0}}),
     'qwen32': ('Qwen/Qwen3-32B-AWQ', {}),
+    # T4（15 GB、bf16 なし）向け: 12B の 4 ビット（8.4 GB）。作者の測定で 27B とほぼ同じ（chrF++ 60.88 対 62.39）
+    'tg12': ('upshift/infomaniak-translategemma-12b-it-W4A16', {'limit_mm_per_prompt': {'image': 0}}),
 }
 NAMES = {'ja': 'Japanese', 'ne': 'Nepali', 'vi': 'Vietnamese'}
 
@@ -60,7 +62,11 @@ def one(model: str, src: str, out: str, timing: str) -> int:
     t['download_s'] = round(time.time() - t0)
     t['size_gb'] = round(sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(path) for f in fs) / 1e9, 1)
     say(f'{model}: 落とした {t["size_gb"]} GB、{t["download_s"]} 秒')
+    import torch
     from vllm import LLM, SamplingParams
+    if torch.cuda.get_device_capability()[0] < 8:   # T4 は bf16 を持たない
+        extra = {**extra, 'dtype': 'half'}
+    t['gpu'] = torch.cuda.get_device_name()
     t0 = time.time()
     llm = LLM(model=path, max_model_len=1024, gpu_memory_utilization=0.95, max_num_seqs=16, seed=0,
               enforce_eager=os.environ.get('BIGTR_EAGER') == '1', **extra)   # L4 24 GB に 19 GB の重み: 残りを KV に

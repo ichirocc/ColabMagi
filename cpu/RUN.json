@@ -1,7 +1,9 @@
 {
- "n": 9,
+ "n": 10,
  "action": "run",
- "only": [],
+ "only": [
+  "vllm-check"
+ ],
  "jobs": [
   {
    "name": "tr-ja-own",
@@ -104,6 +106,14 @@
    "cmd": "python asr/indic.py --out base.nemo && python asr/export_onnx.py --base base.nemo --out base --source 'ai4bharat/indicconformer_stt_ne_hybrid_rnnt_large (MIT)' > export.log 2>&1 && python -m asr.ne_digits --src '/kaggle/input/**/train-*.parquet' --base base --out \"$OUT\"",
    "key": "asr_ne.pub.pem",
    "max_min": 180
+  },
+  {
+   "name": "vllm-check",
+   "kind": "cmd",
+   "sha": "17a7d547e5a633259fa1296e608cfd7754d34dc4",
+   "cmd": "python -c \"import json;exec(''.join(json.load(open('notebooks/kaggle_vllm_check.ipynb'))['cells'][0]['source']))\" > \"$OUT/check.txt\" 2>&1",
+   "key": "bigtr.pub.pem",
+   "max_min": 40
   }
  ]
 }

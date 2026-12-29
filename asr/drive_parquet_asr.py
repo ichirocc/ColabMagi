@@ -59,7 +59,7 @@ def main():
     ap.add_argument('--model', default='large-v3')
     ap.add_argument('--lang', default=None)
     ap.add_argument('--batch', type=int, default=16)
-    ap.add_argument('--max-hours', type=float, default=11.0)
+    ap.add_argument('--max-hours', type=float, default=5.0)
     a = ap.parse_args()
     import pyarrow.parquet as pq
     from faster_whisper import BatchedInferencePipeline, WhisperModel
@@ -111,10 +111,10 @@ def main():
             n_new += 1
             secs += dur
             langs[info.language] += 1
-            if n_new % 50 == 0:
+            if n_new in (10, 50) or n_new % 100 == 0:
                 fo.flush()
                 el = time.time() - t0
-                print(f'{idx + 1}/{pf.metadata.num_rows} 件目、音声 {secs / 3600:.2f} 時間を {el / 60:.0f} 分で（{secs / max(el, 1):.0f} 倍速）、言語 {dict(langs.most_common(3))}', flush=True)
+                print(f'{idx + 1}/{pf.metadata.num_rows} 件目、音声 {secs / 3600:.2f} 時間を {el / 60:.0f} 分で（{secs / max(el, 1):.0f} 倍速、残り約 {el / max(n_new, 1) * (pf.metadata.num_rows - idx - 1) / 60:.0f} 分）、言語 {dict(langs.most_common(3))}', flush=True)
     fo.close()
     print(f'終わり: 今回 {n_new} 件、音声 {secs / 3600:.2f} 時間、{(time.time() - t0) / 60:.0f} 分、言語 {dict(langs.most_common(5))}', flush=True)
     return 0

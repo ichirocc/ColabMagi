@@ -99,7 +99,7 @@ class VllmEngine:
     # ---- 読み込む ----
     def _spawn(self, model: str, path: str):
         extra = dict(self.specs[model].get('vllm') or {})
-        cmd = [sys.executable, '-m', 'vllm.entrypoints.openai.api_server', '--model', path, '--served-model-name', model,
+        cmd = [getattr(self, 'py', None) or sys.executable, '-m', 'vllm.entrypoints.openai.api_server', '--model', path, '--served-model-name', model,
                '--host', '127.0.0.1', '--port', str(self.port), '--max-model-len', '1024',
                '--max-num-seqs', '8', '--seed', '0']   # GPU の割合は指定しない（0.36 の既定に任せる）。8 = 仲立ちが 1 度に送る数
         #    # 要求の中身は既定で記録されない（0.36 で確認。--enable-log-requests を付けない）

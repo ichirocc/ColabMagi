@@ -33,7 +33,6 @@ jobs:
           while read -r f; do kaggle datasets download "$KAGGLE_USERNAME/magi-tpu-compiled-nevi" -f "$f" -p /tmp/c -o -q; done < /tmp/list
           VI=$(python -c "import json;print(json.load(open('tools/tpu_hearing_release.json')).get('vi', ''))")
           VI_SLUG=$(python -c "import json;print(json.load(open('tools/tpu_hearing_release.json')).get('vi_slug', 'magi-tpu-compiled-vifix'))")
-          echo "VI=$VI" >> "$GITHUB_ENV"
           if [ -n "$VI" ]; then
             kaggle datasets files "$KAGGLE_USERNAME/$VI_SLUG" --page-size 200 --csv | tail -n +2 | cut -d, -f1 > /tmp/all_vi || true
             grep "^$VI/$(basename "$VI")_Google_Tensor_G5.tflite$" /tmp/all_vi > /tmp/list_vi || true
@@ -78,7 +77,7 @@ jobs:
                   sigs.append({'sig': sig, 'inputs': ins, 'outputs': list(io['outputs'])})
               return sigs
           models = [ja, {'name': 'encoder_ne_enc10_random', 'tpu': meta(dst), 'signatures': signatures('/tmp/ne_orig.tflite')}]
-          vi = os.environ.get('VI', '')
+          vi = json.load(open('tools/tpu_hearing_release.json')).get('vi', '')   # not from the environment: a variable set in this step is not exported
           if vi:   # Vietnamese: the compiled rewrite (same values as the public original, whose signature it keeps)
               c = [p for p in glob.glob(f'/tmp/c/**/{os.path.basename(vi)}_Google_Tensor_G5.tflite', recursive=True) if os.path.isfile(p)][0]
               dst = f'{R}/encoder_vi_enc10_random_Google_Tensor_G5.tflite'; shutil.copy(c, dst)

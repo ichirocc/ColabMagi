@@ -5,10 +5,11 @@ tools/phone_gap_cpu.py の app は「アプリのプロンプトの形」だけ�
 （tools/appform/AppForm.java の説明を参照）。モデルの動かし方は、アプリの plamo_core.cpp の Engine::complete に合わせる:
 貪欲、止める印は <|plamo:tag|> と <|plamo:bos|> と文末、プロンプト＋最大トークン数が 2048 を超えたら「長すぎ」。
 
-  訳す:       python tools/app_form.py gen <作業フォルダ> <モデル.gguf> <追加学習.gguf | none> <出力.jsonl> <AppForm のクラスの置き場> [newq=100000 words=0 ...] [分割 i/n] [part=choose|final]
+  訳す:       python tools/app_form.py gen <作業フォルダ> <モデル.gguf> <追加学習.gguf | none> <出力.jsonl> <AppForm のクラスの置き場> [newq=100000 words=0 ...] [分割 i/n] [part=choose|final] [ids=<番号のファイル>]
   自分の文:   python tools/app_form.py own <入力.tsv> <モデル.gguf> <追加学習.gguf | none> <出力.jsonl> <AppForm のクラスの置き場>
               入力.tsv = 番号, 元の言語, 訳す言語, 文（タブ区切り）
   part = 判定問題（newq）を、入れ替えの条件の分け方（番号のハッシュ）で choose か final だけにする。final は 1 候補に 1 回だけ。
+  ids = 判定問題（newq）を、このファイルにある番号だけにする（1 行に 1 つ、# の行は読まない）。ほかの組（words など）はそのまま。
 出力の 1 行 = {id, pred, label（どの道で訳したか）, calls（モデルを呼んだ回数）, flag（アプリなら別のモデルに回す場合の理由。ここでは PLaMo の訳のまま）}
 
 GitHub の実行ログは公開なので、問題文と訳は表示しない（数だけ）。出力.jsonl を外へ出すときは必ず暗号化する。"""
@@ -177,8 +178,17 @@ def gen(argv: list) -> int:
     work, model, lora, out, classes = argv[:5]
     part = next((a[5:] for a in argv[5:] if a.startswith('part=')), '')
     assert part in ('', 'choose', 'final'), 'part は choose か final'
-    sizes, shard = G._sizes([a for a in argv[5:] if not a.startswith('part=')])
-    items = [x for x in G.load_items(work, sizes) if not part or x['set'] != 'newq' or part_of(x['id']) == part]
+    ids = next((a[4:] for a in argv[5:] if a.startswith('ids=')), '')
+    keep = None
+    if ids:
+        with open(ids, encoding='utf-8') as f:
+            keep = {ln.strip() for ln in f if ln.strip() and not ln.startswith('#')}
+    sizes, shard = G._sizes([a for a in argv[5:] if not a.startswith(('part=', 'ids='))])
+    items = [x for x in G.load_items(work, sizes)
+             if x['set'] != 'newq' or ((not part or part_of(x['id']) == part) and (keep is None or x['id'] in keep))]
+    if keep is not None:
+        got = sum(1 for x in items if x['set'] == 'newq')
+        assert got == len(keep), f'ids の {len(keep)} 問のうち、判定問題にあったのは {got} 問'
     items = items[shard[0]::shard[1]]
     done = translate([(x['id'], x['sl'], x['tl'], x['src']) for x in items], Engine(model, None if lora == 'none' else lora), classes, out + '.tmp')
     write(out, [x['id'] for x in items], done)

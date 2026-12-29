@@ -4,6 +4,7 @@
 # 起動: tools/app_form_run.json を push する
 #   key = 受け取る側の公開鍵、app = アプリのコミット（規則と辞書はこの版）、conds = 条件、jobs = 分ける数、par = 同時に動かす台数（書かなければ jobs と同じ）、sizes = 問題数
 #   part = choose か final（判定問題を、入れ替えの条件の分け方で片方だけにする。書かなければ choose。final は 1 候補に 1 回だけ）
+#   ids = 番号のファイル（書けば、判定問題をその番号だけにする。tools/choose_A_ids.txt = choose の半分 2,456 問。候補選びで読むのはこの半分だけ）
 #   条件は「q4km-追加学習-appform」: 追加学習 lora（本番）/ none（なし）/ try_a1（保管場所の adapter_try_a1.safetensors）
 # 公開リポジトリなので、問題文と訳は出さない: 入力は秘密の値で暗号化してキャッシュに、訳は公開鍵で暗号化して成果物に置く。
 name: アプリと同じ道筋での精度を測る（CPU）
@@ -44,6 +45,7 @@ jobs:
           import json
           r = json.load(open('tools/app_form_run.json'))
           assert r.get('part', 'choose') in ('choose', 'final') and all(c.startswith('q4km-') and c.endswith('-appform') for c in r['conds'])
+          assert not r.get('ids') or (r['ids'].startswith('tools/') and open(r['ids']).readline())
           print('matrix=' + json.dumps({'include': [{'i': i} for i in range(r['jobs'])]}))
           print('par=' + str(r.get('par') or r['jobs']))
           PY
@@ -145,7 +147,7 @@ jobs:
           pip install -q /tmp/pg/wheel/*.whl numpy sacrebleu cryptography
           mkdir -p /tmp/w /tmp/bins && openssl enc -d -aes-256-cbc -pbkdf2 -iter 300000 -pass env:KAGGLE_API_TOKEN -in /tmp/pg/in.enc | tar -xz -C /tmp/w
           grep -m1 'model name' /proc/cpuinfo
-          ARGS=$(python -c "import json; r = json.load(open('tools/app_form_run.json')); print(' '.join(f'{k}={v}' for k, v in r['sizes'].items()), '$I/' + str(r['jobs']), 'part=' + r.get('part', 'choose'))")
+          ARGS=$(python -c "import json; r = json.load(open('tools/app_form_run.json')); print(' '.join(f'{k}={v}' for k, v in r['sizes'].items()), '$I/' + str(r['jobs']), 'part=' + r.get('part', 'choose'), *(['ids=' + r['ids']] if r.get('ids') else []))")
           for COND in $(python -c "import json; print(' '.join(json.load(open('tools/app_form_run.json'))['conds']))"); do
           export COND; REST="${COND#*-}"; LORA="${REST%-*}"
           L=none; case "$LORA" in lora) L=/tmp/w/personal_lora.gguf;; try_*) L="/tmp/w/$LORA.gguf";; none) ;; *) echo "条件が違います: $COND"; exit 1;; esac

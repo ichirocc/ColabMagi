@@ -1,0 +1,27 @@
+{
+ "key": "MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAvpW56lqIiaf7SorFvZzMTKCGIPvySD2DCz2Emo2gPEN2NLPNP0NE0_JTsHZUrnZDyCl3A-Nf2utTogcp_i-8zVT49RMI2qkbFO9H1cuXtIbaByB_UI8lq-mhRXya3fjAmnEpDYJOuqKNu4KQSvSiey-0MLnYf89gc1uKORCPh_vzPIYpviOeW_KouwIOrlMaN0Wcp1Bmy-lvlREDbMtGRfXVCzW8j52i1MNjcUI6y0SwODiF025_w78AC-IlHskNDf_oEC8yOyxzhet7VrC0SusgRmdOiuYCTyxQvl7UzNLirKpLnoWRR69hPxfyZz7Xnq32PRB95UurBJWZnku_DKVh_cqCwNZxn0nzqN5qSBD2PIeOHsM_k8LDwR5LOZX5vt6t5FZGGAGtG7aprJxkaf1zojGVZDDYDi3orvn00aH0X-OQCRiUkMM1oVoAFlb5ORkO8T-dJ1A30rDSS3QjrgXx33CjYXkGZnfTFxGPtq5okZHCvvpbx35ID4-Hi_Z5AgMBAAE",
+ "app": "66053695d044c747bd7d9575f059897b1982c18f",
+ "conds": [
+  "q4km-lora-appform",
+  "q4km-try_nn_1-appform"
+ ],
+ "jobs": 8,
+ "part": "choose",
+ "sizes": {
+  "flores": 0,
+  "care_ref": 0,
+  "field_reg": 0,
+  "weak": 0,
+  "glossary": 0,
+  "blind": 0,
+  "fresh": 0,
+  "dev": 0,
+  "care_new": 0,
+  "field": 0,
+  "draw": 0,
+  "words": 100000,
+  "ask": 0,
+  "newq": 100000
+ },
+ "run": "nn-1-appform-choose-1"
+}

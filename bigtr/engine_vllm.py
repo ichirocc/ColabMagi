@@ -1,0 +1,160 @@
+"""仲立ち（middle.py）の「訳す係」の本物: Colab の GPU で vLLM を別のプロセスとして動かし、同じ機械の中だけで呼ぶ。
+
+別のプロセスにする理由: ノートブックの受け口（register_callback）と同じプロセスで重い読み込みをすると、受け口が止まる。
+外向けの入口は作らない（127.0.0.1 だけ）。文はログに出さない。モデルの一覧と設定は bigtr/models.json。
+実機の Colab ではまだ動かしていない（2026-12-29）。偽のサーバーを相手にした試験は bigtr/test_engine.py。
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+NE_DIGITS = str.maketrans('०१२३४५६७८९', '0123456789')
+NAMES = {'ja': 'Japanese', 'ne': 'Nepali', 'vi': 'Vietnamese'}
+PATTERNS = ['*.json', '*.safetensors', '*.jinja', '*.model', '*.txt', 'tokenizer*', '*.py']
+
+
+def plamo_prompt(tgt: str, text: str) -> str:
+    return (f'<|plamo:tag|>dataset<|plamo:msg|>translation<|plamo:tag|>input<|plamo:msg|>{text.strip()}'
+            f'<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>{tgt}<|plamo:msg|>')
+
+
+def chat_prompt(src: str, tgt: str, text: str) -> str:
+    s, t = NAMES[src], NAMES[tgt]
+    return (f'You are a professional {s} ({src}) to {t} ({tgt}) translator. Your goal is to accurately convey the meaning and '
+            f'nuances of the original {s} text while adhering to {t} grammar, vocabulary, and cultural sensitivities.\n'
+            f'Produce only the {t} translation, without any additional explanations or commentary. '
+            f'Please translate the following {s} text into {t}:\n\n\n{text.strip()}')
+
+
+def clean(tgt: str, text: str) -> str:
+    text = re.sub(r'<think>.*?(</think>|$)', '', text, flags=re.S)
+    text = re.split(r'<\|plamo:', text)[0].strip()
+    if len(text) > 1 and text[0] + text[-1] in ('""', '「」', '“”'):
+        text = text[1:-1].strip()
+    return text.translate(NE_DIGITS) if tgt == 'ne' else text
+
+
+class VllmEngine:
+    def __init__(self, specs: dict, work='/content/bigtr', port=8211, start=None, post=None, fetch=None, max_tokens=400):
+        self.specs, self.work, self.port, self.max_tokens = specs, work, port, max_tokens
+        self.base = f'http://127.0.0.1:{port}'
+        self.proc, self.model, self.path = None, None, {}
+        self._start = start or self._spawn        # 試験では差し替える
+        self._post = post or self._http
+        self._fetch = fetch or self._snapshot
+        self.pool = ThreadPoolExecutor(8)
+
+    # ---- 落とす ----
+    def _snapshot(self, repo: str, progress) -> str:
+        from huggingface_hub import snapshot_download
+        return snapshot_download(repo, cache_dir=f'{self.work}/hf', allow_patterns=PATTERNS)
+
+    def download(self, model: str, progress) -> None:
+        if model in self.path:
+            return
+        total = self.specs[model].get('size_gb', 0) * 1e9
+        stop = [False]
+
+        def watch():                                # 落とした量を置き場の大きさで見る（おおよその進み）
+            while not stop[0]:
+                got = 0
+                for d, _, fs in os.walk(f'{self.work}/hf'):
+                    for f in fs:
+                        try:
+                            got += os.path.getsize(os.path.join(d, f))
+                        except OSError:
+                            pass
+                if total:
+                    progress('download', min(99, int(100 * got / total)))
+                time.sleep(2)
+        w = self.pool.submit(watch)
+        try:
+            self.path[model] = self._fetch(self.specs[model]['repo'], progress)
+        finally:
+            stop[0] = True
+            w.result()
+
+    # ---- 読み込む ----
+    def _spawn(self, model: str, path: str):
+        extra = dict(self.specs[model].get('vllm') or {})
+        cmd = [sys.executable, '-m', 'vllm.entrypoints.openai.api_server', '--model', path, '--served-model-name', model,
+               '--host', '127.0.0.1', '--port', str(self.port), '--max-model-len', '1024', '--gpu-memory-utilization', '0.95',
+               '--max-num-seqs', '16', '--seed', '0', '--disable-log-requests']
+        if extra.pop('trust_remote_code', False):
+            cmd.append('--trust-remote-code')
+        for k, v in extra.items():
+            cmd += ['--' + k.replace('_', '-'), str(v)]
+        log = open(f'{self.work}/vllm.log', 'ab')   # 起動の記録だけ（要求の中身は出さない設定）
+        return subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
+
+    def unload(self) -> None:
+        if self.proc is not None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(20)
+            except Exception:
+                self.proc.kill()
+        self.proc, self.model = None, None
+
+    def _alive(self) -> bool:
+        try:
+            with urllib.request.urlopen(self.base + '/health', timeout=2) as r:
+                return r.status == 200
+        except Exception:
+            return False
+
+    def load(self, model: str, progress, wait_s=900, alive=None) -> None:
+        if self.model == model and self.proc is not None and self.proc.poll() is None:
+            return
+        self.unload()                               # GPU は 1 つ: 前のモデルを先に降ろす
+        self.proc = self._start(model, self.path[model])
+        alive = alive or self._alive
+        t0 = time.time()
+        while not alive():
+            code = self.proc.poll()
+            if code is not None:                    # 起動に失敗。記憶が足りないかどうかは記録の言葉で見分ける
+                self.proc = None
+                raise MemoryError() if self._oom() else RuntimeError('vllm exited')
+            if time.time() - t0 > wait_s:
+                self.unload()
+                raise RuntimeError('vllm load timeout')
+            progress('load', min(99, int(100 * (time.time() - t0) / 240)))
+            time.sleep(1)
+        self.model = model
+
+    def _oom(self) -> bool:
+        try:
+            with open(f'{self.work}/vllm.log', 'rb') as f:
+                f.seek(max(0, os.path.getsize(f.name) - 20000))
+                return b'out of memory' in f.read().lower()
+        except OSError:
+            return False
+
+    # ---- 訳す ----
+    def _http(self, path: str, body: dict) -> dict:
+        req = urllib.request.Request(self.base + path, json.dumps(body).encode('utf-8'), {'Content-Type': 'application/json'})
+        with urllib.request.urlopen(req, timeout=120) as r:
+            return json.loads(r.read().decode('utf-8'))
+
+    def _one(self, item) -> str:
+        src, tgt, text, extra = item
+        style = self.specs[self.model].get('prompt', 'chat')
+        if style == 'plamo':
+            o = self._post('/v1/completions', {'model': self.model, 'prompt': plamo_prompt(tgt, text), 'temperature': 0,
+                                               'max_tokens': self.max_tokens, 'stop': ['<|plamo:tag|>', '<|plamo:bos|>']})
+            return clean(tgt, o['choices'][0]['text'])
+        content = chat_prompt(src, tgt, text) if style == 'chat' else f'<<<source>>>{src}<<<target>>>{tgt}<<<text>>>{text}'
+        body = {'model': self.model, 'messages': [{'role': 'user', 'content': content}], 'temperature': 0, 'max_tokens': self.max_tokens}
+        if style == 'chat':
+            body['chat_template_kwargs'] = {'enable_thinking': False}
+        return clean(tgt, self._post('/v1/chat/completions', body)['choices'][0]['message']['content'] or '')
+
+    def translate_batch(self, items: list) -> list:
+        return list(self.pool.map(self._one, items))   # 同時に送る: vLLM が中でまとめて計算する

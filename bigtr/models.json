@@ -38,7 +38,7 @@
    "name": "PLaMo 3 Translate 8B",
    "repo": "pfnet/plamo-3-translate-8b",
    "released": "2026-11",
-   "size_gb": 5.3,
+   "size_gb": 16,
    "license": "PLaMo Community License（個人・非営利は無料）",
    "langs": [
     "ja",
@@ -52,13 +52,17 @@
    "score": null,
    "measured": null,
    "selected": false,
-   "note": "31B の小さい版。CPU でも測れる",
+   "note": "31B の小さい版（4 ビットにしていない重み 約 16 GB、未確認）。CPU 用の GGUF は 5.3 GB",
    "prompt": "plamo",
    "gguf": {
     "repo": "pfnet/plamo-3-translate-8b-GGUF",
     "file": "plamo-3-translate-8b-Q4_K_M.gguf",
     "rev": "ac627e5679d01c716bddea731fa310a1b57f1d43",
     "size_gb": 5.3
+   },
+   "vllm": {
+    "trust_remote_code": true,
+    "dtype": "bfloat16"
    }
   },
   {

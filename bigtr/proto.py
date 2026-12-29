@@ -51,6 +51,7 @@ class Hub:
         self.window = 4
         self.queue = 0
         self.error = None
+        self.sticky = {}
 
     # ---- 共通 ----
     def _err(self, code, **more):
@@ -64,6 +65,19 @@ class Hub:
         out = {'v': V, 'boot': self.boot}
         out.update(more)
         return out
+
+    def _st(self, now):
+        # 返りに相乗りさせる短い状態（/health を別に聞かなくてよい）
+        st = {'phase': self.phase, 'window': self.window - self.queue,
+              'stop_in': int(min(self.stop_at(), self.idle_stop_at()) - now)}
+        if st['stop_in'] <= 300:
+            st['warn'] = 'stop_soon'
+        if self.job:
+            st['job'] = self.job['id']
+        return st
+
+    def gsum(self):
+        return crc(repr(self.glossary)) if self.glossary else 0
 
     def stop_at(self):
         return self.started + self.max_min * 60
@@ -146,6 +160,22 @@ class Hub:
 
     # ---- 入口 ----
     def handle(self, path, body, now, client='a'):
+        if path == '/x':
+            # まとめ送り: 1 往復に複数の用件（訳・受け取りの知らせ・コマンド）
+            if not isinstance(body, dict) or body.get('v') != V:
+                return self._err('bad_request')
+            outs = [self._one(f.get('path'), dict(f.get('body') or {}, v=V), now, client)
+                    for f in body.get('frames', [])]
+            res = {'v': V, 'boot': self.boot, 'replies': outs}
+            if self.phase != 'stopped':
+                res['st'] = self._st(now)
+            return res
+        res = self._one(path, body, now, client)
+        if self.phase != 'stopped' and path != '/health':
+            res['st'] = self._st(now)
+        return res
+
+    def _one(self, path, body, now, client='a'):
         self.tick(now)
         if not isinstance(body, dict) or body.get('v') != V:
             return self._err('bad_request')
@@ -169,9 +199,17 @@ class Hub:
 
     # ---- 訳す ----
     def _translate(self, b, now):
+        b = dict(b)
+        for k in ('src', 'tgt'):         # 言語は前と同じなら省略できる
+            if k in b:
+                self.sticky[k] = b[k]
+            elif k in self.sticky:
+                b[k] = self.sticky[k]
         for k in ('id', 'src', 'tgt', 'text'):
             if k not in b:
                 return self._err('bad_request', missing=k)
+        if b.get('new_talk'):
+            self.history = []
         if 'ack' in b:
             for s in [s for s in self.undelivered if s <= b['ack']]:
                 self.done.pop(self.undelivered[s]['id'], None)
@@ -219,6 +257,12 @@ class Hub:
             self.undelivered[b['seq']] = res
         if alts:
             res['picked'] = picked
+        if 'gsum' in b and b['gsum'] != self.gsum():
+            res['need'] = ['glossary']   # 用語集が手元と違う（作り直し後など）→ 次の便で置き直す
+        if b.get('boot') not in (None, self.boot):
+            res['rebooted'] = True       # アプリの覚えと違う起動 → 覚えを捨てて置き直す（訳は止めない）
+        if b.get('check') == 'back':
+            res['back'] = self.translate(b['tgt'], b['src'], out, {})
         self.done[b['id']] = res
         self.history.append({'id': b['id'], 'src': b['src'], 'tgt': b['tgt']})
         self.history = self.history[-6:]
@@ -280,8 +324,8 @@ class Hub:
             return self._ok(state='done', phase='ready')
         return self._start('prepare', a, now)
 
-    def c_switch(self, a, now):
-        return self._start('switch', a, now)
+    def c_switch(self, a, now):          # 別名。prepare が切り替えを兼ねる
+        return self.c_prepare(a, now)
 
     def c_fetch(self, a, now):
         if a.get('model') in self.downloaded:
@@ -334,7 +378,7 @@ class Hub:
             self.glossary = []
         self.glossary += items
         self.glossary = self.glossary[:50]
-        return self._ok(count=len(self.glossary))
+        return self._ok(count=len(self.glossary), gsum=self.gsum())
 
     def c_reset(self, a, now):
         n = len(self.history) + len(self.glossary)

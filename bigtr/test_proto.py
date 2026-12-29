@@ -279,6 +279,73 @@ def どの段階でも終了できる():
     assert cmd(h, 'stop', {'mode': 'now'}, by='user')['results'] == []
     assert cmd(h, 'stop', by='user')['error'] == 'not_ready'
 
+@t
+def 一往復目から訳せる():
+    h = ready(hub())
+    r = h.handle('/translate', {'v': 1, 'id': 'u1', 'src': 'ja', 'tgt': 'ne', 'text': 'a'}, 0)
+    assert r['text'] and r['boot'] == 'b1' and r['st']['phase'] == 'ready' and 'stop_in' in r['st']
+
+@t
+def 言語は省略できる():
+    h = ready(hub())
+    tr(h, 'u1')
+    r = h.handle('/translate', {'v': 1, 'id': 'u2', 'text': 'b'}, 1)
+    assert r['text'] == '[ja>ne]b'
+    h2 = ready(hub())
+    assert h2.handle('/translate', {'v': 1, 'id': 'u1', 'text': 'b'}, 1)['error'] == 'bad_request'
+
+@t
+def まとめ送り():
+    h = ready(hub())
+    r = h.handle('/x', {'v': 1, 'frames': [
+        {'path': '/cmd', 'body': {'req': 'g1', 'cmd': 'glossary', 'args': {'items': [['a', 'b']]}}},
+        {'path': '/translate', 'body': {'id': 'u1', 'src': 'ja', 'tgt': 'ne', 'text': 'x', 'seq': 1}},
+        {'path': '/translate', 'body': {'id': 'u2', 'text': 'y', 'seq': 2, 'ack': 1}},
+        {'path': '/cmd', 'body': {'req': 'm1', 'cmd': 'mark', 'args': {'kind': 'neg'}}}]}, 0)
+    assert len(r['replies']) == 4 and r['st']['phase'] == 'ready'
+    assert 'glossary' in r['replies'][1]['used'] and r['replies'][2]['text'] == '[ja>ne]y'
+    assert sorted(h.undelivered) == [2]
+
+@t
+def 用語集の照合():
+    h = ready(hub())
+    g = cmd(h, 'glossary', {'items': [['a', 'b']]})['gsum']
+    assert 'need' not in tr(h, 'u1', gsum=g)
+    h2 = ready(hub())
+    assert tr(h2, 'u1', gsum=g)['need'] == ['glossary']
+
+@t
+def 新しい会話と訳し戻しの相乗り():
+    h = ready(hub())
+    tr(h, 'u1')
+    r = tr(h, 'u2', new_talk=True, check='back')
+    assert 'history' not in r['used'] and r['back'] == '[ne>ja][ja>ne]こんにちは'
+
+@t
+def 準備が切り替えを兼ねる():
+    h = ready(hub())
+    r = cmd(h, 'prepare', {'model': 'tg27'}, by='user')
+    assert r['state'] == 'accepted' and h.phase == 'download'
+    h.advance_job(); h.advance_job()
+    assert h.model == 'tg27' and h.phase == 'ready'
+
+@t
+def 再接続は待ちなしで訳せる():
+    h = ready(hub())
+    g = cmd(h, 'glossary', {'items': [['a', 'b']]})['gsum']
+    tr(h, 'u1', seq=1)
+    # 電波が切れて戻る: 握手も様子見もなしで、覚えている boot と gsum を付けて訳を送る
+    r = tr(h, 'u2', seq=2, ack=1, boot='b1', gsum=g, now=40)
+    assert r['text'] and 'rebooted' not in r and 'need' not in r and r['st']['phase'] == 'ready'
+    # Colab が作り直されていた場合: 同じ 1 往復で分かり、次の便で用語集を置き直す
+    h2 = Hub(MODELS, fake, boot='b2', own=OWN); ready(h2)
+    r = tr(h2, 'u3', seq=3, ack=2, boot='b1', gsum=g, now=50)
+    assert r['text'] and r['rebooted'] and r['need'] == ['glossary']
+    # まだ準備中なら同じ 1 往復で分かる（端末内へ）
+    h3 = Hub(MODELS, fake, boot='b3', own=OWN)
+    r = tr(h3, 'u4', boot='b1')
+    assert r['error'] == 'not_ready' and r['st']['phase'] == 'idle'
+
 bad = 0
 for f in T:
     try:

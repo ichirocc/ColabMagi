@@ -1,8 +1,8 @@
 {
- "n": 11,
+ "n": 12,
  "action": "run",
  "only": [
-  "vllm-pre"
+  "vllm-check"
  ],
  "jobs": [
   {
@@ -110,7 +110,7 @@
   {
    "name": "vllm-check",
    "kind": "cmd",
-   "sha": "17a7d547e5a633259fa1296e608cfd7754d34dc4",
+   "sha": "9ea36e4b00f6322f9ff352d3521641348c88f725",
    "cmd": "python -c \"import json;exec(''.join(json.load(open('notebooks/kaggle_vllm_check.ipynb'))['cells'][0]['source']))\" > \"$OUT/check.txt\" 2>&1",
    "key": "bigtr.pub.pem",
    "max_min": 40

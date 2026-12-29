@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 
 import numpy as np
+from scipy.fft import irfft, next_fast_len, rfft
 from scipy.signal import fftconvolve, resample_poly, butter, sosfilt
 
 SR = 16000
@@ -159,9 +160,10 @@ def simulate(x: np.ndarray, rng: np.random.Generator, cfg: AugConfig | None = No
 
 def room_noise(n: int, rng: np.random.Generator) -> np.ndarray:
     """静かな部屋の音（低い音ほど大きい雑音）。"""
-    f = np.fft.rfft(rng.standard_normal(n + SR))
+    m = next_fast_len(n + SR, real=True)      # 計算の速い長さにする（学習中の音作りでいちばん重い所だった）
+    f = rfft(rng.standard_normal(m, dtype=np.float32))
     f /= np.sqrt(np.maximum(np.arange(len(f)), 60 * len(f) / (SR / 2)))
-    return np.fft.irfft(f)[:n].astype(np.float32)
+    return irfft(f, m)[:n].astype(np.float32)
 
 
 def soft(x: np.ndarray, rng: np.random.Generator) -> np.ndarray:

@@ -1,0 +1,59 @@
+# 日本語のモデルの encoder と同じ形・同じ大きさで、重みだけが乱数の tflite を作り、Releases（試し用）に置く。
+# スマホの GPU での速さ・開く時間・メモリを測るためだけのもので、文字は出ない。本物の重みは入れない（公開は、利用者の承認の後に別の道で行う）。
+# 起動: asr/GPU_ENCODER を書いて push（1 行目 = 試し用の番号。置いたファイルは、あとから中身を替えない。作り直すときは番号を上げる。2 行目 = 入れる長さ（秒）。無ければ 10 20 30）
+name: スマホの GPU の速さを測るための encoder（重みは乱数）
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']
+    paths: ['asr/GPU_ENCODER']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: asr-gpu-encoder
+
+jobs:
+  make:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: 道具を入れる（空きも作る）
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 > /dev/null && sudo swapon /swap2
+          pip install -q --extra-index-url https://download.pytorch.org/whl/cpu torch==2.9.1+cpu torchaudio==2.9.1+cpu "nemo_toolkit[asr]==3.0.0" \
+            litert-torch==0.12.0 ai-edge-litert==2.5.0 litert-quantizer==0.13.0 litert-converter==0.7.0 pytest
+          pip install -q --no-deps torchao==0.14.1  # litert-torch はもっと新しい版を求めるが、それは torch 2.9.1 では動かない
+      - name: 書き直した計算が NeMo と同じ値か
+        run: python -m pytest -q tests/test_asr_litert.py
+      - name: 変換する
+        run: |
+          SEC=$(sed -n 2p asr/GPU_ENCODER); [[ "${SEC:-10 20 30}" =~ ^[0-9\ ]+$ ]] || { echo 'asr/GPU_ENCODER の 2 行目は、秒の数字だけにしてください'; exit 1; }
+          python -m asr.litert_encoder --random --seconds ${SEC:-10 20 30} --out encoder_speedtest_random.tflite 2>&1 | grep -v NeMo | tail -8
+          SEC="${SEC:-10 20 30}" python - <<'P'
+          import os
+          import numpy as np
+          from ai_edge_litert.interpreter import Interpreter
+          i = Interpreter('encoder_speedtest_random.tflite', num_threads=4)
+          for s in map(int, os.environ['SEC'].split()):
+              r = i.get_signature_runner(f'enc{s}')
+              o = r(features=np.random.randn(1, s * 100, 80).astype('f'), mask=np.ones((1, s * 100), 'f'))
+              (name, y), = o.items()
+              print(f'enc{s}: 出力 {name} {y.shape}')
+              assert y.shape == (1, s * 100 // 8, 1024) and np.isfinite(y).all()
+          P
+      - name: 置いて、取り直して確かめる
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          N=$(sed -n 1p asr/GPU_ENCODER); [[ "$N" =~ ^[0-9]+$ ]] || { echo 'asr/GPU_ENCODER の 1 行目は番号だけにしてください'; exit 1; }
+          F=encoder_speedtest_random.tflite; TAG=gpu-encoder-speedtest-$N
+          gh release create "$TAG" "$F" -R "$GITHUB_REPOSITORY" --prerelease --latest=false --title "GPU speed test $N (random weights, not a speech model)" \
+            --notes 'Random weights with the shape of a speech encoder, only for measuring speed and memory on a phone. It recognises nothing.'
+          curl -sSfL --retry 30 --retry-delay 10 --retry-all-errors -o back "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$F"
+          cmp back "$F" && echo "RESULT https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$F $(sha256sum < back | cut -c1-64) $(stat -c %s back) バイト"

@@ -88,7 +88,9 @@ def main() -> None:
         start(left)
     if not alive() and os.path.exists(LOG):   # 記録の終わりの部分。「WATCH」で始まらない行は公開の記録に出ず、暗号化した記録にだけ残る
         with open(LOG, encoding='utf-8', errors='replace') as f:
-            print(f.read()[-20000:].replace('WATCH ', ''))
+            text = f.read().replace('WATCH ', '')
+        print('\n'.join(x[:300] for x in text[:-20000].splitlines() if any(w in x for w in ('コア', 'バッチ:', 'VRAM 測定', '📈', '🔎'))))   # 機械を使い切れたかを見る行は、始めから残す
+        print(text[-20000:])
         print('WATCH', '結果は保管場所へ保存しました' if os.path.exists(SAVED) else '結果は保存できていません', flush=True)
     print('WATCH running' if alive() else 'WATCH finished', flush=True)
 

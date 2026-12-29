@@ -52,7 +52,9 @@ jobs:
           # per clip: the inputs by name and the output of the same weights on a CPU; only the first out_n values hold speech
           expect = []
           for clip in json.load(open('asr/tpu_check/encja/clips.json')):
-              e = {'name': clip['name'], 'out_n': clip['out_frames'] * clip['shapes']['output'][2], 'inputs': {}}
+              # "text": what the app's decoder writes from the CPU output (the same as from the app's own encoder)
+              e = {'name': clip['name'], 'out_n': clip['out_frames'] * clip['shapes']['output'][2], 'out_frames': clip['out_frames'],
+                   'd': clip['shapes']['output'][2], 'text': clip['text'], 'inputs': {}}
               for k in ('features', 'mask', 'output'):
                   p = f"{R}/{clip['name']}_{k}.f32.gz"; shutil.copy(f"asr/tpu_check/encja/{clip['name']}_{k}.f32.gz", p)
                   if k == 'output': e['output'] = meta(p)

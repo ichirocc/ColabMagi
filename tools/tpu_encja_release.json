@@ -1,1 +1,7 @@
-{"n": 1, "tag": 1}
+{
+ "n": 2,
+ "tag": 2,
+ "slug": "magi-tpu-compiled-encja8",
+ "model": "encoder_ja_v5_enc10_w8dq",
+ "note": "The weights are stored in 8 bits (one scale per row) and widened to 16 bits inside the model, so the file is about half of tpu-g5-encja-1. On a CPU, 59 of 60 FLEURS ja clips gave the same text as the 16-bit form."
+}

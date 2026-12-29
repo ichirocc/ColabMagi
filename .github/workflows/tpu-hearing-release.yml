@@ -1,5 +1,5 @@
 # アプリの「TPU で聞き取りを測る」が取る公開の Release（tpu-g5-hearing-N）を作る。中身は目録（manifest.json）と小さいファイルだけで、
-# 日本語の encoder（本物の重み、1.1 GB）は tpu-g5-encja-1 に置いたものを URL で指す（置き直さない。スマホも取り直さない）。
+# 日本語の encoder（本物の重み、1.1 GB）は json の "ja"（tpu-g5-encja-N）に置いたものを URL で指す（置き直さない。スマホも取り直さない）。
 # 足すもの: ネパール語の聞き取り encoder の形（重みは乱数、10 秒。非公開 Kaggle の magi-tpu-compiled-nevi、tpu-g5 n=16）。速さとメモリを測るだけで、文字は出ない。
 # json に "vi": "<場所>" があるとき: ベトナム語の聞き取り encoder の形（重みは乱数）も足す。<場所> は magi-tpu-compiled-vifix
 # （"vi_slug" で別のデータセットにできる）の中のフォルダ（tpu-g5 でコンパイルが通った形。例 patch/vi_s、url/encoder_vi_enc10_random）。
@@ -19,7 +19,6 @@ jobs:
       KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
       KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
       GH_TOKEN: ${{ github.token }}
-      JA: https://github.com/ichirocc/ColabMagi/releases/download/tpu-g5-encja-1/
       NE_ORIG: https://github.com/ichirocc/ColabMagi/releases/download/gpu-encoder-speedtest-ne-1/encoder_speedtest_random.tflite
       VI_ORIG: https://github.com/ichirocc/ColabMagi/releases/download/gpu-encoder-speedtest-vi-1/encoder_vi_enc10_random.tflite
     steps:
@@ -28,6 +27,7 @@ jobs:
         run: |
           pip install -q kaggle ai-edge-litert numpy
           mkdir -p /tmp/c /tmp/r /tmp/ja
+          JA=$(python -c "import json;print(json.load(open('tools/tpu_hearing_release.json'))['ja'])"); export JA="https://github.com/ichirocc/ColabMagi/releases/download/$JA/"
           kaggle datasets files "$KAGGLE_USERNAME/magi-tpu-compiled-nevi" --page-size 200 --csv | tail -n +2 | cut -d, -f1 | grep encoder_speedtest_random | grep -v apply_plugin > /tmp/list || true
           cat /tmp/list
           while read -r f; do kaggle datasets download "$KAGGLE_USERNAME/magi-tpu-compiled-nevi" -f "$f" -p /tmp/c -o -q; done < /tmp/list
@@ -93,8 +93,8 @@ jobs:
           cat > /tmp/notes.md <<'MD'
           The list MagiTranslator's trial screen "hearing on the TPU" reads, for the Google Tensor G5.
 
-          - Japanese: the speech encoder of parakeet-ja v5 compiled for the TPU. The file itself is in the release
-            `tpu-g5-encja-1` (licence and source there); here are only the check inputs and outputs: 8 clips of
+          - Japanese: the speech encoder of parakeet-ja v5 compiled for the TPU. The file itself is in a release
+            of its own, `tpu-g5-encja-N`, named in manifest.json (licence and source there); here are only the check inputs and outputs: 8 clips of
             FLEURS ja_jp dev (Google, CC BY 4.0) as mel features and mask, and the output of the same weights on a CPU.
           - Nepali, and Vietnamese when listed: random weights with the shape of that language's speech encoder (one
             10-second signature), compiled for the TPU, only for measuring speed and memory. They recognise nothing.

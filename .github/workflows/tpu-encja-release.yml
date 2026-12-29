@@ -24,9 +24,12 @@ jobs:
         run: |
           pip install -q kaggle ai-edge-litert numpy
           mkdir -p /tmp/c /tmp/r
-          kaggle datasets files "$KAGGLE_USERNAME/magi-tpu-compiled-encja" --page-size 200 --csv | tail -n +2 | cut -d, -f1 | grep -v apply_plugin > /tmp/list || true
+          # "slug" / "model" in the json: another private dataset / another form of the same weights (12-29: w8dq = 8-bit weights)
+          SLUG=$(python -c "import json;print(json.load(open('tools/tpu_encja_release.json')).get('slug', 'magi-tpu-compiled-encja'))")
+          export MODEL=$(python -c "import json;print(json.load(open('tools/tpu_encja_release.json')).get('model', 'encoder_ja_v5_enc10'))")
+          kaggle datasets files "$KAGGLE_USERNAME/$SLUG" --page-size 200 --csv | tail -n +2 | cut -d, -f1 | grep -v apply_plugin > /tmp/list || true
           cat /tmp/list
-          while read -r f; do kaggle datasets download "$KAGGLE_USERNAME/magi-tpu-compiled-encja" -f "$f" -p /tmp/c -o -q; done < /tmp/list
+          while read -r f; do kaggle datasets download "$KAGGLE_USERNAME/$SLUG" -f "$f" -p /tmp/c -o -q; done < /tmp/list
           for z in $(find /tmp/c -name '*.zip'); do unzip -qo "$z" -d "${z%.zip}" && rm "$z"; done
           find /tmp/c -type f | head
           curl -fsSL -o /tmp/orig.tflite "$ORIG"
@@ -40,8 +43,9 @@ jobs:
               with open(p, 'rb') as f:
                   for b in iter(lambda: f.read(1 << 20), b''): h.update(b)
               return {'name': os.path.basename(p), 'size': os.path.getsize(p), 'sha256': h.hexdigest()}
-          c = [p for p in glob.glob('/tmp/c/**/encoder_ja_v5_enc10_Google_Tensor_G5.tflite', recursive=True)][0]
-          dst = f'{R}/encoder_ja_v5_enc10_Google_Tensor_G5.tflite'; shutil.copy(c, dst)
+          name = os.environ['MODEL'] + '_Google_Tensor_G5.tflite'
+          c = [p for p in glob.glob(f'/tmp/c/**/{name}', recursive=True) if os.path.isfile(p)][0]
+          dst = f'{R}/{name}'; shutil.copy(c, dst)
           it = Interpreter(model_path='/tmp/orig.tflite')
           sigs = []
           for sig, io in it.get_signature_list().items():
@@ -60,7 +64,7 @@ jobs:
                   if k == 'output': e['output'] = meta(p)
                   else: e['inputs'][k] = meta(p)
               expect.append(e)
-          m = {'name': 'encoder_ja_v5_enc10', 'tpu': meta(dst), 'signatures': sigs, 'expect': expect}
+          m = {'name': os.environ['MODEL'], 'tpu': meta(dst), 'signatures': sigs, 'expect': expect}
           print(json.dumps(m)[:1500])
           json.dump({'models': [m]}, open(f'{R}/manifest.json', 'w'), indent=1)
           PY
@@ -71,6 +75,8 @@ jobs:
           gh release view parakeet-ja-v5-tpu-enc10-1 -R "$GITHUB_REPOSITORY" --json body -q .body > /tmp/src.md || true
           {
             echo 'The Japanese speech encoder of parakeet-ja v5 (the weights already published here), one 10-second signature, compiled for the Google Tensor G5 TPU. Used by MagiTranslator'"'"'s trial screen; the app'"'"'s default hearing is not changed. Licence: CC BY 4.0, as the file it was compiled from.'
+            echo
+            python -c "import json;print(json.load(open('tools/tpu_encja_release.json')).get('note', ''))"
             echo
             echo 'Check inputs and outputs: 8 clips of FLEURS ja_jp dev (Google, CC BY 4.0) as mel features and mask, and the output of the same weights on a CPU.'
             echo

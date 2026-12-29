@@ -19,6 +19,10 @@ fcrt_*:   FULLY_CONNECTED whose weights are not constants but come at run time (
 same:     nothing (the file read and written back), to tell a refused rewrite from a refused re-writing of the file
 fp16:     the constant float weights of FULLY_CONNECTED / CONV_2D / DEPTHWISE_CONV_2D kept in 16 bits, each read through
           a DEQUANTIZE (the form of the encoders that compile; the TPU computes in 16 bits anyway; half the file)
+w8, w8dq: the constant 16-bit weights of FULLY_CONNECTED (read through a DEQUANTIZE) in 8 bits, one scale per output
+          row, no zero point: a quarter of 32 bits, half of 16 (the form the translation model compiles in)
+  w8             the operator reads the 8-bit weights itself (dynamic range: a CPU also rounds the input to 8 bits)
+  w8dq           through the DEQUANTIZE as before: only the weights are rounded
 unshare:  a constant of 4 KB or more that several operators read gets a copy for each reader
 pad_*:    CONCATENATION of a tensor with constant zeros along the last axis (more channels, all zero) written another way:
   pad_pad        PAD by zeros at the end of the last axis
@@ -416,6 +420,44 @@ def fp16(m) -> int:
     return n
 
 
+def w8(m, direct: bool) -> int:
+    n = 0
+    for g in m.subgraphs:
+        make = {int(o.outputs[0]): o for o in g.operators if code_of(m, o) == B.DEQUANTIZE}
+        done: dict[int, int] = {}
+        for o in g.operators:
+            if code_of(m, o) != B.FULLY_CONNECTED:
+                continue
+            dq = make.get(int(o.inputs[1]))
+            if dq is None:
+                continue
+            src = int(dq.inputs[0])
+            t = g.tensors[src]
+            if src not in done:
+                data = m.buffers[t.buffer].data
+                if t.type != S.TensorType.FLOAT16 or data is None or len(data) < 4096:
+                    continue
+                v = np.frombuffer(np.asarray(data, np.uint8).tobytes(), np.float16).astype(np.float32).reshape([int(x) for x in t.shape])
+                scale = np.maximum(np.abs(v).max(axis=1), 1e-9) / 127
+                b = S.BufferT()
+                b.data = np.frombuffer(np.clip(np.rint(v / scale[:, None]), -127, 127).astype(np.int8).tobytes(), np.uint8)
+                m.buffers.append(b)
+                q = S.TensorT()
+                q.shape, q.type, q.buffer, q.name = list(t.shape), S.TensorType.INT8, len(m.buffers) - 1, t.name + b'_i8'
+                q.quantization = S.QuantizationParametersT()
+                q.quantization.scale, q.quantization.zeroPoint, q.quantization.quantizedDimension = scale.astype(np.float32), np.zeros(len(scale), np.int64), 0
+                g.tensors.append(q)
+                done[src] = len(g.tensors) - 1
+                n += 1
+            if direct:
+                o.inputs = [o.inputs[0], done[src]] + list(o.inputs[2:])
+            else:
+                dq.inputs = [done[src]]
+        read = {int(t) for o in g.operators for t in o.inputs} | {int(t) for t in g.outputs}
+        g.operators = [o for o in g.operators if code_of(m, o) != B.DEQUANTIZE or int(o.outputs[0]) in read]
+    return n
+
+
 def unshare(m) -> int:
     n = 0
     for g in m.subgraphs:
@@ -475,7 +517,7 @@ WAYS = {'gather': gather, 'softplus': softplus, 'repeat_mul': lambda m: repeat(m
         'repeat_resize': lambda m: repeat(m, 'resize'), 'repeat_fc': lambda m: repeat(m, 'fc'),
         'fcrt_bmm': lambda m: fcrt(m, False), 'fcrt_adj': lambda m: fcrt(m, True),
         'same': lambda m: 0,   # read and written back unchanged: the control for a rewrite that does not compile
-        'fp16': fp16, 'unshare': unshare, 'pad_pad': lambda m: pads(m, 'pad'), 'pad_fc': lambda m: pads(m, 'fc'), 'slice_fc': slice_fc,
+        'fp16': fp16, 'w8': lambda m: w8(m, True), 'w8dq': lambda m: w8(m, False), 'unshare': unshare, 'pad_pad': lambda m: pads(m, 'pad'), 'pad_fc': lambda m: pads(m, 'fc'), 'slice_fc': slice_fc,
         'ext': lambda m: 1024}   # not a rewrite: tells save() where the constants go
 
 

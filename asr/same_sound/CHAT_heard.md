@@ -4,3 +4,6 @@
   - main（asr_care_fix.tsv のあと asr_care_context.tsv、文脈は文と前の発話に別々に当てる）：0。
   - PR 472 の head ded67795（v5・3 行・つないで 1 回当てる形）：0。
 - 道具：rules/ChatHarm.java（javac のあと `java ChatHarm 表 文脈の表 sep|concat chat.*.tsv`）。残り 3 本が届いたら足す。
+
+## 全部そろった（12-29 23:45 JST）
+- 13,583 文すべて、PR 472 が入った main（f. 12-29 20:24 JST マージ）の表：変わった文は 1。「27てん5度」→「27.5度」で、正しい直し。害は 0。

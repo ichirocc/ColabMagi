@@ -1,0 +1,28 @@
+{"cp": 9, "crc": 3134420378, "kind": "text", "name": "ascii", "text": "OK 120/80", "utf16": 9, "utf8": 9}
+{"cp": 10, "crc": 1222263478, "kind": "text", "name": "ja", "text": "お薬は飲みましたか。", "utf16": 10, "utf8": 30}
+{"cp": 17, "crc": 200152670, "kind": "text", "name": "ne", "text": "तपाईंलाई कस्तो छ?", "utf16": 17, "utf8": 45}
+{"cp": 7, "crc": 3822807491, "kind": "text", "name": "ne_digits", "text": "१२३ ० ९", "utf16": 7, "utf8": 17}
+{"cp": 19, "crc": 331082630, "kind": "text", "name": "vi_nfc", "text": "Bác có đau không ạ?", "utf16": 19, "utf8": 25}
+{"cp": 23, "crc": 1766110667, "kind": "text", "name": "vi_nfd", "text": "Bác có đau không ạ?", "utf16": 23, "utf8": 28}
+{"cp": 5, "crc": 79811858, "kind": "text", "name": "surrogate", "text": "𠮷野家で🍚", "utf16": 7, "utf8": 17}
+{"cp": 4, "crc": 2817083214, "kind": "text", "name": "zwj", "text": "क्‍ष", "utf16": 4, "utf8": 12}
+{"cp": 7, "crc": 2087791822, "kind": "text", "name": "fullwidth", "text": "１２３　ＡＢＣ", "utf16": 7, "utf8": 21}
+{"cp": 9, "crc": 3892836319, "kind": "text", "name": "escape", "text": "\"\\/\t改行\nあり", "utf16": 9, "utf8": 17}
+{"cp": 0, "crc": 0, "kind": "text", "name": "empty", "text": "", "utf16": 0, "utf8": 0}
+{"cp": 60, "crc": 1405639088, "kind": "text", "name": "free60", "text": "ああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああ", "utf16": 60, "utf8": 180}
+{"cp": 61, "crc": 1314106929, "kind": "text", "name": "free61", "text": "あああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああ", "utf16": 61, "utf8": 183}
+{"cp": 5, "crc": 1249639635, "kind": "text", "name": "half_kana", "text": "ｶﾞｰｾﾞ", "utf16": 5, "utf8": 15}
+{"body": {"id": "t0", "src": "ja", "text": "はい", "tgt": "ne", "v": 1}, "kind": "talk", "name": "準備の前は訳せない", "now": 0, "path": "/translate", "reply": {"boot": "b1", "error": "not_ready", "id": "t0", "phase": "idle", "st": {"phase": "idle", "psum": 0, "window": 4}, "v": 1}}
+{"body": {"args": {"model": "m1"}, "by": "user", "cmd": "prepare", "req": "r1", "v": 1}, "kind": "talk", "name": "準備を頼む", "now": 1, "path": "/cmd", "reply": {"boot": "b1", "job": "j-1", "ok": true, "phase": "download", "req": "r1", "st": {"job": "j-1", "phase": "download", "psum": 0, "window": 4}, "state": "accepted", "v": 1}}
+{"body": {"v": 1}, "kind": "talk", "name": "様子", "now": 2, "path": "/health", "reply": {"boot": "b1", "caps": [], "carriers": ["bridge"], "clients": 1, "engines": ["main"], "idle_stop_at": 1801, "langs": ["ja", "ne", "vi"], "limits": {"free_chars": 60, "max_chars": 2000, "max_glossary": 50, "max_history": 6}, "model": {"id": "m1"}, "options_schema": [], "phase": "ready", "push": false, "queue": 0, "ready": true, "stop_at": 3600.0, "v": 1, "window": 4}}
+{"body": {"id": "t1", "src": "ja", "text": "お薬は飲みましたか。", "tgt": "ne", "v": 1}, "kind": "talk", "name": "訳す", "now": 3, "path": "/translate", "reply": {"boot": "b1", "id": "t1", "model": "m1", "st": {"phase": "ready", "psum": 0, "window": 4}, "text": "[ja>ne]お薬は飲みましたか。", "used": [], "v": 1}}
+{"body": {"id": "t1", "src": "ja", "text": "お薬は飲みましたか。", "tgt": "ne", "v": 1}, "kind": "talk", "name": "同じ番号をもう一度", "now": 4, "path": "/translate", "reply": {"boot": "b1", "id": "t1", "model": "m1", "text": "[ja>ne]お薬は飲みましたか。", "used": [], "v": 1}}
+{"body": {"id": "t2", "text": "𠮷野家で🍚", "v": 1}, "kind": "talk", "name": "言語は前のまま", "now": 5, "path": "/translate", "reply": {"boot": "b1", "id": "t2", "model": "m1", "text": "[ja>ne]𠮷野家で🍚", "used": [], "v": 1}}
+{"body": {"id": "t3", "src": "vi", "sum": 331082630, "text": "Bác có đau không ạ?", "tgt": "ja", "v": 1}, "kind": "talk", "name": "確かめの数つき", "now": 6, "path": "/translate", "reply": {"boot": "b1", "id": "t3", "len": 26, "model": "m1", "sum": 545473540, "text": "[vi>ja]Bác có đau không ạ?", "used": [], "v": 1}}
+{"body": {"id": "t4", "sum": 1, "text": "はい", "v": 1}, "kind": "talk", "name": "確かめの数が違う", "now": 7, "path": "/translate", "reply": {"boot": "b1", "error": "bad_sum", "id": "t4", "v": 1}}
+{"body": {"future_field": {"x": [1, 2]}, "id": "t5", "src": "ja", "text": "はい", "tgt": "vi", "v": 1}, "kind": "talk", "name": "知らない項目は無視", "now": 8, "path": "/translate", "reply": {"boot": "b1", "id": "t5", "model": "m1", "text": "[ja>vi]はい", "used": [], "v": 1}}
+{"body": {"id": "t6", "src": "ja", "text": "はい", "tgt": "xx", "v": 1}, "kind": "talk", "name": "知らない言語", "now": 9, "path": "/translate", "reply": {"boot": "b1", "error": "lang", "id": "t6", "v": 1}}
+{"body": {"id": "t6b", "text": "はい", "v": 1}, "kind": "talk", "name": "間違いのあとも言語は前のまま", "now": 9, "path": "/translate", "reply": {"boot": "b1", "id": "t6b", "model": "m1", "text": "[ja>vi]はい", "used": [], "v": 1}}
+{"body": {"args": {}, "by": "app", "cmd": "no_such", "req": "r2", "v": 1}, "kind": "talk", "name": "知らないコマンド", "now": 10, "path": "/cmd", "reply": {"boot": "b1", "error": "unknown_cmd", "v": 1}}
+{"body": {"id": "t7", "text": "はい", "v": 2}, "kind": "talk", "name": "版が違う", "now": 11, "path": "/translate", "reply": {"boot": "b1", "error": "bad_request", "v": 1}}
+{"body": {"frames": [{"body": {"id": "t8", "text": "一"}, "path": "/translate"}, {"body": {"id": "t9", "text": "二"}, "path": "/translate"}], "v": 1}, "kind": "talk", "name": "まとめ送り", "now": 12, "path": "/x", "reply": {"boot": "b1", "replies": [{"id": "t8", "model": "m1", "text": "[ja>vi]一", "used": []}, {"id": "t9", "model": "m1", "text": "[ja>vi]二", "used": []}], "st": {"phase": "ready", "psum": 0, "window": 4}, "v": 1}}

@@ -175,8 +175,14 @@ def run(hours: float) -> int:
             with tarfile.open(f'{WORK}/res-{m}.tar', 'w') as t:
                 for x in have:
                     t.add(x, os.path.basename(x))
-            drop.put(f'res-{m}', f'{WORK}/res-{m}.tar')
-            done.append(m)
+            for wait in (0, 60, 180):   # 置き場の版の作り直しがぶつかったときは、待って 3 回まで
+                time.sleep(wait)
+                try:
+                    drop.put(f'res-{m}', f'{WORK}/res-{m}.tar')
+                    done.append(m)
+                    break
+                except Exception as e:  # noqa: BLE001
+                    say(f'⚠️ 置けませんでした（{type(e).__name__}）')
         if os.path.exists(out) and not ok:
             say(f'{m}: 途中で終わり。訳せた {sum(1 for _ in open(out))} 件を置きました')
     open(SAVED, 'w').close()   # 失敗でも書く: 無いと同じ仕事がもう一度走り、ユニットを 2 倍使う

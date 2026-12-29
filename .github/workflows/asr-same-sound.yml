@@ -1,0 +1,85 @@
+# 同じ音の言葉の文（asr/same_sound/*.tsv）を Kokoro の 5 声で読ませ、アプリの Parakeet_ja_v5 で文字にする（静か・雑音の中）。中身は asr/same_sound_hear.py。
+# 結果の文字は artifact「same-sound-heard」に残す。MagiTranslator の PR ごとの確かめが、それに表を当てて直り・害を数える。
+name: 同じ音の言葉を機械の声で聞く
+on:
+  push:
+    branches: ['claude/project-thread-rvmknr']
+    paths: ['asr/same_sound/**', 'asr/same_sound_hear.py', '.github/workflows/asr-same-sound.yml']
+  workflow_dispatch:
+    inputs:
+      sets:
+        description: 聞かせる組（asr/same_sound/ のファイル名、空白区切り。空なら全部）
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: asr-same-sound
+  cancel-in-progress: true
+
+jobs:
+  # 評価の雑音（asr-ja-terms.yml と同じ手順）。非商用の条件つきなので、次のジョブへ渡すだけで配らない
+  ev:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - id: c
+        uses: actions/cache@v4
+        with:
+          path: ev
+          key: ja-ev-v1
+      - if: steps.c.outputs.cache-hit != 'true'
+        run: |
+          pip install -q numpy soundfile
+          python3 -u -m asr.ja_compare prep --out ev
+
+  hear:
+    needs: ev
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        k: [0, 1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/cache/restore@v4
+        with:
+          path: ev
+          key: ja-ev-v1
+          fail-on-cache-miss: true
+      - run: |
+          pip install -q numpy scipy soundfile onnxruntime pyopenjtalk-plus
+          S="${{ inputs.sets }}"
+          if [ -z "$S" ]; then SETS=$(ls asr/same_sound/*.tsv); else SETS=$(for x in $S; do echo asr/same_sound/$x; done); fi
+          time python3 -u -m asr.same_sound_hear --sets $SETS --ev ev --out heard --shard ${{ matrix.k }}/5
+      - uses: ./.github/actions/keep
+        with:
+          name: heard-${{ matrix.k }}
+          path: heard
+          days: '2'
+
+  join:
+    needs: hear
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: heard-*
+          merge-multiple: true
+          path: heard
+      - run: |
+          mkdir out
+          for f in heard/*.0.tsv; do n=$(basename $f .0.tsv); cat heard/$n.*.tsv > out/$n.tsv; done
+          { echo '| 組 | 行 | モデルが間違えた fix |'; echo '|---|---|---|'
+            for f in out/*.tsv; do echo "| $(basename $f .tsv) | $(wc -l < $f) | $(awk -F'\t' '$3=="fix" && index($8,$6)==0' $f | wc -l) |"; done; } >> $GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: same-sound-heard
+          path: out
+          retention-days: 30

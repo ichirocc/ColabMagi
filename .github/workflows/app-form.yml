@@ -1,0 +1,167 @@
+# アプリと同じ道筋（定型文の表・入力の書き換え・ヒント・例文・やり直し・数と打ち消しの直し）で訳して、候補と本番を比べる材料を作る（CPU）。
+# phone-gap の app は「アプリのプロンプトの形」だけで、アプリの規則もヒントも通らない。入れ替えの条件は「規則とヒントつき、4 ビット」なので、
+#   判定に使う訳はこちらで作る。アプリ本体（MagiTranslator）の jane.PlamoTranslator を Java でそのまま動かす（tools/appform/AppForm.java）
+# 起動: tools/app_form_run.json を push する
+#   key = 受け取る側の公開鍵、app = アプリのコミット（規則と辞書はこの版）、conds = 条件、jobs = 台数、sizes = 問題数
+#   part = choose か final（判定問題を、入れ替えの条件の分け方で片方だけにする。書かなければ choose。final は 1 候補に 1 回だけ）
+#   条件は「q4km-追加学習-appform」: 追加学習 lora（本番）/ none（なし）/ try_a1（保管場所の adapter_try_a1.safetensors）
+# 公開リポジトリなので、問題文と訳は出さない: 入力は秘密の値で暗号化してキャッシュに、訳は公開鍵で暗号化して成果物に置く。
+name: アプリと同じ道筋での精度を測る（CPU）
+on:
+  push:
+    branches: ['claude/project-thread-uroglh']
+    paths: ['tools/app_form_run.json']
+concurrency:
+  group: app-form-${{ github.sha }}
+  cancel-in-progress: false
+env:
+  MODEL: pfnet/plamo-3-translate-0.8b
+  MODEL_REV: 81cf269eda669a128657aae7337fe6518eda772a
+  GGUF_REV: 7de4409f84a9d70e3a5e87b81e84883d49f77b58
+  LCP: '0.3.38'
+jobs:
+  prep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+      par: ${{ steps.m.outputs.par }}
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+      KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - id: m
+        run: |
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          r = json.load(open('tools/app_form_run.json'))
+          assert r.get('part', 'choose') in ('choose', 'final') and all(c.startswith('q4km-') and c.endswith('-appform') for c in r['conds'])
+          print('matrix=' + json.dumps({'include': [{'i': i} for i in range(r['jobs'])]}))
+          print('par=' + str(r['jobs']))
+          PY
+      - name: アプリの規則と辞書をコンパイルする
+        run: |
+          APP=$(python -c "import json; print(json.load(open('tools/app_form_run.json'))['app'])")
+          mkdir -p /tmp/app /tmp/pg/appform && cd /tmp/app && git init -q && git remote add origin https://github.com/ichirocc/MagiTranslator.git
+          git sparse-checkout set --no-cone '/app/src/main/java/nie/translator/rtranslator/jane/' '/app/src/main/java/nie/translator/rtranslator/plamo/' \
+            '/app/src/main/java/nie/translator/rtranslator/tools/NativeLibs.java' '/app/src/main/java/nie/translator/rtranslator/tools/nn/Utils.java' \
+            '/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/NanoViCheck.java' '/app/src/main/resources/' '/app/src/main/assets/jane/'
+          git fetch -q --depth 1 --filter=blob:none origin "$APP" && git checkout -q FETCH_HEAD
+          J=app/src/main/java
+          cp -r app/src/main/resources/. /tmp/pg/appform/ && mkdir -p /tmp/pg/appform/jane && cp -r app/src/main/assets/jane/. /tmp/pg/appform/jane/
+          javac -nowarn -encoding UTF-8 -d /tmp/pg/appform -sourcepath "$J" "$GITHUB_WORKSPACE/tools/appform/AppForm.java" $(find "$J/nie/translator/rtranslator/jane" -name '*.java') 2>&1 | grep -v '^Note' || true
+          test -f /tmp/pg/appform/nie/translator/rtranslator/jane/AppForm.class
+          git rev-parse HEAD
+      - name: 評価の問題と追加学習を取り出す
+        run: |
+          pip install -q -U kaggle six
+          mkdir -p /tmp/in && cd /tmp/in
+          kaggle datasets download "$KAGGLE_USERNAME/magi-store" -f store.pack -p . -o -q
+          for z in *.zip; do [ -f "$z" ] && unzip -qo "$z" && rm "$z"; done
+          # 承認待ちの候補（pending_promotion/）にも同じ名前のファイルがあるので、取り出さない
+          mkdir w && tar -xf store.pack -C w --exclude='pending_promotion/*' --wildcards '*personal_lora.gguf'
+          tar -xf store.pack -C w --wildcards '*adapter_try_*.safetensors' '*adapter_production_current/adapter_config.json' '*draw_sources.jsonl' '*ask_words.jsonl' '*eval_benchmark_new_main.jsonl' 2>/dev/null || true
+          W=$(dirname "$(find w -name personal_lora.gguf | head -1)")
+          cp "$GITHUB_WORKSPACE/pipeline/reboot_v2_rules.json" "$W/"
+          test -s "$W/eval_benchmark_new_main.jsonl"
+          ls "$W" | wc -l
+          echo "W=/tmp/in/$W" >> "$GITHUB_ENV"
+      - name: 計算エンジン（llama.cpp）を作る
+        run: |
+          CMAKE_BUILD_PARALLEL_LEVEL=4 CMAKE_ARGS="-DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON" \
+            pip wheel -q --no-deps "llama-cpp-python==$LCP" -w /tmp/pg/wheel
+          ls /tmp/pg/wheel
+      - name: 4 ビットのモデルを取り、候補の追加学習を同じ形式（GGUF）にする
+        run: |
+          curl -fsSL --retry 5 -o /tmp/pg/q4km.gguf "https://huggingface.co/$MODEL-GGUF/resolve/$GGUF_REV/plamo-3-translate-0.8b-Q4_K_M.gguf"
+          TRY=$(python -c "import json; print(*sorted({c.split('-')[1] for c in json.load(open('tools/app_form_run.json'))['conds'] if c.split('-')[1].startswith('try_')}))")
+          if [ -n "$TRY" ]; then
+            pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+            pip install -q transformers sentencepiece safetensors numba
+            pip download -q --no-deps --no-binary :all: "llama-cpp-python==$LCP" -d /tmp/sd
+            mkdir -p /tmp/src /tmp/hf && tar -xzf /tmp/sd/*.tar.gz -C /tmp/src
+            V=$(echo /tmp/src/*/vendor/llama.cpp)
+            for f in config.json generation_config.json model.safetensors modeling_plamo.py special_tokens_map.json tokenization_plamo.py tokenizer.jsonl tokenizer_config.json chat_template.jinja; do
+              curl -fsSL --retry 5 -o "/tmp/hf/$f" "https://huggingface.co/$MODEL/resolve/$MODEL_REV/$f"; done
+            for t in $TRY; do
+              mkdir -p "/tmp/try/$t" && cp "$W/adapter_$t.safetensors" "/tmp/try/$t/adapter_model.safetensors" && cp "$W/adapter_production_current/adapter_config.json" "/tmp/try/$t/"
+              PYTHONPATH="$V/gguf-py" python "$V/convert_lora_to_gguf.py" "/tmp/try/$t" --base /tmp/hf --outtype f16 --outfile "$W/$t.gguf" > /dev/null 2>&1
+              test -s "$W/$t.gguf"; done
+          fi
+          rm -rf "$W"/adapter_try_* "$W/adapter_production_current"
+      - name: 問題と追加学習を暗号化して渡す
+        run: |
+          tar -cz -C "$W" . | openssl enc -aes-256-cbc -pbkdf2 -iter 300000 -salt -pass env:KAGGLE_API_TOKEN -out /tmp/pg/in.enc
+          ls -la /tmp/pg
+      - uses: actions/cache/save@v4
+        with:
+          path: /tmp/pg
+          key: app-form-${{ github.run_id }}
+  gen:
+    needs: prep
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(needs.prep.outputs.par) }}
+      matrix: ${{ fromJSON(needs.prep.outputs.matrix) }}
+    name: part ${{ matrix.i }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/cache/restore@v4
+        id: pg
+        continue-on-error: true
+        with:
+          path: /tmp/pg
+          key: app-form-${{ github.run_id }}
+          fail-on-cache-miss: true
+      - if: steps.pg.outcome == 'failure'   # 置き場の時間切れは、もう 1 回だけ取り直す
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/pg
+          key: app-form-${{ github.run_id }}
+          fail-on-cache-miss: true
+      - name: 訳す（問題文と訳は表示しない）
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          I: ${{ matrix.i }}
+        run: |
+          set -eo pipefail
+          pip install -q /tmp/pg/wheel/*.whl numpy sacrebleu cryptography
+          mkdir -p /tmp/w /tmp/bins && openssl enc -d -aes-256-cbc -pbkdf2 -iter 300000 -pass env:KAGGLE_API_TOKEN -in /tmp/pg/in.enc | tar -xz -C /tmp/w
+          grep -m1 'model name' /proc/cpuinfo
+          ARGS=$(python -c "import json; r = json.load(open('tools/app_form_run.json')); print(' '.join(f'{k}={v}' for k, v in r['sizes'].items()), '$I/' + str(r['jobs']), 'part=' + r.get('part', 'choose'))")
+          for COND in $(python -c "import json; print(' '.join(json.load(open('tools/app_form_run.json'))['conds']))"); do
+          export COND; REST="${COND#*-}"; LORA="${REST%-*}"
+          L=none; case "$LORA" in lora) L=/tmp/w/personal_lora.gguf;; try_*) L="/tmp/w/$LORA.gguf";; none) ;; *) echo "条件が違います: $COND"; exit 1;; esac
+          python tools/app_form.py gen /tmp/w /tmp/pg/q4km.gguf "$L" /tmp/out.jsonl /tmp/pg/appform $ARGS
+          python - <<'PY'
+          import json, os, sys
+          sys.path.insert(0, 'tools')
+          from drop_decrypt import encrypt
+          from fetch_drop import key_to_pem
+          pem = key_to_pem(json.load(open('tools/app_form_run.json'))['key'])
+          open(f"/tmp/bins/{os.environ['COND']}.{os.environ['I']}.bin", 'wb').write(encrypt(open('/tmp/out.jsonl', 'rb').read(), pem))
+          PY
+          rm -rf /tmp/out.jsonl /tmp/out.jsonl.tmp
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-form-part-${{ matrix.i }}
+          path: /tmp/bins/*.bin
+          retention-days: 3

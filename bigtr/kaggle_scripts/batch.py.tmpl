@@ -35,9 +35,6 @@ py, warm = sys.executable, None
 if ECHO:
     env["MAGI_ECHO"] = "1"
 else:
-    # 重みを読む作業を、エンジンをつなぐ作業と同時に進める（別のプロセス）
-    warm = subprocess.Popen([sys.executable, SRC + "/bigtr/engine_offline.py", "warm", REQ, OUT + "/warm.json"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    env["MAGI_WARM"] = "0"
     mark("engine")
     sys.path.insert(0, SRC + "/bigtr")
     import kaggle_env
@@ -45,10 +42,13 @@ else:
     r["at"] = round(time.time() - T0, 1)
     json.dump(r, open(OUT + "/engine.json", "w"))
     if not r["ok"]:
-        warm.kill()
         mark("failed", why="engine")
         raise SystemExit("engine")
     py = r["py"]
+    # 重みを読む作業（別のプロセス）は、エンジンを読み終えてから始める。保管場所から読む速さは合計で頭打ちなので、先に要る物から読む。
+    # エンジンが立ち上がる間（部品の読み込み、GPU の用意）に、重みがメモリに載っていく
+    warm = subprocess.Popen([sys.executable, SRC + "/bigtr/engine_offline.py", "warm", REQ, OUT + "/warm.json"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    env["MAGI_WARM"] = "0"
 mark("batch")
 log = open(OUT + "/batch_log.txt", "wb")      # エンジンの記録（要求の中身は記録されない設定）。思わぬ失敗の手がかり
 p = subprocess.Popen([py, SRC + "/bigtr/kaggle_batch.py", REQ, OUT + "/replies.jsonl"], env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)

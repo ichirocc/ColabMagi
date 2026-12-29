@@ -73,8 +73,9 @@ class LLM:
 def SamplingParams(**kw): return kw
 ''')
 open(site + '/torch/__init__.py', 'w').write('__version__ = "0.0-fake"\nclass cuda:\n    @staticmethod\n    def empty_cache(): pass\n')
+os.makedirs(site + '/torch/lib'); open(site + '/torch/lib/libbig.so', 'wb').write(b'L' * (9 << 20))     # 大きな共有ライブラリ（保管場所に置いたまま使う分）
 store = tmp + '/in/a/engine'
-p = kaggle_env.pack(site, store, shards=2); assert p['ok'] and p['shards'] >= 1
+p = kaggle_env.pack(site, store, shards=2); assert p['ok'] and p['shards'] >= 1 and p['libs'] == 1, p
 json.dump({'python': kaggle_env.PYV, 'form': 'tar', 'shards': p['shards'], 'zst': False, 'files': p['files'], 'pkgs': []}, open(store + '/ENGINE_OK', 'w'))
 md = tmp + '/in/b/models/qwen32'; os.makedirs(md); open(md + '/config.json', 'w').write('{}'); open(md + '/STORED_OK', 'w').write('x'); open(md + '/w.safetensors', 'wb').write(b'w' * 70000)
 lines = kaggle_job.sample_lines('qwen32', n=150)
@@ -86,6 +87,7 @@ assert len(got) == 150 and all(v.get('text', '').startswith('[fake') for v in go
 tm, eg, wm = j('times.json'), j('engine.json'), j('warm.json')
 assert j('job.json') == dict(j('job.json'), stage='done', job='real-1') and tm['job'] == 'real-1' and tm['left'] == 0 and tm['times']['calls'] <= 6, tm
 assert eg['ok'] and eg['how'] == 'stored' and wm['found'] is True and wm['gb'] == 0.0 and j('diag.json')['parts'].get('vllm') is None
+assert eg['big_how'] == 'link' and eg['libs'] == 1 and eg['warm']['full'], eg                              # 大きな部品は書かずにつなぎ、中身は先に読んである
 assert '明日の朝' not in open(out + '/batch_log.txt', encoding='utf-8', errors='replace').read()            # 記録に会話の文は出ない
 assert '明日の朝' not in r.stdout and '明日の朝' not in json.dumps([tm, eg, wm, j('diag.json'), j('job.json')], ensure_ascii=False)
 # 6) 下見（読む速さ、つなぐ時間、最初の読み込み）も、偽の置き場で通る
@@ -93,6 +95,18 @@ dr = kaggle_dry.main(tmp + '/dry.json', mode='read', job='d1', pattern=tmp + '/i
 assert dr['ok'] and dr['found'] and len(dr['shards']) >= 1 and dr['read1']['threads'] == 1 and 'mb_s' in dr['read_rest'], dr
 dr = kaggle_dry.main(tmp + '/dry2.json', mode='install', job='d2', pattern=tmp + '/in/*/engine', env=tmp + '/env2')
 assert dr['ok'] and dr['install']['how'] == 'stored' and dr['import2'][0] == 0 and '0.0-fake' in dr['import2'][2] and isinstance(dr['import_top'], list), dr
+assert dr['libs'] == [1, 0.01] and dr['install']['warm']['full'] and (dr['touched1'] is None or dr['touched1']['of_gb'] == 0.01), dr
+assert dr['dlcheck']['torch']['n'] == 1 and dr['dlcheck']['torch']['bad'][0][0] == 'libbig.so', dr['dlcheck']      # 偽の部品は読み込めない、と正しく数える
+lz = kaggle_dry.main(tmp + '/dry2b.json', mode='install-lazy', job='d2b', pattern=tmp + '/in/*/engine', env=tmp + '/env2')
+assert lz['ok'] and lz['install']['warm'] is None and lz['install']['big_how'] == 'link' and os.path.islink(tmp + '/env2/lib/python' + kaggle_env.PYV + '/site-packages/torch/lib/libbig.so'), lz
+cp = kaggle_dry.main(tmp + '/dry2c.json', mode='install-copy', job='d2c', pattern=tmp + '/in/*/engine', env=tmp + '/env2')
+assert cp['ok'] and cp['install']['big_how'] == 'copy' and not os.path.islink(tmp + '/env2/lib/python' + kaggle_env.PYV + '/site-packages/torch/lib/libbig.so'), cp
+rx = kaggle_dry.main(tmp + '/dry2d.json', mode='readx-4', job='d2d', pattern=tmp + '/in/*/engine')
+assert rx['ok'] and rx['readx']['threads'] == 4 and rx['readx']['gb'] == 0.01 and 0 <= rx['readx']['cpu'] <= 100, rx     # tar と大きな部品の両方を読む
+assert kaggle_dry.resident(store + '/big/0000-libbig.so') in (None, 9 << 20) and kaggle_dry.resident(tmp + '/nai') is None
+sy = kaggle_dry.main(tmp + '/dry2e.json', mode='sys', job='d2e', tune={'mb': 32, 'places': (tmp, tmp + '/in'), 'step': 16})
+assert sy['ok'] and sy['sys']['write'][0]['ok'] and len(sy['sys']['write'][0]['marks']) == 2 and len(sy['sys']['write_both']['mb_s']) == 2 and 'cap_eff' in sy['sys'], sy
+assert not os.path.exists(tmp + '/magi_w.bin') and 'someone' not in json.dumps(sy) and kaggle_dry.can_exec(tmp) is True and kaggle_dry.can_exec(tmp + '/nai') is False
 assert kaggle_dry.main(tmp + '/dry3.json', pattern=tmp + '/nai/*/engine')['found'] is False
 # 下見（元からある部品の一覧、通信の速さ）: 数字と設定だけを返す。通信は偽の相手で確かめる
 im = kaggle_dry.main(tmp + '/dry4.json', mode='image', job='d4')
@@ -118,6 +132,10 @@ def fake_open(url, headers):
 nt = kaggle_dry.net('qwen32', conns=(2, 3), each=1 << 20, opener=fake_open)
 assert nt['ok'] and [x['conns'] for x in nt['runs']] == [2, 3] and all(x['full'] for x in nt['runs']), nt
 assert kaggle_dry.net('nai-model')['why'] == 'unknown'
+bo = kaggle_dry.main(tmp + '/dry6.json', mode='both-qwen32', job='d6', pattern=tmp + '/in/*/engine', opener=fake_open, tune={'each': 1 << 18})
+assert bo['ok'] and bo['readx']['gb'] == 0.01 and [x['conns'] for x in bo['net']['runs']] == [16, 16] and 0 <= bo['cpu'] <= 100, bo
+bz = kaggle_dry.main(tmp + '/dry7.json', mode='install-busy-qwen32', job='d7', pattern=tmp + '/in/*/engine', env=tmp + '/env2', opener=fake_open, tune={'each': 1 << 18})
+assert bz['ok'] and bz['import_busy'][0] == 0 and len(bz['net']['runs']) == 3 and bz['install']['big_how'] == 'link', bz
 nd = kaggle_dry.main(tmp + '/dry5.json', mode='net-qwen32', job='d5', opener=lambda u, h: (_ for _ in ()).throw(OSError('down')))
 assert nd['ok'] is False and nd['net']['why'] == 'OSError'                      # つながらなくても、落ちずに結果を書く
 # 7) モデルをしまう段（偽の取り込み）
@@ -138,4 +156,4 @@ def flaky(repo, dst):
 assert kaggle_store.store_model('plamo8', tmp + '/models', fetch=flaky, nap=0)['ok'] and n[0] == 3                   # 2 回切れても 3 回目でしまう
 r, out, j = run(kaggle_job.model_body('someone', 'nai-model')['text'], tempfile.mkdtemp())
 assert r.returncode != 0 and j('store.json')['why'] == 'unknown'
-print('kaggle_job: 48 件 OK')
+print('kaggle_job: 65 件 OK')

@@ -22,9 +22,13 @@ def no_vllm(cmd, **kw):
     if 'venv' in cmd: os.makedirs(cmd[-1] + '/bin', exist_ok=True)
     return R()
 assert kaggle_env.store(d + '/e0', run=no_vllm, build=B)['why'] == 'no_vllm' and kaggle_env.found(d + '/e*') is None
-r = kaggle_env.store(d + '/e1', run=pip_ok, build=B, shards=3); assert r['ok'] and r['files'] == 8 and r['shards'] >= 2, r
+r = kaggle_env.store(d + '/e1', run=pip_ok, build=B, shards=3, big_min=20000); assert r['ok'] and r['files'] == 8 and r['shards'] >= 2, r
 assert sorted(os.listdir(d + '/e1'))[0] == 'ENGINE_OK' and not os.path.exists(B)                 # 置き場には tar と印だけ。作業場は消す
 assert kaggle_env.found(d + '/e*') == d + '/e1'
+big = json.load(open(d + '/e1/big.json'))                                                        # 大きな共有ライブラリは tar に入れず、そのままの形で（先に読む順に）
+assert [x[0] for x in big] == ['torch/lib/big.so', 'nvidia/cublas/lib/a.so'] and r['libs'] == 2 and json.load(open(d + '/e1/ENGINE_OK'))['libs'] == 2, big
+assert sorted(os.listdir(d + '/e1/big')) == ['0000-big.so', '0001-a.so'] and open(d + '/e1/big/0000-big.so').read() == 'b' * 50000
+assert not [n for n in os.listdir(d + '/e1') if n.startswith('list')]
 ok = json.load(open(d + '/e1/ENGINE_OK')); json.dump(dict(ok, python='2.7'), open(d + '/e1/ENGINE_OK', 'w'))
 assert kaggle_env.found(d + '/e*') is None                                                       # 版が違えば使わない
 json.dump(ok, open(d + '/e1/ENGINE_OK', 'w'))
@@ -35,6 +39,23 @@ site = d + '/env/lib/python' + kaggle_env.PYV + '/site-packages'
 assert r['ok'] and r['how'] == 'stored' and len(calls) == 1, (r, calls)                          # pip は呼ばない（展開だけ）
 assert open(site + '/torch/lib/big.so').read() == 'b' * 50000 and open(site + '/-odd name/ファイル.py').read() == 'x'
 assert os.readlink(site + '/torch/lib/link.so') == 'big.so' and os.path.islink(site + '/torchlink') and os.path.exists(site + '/zz/__pycache__/m.cpython-313.pyc')
+assert os.readlink(site + '/torch/lib/big.so') == d + '/e1/big/0000-big.so' and os.readlink(site + '/nvidia/cublas/lib/a.so') == d + '/e1/big/0001-a.so'   # 実物は保管場所のまま（書かない）
+assert r['big_how'] == 'link' and r['libs'] == 2 and r['warm']['full'] and r['warm']['files'] == 2, r                      # 中身は先に読んである
+assert open(site + '/nvidia/cublas/lib/a.so').read() == 'c' * 30000 and open(site + '/torchlink/lib/link.so').read() == 'b' * 50000
+r2 = kaggle_env.install(d + '/env2', d + '/e*', run=pip_ok, big='copy')                                                  # 逃げ道: 置き場へ写す
+site2 = d + '/env2/lib/python' + kaggle_env.PYV + '/site-packages'
+assert r2['ok'] and r2['big_how'] == 'copy' and not os.path.islink(site2 + '/torch/lib/big.so') and open(site2 + '/torch/lib/big.so').read() == 'b' * 50000, r2
+r3 = kaggle_env.install(d + '/env3', d + '/e*', run=pip_ok, warm_threads=0)                                             # 先に読まない指定
+assert r3['ok'] and r3['warm'] is None and os.path.islink(d + '/env3/lib/python' + kaggle_env.PYV + '/site-packages/torch/lib/big.so'), r3
+old = kaggle_env.pack(site2, d + '/old', shards=3, big_min=None)                                                         # 全部を tar に入れた古い保管（今 Kaggle にある形）も、そのまま使える
+u = kaggle_env.unpack(d + '/old', d + '/site4')
+assert old['ok'] and old['libs'] == 0 and not os.path.exists(d + '/old/big.json') and u['ok'] and u['how'] == 'tar' and u['warm'] is None, (old, u)
+assert open(d + '/site4/torch/lib/big.so').read() == 'b' * 50000 and not os.path.islink(d + '/site4/torch/lib/big.so')
+os.rename(d + '/e1/big/0001-a.so', d + '/e1/big/x'); open(d + '/e1/big/0001-a.so', 'w').write('short')                    # 大きさが合わない実物 → 使わない
+assert kaggle_env.unpack(d + '/e1', d + '/site5')['ok'] is False
+os.remove(d + '/e1/big/0001-a.so'); os.rename(d + '/e1/big/x', d + '/e1/big/0001-a.so')
+assert kaggle_env.unpack(d + '/e1', d + '/site5')['ok'] is True
+assert kaggle_env.is_lib('a/libx.so.13') and kaggle_env.is_lib('x.cpython-313-x86_64-linux-gnu.so') and not kaggle_env.is_lib('a/x.sox') and not kaggle_env.is_lib('ptxas')
 open(d + '/e1/engine0.tar', 'wb').write(b'broken')                                              # こわれた tar → 通信で入れ直す
 calls.clear(); r = kaggle_env.install(d + '/env', d + '/e*', run=pip_ok)
 assert r['ok'] and r['how'] == 'online' and any('install' in c for c in calls), r
@@ -82,4 +103,4 @@ os.makedirs(inp + '/r'); rows = [{'path': '/cmd', 'body': {'req': 'p', 'cmd': 'p
 open(inp + '/r/requests.jsonl', 'w', encoding='utf-8').write('\n'.join(json.dumps(r, ensure_ascii=False) for r in rows))
 o = run(b)
 assert '訳せた文: 20' in o and '試しの訳' not in o and 'ひみつ' not in o, o          # 本物の用件のときは文を画面に出さない
-print('kaggle_env: 20 件 OK')
+print('kaggle_env: 37 件 OK')

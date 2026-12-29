@@ -1,1 +1,1 @@
-{"n": 3, "steps": ["stream", "stream-noout", "dry-image", "dry-net-qwen32", "dry-readx-16", "dry-readx-32", "dry-install-shm"]}
+{"n": 3, "steps": ["engine", "dry-sys", "dry-install-lazy", "dry-install", "dry-install-copy", "dry-readx-16", "dry-both-qwen32", "dry-install-busy-qwen32"]}

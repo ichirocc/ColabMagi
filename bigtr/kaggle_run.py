@@ -178,7 +178,7 @@ def stream(api, user, files=True, n=8, nap=5, poll=2.0, max_s=240):
     return r, {'push': p, 'log_tail': str(raw.get('log') or '')[-1500:]}
 
 
-STORE_KEYS = ('ok', 'why', 'gb', 'raw_gb', 'files', 'shards', 'zst', 'seconds', 'install_s', 'all_s', 'big', 'job')
+STORE_KEYS = ('ok', 'why', 'gb', 'raw_gb', 'files', 'shards', 'zst', 'seconds', 'install_s', 'all_s', 'big', 'job', 'libs', 'libs_gb', 'tar_gb')
 
 
 def engine(api, user, ref):

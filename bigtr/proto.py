@@ -21,9 +21,35 @@ def crc(text):
     return zlib.crc32(text.encode('utf-8')) & 0xffffffff
 
 
+class Sess:
+    """端末ごとの持ち物。ほかの端末からは見えない。端末が去ったら丸ごと消す。"""
+    def __init__(self):
+        self.history = []
+        self.sticky = {}
+        self.undelivered = {}
+        self.done = {}
+        self.glossary = []
+        self.qn = 0                   # この端末の、訳し終えていない文の数
+
+
+def _per_client(name):
+    return property(lambda self: getattr(self.cur, name),
+                    lambda self, v: setattr(self.cur, name, v))
+
+
 class Hub:
+    # 端末ごとに分けて持つもの（会話・言語の持ち越し・渡し終えていない訳・訳の控え・その場の用語集）
+    history = _per_client('history')
+    sticky = _per_client('sticky')
+    undelivered = _per_client('undelivered')
+    done = _per_client('done')
+    glossary = _per_client('glossary')
+
     def __init__(self, models, translate, boot, now=0.0, vram_gb=24, own=(), push=None,
                  carriers=('bridge',)):
+        self.sess = {}                # client -> Sess
+        self.cur = Sess()             # いま扱っている端末の持ち物
+        self.sess['a'] = self.cur
         self.models = models          # [{id, size_gb, caps, ...}]
         self.translate = translate
         self.boot = boot
@@ -43,7 +69,9 @@ class Hub:
         self.n = {'translate': 0, 'late': 0, 'error': 0, 'expired': 0}
         self.ms = []
         self.clients = {}
-        self.max_clients = 2
+        self.max_clients = 4
+        self.client_idle = 600        # この秒数だけ通信が無い端末は去ったとみなす
+        self.client = 'a'
         self.idle_min = 30
         self.max_min = 60
         self.started = now
@@ -112,11 +140,11 @@ class Hub:
         self.phase = 'stopped'
         self.model = None
         self.job = None
-        self.glossary, self.history = [], []
-        self.undelivered = {}
-        self.done = {}
-        self.pre, self.psum, self.sticky = {}, 0, {}
+        self.sess = {}
+        self.cur = Sess()
+        self.pre, self.psum = {}, 0
         self.inflight = {}
+        self.queue = 0
 
     def advance_job(self, ok=True, error=None):
         """試験や実物が、落とす・読み込むの 1 段を終えたときに呼ぶ。"""
@@ -157,14 +185,23 @@ class Hub:
         def key(q):
             waited = now - q.get('sent_at', now)
             return (0 if q.get('urgent') else 1, 0 if waited >= 10 else 1, len(q['text']))
-        return [q['id'] for q in sorted(self.inflight.values(), key=key)]
+        # 端末ごとに取る順を作り、端末を順番に回す（1 台が長い文を大量に送っても、ほかの台が待たされない）
+        per = {}
+        for k, q in sorted(self.inflight.items(), key=lambda kv: key(kv[1])):
+            per.setdefault(q.get('client'), []).append(k)
+        out = []
+        while any(per.values()):
+            row = [(key(self.inflight[v[0]]), c) for c, v in per.items() if v]
+            for _, c in sorted(row):
+                out.append(per[c].pop(0))
+        return out
 
     def eta_ms(self, b, now):
         if not self.rate:
             return None
         mine = (0 if b.get('urgent') else 1, 1, len(b['text']))
         ahead = sum(len(q['text']) for q in self.inflight.values()
-                    if q['id'] != b['id'] and
+                    if (q.get('client'), q['id']) != (self.client, b['id']) and
                     (0 if q.get('urgent') else 1, 0 if now - q.get('sent_at', now) >= 10 else 1,
                      len(q['text'])) <= mine)
         return int((ahead + len(b['text'])) / self.rate * 1000)
@@ -175,11 +212,16 @@ class Hub:
         self.rate = r if not self.rate else 0.7 * self.rate + 0.3 * r
 
     def finish(self, id_, now):
-        """裏の訳す係が 1 文を訳し終えたときに呼ぶ（できた順でよい）。"""
+        """裏の訳す係が 1 文を訳し終えたときに呼ぶ（できた順でよい）。id_ は order() の返す鍵。"""
+        if not isinstance(id_, tuple):
+            id_ = (self.client, id_)
         q = self.inflight.pop(id_, None)
         if q is None:
             return None
         self.queue -= 1
+        self.client = q.pop('client')
+        self.cur = self.sess.setdefault(self.client, Sess())
+        self.cur.qn -= 1
         saved, self.queue = self.queue, 0          # 受け付け済みの文は流れの加減で断らない
         q.pop('ttl_ms', None)
         in_at = q.pop('in_at', now)
@@ -195,7 +237,7 @@ class Hub:
             res['qms'] = int((now - in_at) * 1000)
         if self.push:
             try:
-                if self.push({'type': 'result', 'result': res}):
+                if self.push({'type': 'result', 'client': self.client, 'result': res}):
                     pass                 # 押し出せても、受け取りの知らせ（ack）が来るまでは控えを持つ
             except Exception:
                 self.push = None         # 下りの道が切れたら、取りに来る形へ戻る
@@ -235,7 +277,7 @@ class Hub:
                 return self._err('bad_request')
             outs = []
             for f in body.get('frames', []):
-                r = self._one(f.get('path'), dict(f.get('body') or {}, v=V), now, client)
+                r = dict(self._one(f.get('path'), dict(f.get('body') or {}, v=V), now, client))
                 if not (f.get('noreply') and 'error' not in r):
                     outs.append(r)       # 返事の要らない用件（印・受け取りの知らせ・預け）は返りを省く
             for r in outs:               # まとめ送りの中の返りは、版と起動の番号をくり返さない
@@ -245,7 +287,7 @@ class Hub:
                 res['st'] = self._st(now)
                 self.last_st[client] = res['st']
             return res
-        res = self._one(path, body, now, client)
+        res = dict(self._one(path, body, now, client))   # 控えに状態が混ざらないよう、写しに相乗りさせる
         if self.phase != 'stopped' and path != '/health':
             st = self._st(now)
             if st != self.last_st.get(client) or (isinstance(body, dict) and body.get('st')):
@@ -261,11 +303,17 @@ class Hub:
             return self._err('bad_request')
         if self.phase == 'stopped':
             return self._err('not_ready', phase='stopped')
-        for c in [c for c, seen in self.clients.items() if now - seen > 120]:
-            del self.clients[c]
+        for c in [c for c, seen in self.clients.items() if now - seen > self.client_idle]:
+            del self.clients[c]          # 去った端末: 数から外し、その端末の会話・訳の控えも消す
+            self.sess.pop(c, None)
+            for i in [i for i, q in self.inflight.items() if q.get('client') == c]:
+                del self.inflight[i]
+                self.queue -= 1
         if client not in self.clients and len(self.clients) >= self.max_clients:
             return self._err('too_many')
         self.clients[client] = now
+        self.cur = self.sess.setdefault(client, Sess())
+        self.client = client
         if path == '/health':
             return self.health(now)
         if path == '/hello':
@@ -309,21 +357,24 @@ class Hub:
         if 'ttl_ms' in b and 'sent_at' in b and (now - b['sent_at']) * 1000 > b['ttl_ms']:
             self.n['expired'] += 1
             return self._err('expired', id=b['id'])
-        if self.queue >= self.window and not b.get('urgent') and len(text) > self.free_chars:
+        if max(self.queue, self.cur.qn) >= self.window and not b.get('urgent') and len(text) > self.free_chars \
+                or self.cur.qn >= self.window * 2:
             return self._err('busy', id=b['id'], retry_after_ms=1500)
         if b.get('async'):
             # 先頭詰まりを避ける形: 受け口はすぐ返し、訳は裏で進める。結果は pending で取る。
             if 'seq' not in b:
                 return self._err('bad_request', missing='seq', id=b['id'])
             eta = self.eta_ms(b, now)
-            if b['id'] not in self.inflight:
+            key = (self.client, b['id'])
+            if key not in self.inflight:
                 if eta is not None and 'deadline_ms' in b and eta > b['deadline_ms']:
                     # 間に合わないと分かっている文は預からない（溜めて遅らせない）。アプリはすぐ端末内で訳す
                     self.n['declined'] = self.n.get('declined', 0) + 1
                     return self._ok(id=b['id'], seq=b['seq'], state='declined', eta_ms=eta)
-                q = dict(b); del q['async']; q['in_at'] = now
-                self.inflight[b['id']] = q
+                q = dict(b); del q['async']; q['in_at'] = now; q['client'] = self.client
+                self.inflight[key] = q
                 self.queue += 1
+                self.cur.qn += 1
             self.last_use = now
             res = self._ok(id=b['id'], seq=b['seq'], state='accepted')
             if eta is not None:

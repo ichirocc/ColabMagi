@@ -85,7 +85,7 @@ class Middle:
             if hub.phase != 'ready':
                 return
             ids = hub.order(self.clock())[:self.max_batch]
-            reqs = [dict(hub.inflight[i]) for i in ids]
+            reqs = [dict(hub.inflight[i], key=i) for i in ids]
         if not reqs:
             return
         t0 = self.clock()
@@ -94,9 +94,9 @@ class Middle:
         with self.lock:
             hub.note_speed(sum(len(q['text']) for q in reqs), dt)
             for q, out in zip(reqs, outs):
-                if q['id'] in hub.inflight:   # 途中で止められた・取りやめられた文は捨てる
+                if q['key'] in hub.inflight:  # 途中で止められた・端末が去った文は捨てる
                     self.cache[(q['src'], q['tgt'], q['text'])] = out
-                    hub.finish(q['id'], self.clock())
+                    hub.finish(q['key'], self.clock())
             self.cache.clear()
         self.wake.set()
 

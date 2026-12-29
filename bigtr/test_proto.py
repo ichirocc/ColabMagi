@@ -72,10 +72,12 @@ def 同じ番号は一度だけ():
     h = hub()
     a = cmd(h, 'prepare', {'model': 'plamo31'}, by='user', req='x')
     b = cmd(h, 'prepare', {'model': 'plamo31'}, by='user', req='x')
+    a.pop('st', None); b.pop('st', None)
     assert a == b and h.jobs == 1
     ready2 = hub(); ready(ready2)
     n = len(calls)
     r1 = tr(ready2, 'u1'); r2 = tr(ready2, 'u1')
+    r1.pop('st', None); r2.pop('st', None)
     assert r1 == r2 and len(calls) == n + 1
 
 @t
@@ -220,11 +222,12 @@ def 取りやめ():
     assert cmd(h, 'cancel')['state'] == 'nothing'
 
 @t
-def 三台目は断る():
+def 五台目は断る():
     h = ready(hub())
-    assert cmd(h, 'ping', client='b')['ok']
-    assert cmd(h, 'ping', client='c')['error'] == 'too_many'
-    assert cmd(h, 'ping', client='c', now=200)['ok']
+    for c in 'bcd':
+        assert cmd(h, 'ping', client=c)['ok']
+    assert cmd(h, 'ping', client='e')['error'] == 'too_many'
+    assert cmd(h, 'ping', client='e', now=700)['ok']
 
 @t
 def 知らない項目と古い版():
@@ -380,6 +383,9 @@ def 返事の要らない用件と混み始めの印():
     assert tr(h, 'u2')['st']['slow'] is True
     assert 'st' not in tr(h, 'u3')                 # 変わっていない状態はくり返さない
 
+def order(h, now):
+    return [k[1] for k in h.order(now)]
+
 def atr(h, i, seq, text, now=0, **more):
     return tr(h, i, text=text, now=now, seq=seq, **dict(more, **{'async': True}))
 
@@ -390,13 +396,13 @@ def 先頭詰まりを避ける():
     assert atr(h, 'u1', 1, long_)['state'] == 'accepted'       # 受け口はすぐ返る
     assert atr(h, 'u2', 2, 'はい', now=1)['state'] == 'accepted'
     assert atr(h, 'u3', 3, '転倒です', now=1)['state'] == 'accepted'
-    assert h.order(2) == ['u2', 'u3', 'u1']                     # 短い文が先
+    assert order(h, 2) == ['u2', 'u3', 'u1']                     # 短い文が先
     # 長い文が訳している最中でも、様子・合図・印は待たされない
     assert h.handle('/health', {'v': 1}, 2)['ready'] and cmd(h, 'ping', now=2)['ok']
     assert cmd(h, 'pending', now=2)['results'] == []
     h.finish('u2', 3); h.finish('u3', 4)
     r = cmd(h, 'pending', now=4)['results']                     # 後から来た短い文を先に受け取れる
-    assert [x['id'] for x in r] == ['u2', 'u3'] and 'u1' in h.inflight
+    assert [x['id'] for x in r] == ['u2', 'u3'] and ('a', 'u1') in h.inflight
     h.finish('u1', 9)
     r = cmd(h, 'pending', {'got': [2, 3]}, now=9)['results']   # 受け取った番号だけ知らせる（抜けた 1 は残る）
     assert [x['id'] for x in r] == ['u1']
@@ -407,9 +413,9 @@ def 長く待った文は繰り上がる():
     h = ready(hub())
     atr(h, 'u1', 1, 'ながい申し送り' * 20, now=0, sent_at=0)
     atr(h, 'u2', 2, 'はい', now=11, sent_at=11)
-    assert h.order(11) == ['u1', 'u2']
+    assert order(h, 11) == ['u1', 'u2']
     atr(h, 'u3', 3, 'そこそこの長さの文です', now=11, sent_at=11, urgent=True)
-    assert h.order(11)[0] == 'u3'
+    assert order(h, 11)[0] == 'u3'
 
 @t
 def 訳している最中でも止められる():
@@ -447,7 +453,7 @@ def 間に合わない文は預からない():
     r = atr(h, 'u1', 1, 'あ' * 40, deadline_ms=8000)
     assert r['state'] == 'accepted' and r['eta_ms'] == 4000
     r = atr(h, 'u2', 2, 'い' * 60, deadline_ms=8000)   # 前の 40 字のあと 60 字 → 10 秒かかる
-    assert r['state'] == 'declined' and r['eta_ms'] == 10000 and 'u2' not in h.inflight
+    assert r['state'] == 'declined' and r['eta_ms'] == 10000 and ('a', 'u2') not in h.inflight
     r = atr(h, 'u3', 3, 'はい', deadline_ms=8000)      # 短い文は前に入れるので間に合う
     assert r['state'] == 'accepted' and r['eta_ms'] == 200
     assert h.queue == 2
@@ -487,6 +493,66 @@ def 運び方が替わっても同じ会話が続く():
     tr(h, 'u1', seq=1)                                 # 橋で送る
     r = h.handle('/x', {'v': 1, 'frames': [{'path': '/translate', 'body': {'id': 'u2', 'text': 'b', 'seq': 2, 'ack': [1]}}]}, 1)
     assert r['replies'][0]['text'] == '[ja>ne]b' and 'history' in r['replies'][0]['used']   # 別の道でも続き
+
+def ctr(h, c, i, text='こんにちは', now=0, **more):
+    b = {'v': 1, 'id': i, 'src': 'ja', 'tgt': 'ne', 'text': text}; b.update(more)
+    return h.handle('/translate', b, now, c)
+
+@t
+def 端末ごとに会話が混ざらない():
+    h = ready(hub())
+    ctr(h, 'p1', 'u1', seq=1); ctr(h, 'p2', 'u1', seq=1, src='vi', tgt='ja', text='xin chào')
+    assert [x['id'] for x in h.sess['p1'].history] == ['u1'] and h.sess['p1'].history[0]['src'] == 'ja'
+    assert h.sess['p2'].history[0]['src'] == 'vi'
+    # 同じ id・同じ seq を別の端末が使ってもぶつからない
+    assert ctr(h, 'p1', 'u1')['text'].startswith('[ja>ne]') and ctr(h, 'p2', 'u1', src='vi', tgt='ja')['text'].startswith('[vi>ja]')
+    # 言語の持ち越しも端末ごと
+    assert ctr(h, 'p1', 'u2', text=None or 'a', **{})['text'] and h.handle('/translate', {'v': 1, 'id': 'u3', 'text': 'b'}, 0, 'p2')['text'] == '[vi>ja]b'
+    # ほかの端末の訳は受け取れない
+    r = h.handle('/cmd', {'v': 1, 'req': 'q1', 'cmd': 'pending'}, 0, 'p2')
+    assert [x['id'] for x in r['results']] == ['u1'] and r['results'][0]['text'].startswith('[vi>ja]')
+    assert 'st' not in r['results'][0]               # 控えた訳に古い状態が混ざらない
+    # 新しい会話にしても、ほかの端末の会話は消えない
+    ctr(h, 'p1', 'u9', new_talk=True)
+    assert len(h.sess['p2'].history) == 2
+
+@t
+def 端末の間で公平に訳す():
+    h = ready(hub())
+    for i in range(3):
+        h.handle('/translate', {'v': 1, 'id': 'L%d' % i, 'seq': i + 1, 'src': 'ja', 'tgt': 'ne', 'text': 'な' * 50, 'async': True}, 0, 'p1')
+    h.handle('/translate', {'v': 1, 'id': 'M', 'seq': 1, 'src': 'ja', 'tgt': 'ne', 'text': 'な' * 55, 'async': True}, 0, 'p2')
+    o = h.order(0)
+    assert o.index(('p2', 'M')) == 1, o                 # 1 台が先に 3 文送っていても、もう 1 台の文は 2 番目
+    got = []
+    h.push = lambda m: got.append((m['client'], m['result']['id'])) or True
+    for k in o: h.finish(k, 1)
+    assert ('p2', 'M') in got and h.queue == 0 and h.sess['p1'].qn == 0
+
+@t
+def 一台が送りすぎても他の台は断られない():
+    h = ready(hub())
+    for i in range(8):
+        r = h.handle('/translate', {'v': 1, 'id': 'L%d' % i, 'seq': i + 1, 'src': 'ja', 'tgt': 'ne', 'text': 'な' * 70, 'async': True}, 0, 'p1')
+    assert r['error'] == 'busy'
+    r = h.handle('/translate', {'v': 1, 'id': 'x', 'seq': 1, 'src': 'ja', 'tgt': 'ne', 'text': 'はい', 'async': True}, 0, 'p2')
+    assert r['state'] == 'accepted'
+
+@t
+def 去った端末の持ち物は消える():
+    h = ready(hub())
+    ctr(h, 'p1', 'u1', seq=1, text='秘密の文')
+    h.handle('/translate', {'v': 1, 'id': 'u2', 'seq': 2, 'src': 'ja', 'tgt': 'ne', 'text': 'x', 'async': True}, 0, 'p1')
+    cmd(h, 'ping', client='p2', now=590); cmd(h, 'ping', client='p2', now=700)
+    assert 'p1' not in h.sess and h.inflight == {} and h.queue == 0 and h.phase == 'ready'
+
+@t
+def 止めるのはどの端末からでも全部に効く():
+    h = ready(hub())
+    ctr(h, 'p1', 'u1', seq=1); ctr(h, 'p2', 'u1', seq=1)
+    r = h.handle('/cmd', {'v': 1, 'req': 's', 'cmd': 'stop', 'by': 'user'}, 1, 'p2')
+    assert r['bye'] and [x['id'] for x in r['results']] == ['u1'] and h.sess == {}
+    assert ctr(h, 'p1', 'u2', now=2)['error'] == 'not_ready'
 
 bad = 0
 for f in T:

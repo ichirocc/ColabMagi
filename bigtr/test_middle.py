@@ -127,6 +127,22 @@ def たくさんの受け口が同時に来ても壊れない():
     assert m.hub.queue == 0 and m.hub.inflight == {}
     m.close()
 
+@t
+def 複数の端末から同時に来ても混ざらない():
+    m = Middle(MODELS, Fake(), 'b1', max_batch=8); up(m); m.hub.window = 1000; m.hub.max_clients = 5
+    def go(c):
+        for i in range(25):
+            m.handle('/translate', {'v': 1, 'id': 'u%d' % i, 'seq': i + 1, 'src': 'ja', 'tgt': 'ne',
+                                    'text': c * (1 + i % 7), 'async': True}, client=c)
+    th = [threading.Thread(target=go, args=(c,)) for c in 'ABCD']
+    [x.start() for x in th]; [x.join() for x in th]
+    assert wait(lambda: all(len(m.hub.sess[c].undelivered) == 25 for c in 'ABCD'), 10)
+    for c in 'ABCD':                                   # 各端末の訳は、その端末の文だけ
+        r = m.handle('/cmd', {'v': 1, 'req': 'p' + c, 'cmd': 'pending'}, client=c)['results']
+        assert len(r) == 25 and all(set(x['text'][7:]) == {c} for x in r), c
+    assert m.hub.queue == 0 and m.hub.inflight == {}
+    m.close()
+
 bad = 0
 for f in T:
     try:

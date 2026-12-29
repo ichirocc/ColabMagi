@@ -39,7 +39,7 @@ def busy(sec: float) -> float:
 def check() -> dict:
     mem = {ln.split(':')[0]: round(int(ln.split()[1]) / 2 ** 20, 1) for ln in open('/proc/meminfo') if ln.startswith(('MemTotal', 'MemAvailable'))}
     model = next((ln.split(':')[1].strip() for ln in open('/proc/cpuinfo') if ln.startswith('model name')), '')
-    return {'train': alive(PID), 'cpus': os.cpu_count(), 'model': model, 'busy': busy(5), **mem, 'disk_gb': shutil.disk_usage('/content').free >> 30,
+    return {'train': alive(PID), 'cpus': os.cpu_count(), 'model': model, 'busy': busy(5), **mem, 'disk_gb': shutil.disk_usage('/').free >> 30,
             'uv': shutil.which('uv'), 'ffmpeg': shutil.which('ffmpeg'), 'log': read(LOG, 1500)}
 
 

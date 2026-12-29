@@ -1,0 +1,102 @@
+# Kaggle の CPU のノートブック（非公開・時間の枠なし）で、各担当の仕事を回す。GPU の枠は使わない。
+# 起動: cpu/RUN.json を push（jobs = 仕事の一覧、only = そのうち動かす名前、action = run / collect。collect は終わった出力を取り直すだけ）
+# 入力の文は公開の場所に置かない: 実行ごとに鍵を作り、公開鍵を成果物 inbox-key-<名前> に出す。
+#   頼んだ側がそれで暗号化して cpu/in/<実行ID>.<名前>.bin をこの枝に push すると、続きが動く（秘密鍵はこの実行の中だけ）。
+# 出力は受け取る担当の公開鍵で暗号化して成果物 cpu-out-<名前> に置く。ログには status.json（終了コード・分・ファイル名）だけ。
+name: Kaggle の CPU で仕事を回す
+on:
+  push:
+    branches: ['claude/project-thread-0opwwx']
+    paths: ['cpu/RUN.json']
+permissions:
+  contents: read
+concurrency:
+  group: kaggle-cpu-${{ github.sha }}
+  cancel-in-progress: false
+env:
+  KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+  KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: m
+        run: echo "matrix=$(python cpu/kernel.py names)" >> "$GITHUB_OUTPUT"
+  run:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    name: ${{ matrix.name }}
+    env:
+      NAME: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -q -U kaggle six cryptography
+      - id: a
+        run: |
+          echo "action=$(python cpu/kernel.py action)" >> "$GITHUB_OUTPUT"
+          echo "need=$(python cpu/kernel.py need "$NAME")" >> "$GITHUB_OUTPUT"
+      - name: 入力を受け取る鍵を作る
+        if: steps.a.outputs.action == 'run' && steps.a.outputs.need == '1'
+        run: |
+          mkdir -p "$RUNNER_TEMP/pub"
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$RUNNER_TEMP/in.key" 2>/dev/null
+          openssl pkey -in "$RUNNER_TEMP/in.key" -pubout -out "$RUNNER_TEMP/pub/in.pub.pem"
+      - if: steps.a.outputs.action == 'run' && steps.a.outputs.need == '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: inbox-key-${{ matrix.name }}
+          path: ${{ runner.temp }}/pub/in.pub.pem
+          retention-days: 1
+      - name: 暗号化した入力を待つ（cpu/in/<実行ID>.<名前>.bin）
+        if: steps.a.outputs.action == 'run' && steps.a.outputs.need == '1'
+        run: |
+          F="cpu/in/${{ github.run_id }}.$NAME.bin"
+          for i in $(seq 120); do
+            if git fetch -q --depth 1 origin "$GITHUB_REF_NAME" 2>/dev/null && git cat-file -e "FETCH_HEAD:$F" 2>/dev/null; then
+              git show "FETCH_HEAD:$F" > "$RUNNER_TEMP/in.bin"; break
+            fi
+            sleep 15
+          done
+          [ -s "$RUNNER_TEMP/in.bin" ] || { echo '入力が届きませんでした（30 分）'; exit 1; }
+          mkdir -p "$RUNNER_TEMP/in"
+          python tools/drop_decrypt.py "$RUNNER_TEMP/in.bin" "$RUNNER_TEMP/in.key" "$RUNNER_TEMP/in" > /dev/null
+          rm -f "$RUNNER_TEMP/in.key"
+          ls "$RUNNER_TEMP/in" | wc -l
+      - name: 動かす
+        if: steps.a.outputs.action == 'run'
+        run: |
+          python cpu/kernel.py build "$NAME" "$RUNNER_TEMP/k" "$RUNNER_TEMP/in"
+          kaggle kernels push -p "$RUNNER_TEMP/k"
+          rm -rf "$RUNNER_TEMP/k" "$RUNNER_TEMP/in"
+          sleep 20; kaggle kernels status "$KAGGLE_USERNAME/magi-cpu-$NAME"
+      - name: 終わるのを待つ
+        run: |
+          for i in $(seq 325); do
+            S=$(kaggle kernels status "$KAGGLE_USERNAME/magi-cpu-$NAME" 2>&1 || true)
+            if echo "$S" | grep -qiE 'complete|error|cancel'; then echo "$S"; exit 0; fi
+            sleep 60
+          done
+          echo "まだ動いています（あとで action collect で取り直す）: $S"; exit 1
+      - name: 出力を取る（平文は status.json だけ）
+        run: |
+          mkdir -p /tmp/o /tmp/up
+          kaggle kernels output "$KAGGLE_USERNAME/magi-cpu-$NAME" -p /tmp/o > /dev/null 2>&1 || true
+          [ -f /tmp/o/status.json ] || { echo '出力がありません（ノートブックが途中で落ちました）'; exit 1; }
+          cat /tmp/o/status.json; echo
+          cp /tmp/o/status.json /tmp/o/out.bin /tmp/up/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cpu-out-${{ matrix.name }}
+          path: /tmp/up
+          retention-days: 7
+      - run: python -c "import json, sys; sys.exit(0 if json.load(open('/tmp/o/status.json'))['exit'] == 0 else 1)"

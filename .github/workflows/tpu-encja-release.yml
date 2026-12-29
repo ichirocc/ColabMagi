@@ -70,7 +70,7 @@ jobs:
           N=$(python -c "import json;r=json.load(open('tools/tpu_encja_release.json'));print(r.get('tag', r['n']))")
           gh release view parakeet-ja-v5-tpu-enc10-1 -R "$GITHUB_REPOSITORY" --json body -q .body > /tmp/src.md || true
           {
-            echo 'The Japanese speech encoder of parakeet-ja v5 (the weights already published here), one 10-second signature, compiled for the Google Tensor G5 TPU. Used only by MagiTranslator'"'"'s trial screen that measures it on a phone; the app'"'"'s hearing is not changed. Licence: CC BY 4.0, as the file it was compiled from.'
+            echo 'The Japanese speech encoder of parakeet-ja v5 (the weights already published here), one 10-second signature, compiled for the Google Tensor G5 TPU. Used by MagiTranslator'"'"'s trial screen; the app'"'"'s default hearing is not changed. Licence: CC BY 4.0, as the file it was compiled from.'
             echo
             echo 'Check inputs and outputs: 8 clips of FLEURS ja_jp dev (Google, CC BY 4.0) as mel features and mask, and the output of the same weights on a CPU.'
             echo

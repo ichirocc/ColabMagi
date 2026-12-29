@@ -25,6 +25,40 @@
    "vllm": {
     "trust_remote_code": true,
     "dtype": "bfloat16"
+   },
+   "gguf": {
+    "repo": "pfnet/plamo-3-translate-31b-GGUF",
+    "file": "plamo-3-translate-31b-Q4_K_M.gguf",
+    "rev": "6e56ce3dca54c85d05abdadee5fb5471809ebd72",
+    "size_gb": 19.5
+   }
+  },
+  {
+   "id": "plamo8",
+   "name": "PLaMo 3 Translate 8B",
+   "repo": "pfnet/plamo-3-translate-8b",
+   "released": "2026-11",
+   "size_gb": 5.3,
+   "license": "PLaMo Community License（個人・非営利は無料）",
+   "langs": [
+    "ja",
+    "ne",
+    "vi"
+   ],
+   "machines": [
+    "T4",
+    "CPU"
+   ],
+   "score": null,
+   "measured": null,
+   "selected": false,
+   "note": "31B の小さい版。CPU でも測れる",
+   "prompt": "plamo",
+   "gguf": {
+    "repo": "pfnet/plamo-3-translate-8b-GGUF",
+    "file": "plamo-3-translate-8b-Q4_K_M.gguf",
+    "rev": "ac627e5679d01c716bddea731fa310a1b57f1d43",
+    "size_gb": 5.3
    }
   },
   {

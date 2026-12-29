@@ -1,11 +1,128 @@
 {
  "updated": "2026-12-29",
- "note": "Colab で訳すモードの候補。score は本番（アプリの規則つき）と同じ文で比べた数で、null は未測定。訳文は載せない。",
+ "note": "Colab で訳すモードの候補。score は本番（アプリの規則つき）と同じ文で比べた数で、null は未測定。訳文は載せない。 prompt = plamo（PFML3）/ tgemma（<<<source>>> の形）/ chat（モデル自身のチャットの形に、TranslateGemma と同じ指示文）。新しいモデルはこの一覧に 1 行足せば測れる（vLLM が読めて、GPU に載る大きさのもの）。",
  "models": [
-  {"id": "plamo31", "name": "PLaMo 3 Translate 31B", "repo": "pfnet/plamo-3-translate-31b-W4A16", "released": "2026-11", "size_gb": 17.2, "license": "PLaMo Community License（個人・非営利は無料）", "langs": ["ja", "ne", "vi"], "machines": ["L4"], "score": null, "measured": null, "selected": false, "note": "PFN の翻訳専用。前の会話と用語集の入力あり"},
-  {"id": "tg27", "name": "TranslateGemma 27B", "repo": "upshift/infomaniak-translategemma-27b-it-W4A16", "released": "2026-01", "size_gb": 16.9, "license": "Gemma", "langs": ["ja", "ne", "vi"], "machines": ["L4"], "score": null, "measured": null, "selected": false, "note": "Google の翻訳専用。ネパール語は公式の測定なし。4 ビット版は第三者の変換"},
-  {"id": "tg12", "name": "TranslateGemma 12B", "repo": "upshift/infomaniak-translategemma-12b-it-W4A16", "released": "2026-01", "size_gb": 8.4, "license": "Gemma", "langs": ["ja", "ne", "vi"], "machines": ["T4", "L4"], "score": null, "measured": null, "selected": false, "note": "T4 に載る大きさ"},
-  {"id": "hymt3", "name": "Hy-MT3 30B-A3B", "repo": "tencent/Hy-MT3-30B-A3B", "released": "2026-11", "size_gb": 60.1, "license": "Apache 2.0", "langs": ["ja", "ne", "vi"], "machines": ["L4（4 ビット版で）"], "score": null, "measured": null, "selected": false, "note": "Tencent の翻訳専用、102 言語"},
-  {"id": "qwen32", "name": "Qwen3 32B", "repo": "Qwen/Qwen3-32B-AWQ", "released": "2025", "size_gb": 19.3, "license": "Apache 2.0", "langs": ["ja", "ne", "vi"], "machines": ["L4"], "score": null, "measured": null, "selected": false, "note": "汎用モデル"}
+  {
+   "id": "plamo31",
+   "name": "PLaMo 3 Translate 31B",
+   "repo": "pfnet/plamo-3-translate-31b-W4A16",
+   "released": "2026-11",
+   "size_gb": 17.2,
+   "license": "PLaMo Community License（個人・非営利は無料）",
+   "langs": [
+    "ja",
+    "ne",
+    "vi"
+   ],
+   "machines": [
+    "L4"
+   ],
+   "score": null,
+   "measured": null,
+   "selected": false,
+   "note": "PFN の翻訳専用。前の会話と用語集の入力あり",
+   "prompt": "plamo",
+   "vllm": {
+    "trust_remote_code": true,
+    "dtype": "bfloat16"
+   }
+  },
+  {
+   "id": "tg27",
+   "name": "TranslateGemma 27B",
+   "repo": "upshift/infomaniak-translategemma-27b-it-W4A16",
+   "released": "2026-01",
+   "size_gb": 16.9,
+   "license": "Gemma",
+   "langs": [
+    "ja",
+    "ne",
+    "vi"
+   ],
+   "machines": [
+    "L4"
+   ],
+   "score": null,
+   "measured": null,
+   "selected": false,
+   "note": "Google の翻訳専用。ネパール語は公式の測定なし。4 ビット版は第三者の変換",
+   "prompt": "tgemma",
+   "vllm": {
+    "limit_mm_per_prompt": {
+     "image": 0
+    }
+   }
+  },
+  {
+   "id": "tg12",
+   "name": "TranslateGemma 12B",
+   "repo": "upshift/infomaniak-translategemma-12b-it-W4A16",
+   "released": "2026-01",
+   "size_gb": 8.4,
+   "license": "Gemma",
+   "langs": [
+    "ja",
+    "ne",
+    "vi"
+   ],
+   "machines": [
+    "T4",
+    "L4"
+   ],
+   "score": null,
+   "measured": null,
+   "selected": false,
+   "note": "T4 に載る大きさ",
+   "prompt": "tgemma",
+   "vllm": {
+    "limit_mm_per_prompt": {
+     "image": 0
+    }
+   }
+  },
+  {
+   "id": "hymt3",
+   "name": "Hy-MT3 30B-A3B",
+   "repo": "tencent/Hy-MT3-30B-A3B",
+   "released": "2026-11",
+   "size_gb": 60.1,
+   "license": "Apache 2.0",
+   "langs": [
+    "ja",
+    "ne",
+    "vi"
+   ],
+   "machines": [
+    "L4（4 ビット版で）"
+   ],
+   "score": null,
+   "measured": null,
+   "selected": false,
+   "note": "Tencent の翻訳専用、102 言語。まだ 4 ビット版の置き場を決めていない（60 GB のままでは L4 に載らない）",
+   "prompt": "chat",
+   "vllm": {}
+  },
+  {
+   "id": "qwen32",
+   "name": "Qwen3 32B",
+   "repo": "Qwen/Qwen3-32B-AWQ",
+   "released": "2025",
+   "size_gb": 19.3,
+   "license": "Apache 2.0",
+   "langs": [
+    "ja",
+    "ne",
+    "vi"
+   ],
+   "machines": [
+    "L4"
+   ],
+   "score": null,
+   "measured": null,
+   "selected": false,
+   "note": "汎用モデル",
+   "prompt": "chat",
+   "vllm": {}
+  }
  ]
 }

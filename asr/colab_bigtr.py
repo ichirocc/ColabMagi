@@ -24,16 +24,12 @@ WORK = '/content/bigtr'
 SAVED = '/content/asr_saved'   # asr/colab_cell.py が見る「保存した」印
 NE_DIGITS = str.maketrans('०१२३४५६७८९', '0123456789')   # アプリの NeNumberNormalizer と同じく、ネパール語の数字は算用数字で書く
 
-MODELS = {
-    # 名前: (Hugging Face の置き場（ログイン不要）, vLLM に渡す設定)
-    # 4 ビット済み（GPTQ W4A16、17 GB）: 作者の測定で bf16 と chrF++ がほぼ同じ（62.39 対 62.51）。元は Infomaniak-AI/vllm-translategemma-27b-it
-    'tg27': ('upshift/infomaniak-translategemma-27b-it-W4A16', {'limit_mm_per_prompt': {'image': 0}}),
-    'qwen32': ('Qwen/Qwen3-32B-AWQ', {}),
-    # PFN の翻訳専用（2026-11、53 言語に ja・ne・vi を含む）。INT4 で 17.2 GB。作者は BF16 の活性で評価（--dtype bfloat16）。PLaMo Community License
-    'plamo31': ('pfnet/plamo-3-translate-31b-W4A16', {'trust_remote_code': True, 'dtype': 'bfloat16'}),
-    # T4（15 GB、bf16 なし）向け: 12B の 4 ビット（8.4 GB）。作者の測定で 27B とほぼ同じ（chrF++ 60.88 対 62.39）
-    'tg12': ('upshift/infomaniak-translategemma-12b-it-W4A16', {'limit_mm_per_prompt': {'image': 0}}),
-}
+def models() -> dict:
+    """bigtr/models.json の一覧（名前: 置き場・プロンプトの形・vLLM の設定）。新しいモデルは一覧に 1 行足せば測れる。"""
+    with open(f'{TOP}/bigtr/models.json', encoding='utf-8') as f:
+        return {m['id']: m for m in json.load(f)['models']}
+
+
 NAMES = {'ja': 'Japanese', 'ne': 'Nepali', 'vi': 'Vietnamese'}
 
 
@@ -57,7 +53,8 @@ def say(*a) -> None:
 def one(model: str, src: str, out: str, timing: str) -> int:
     """1 つのモデルで、自分の文を 1 文ずつ、判定の文をまとめて訳す。"""
     from huggingface_hub import snapshot_download
-    repo, extra = MODELS[model]
+    spec = models()[model]
+    repo, extra, style = spec['repo'], dict(spec.get('vllm') or {}), spec.get('prompt', 'chat')
     t = {'model': model, 'repo': repo}
     t0 = time.time()
     path = snapshot_download(repo, cache_dir=f'{WORK}/hf', allow_patterns=['*.json', '*.safetensors', '*.jinja', '*.model', '*.txt', 'tokenizer*'])
@@ -76,10 +73,10 @@ def one(model: str, src: str, out: str, timing: str) -> int:
     say(f'{model}: 読み込み {t["load_s"]} 秒')
     keep = lambda: json.dump(t, open(timing, 'w'))   # 時間切れでも、そこまでの秒数を残す
     keep()
-    plamo = model.startswith('plamo')
+    plamo = style == 'plamo'
     sp = SamplingParams(temperature=0, max_tokens=400, stop=['<|plamo:tag|>', '<|plamo:bos|>'] if plamo else None)
-    kw = {'chat_template_kwargs': {'enable_thinking': False}} if model.startswith('qwen') else {}
-    msg = lambda r: [{'role': 'user', 'content': prompt(r[1], r[2], r[3]) if model.startswith('qwen') else f'<<<source>>>{r[1]}<<<target>>>{r[2]}<<<text>>>{r[3]}'}]
+    kw = {'chat_template_kwargs': {'enable_thinking': False}} if style == 'chat' else {}   # 考える型のモデルでも考えさせない（訳だけ）
+    msg = lambda r: [{'role': 'user', 'content': prompt(r[1], r[2], r[3]) if style == 'chat' else f'<<<source>>>{r[1]}<<<target>>>{r[2]}<<<text>>>{r[3]}'}]
 
     def ask(rows: list) -> list:
         if plamo:   # README の PFML3 を手で書き、Completions と同じく先頭の印はトークナイザーに足させる

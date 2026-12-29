@@ -1,0 +1,289 @@
+"""取り決め v1・コマンド v1 の机上検証。python3 bigtr/test_proto.py"""
+import sys, os
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from proto import Hub, crc, CMDS
+
+MODELS = [{'id': 'plamo31', 'size_gb': 17.2, 'caps': ['glossary', 'history', 'style']},
+          {'id': 'tg27', 'size_gb': 16.9, 'caps': []},
+          {'id': 'hymt3', 'size_gb': 60.1, 'caps': []}]
+OWN = [('ja', 'ne', 'あ'), ('ja', 'vi', 'い')]
+calls = []
+
+
+def fake(src, tgt, text, extra):
+    calls.append((text, extra))
+    return '[%s>%s]%s' % (src, tgt, text)
+
+
+def hub(**kw):
+    del calls[:]
+    return Hub(MODELS, kw.pop('translate', fake), boot='b1', own=OWN, **kw)
+
+
+def cmd(h, name, args=None, by='app', req=None, now=0, client='a'):
+    cmd.n += 1
+    return h.handle('/cmd', {'v': 1, 'req': req or 'c-%d' % cmd.n, 'cmd': name,
+                             'args': args or {}, 'by': by}, now, client)
+cmd.n = 0
+
+
+def tr(h, i, text='こんにちは', now=0, **more):
+    b = {'v': 1, 'id': i, 'src': 'ja', 'tgt': 'ne', 'text': text}
+    b.update(more)
+    return h.handle('/translate', b, now)
+
+
+def ready(h, model='plamo31', now=0):
+    r = cmd(h, 'prepare', {'model': model}, by='user', now=now)
+    assert r['state'] == 'accepted', r
+    h.advance_job(); h.advance_job()
+    assert h.phase == 'ready', (h.phase, h.error)
+    return h
+
+T = []
+def t(f):
+    T.append(f); return f
+
+@t
+def 典型の流れ():
+    h = hub()
+    assert h.handle('/health', {'v': 1}, 0)['phase'] == 'idle'
+    assert tr(h, 'u1')['error'] == 'not_ready'
+    r = cmd(h, 'prepare', {'model': 'plamo31'}, by='user')
+    assert r['phase'] == 'download' and r['job']
+    assert h.handle('/health', {'v': 1}, 1)['ready'] is False
+    h.advance_job(); assert h.phase == 'load'
+    h.advance_job(); assert h.phase == 'ready'
+    r = tr(h, 'u1')
+    assert r['text'] == '[ja>ne]こんにちは' and r['model'] == 'plamo31' and r['boot'] == 'b1'
+    r = cmd(h, 'stop', by='user', now=60)
+    assert r['bye'] and h.phase == 'stopped'
+    assert tr(h, 'u2', now=61)['error'] == 'not_ready'
+
+@t
+def 本人が押したときだけ():
+    h = hub()
+    for c in ('prepare', 'switch', 'stop', 'fetch', 'rekey', 'forget', 'extend', 'set'):
+        assert cmd(h, c, {'model': 'plamo31'})['error'] == 'needs_user', c
+    assert h.phase == 'idle'
+
+@t
+def 同じ番号は一度だけ():
+    h = hub()
+    a = cmd(h, 'prepare', {'model': 'plamo31'}, by='user', req='x')
+    b = cmd(h, 'prepare', {'model': 'plamo31'}, by='user', req='x')
+    assert a == b and h.jobs == 1
+    ready2 = hub(); ready(ready2)
+    n = len(calls)
+    r1 = tr(ready2, 'u1'); r2 = tr(ready2, 'u1')
+    assert r1 == r2 and len(calls) == n + 1
+
+@t
+def 重い操作は一つ():
+    h = hub()
+    cmd(h, 'prepare', {'model': 'plamo31'}, by='user')
+    r = cmd(h, 'switch', {'model': 'tg27'}, by='user')
+    assert r['error'] == 'busy' and r['job'] == 'j-1'
+
+@t
+def 載らないモデル():
+    h = hub()
+    assert cmd(h, 'prepare', {'model': 'hymt3'}, by='user')['error'] == 'too_big'
+    m = {x['id']: x for x in cmd(h, 'models')['models']}
+    assert m['hymt3']['fits'] is False and m['plamo31']['fits'] is True
+
+@t
+def 自己点検に落ちたら準備完了にしない():
+    h = hub(translate=lambda s, t_, x, e: '')
+    cmd(h, 'prepare', {'model': 'plamo31'}, by='user')
+    h.advance_job(); h.advance_job()
+    assert h.phase == 'error' and h.error == 'selftest'
+    assert tr(h, 'u1')['error'] == 'not_ready'
+    assert cmd(h, 'prepare', {'model': 'tg27'}, by='user')['state'] == 'accepted'
+
+@t
+def 落とすのに失敗してもやり直せる():
+    h = hub()
+    cmd(h, 'prepare', {'model': 'plamo31'}, by='user')
+    h.advance_job(ok=False, error='download')
+    assert h.phase == 'error'
+    assert cmd(h, 'prepare', {'model': 'plamo31'}, by='user')['state'] == 'accepted'
+
+@t
+def 使わないと止まる():
+    h = ready(hub())
+    assert 'warn' not in h.handle('/health', {'v': 1}, 60)
+    assert h.handle('/health', {'v': 1}, 26 * 60)['warn'] == 'stop_soon'
+    cmd(h, 'ping', now=26 * 60)
+    assert 'warn' not in h.handle('/health', {'v': 1}, 27 * 60)
+    h.tick(57 * 60); assert h.phase == 'stopped'
+
+@t
+def 上限で止まり延長できる():
+    h = ready(hub())
+    for m in range(1, 56, 5):
+        cmd(h, 'ping', now=m * 60)
+    assert h.handle('/health', {'v': 1}, 56 * 60)['warn'] == 'stop_soon'
+    cmd(h, 'extend', {'min': 15}, by='user', now=56 * 60)
+    cmd(h, 'ping', now=61 * 60)
+    assert h.phase == 'ready'
+    h.tick(76 * 60); assert h.phase == 'stopped'
+
+@t
+def 様子を見るだけでは延びない():
+    h = ready(hub())
+    for m in range(1, 40):
+        h.handle('/health', {'v': 1}, m * 60); cmd(h, 'status', now=m * 60)
+    assert h.phase == 'stopped'
+
+@t
+def 用語集と前の会話():
+    h = ready(hub())
+    cmd(h, 'glossary', {'items': [['インスリン', 'X']]})
+    r = tr(h, 'u1')
+    assert 'glossary' in r['used'] and calls[-1][1]['glossary'] == [['インスリン', 'X']]
+    r = tr(h, 'u2')
+    assert 'history' in r['used']
+    assert cmd(h, 'reset')['cleared'] == 3
+    r = tr(h, 'u3')
+    assert r['used'] == []
+
+@t
+def 機能の無いモデルは使ったと言わない():
+    h = ready(hub(), 'tg27')
+    r = tr(h, 'u1', glossary=[['a', 'b']], options={'style': 'polite'})
+    assert r['used'] == [] and calls[-1][1]['glossary'] == []
+
+@t
+def 言い直し():
+    h = ready(hub())
+    tr(h, 'u1'); tr(h, 'u2', replaces='u1')
+    assert [x['id'] for x in h.history] == ['u2']
+
+@t
+def 電波が切れて戻る():
+    h = ready(hub())
+    tr(h, 'u1', seq=1); tr(h, 'u2', seq=2); tr(h, 'u3', seq=3)
+    r = cmd(h, 'pending', {'since': 1})
+    assert [x['id'] for x in r['results']] == ['u2', 'u3']
+    tr(h, 'u4', seq=4, ack=3)
+    assert sorted(h.undelivered) == [4]
+
+@t
+def 切れた文と古い文():
+    h = ready(hub())
+    assert tr(h, 'u1', sum=crc('こんにち'))['error'] == 'bad_sum'
+    assert tr(h, 'u1', sum=crc('こんにちは'))['text']
+    assert tr(h, 'u2', now=100, sent_at=10, ttl_ms=24000)['error'] == 'expired'
+    assert tr(h, 'u3', text='あ' * 2001)['error'] == 'too_long'
+    assert h.handle('/translate', {'v': 1, 'id': 'u4', 'src': 'ja', 'tgt': 'en', 'text': 'a'}, 0)['error'] == 'lang'
+
+@t
+def 混んだら急ぎだけ通す():
+    h = ready(hub()); h.queue = 4
+    r = tr(h, 'u1')
+    assert r['error'] == 'busy' and r['retry_after_ms']
+    assert tr(h, 'u2', urgent=True)['text']
+    assert h.handle('/health', {'v': 1}, 0)['window'] == 0
+
+@t
+def 止めるとき残りを返す():
+    h = ready(hub())
+    tr(h, 'u1', seq=1); tr(h, 'u2', seq=2)
+    r = cmd(h, 'stop', by='user')
+    assert [x['id'] for x in r['results']] == ['u1', 'u2'] and r['bye']
+
+@t
+def 切り替えと先に落とす():
+    h = ready(hub())
+    assert cmd(h, 'fetch', {'model': 'tg27'}, by='user')['state'] == 'accepted'
+    assert h.phase == 'ready' and tr(h, 'u1')['text']
+    h.advance_job()
+    assert 'tg27' in h.downloaded and h.phase == 'ready'
+    r = cmd(h, 'switch', {'model': 'tg27'}, by='user')
+    assert r['phase'] == 'load'
+    assert tr(h, 'u2')['error'] == 'not_ready'
+    h.advance_job()
+    assert h.phase == 'ready' and tr(h, 'u2')['model'] == 'tg27'
+
+@t
+def 使用中のモデルは消せない():
+    h = ready(hub())
+    assert cmd(h, 'forget', {'model': 'plamo31'}, by='user')['error'] == 'busy'
+
+@t
+def 取りやめ():
+    h = hub()
+    cmd(h, 'prepare', {'model': 'plamo31'}, by='user')
+    assert cmd(h, 'cancel', by='user')['state'] == 'cancelled' and h.phase == 'idle'
+    assert cmd(h, 'cancel')['state'] == 'nothing'
+
+@t
+def 三台目は断る():
+    h = ready(hub())
+    assert cmd(h, 'ping', client='b')['ok']
+    assert cmd(h, 'ping', client='c')['error'] == 'too_many'
+    assert cmd(h, 'ping', client='c', now=200)['ok']
+
+@t
+def 知らない項目と古い版():
+    h = ready(hub())
+    assert tr(h, 'u1', future_field=123, another={'x': 1})['text']
+    assert h.handle('/translate', {'v': 2, 'id': 'u', 'src': 'ja', 'tgt': 'ne', 'text': 'a'}, 0)['error'] == 'bad_request'
+    assert cmd(h, 'future_cmd')['error'] == 'unknown_cmd'
+    assert set(c['cmd'] for c in cmd(h, 'help')['cmds']) == set(CMDS)
+
+@t
+def 訳の確かめと印():
+    h = ready(hub())
+    tr(h, 'u1')
+    assert cmd(h, 'back', {'id': 'u1'})['text']
+    assert cmd(h, 'alt', {'id': 'u1'})['text']
+    cmd(h, 'mark', {'id': 'u1', 'kind': 'neg'})
+    assert cmd(h, 'stats')['marks'] == {'neg': 1}
+    assert cmd(h, 'back', {'id': 'nope'})['error'] == 'expired'
+
+@t
+def 文を残さない():
+    h = ready(hub())
+    tr(h, 'u1', text='秘密の文', seq=1)
+    assert '秘密の文' not in repr(h.history) and '秘密の文' not in repr(cmd(h, 'stats'))
+    cmd(h, 'stop', by='user')
+    assert '秘密の文' not in repr(h.undelivered) + repr(h.history) + repr(h.glossary)
+
+@t
+def 止まったあとに同じ文が残らない():
+    h = ready(hub())
+    tr(h, 'u1', text='秘密の文')
+    cmd(h, 'stop', by='user')
+    assert '秘密の文' not in repr(h.done), '止めても訳の控え(done)が残る'
+
+@t
+def 言い直しの前の訳が控えから消える():
+    h = ready(hub())
+    tr(h, 'u1', text='秘密の文', seq=1); tr(h, 'u2', seq=2, ack=2)
+    assert 'u1' not in h.done, '受け取り済みの訳を持ち続ける'
+
+@t
+def どの段階でも終了できる():
+    for step in range(3):
+        h = hub()
+        cmd(h, 'prepare', {'model': 'plamo31'}, by='user')
+        for _ in range(step):
+            h.advance_job()
+        r = cmd(h, 'stop', by='user')
+        assert r['bye'] and h.phase == 'stopped' and h.job is None and h.model is None, step
+    h = hub(); cmd(h, 'prepare', {'model': 'plamo31'}, by='user'); h.advance_job(ok=False, error='oom')
+    assert cmd(h, 'stop', by='user')['bye']
+    h = ready(hub()); tr(h, 'u1', seq=1)
+    assert cmd(h, 'stop', {'mode': 'now'}, by='user')['results'] == []
+    assert cmd(h, 'stop', by='user')['error'] == 'not_ready'
+
+bad = 0
+for f in T:
+    try:
+        f(); print('OK  ', f.__name__)
+    except AssertionError as e:
+        bad += 1; print('NG  ', f.__name__, '|', e)
+print('%d 件中 %d 件が NG' % (len(T), bad))
+sys.exit(1 if bad else 0)

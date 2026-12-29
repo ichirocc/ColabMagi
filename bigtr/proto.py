@@ -1,0 +1,392 @@
+"""Colab で訳すモード: 取り決め v1 とコマンド v1 の見本（運ぶ道に依らない芯）。
+
+Hub.handle(path, body, now) が JSON を受けて JSON を返す。HTTP でもページ内の橋でも同じ。
+モデルは translate(src, tgt, text, extra) の関数として渡す（試験では偽物）。
+文と訳は保存せず、ログにも出さない（件数だけ）。
+"""
+import zlib
+
+V = 1
+ERRORS = ('auth', 'not_ready', 'too_long', 'lang', 'busy', 'expired', 'bad_sum',
+          'needs_user', 'too_big', 'internal', 'bad_request', 'unknown_cmd', 'too_many')
+NEEDS_USER = ('prepare', 'switch', 'stop', 'fetch', 'rekey', 'forget', 'extend', 'set')
+HEAVY = ('prepare', 'switch', 'fetch')
+CMDS = ('status', 'models', 'prepare', 'switch', 'set', 'cancel', 'ping', 'stop', 'help',
+        'fetch', 'selftest', 'glossary', 'reset', 'stats', 'rekey', 'forget', 'pending',
+        'alt', 'mark', 'extend', 'clients', 'back', 'warm', 'term')
+LANGS = ('ja', 'ne', 'vi')
+
+
+def crc(text):
+    return zlib.crc32(text.encode('utf-8')) & 0xffffffff
+
+
+class Hub:
+    def __init__(self, models, translate, boot, now=0.0, vram_gb=24, own=()):
+        self.models = models          # [{id, size_gb, caps, ...}]
+        self.translate = translate
+        self.boot = boot
+        self.vram = vram_gb
+        self.own = list(own)          # selftest の文 [(src, tgt, text)]
+        self.phase = 'idle'           # idle / download / load / ready / error / stopping / stopped
+        self.model = None
+        self.job = None               # {id, cmd, model, phase, progress}
+        self.jobs = 0
+        self.downloaded = set()
+        self.seen_req = {}            # req -> 返り（同じ req は 1 回だけ動く）
+        self.done = {}                # id -> 返り（同じ id は 1 回だけ訳す）
+        self.undelivered = {}         # seq -> 返り（ack まで持つ）
+        self.glossary = []
+        self.history = []
+        self.marks = {}
+        self.n = {'translate': 0, 'late': 0, 'error': 0, 'expired': 0}
+        self.ms = []
+        self.clients = {}
+        self.max_clients = 2
+        self.idle_min = 30
+        self.max_min = 60
+        self.started = now
+        self.last_use = now
+        self.max_chars = 2000
+        self.window = 4
+        self.queue = 0
+        self.error = None
+
+    # ---- 共通 ----
+    def _err(self, code, **more):
+        assert code in ERRORS, code
+        self.n['error'] += 1
+        out = {'v': V, 'boot': self.boot, 'error': code}
+        out.update(more)
+        return out
+
+    def _ok(self, **more):
+        out = {'v': V, 'boot': self.boot}
+        out.update(more)
+        return out
+
+    def stop_at(self):
+        return self.started + self.max_min * 60
+
+    def idle_stop_at(self):
+        return self.last_use + self.idle_min * 60
+
+    def tick(self, now):
+        """時計を進める。自動停止と、動いている job の完了を見る。"""
+        if self.phase in ('stopped',):
+            return
+        if now >= self.stop_at() or now >= self.idle_stop_at():
+            self._stop()
+
+    def _stop(self):
+        self.phase = 'stopped'
+        self.model = None
+        self.job = None
+        self.glossary, self.history = [], []
+        self.undelivered = {}
+        self.done = {}
+
+    def advance_job(self, ok=True, error=None):
+        """試験や実物が、落とす・読み込むの 1 段を終えたときに呼ぶ。"""
+        j = self.job
+        if not j:
+            return
+        if not ok:
+            self.phase, self.error, self.job = 'error', error, None
+            return
+        if j['phase'] == 'download':
+            self.downloaded.add(j['model'])
+            if j['cmd'] == 'fetch':
+                self.phase, self.job = j['back_to'], None
+                return
+            j['phase'] = 'load'
+            self.phase = 'load'
+        elif j['phase'] == 'load':
+            self.model = j['model']
+            self.job = None
+            st = self._selftest()
+            if st['ok']:
+                self.phase, self.error = 'ready', None
+            else:
+                self.phase, self.error, self.model = 'error', 'selftest', None
+
+    def _selftest(self):
+        empty = bad = 0
+        for src, tgt, text in self.own:
+            out = self.translate(src, tgt, text, {})
+            if not out.strip():
+                empty += 1
+            if any(ch in out for ch in '०१२३४५६७८९') and tgt == 'ne':
+                bad += 1
+        return {'ok': empty == 0 and bad == 0, 'n': len(self.own), 'empty': empty, 'bad_digits': bad}
+
+    def _model(self, mid):
+        for m in self.models:
+            if m['id'] == mid:
+                return m
+        return None
+
+    def health(self, now):
+        m = self._model(self.model) if self.model else None
+        out = self._ok(ready=self.phase == 'ready', phase=self.phase,
+                       model={'id': self.model} if self.model else None,
+                       langs=list(LANGS), caps=list(m['caps']) if m else [],
+                       options_schema=list(m.get('options_schema', [])) if m else [],
+                       limits={'max_chars': self.max_chars, 'max_history': 6, 'max_glossary': 50},
+                       stop_at=self.stop_at(), idle_stop_at=self.idle_stop_at(),
+                       queue=self.queue, window=self.window - self.queue)
+        if self.job:
+            out['job'] = self.job['id']
+            out['progress'] = self.job.get('progress', 0)
+        if self.error:
+            out['error'] = self.error
+        if self.stop_at() - now <= 300 or self.idle_stop_at() - now <= 300:
+            out['warn'] = 'stop_soon'
+        return out
+
+    # ---- 入口 ----
+    def handle(self, path, body, now, client='a'):
+        self.tick(now)
+        if not isinstance(body, dict) or body.get('v') != V:
+            return self._err('bad_request')
+        if self.phase == 'stopped':
+            return self._err('not_ready', phase='stopped')
+        for c in [c for c, seen in self.clients.items() if now - seen > 120]:
+            del self.clients[c]
+        if client not in self.clients and len(self.clients) >= self.max_clients:
+            return self._err('too_many')
+        self.clients[client] = now
+        if path == '/health':
+            return self.health(now)
+        if path == '/hello':
+            return self._ok(use_v=V, cmds=list(CMDS),
+                            caps=self.health(now)['caps'])
+        if path == '/translate':
+            return self._translate(body, now)
+        if path == '/cmd':
+            return self._cmd(body, now)
+        return self._err('bad_request')
+
+    # ---- 訳す ----
+    def _translate(self, b, now):
+        for k in ('id', 'src', 'tgt', 'text'):
+            if k not in b:
+                return self._err('bad_request', missing=k)
+        if 'ack' in b:
+            for s in [s for s in self.undelivered if s <= b['ack']]:
+                self.done.pop(self.undelivered[s]['id'], None)
+                del self.undelivered[s]
+        if b['id'] in self.done:
+            return self.done[b['id']]
+        if self.phase != 'ready':
+            return self._err('not_ready', phase=self.phase, id=b['id'])
+        if b['src'] not in LANGS or b['tgt'] not in LANGS or b['src'] == b['tgt']:
+            return self._err('lang', id=b['id'])
+        text = b['text']
+        if len(text) > self.max_chars:
+            return self._err('too_long', id=b['id'])
+        if 'sum' in b and b['sum'] != crc(text):
+            return self._err('bad_sum', id=b['id'])
+        if 'ttl_ms' in b and 'sent_at' in b and (now - b['sent_at']) * 1000 > b['ttl_ms']:
+            self.n['expired'] += 1
+            return self._err('expired', id=b['id'])
+        if self.queue >= self.window and not b.get('urgent'):
+            return self._err('busy', id=b['id'], retry_after_ms=1500)
+        caps = self._model(self.model)['caps']
+        used = []
+        gl = list(self.glossary) + list(b.get('glossary', []))
+        if gl and 'glossary' in caps:
+            used.append('glossary')
+        hist = list(self.history)
+        if b.get('replaces'):
+            hist = [h for h in hist if h['id'] != b['replaces']]
+            self.history = hist
+        if (b.get('history') or hist) and 'history' in caps:
+            used.append('history')
+        opts = b.get('options', {})
+        if 'style' in opts and 'style' in caps:
+            used.append('style')
+        alts = b.get('alts') or []
+        picked = 0
+        out = self.translate(b['src'], b['tgt'], text,
+                             {'glossary': gl if 'glossary' in used else [],
+                              'history': hist if 'history' in used else [],
+                              'options': opts, 'keep': b.get('keep', [])})
+        res = self._ok(id=b['id'], text=out, model=self.model, ms=0, used=used,
+                       len=len(out), sum=crc(out))
+        if 'seq' in b:
+            res['seq'] = b['seq']
+            self.undelivered[b['seq']] = res
+        if alts:
+            res['picked'] = picked
+        self.done[b['id']] = res
+        self.history.append({'id': b['id'], 'src': b['src'], 'tgt': b['tgt']})
+        self.history = self.history[-6:]
+        self.n['translate'] += 1
+        self.last_use = now
+        return res
+
+    # ---- コマンド ----
+    def _cmd(self, b, now):
+        cmd, args, req = b.get('cmd'), b.get('args') or {}, b.get('req')
+        if cmd not in CMDS:
+            return self._err('unknown_cmd')
+        if req is None:
+            return self._err('bad_request', missing='req')
+        if req in self.seen_req:
+            return self.seen_req[req]
+        if cmd in NEEDS_USER and b.get('by') != 'user':
+            return self._err('needs_user', req=req)
+        res = getattr(self, 'c_' + cmd)(args, now)
+        res['req'] = req
+        res.setdefault('ok', 'error' not in res)
+        self.seen_req[req] = res
+        return res
+
+    def c_status(self, a, now):
+        out = self.health(now)
+        out['used_min'] = (now - self.started) / 60
+        return out
+
+    def c_help(self, a, now):
+        return self._ok(cmds=[{'cmd': c, 'by': 'user' if c in NEEDS_USER else 'any'} for c in CMDS])
+
+    def c_models(self, a, now):
+        return self._ok(models=[{'id': m['id'], 'size_gb': m['size_gb'], 'score': m.get('score'),
+                                 'downloaded': m['id'] in self.downloaded,
+                                 'fits': m['size_gb'] <= self.vram * 0.9} for m in self.models])
+
+    def _start(self, cmd, a, now):
+        m = self._model(a.get('model'))
+        if not m:
+            return self._err('bad_request', missing='model')
+        if m['size_gb'] > self.vram * 0.9:
+            return self._err('too_big')
+        if self.job:
+            return self._err('busy', job=self.job['id'])
+        self.jobs += 1
+        first = 'load' if (m['id'] in self.downloaded and cmd != 'fetch') else 'download'
+        self.job = {'id': 'j-%d' % self.jobs, 'cmd': cmd, 'model': m['id'], 'phase': first,
+                    'progress': 0, 'back_to': self.phase}
+        if cmd != 'fetch':
+            self.phase = first
+            self.model = None
+            self.error = None
+        self.last_use = now
+        return self._ok(state='accepted', job=self.job['id'], phase=self.phase)
+
+    def c_prepare(self, a, now):
+        if self.phase == 'ready' and self.model == a.get('model'):
+            return self._ok(state='done', phase='ready')
+        return self._start('prepare', a, now)
+
+    def c_switch(self, a, now):
+        return self._start('switch', a, now)
+
+    def c_fetch(self, a, now):
+        if a.get('model') in self.downloaded:
+            return self._ok(state='done')
+        return self._start('fetch', a, now)
+
+    def c_cancel(self, a, now):
+        if not self.job or (a.get('job') and a['job'] != self.job['id']):
+            return self._ok(state='nothing')
+        j, self.job = self.job, None
+        if j['cmd'] != 'fetch':
+            self.phase = 'idle'
+        return self._ok(state='cancelled', job=j['id'])
+
+    def c_set(self, a, now):
+        if 'idle_min' in a:
+            if a['idle_min'] not in (10, 30, 60):
+                return self._err('bad_request')
+            self.idle_min = a['idle_min']
+        if 'max_min' in a:
+            self.max_min = a['max_min']
+        return self._ok(idle_min=self.idle_min, max_min=self.max_min)
+
+    def c_extend(self, a, now):
+        if a.get('min') not in (15, 30):
+            return self._err('bad_request')
+        self.max_min += a['min']
+        return self._ok(stop_at=self.stop_at())
+
+    def c_ping(self, a, now):
+        self.last_use = now
+        return self._ok(idle_stop_at=self.idle_stop_at())
+
+    def c_stop(self, a, now):
+        # どの段階でも受ける（落としている途中・読み込み中・失敗のあとでも）。
+        # mode: drain（既定。残りの訳を返してから）/ now（残りを捨ててすぐ）。
+        left = [] if a.get('mode') == 'now' else sorted(self.undelivered.values(), key=lambda r: r['seq'])
+        self._stop()
+        return self._ok(state='stopping', bye=True, results=left,
+                        used_min=(now - self.started) / 60)
+
+    def c_selftest(self, a, now):
+        if self.phase != 'ready':
+            return self._err('not_ready', phase=self.phase)
+        return self._ok(**self._selftest())
+
+    def c_glossary(self, a, now):
+        items = a.get('items') or []
+        if a.get('mode', 'replace') == 'replace':
+            self.glossary = []
+        self.glossary += items
+        self.glossary = self.glossary[:50]
+        return self._ok(count=len(self.glossary))
+
+    def c_reset(self, a, now):
+        n = len(self.history) + len(self.glossary)
+        self.history, self.glossary = [], []
+        return self._ok(cleared=n)
+
+    def c_stats(self, a, now):
+        return self._ok(counts=dict(self.n), marks=dict(self.marks))
+
+    def c_rekey(self, a, now):
+        return self._ok(state='done')
+
+    def c_forget(self, a, now):
+        if a.get('model') == self.model or (self.job and self.job['model'] == a.get('model')):
+            return self._err('busy')
+        self.downloaded.discard(a.get('model'))
+        return self._ok(state='done')
+
+    def c_pending(self, a, now):
+        since = a.get('since', 0)
+        return self._ok(results=[r for s, r in sorted(self.undelivered.items()) if s > since])
+
+    def c_alt(self, a, now):
+        r = self.done.get(a.get('id'))
+        if not r:
+            return self._err('expired')
+        return self._ok(id=a['id'], text=r['text'] + ' (alt)')
+
+    def c_mark(self, a, now):
+        k = a.get('kind')
+        if k not in ('wrong', 'neg', 'num', 'med', 'other'):
+            return self._err('bad_request')
+        self.marks[k] = self.marks.get(k, 0) + 1
+        return self._ok(count=self.marks[k])
+
+    def c_clients(self, a, now):
+        return self._ok(count=len(self.clients), max=self.max_clients)
+
+    def c_back(self, a, now):
+        r = self.done.get(a.get('id'))
+        if not r:
+            return self._err('expired')
+        return self._ok(id=a['id'], text='<back>' + r['text'])
+
+    def c_warm(self, a, now):
+        if self.phase != 'ready':
+            return self._err('not_ready', phase=self.phase)
+        return self._ok(results=[{'src': i['src'], 'tgt': i['tgt'],
+                                  'text': self.translate(i['src'], i['tgt'], i['text'], {})}
+                                 for i in a.get('items', [])])
+
+    def c_term(self, a, now):
+        if self.phase != 'ready':
+            return self._err('not_ready', phase=self.phase)
+        return self._ok(text=self.translate(a['src'], a['tgt'], a['word'], {}))

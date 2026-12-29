@@ -1,8 +1,8 @@
 {
- "n": 10,
+ "n": 11,
  "action": "run",
  "only": [
-  "vllm-check"
+  "vllm-pre"
  ],
  "jobs": [
   {
@@ -114,6 +114,14 @@
    "cmd": "python -c \"import json;exec(''.join(json.load(open('notebooks/kaggle_vllm_check.ipynb'))['cells'][0]['source']))\" > \"$OUT/check.txt\" 2>&1",
    "key": "bigtr.pub.pem",
    "max_min": 40
+  },
+  {
+   "name": "vllm-pre",
+   "kind": "cmd",
+   "sha": "17a7d547e5a633259fa1296e608cfd7754d34dc4",
+   "cmd": "(python -c \"import vllm, torch; print(vllm.__version__, torch.__version__)\" > \"$OUT/pre.txt\" 2>&1 || true); (pip list 2>/dev/null | grep -i -E \"vllm|torch|transformers|autoawq\" >> \"$OUT/pre.txt\" || true)",
+   "key": "bigtr.pub.pem",
+   "max_min": 15
   }
  ]
 }

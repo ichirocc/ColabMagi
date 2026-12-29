@@ -36,7 +36,7 @@ def test_launch_script_is_valid_shell(capsys, monkeypatch, tmp_path):
     g['launch']()
     monkeypatch.undo()
     assert subprocess.run(['bash', '-n', '-c', seen['a'][-1]]).returncode == 0
-    assert 'KAGGLE_API_TOKEN' not in seen['env'] and 'asr.beside_run 0.' in seen['a'][-1]
+    assert 'KAGGLE_API_TOKEN' not in seen['env'] and f"asr.beside_run {CONF['max_hours']}" in seen['a'][-1]
 
 
 def test_half_of_physical_cores(tmp_path, monkeypatch):

@@ -181,9 +181,10 @@ def 切れた文と古い文():
 @t
 def 混んだら急ぎだけ通す():
     h = ready(hub()); h.queue = 4
-    r = tr(h, 'u1')
+    r = tr(h, 'u1', text='あ' * 61)
     assert r['error'] == 'busy' and r['retry_after_ms']
-    assert tr(h, 'u2', urgent=True)['text']
+    assert tr(h, 'u2', text='あ' * 61, urgent=True)['text']
+    assert tr(h, 'u3', text='はい')['text']            # 短い文は window が 0 でも通る
     assert h.handle('/health', {'v': 1}, 0)['window'] == 0
 
 @t

@@ -50,6 +50,7 @@ class Hub:
         self.last_use = now
         self.max_chars = 2000
         self.window = 4
+        self.free_chars = 60          # これ以下の短い文は、window が 0 でも受ける
         self.queue = 0
         self.error = None
         self.sticky = {}
@@ -212,7 +213,8 @@ class Hub:
                        model={'id': self.model} if self.model else None,
                        langs=list(LANGS), caps=list(m['caps']) if m else [],
                        options_schema=list(m.get('options_schema', [])) if m else [],
-                       limits={'max_chars': self.max_chars, 'max_history': 6, 'max_glossary': 50},
+                       limits={'max_chars': self.max_chars, 'max_history': 6, 'max_glossary': 50,
+                               'free_chars': self.free_chars},
                        stop_at=self.stop_at(), idle_stop_at=self.idle_stop_at(),
                        queue=self.queue, window=self.window - self.queue,
                        carriers=list(self.carriers), push=self.push is not None)
@@ -307,7 +309,7 @@ class Hub:
         if 'ttl_ms' in b and 'sent_at' in b and (now - b['sent_at']) * 1000 > b['ttl_ms']:
             self.n['expired'] += 1
             return self._err('expired', id=b['id'])
-        if self.queue >= self.window and not b.get('urgent'):
+        if self.queue >= self.window and not b.get('urgent') and len(text) > self.free_chars:
             return self._err('busy', id=b['id'], retry_after_ms=1500)
         if b.get('async'):
             # 先頭詰まりを避ける形: 受け口はすぐ返し、訳は裏で進める。結果は pending で取る。

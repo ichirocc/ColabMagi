@@ -29,6 +29,10 @@ LITERT = '2.4.1'      # Google の手順書（SDK v2.3、2026-12-03）と同じ�
 MODELS = os.environ.get('TPU_MODELS', 'tiny2/model_quantized.tflite,w8/model_quantized.tflite,url/encoder_speedtest_random.tflite').split(',')
 FLAGS = json.loads(os.environ.get('TPU_FLAGS', '{"google_tensor_enable_large_model_support": "true"}'))
 FLAGS_BY = json.loads(os.environ.get('TPU_FLAGS_BY', '{}'))   # e.g. {"cut/": {}}: other flags for the models whose name starts so (small pieces crash with the large-model flag)
+# The compiler's flags (ai-edge-litert 2.4.1, apply_plugin_main --helpfull): google_tensor_sharding_intensity = minimal | moderate | extensive | maximum,
+# google_tensor_truncation_type = auto | bfloat16 | half | no_truncation, google_tensor_int64_to_int32, google_tensor_enable_large_model_support,
+# google_tensor_op_filters_proto = OpFilters as proto text, e.g. filter_behavior: MATCHES_NOT_RUN_ON_TPU filters { op_name_pattern: ".*name.*" }
+# (a regular expression on the name of an operator's output tensor; given here as text, written to a file for the compiler)
 DROP = tuple(filter(None, os.environ.get('TPU_DROP_OUT', '').split(',')))   # e.g. cut/
 NEEDS = json.loads(os.environ.get('TPU_NEEDS', '{}'))     # {"big": "small"}: big is compiled only when small (earlier in the list) compiled
 UNLESS = json.loads(os.environ.get('TPU_UNLESS', '{}'))   # {"other form": ["first form"]}: not compiled when one of the listed ones compiled
@@ -115,6 +119,11 @@ r.export(sys.argv[2], model_name=sys.argv[4])
 print('SECONDS', round(time.time() - t0))
 '''
     os.makedirs(out_dir, exist_ok=True)
+    keep = flags.get('google_tensor_op_filters_proto', '')
+    if keep and not keep.startswith('/'):   # given as text (proto text of OpFilters): the compiler takes a file
+        with open(f'{out_dir}/op_filters.textproto', 'w', encoding='utf-8') as f:
+            f.write(keep + '\n')
+        flags = {**flags, 'google_tensor_op_filters_proto': f'{out_dir}/op_filters.textproto'}
     r = subprocess.run([sys.executable, '-c', code, src, out_dir, json.dumps(flags), os.path.basename(src)[:-len('.tflite')]], capture_output=True, text=True, timeout=3 * 3600)
     text = r.stdout + r.stderr
     with open(f'{out_dir}/compile_log.txt', 'w', encoding='utf-8') as f:

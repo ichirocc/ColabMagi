@@ -1,8 +1,8 @@
 {
- "n": 12,
+ "n": 13,
  "action": "run",
  "only": [
-  "vllm-check"
+  "engine-store"
  ],
  "jobs": [
   {
@@ -122,6 +122,14 @@
    "cmd": "(python -c \"import vllm, torch; print(vllm.__version__, torch.__version__)\" > \"$OUT/pre.txt\" 2>&1 || true); (pip list 2>/dev/null | grep -i -E \"vllm|torch|transformers|autoawq\" >> \"$OUT/pre.txt\" || true)",
    "key": "bigtr.pub.pem",
    "max_min": 15
+  },
+  {
+   "name": "engine-store",
+   "kind": "cmd",
+   "sha": "62a9d9538f3fd7cd90bef5b8816914e1332e71e2",
+   "cmd": "cd bigtr && python -c \"import kaggle_env,json,os,time,shutil; r=kaggle_env.store('/tmp/eng'); t=time.time(); i=kaggle_env.install('/tmp/env','/tmp/eng'); v=os.popen(i.get('py','true')+' -c \\\"import vllm,torch;print(vllm.__version__,torch.__version__)\\\" 2>&1').read()[-300:]; open(os.environ['OUT']+'/check.txt','w').write(json.dumps([r,i,v,shutil.disk_usage('/tmp').free//10**9],ensure_ascii=False))\"",
+   "key": "bigtr.pub.pem",
+   "max_min": 45
   }
  ]
 }

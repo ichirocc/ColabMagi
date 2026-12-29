@@ -3,9 +3,9 @@
 #   判定に使う訳はこちらで作る。アプリ本体（MagiTranslator）の jane.PlamoTranslator を Java でそのまま動かす（tools/appform/AppForm.java）
 # 起動: tools/app_form_run.json を push する
 #   key = 受け取る側の公開鍵、app = アプリのコミット（規則と辞書はこの版）、conds = 条件、jobs = 分ける数、par = 同時に動かす台数（書かなければ jobs と同じ）、sizes = 問題数
-#   part = choose か final（判定問題を、入れ替えの条件の分け方で片方だけにする。書かなければ choose。final は 1 候補に 1 回だけ）
+#   part = choose（tools/choose_A_ids.txt の 2,456 問）か final（tools/final_v3_ids.txt の 4,992 問、2026-12-30 から）。書かなければ choose。final は 1 候補に 1 回だけ
 #   sha = 重みの sha256 の先頭 16 桁（lora = 本番の personal_lora.gguf、try_名前 = adapter_try_名前.safetensors）。書けば、違う重みのときに止まる
-#   ids = 番号のファイル（書けば、判定問題をその番号だけにする。tools/choose_A_ids.txt = choose の半分 2,456 問。候補選びで読むのはこの半分だけ）
+#   ids = 番号のファイル（書けば、part の中のその番号だけにする）
 #   条件は「q4km-追加学習-appform」: 追加学習 lora（本番）/ none（なし）/ try_a1（保管場所の adapter_try_a1.safetensors）
 # 公開リポジトリなので、問題文と訳は出さない: 入力は秘密の値で暗号化してキャッシュに、訳は公開鍵で暗号化して成果物に置く。
 name: アプリと同じ道筋での精度を測る（CPU）

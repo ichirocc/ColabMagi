@@ -8,7 +8,7 @@ tools/phone_gap_cpu.py の app は「アプリのプロンプトの形」だけ�
   訳す:       python tools/app_form.py gen <作業フォルダ> <モデル.gguf> <追加学習.gguf | none> <出力.jsonl> <AppForm のクラスの置き場> [newq=100000 words=0 ...] [分割 i/n] [part=choose|final] [ids=<番号のファイル>]
   自分の文:   python tools/app_form.py own <入力.tsv> <モデル.gguf> <追加学習.gguf | none> <出力.jsonl> <AppForm のクラスの置き場>
               入力.tsv = 番号, 元の言語, 訳す言語, 文（タブ区切り）
-  part = 判定問題（newq）を、入れ替えの条件の分け方（番号のハッシュ）で choose か final だけにする。final は 1 候補に 1 回だけ。
+  part = 判定問題（newq）を、choose（tools/choose_A_ids.txt）か final（tools/final_v3_ids.txt）の番号だけにする。final は 1 候補に 1 回だけ。
   ids = 判定問題（newq）を、このファイルにある番号だけにする（1 行に 1 つ、# の行は読まない）。ほかの組（words など）はそのまま。
 出力の 1 行 = {id, pred, label（どの道で訳したか）, calls（モデルを呼んだ回数）, flag（アプリなら別のモデルに回す場合の理由。ここでは PLaMo の訳のまま）}
 
@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import collections
 import ctypes
-import hashlib
 import json
 import os
 import subprocess
@@ -31,9 +30,12 @@ SLOT_CTX = 2048  # アプリの PLAMO_CONTEXT_TOKENS（1 つの問い合わせ�
 STOPS = ('<|plamo:tag|>', '<|plamo:bos|>')  # アプリの PlamoPrompt.STOPS
 
 
-def part_of(qid: str) -> str:
-    """gate-new-questions/swap_rule_20261227/split.py と同じ分け方"""
-    return 'final' if int(hashlib.sha256(('swap-20261227:' + qid).encode()).hexdigest(), 16) % 3 == 0 else 'choose'
+PARTS = {'choose': 'choose_A_ids.txt', 'final': 'final_v3_ids.txt'}   # 判定問題の分け方（2026-12-30 から）。どちらにも無い番号は、分けて測るときに使わない
+
+
+def read_ids(path: str) -> set:
+    with open(path, encoding='utf-8') as f:
+        return {ln.strip() for ln in f if ln.strip() and not ln.startswith('#')}
 
 
 def esc(s: str) -> str:
@@ -179,13 +181,14 @@ def gen(argv: list) -> int:
     part = next((a[5:] for a in argv[5:] if a.startswith('part=')), '')
     assert part in ('', 'choose', 'final'), 'part は choose か final'
     ids = next((a[4:] for a in argv[5:] if a.startswith('ids=')), '')
-    keep = None
+    keep = read_ids(os.path.join(os.path.dirname(os.path.abspath(__file__)), PARTS[part])) if part else None
     if ids:
-        with open(ids, encoding='utf-8') as f:
-            keep = {ln.strip() for ln in f if ln.strip() and not ln.startswith('#')}
+        want = read_ids(ids)
+        assert keep is None or want <= keep, f'ids に、{part} でない番号が {len(want - keep)} 個あります'
+        keep = want
     sizes, shard = G._sizes([a for a in argv[5:] if not a.startswith(('part=', 'ids='))])
     items = [x for x in G.load_items(work, sizes)
-             if x['set'] != 'newq' or ((not part or part_of(x['id']) == part) and (keep is None or x['id'] in keep))]
+             if x['set'] != 'newq' or keep is None or x['id'] in keep]
     if keep is not None:
         got = sum(1 for x in items if x['set'] == 'newq')
         assert got == len(keep), f'ids の {len(keep)} 問のうち、判定問題にあったのは {got} 問'

@@ -1,0 +1,85 @@
+# 大きなモデルの訳の比べ（Colab 翻訳モードの机上の試し）の、非公開の置き場 magi-bigtr-drop への出し入れ。bigtr/drop.json を書き換えて push すると動く。
+#   put: 鍵の組をこの実行の中で作り、公開鍵を一時の枝 bigtr-drop に置く。そこへ届いた暗号文（tools/drop_decrypt.py の形、tar）を復号し、中のファイルを 1 つずつ置く
+#   get: names を置き場から取り出し、bigtr/key.pub.pem で暗号化して artifact bigtr-out に載せる（秘密鍵はリポジトリの外）
+#   delete: 置き場を消す
+# 公開のログには、名前・件数・大きさのほかは出さない。
+name: 大きなモデルの比べの置き場
+on:
+  push:
+    branches: ['claude/project-thread-uc34lk']
+    paths: ['bigtr/drop.json']
+permissions:
+  contents: write
+jobs:
+  drop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+      KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -q -U kaggle cryptography
+      - id: c
+        run: python3 -c "import json; c=json.load(open('bigtr/drop.json')); print('action='+c['action']); print('names='+' '.join(c.get('names', [])))" >> "$GITHUB_OUTPUT"
+      - name: 鍵の組を作り、公開鍵を枝 bigtr-drop に置く
+        if: steps.c.outputs.action == 'put'
+        run: |
+          umask 077
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 -out "$RUNNER_TEMP/k.pem" 2>/dev/null
+          openssl pkey -in "$RUNNER_TEMP/k.pem" -pubout -out "$RUNNER_TEMP/k.pub"
+          git config user.name magi-drop; git config user.email magi-drop@users.noreply.github.com
+          git checkout -q --orphan bigtr-drop-tmp && git rm -rqf . && mkdir -p drop
+          cp "$RUNNER_TEMP/k.pub" "drop/${{ github.run_id }}.pub"
+          git add drop && git commit -qm "公開鍵 ${{ github.run_id }}" && git push -qf origin HEAD:bigtr-drop
+          git checkout -q "${{ github.sha }}"
+      - name: 暗号文を待って、復号して置く
+        if: steps.c.outputs.action == 'put'
+        run: |
+          F="drop/${{ github.run_id }}.bin"
+          for i in $(seq 1 60); do
+            if git fetch -q --depth 1 origin bigtr-drop 2>/dev/null && git cat-file -e "FETCH_HEAD:$F" 2>/dev/null; then
+              git show "FETCH_HEAD:$F" > "$RUNNER_TEMP/in.bin"; break
+            fi
+            sleep 30
+          done
+          test -s "$RUNNER_TEMP/in.bin" || { echo "❌ 暗号文が届きませんでした"; exit 1; }
+          mkdir -p /tmp/in
+          python bigtr/drop_crypt.py "$RUNNER_TEMP/in.bin" "$RUNNER_TEMP/k.pem" /tmp/in > /dev/null
+          rm -f "$RUNNER_TEMP/k.pem"
+          for f in /tmp/in/*; do
+            n=$(basename "$f"); n="${n%.*}"
+            echo "$n: $(wc -l < "$f") 行"
+            python bigtr/drop.py put "$n" "$f"
+          done
+      - name: 一時の枝を消す
+        if: always() && steps.c.outputs.action == 'put'
+        run: git push -q origin --delete bigtr-drop 2>/dev/null || true
+      - name: 取り出して暗号化する
+        if: steps.c.outputs.action == 'get'
+        run: |
+          mkdir -p /tmp/out
+          for n in ${{ steps.c.outputs.names }}; do python bigtr/drop.py get "$n" "/tmp/out/$n" || echo "⚠️ $n はありません"; done
+          python3 - <<'PY'
+          import io, os, sys, tarfile
+          sys.path.insert(0, 'bigtr')
+          from drop_crypt import encrypt
+          b = io.BytesIO()
+          with tarfile.open(fileobj=b, mode='w') as t:
+              for n in sorted(os.listdir('/tmp/out')):
+                  t.add(f'/tmp/out/{n}', n)
+          open('/tmp/bigtr-out.bin', 'wb').write(encrypt(b.getvalue(), open('bigtr/key.pub.pem', 'rb').read()))
+          PY
+          rm -rf /tmp/out
+      - uses: actions/upload-artifact@v4
+        if: steps.c.outputs.action == 'get'
+        with:
+          name: bigtr-out
+          path: /tmp/bigtr-out.bin
+          retention-days: 3
+      - name: 置き場を消す
+        if: steps.c.outputs.action == 'delete'
+        run: python bigtr/drop.py delete

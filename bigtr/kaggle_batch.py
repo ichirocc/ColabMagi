@@ -20,6 +20,7 @@ def gpus_and_vram():
 def main(src, dst, engine=None, vram=None, wait_s=11 * 3600):
     specs = {m['id']: m for m in json.load(open(HERE + '/models.json', encoding='utf-8'))['models'] if m.get('vllm') is not None or m.get('prompt')}
     n, v = gpus_and_vram()
+    v = float(os.environ.get('MAGI_VRAM_GB') or v)
     engine = engine or engine_offline.OfflineEngine(specs, gpus=n)
     mid = middle.Middle([{'id': i, 'name': m.get('name', i), 'score': m.get('score'), 'size_gb': m.get('size_gb', 0), 'caps': []} for i, m in specs.items()],
                         engine, boot='k%d' % int(time.time()), own=[('ja', 'ne', 'こんにちは')], carriers=('file',),

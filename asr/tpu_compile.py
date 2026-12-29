@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import argparse
+import filecmp
 import glob
 import json
 import os
@@ -27,6 +28,7 @@ WORK = '/content/tpu_io'
 LITERT = '2.4.1'      # Google の手順書（SDK v2.3、2026-12-03）と同じ版
 MODELS = os.environ.get('TPU_MODELS', 'tiny2/model_quantized.tflite,w8/model_quantized.tflite,url/encoder_speedtest_random.tflite').split(',')
 FLAGS = json.loads(os.environ.get('TPU_FLAGS', '{"google_tensor_enable_large_model_support": "true"}'))
+DROP = tuple(filter(None, os.environ.get('TPU_DROP_OUT', '').split(',')))   # e.g. cut/
 
 
 def log(*a) -> None:
@@ -134,6 +136,12 @@ def run(max_hours: float) -> int:
     for url in filter(None, os.environ.get('TPU_URLS', '').split(',')):   # public models (e.g. PP-OCRv5 tflite), saved as url/<name>
         os.makedirs(f'{WORK}/src/url', exist_ok=True)
         sh('curl', '-sSfL', '-o', f'{WORK}/src/url/{url.rsplit("/", 1)[-1]}', url, timeout=900)
+    for spec in filter(None, os.environ.get('TPU_PATCHES', '').split(';')):   # <model>=name:way+way,name:way: the model written another way, saved as patch/<name>.tflite (asr/tpu_patch.py)
+        src, patches = spec.split('=')
+        os.makedirs(f'{WORK}/src/patch', exist_ok=True)
+        for one in patches.split(','):
+            name, ways = one.split(':')
+            log(name, sh(sys.executable, f'{HERE}/tpu_patch.py', f'{WORK}/src/{src}', f'{WORK}/src/patch/{name}.tflite', *ways.split('+'), timeout=900).split())
     for spec in filter(None, os.environ.get('TPU_CUTS', '').split(';')):   # <model>=name:a-b,name:a-b: pieces of a model that fails, saved as cut/<name>.tflite (asr/tpu_cut.py)
         src, cuts = spec.split('=')
         log(sh(sys.executable, f'{HERE}/tpu_cut.py', f'{WORK}/src/{src}', f'{WORK}/src/cut', *cuts.split(','), timeout=900).strip())
@@ -148,6 +156,11 @@ def run(max_hours: float) -> int:
             continue
         log('コンパイル:', m)
         s = compile_one(src, f'{out}/{m[:-len(".tflite")]}')
+        made = glob.glob(f'{out}/{m[:-len(".tflite")]}/**/*.tflite', recursive=True)
+        for p in made:   # pieces compiled only to learn whether they compile: the report is kept, the files are not
+            twin = p[:-len('_apply_plugin.tflite')] + '.tflite'   # the compiler leaves the same bytes under two names
+            if m.startswith(DROP) or (p.endswith('_apply_plugin.tflite') and twin in made and filecmp.cmp(p, twin, shallow=False)):
+                os.remove(p)
         summary[m] = s
         log(json.dumps(s, ensure_ascii=False, indent=1))
     json.dump(summary, open(f'{out}/summary.json', 'w'), ensure_ascii=False, indent=1)

@@ -1,0 +1,267 @@
+"""Rewrite parts of a .tflite that the G5 compiler does not take into equal ones it does (found with asr/tpu_cut.py).
+
+  python asr/tpu_patch.py in.tflite out.tflite repeat_fc [more ...]
+
+gather:   GATHER_ND of a 1-D tensor by constant indices [..., 1]  ->  GATHER (axis 0) by the same indices [...]
+          (the same values; no tensor of five dimensions is left)
+softplus: where(log(1 + exp(x)) == inf, x, log(1 + exp(x)))       ->  relu(x) + log(1 + exp(-|x|))
+          (the same function; no comparison, no boolean tensor, and no overflow at any precision)
+repeat_*: one tensor concatenated with itself n times (each frame repeated n times: reshape [T,1,C] -> [T,1,1,C],
+          concatenation of n copies -> [T,n,1,C], reshape -> [T*n,1,C]) written another way with the same values:
+  repeat_mul     the concatenation alone becomes a product with ones of shape [1,n,1,1]
+  repeat_gather  the three become one GATHER of the frames by constant indices 0,0,..,1,1,..
+  repeat_resize  reshape [1,T,1,C] -> RESIZE_NEAREST_NEIGHBOR to [T*n,1] -> reshape
+  repeat_fc      transpose [C,1,T] -> FULLY_CONNECTED by a constant 0/1 matrix [T*n,T] -> transpose
+"""
+from __future__ import annotations
+
+import copy
+import sys
+
+import flatbuffers
+import numpy as np
+from ai_edge_litert import schema_py_generated as S
+
+B = S.BuiltinOperator
+
+
+def load(path: str):
+    with open(path, 'rb') as f:
+        return S.ModelT.InitFromPackedBuf(f.read(), 0)
+
+
+def save(m, path: str) -> None:
+    fb = flatbuffers.Builder(1 << 20)
+    fb.Finish(m.Pack(fb), b'TFL3')
+    with open(path, 'wb') as f:
+        f.write(fb.Output())
+
+
+def code_of(m, o) -> int:
+    c = m.operatorCodes[o.opcodeIndex]
+    return max(c.builtinCode, c.deprecatedBuiltinCode)
+
+
+def opcode(m, builtin: int) -> int:
+    for i, c in enumerate(m.operatorCodes):
+        if max(c.builtinCode, c.deprecatedBuiltinCode) == builtin:
+            return i
+    c = S.OperatorCodeT()
+    c.builtinCode, c.deprecatedBuiltinCode, c.version = builtin, min(builtin, 127), 1
+    m.operatorCodes.append(c)
+    return len(m.operatorCodes) - 1
+
+
+def tensor_like(g, t: int, name: str) -> int:
+    n = copy.copy(g.tensors[t])
+    n.name, n.buffer = name.encode(), 0
+    g.tensors.append(n)
+    return len(g.tensors) - 1
+
+
+def const(m, g, value: np.ndarray, name: str) -> int:
+    b = S.BufferT()
+    b.data = np.frombuffer(value.tobytes(), np.uint8)
+    m.buffers.append(b)
+    t = S.TensorT()
+    t.shape, t.type, t.buffer, t.name = list(value.shape), S.TensorType.FLOAT32, len(m.buffers) - 1, name.encode()
+    g.tensors.append(t)
+    return len(g.tensors) - 1
+
+
+def gather(m) -> int:
+    g, n, done = m.subgraphs[0], 0, set()
+    to = opcode(m, B.GATHER)
+    for o in g.operators:
+        if code_of(m, o) != B.GATHER_ND:
+            continue
+        params, idx = g.tensors[o.inputs[0]], g.tensors[o.inputs[1]]
+        data = m.buffers[idx.buffer].data
+        if len(params.shape) != 1 or data is None or len(data) == 0:
+            continue
+        if int(o.inputs[1]) not in done:   # layers of one size share the indices
+            if idx.shape[-1] != 1:
+                continue
+            idx.shape = list(idx.shape[:-1])
+            idx.shapeSignature = None
+            done.add(int(o.inputs[1]))
+        opt = S.GatherOptionsT()
+        opt.axis, opt.batchDims = 0, 0
+        o.opcodeIndex, o.builtinOptionsType, o.builtinOptions = to, S.BuiltinOptions.GatherOptions, opt
+        n += 1
+    return n
+
+
+def softplus(m) -> int:
+    g, n = m.subgraphs[0], 0
+    made = {int(t): k for k, o in enumerate(g.operators) for t in o.outputs}
+    used: dict[int, int] = {}
+    for o in g.operators:
+        for t in o.inputs:
+            used[int(t)] = used.get(int(t), 0) + 1
+    first = lambda code: next(o for o in g.operators if code_of(m, o) == code)
+    add_like, mul_like = first(B.ADD), first(B.MUL)
+    add, mul, relu, abs_ = opcode(m, B.ADD), opcode(m, B.MUL), opcode(m, B.RELU), opcode(m, B.ABS)
+    minus = const(m, g, np.array(-1.0, np.float32), 'tpu_patch/minus_one')
+    before: dict[int, list] = {}   # operators to put in front of the one at this place
+    for k, sel in enumerate(g.operators):
+        if code_of(m, sel) != B.SELECT:
+            continue
+        cond, x, lg = (int(t) for t in sel.inputs)
+        eq = g.operators[made.get(cond, -1)] if cond in made else None
+        log = g.operators[made.get(lg, -1)] if lg in made else None
+        if eq is None or log is None or code_of(m, eq) != B.EQUAL or code_of(m, log) != B.LOG or int(eq.inputs[0]) != lg:
+            continue
+        plus = g.operators[made.get(int(log.inputs[0]), -1)]
+        exp = g.operators[made.get(int(plus.inputs[0]), -1)] if code_of(m, plus) == B.ADD else None
+        if exp is None or code_of(m, exp) != B.EXP or int(exp.inputs[0]) != x:
+            continue
+        # every tensor in between must be this pattern's own
+        if used.get(cond) != 1 or used.get(lg) != 2 or used.get(int(log.inputs[0])) != 1 or used.get(int(plus.inputs[0])) != 1:
+            continue
+        a, neg, r = tensor_like(g, x, f'tpu_patch/abs_{n}'), tensor_like(g, x, f'tpu_patch/neg_{n}'), tensor_like(g, x, f'tpu_patch/relu_{n}')
+        o_abs = S.OperatorT()
+        o_abs.opcodeIndex, o_abs.inputs, o_abs.outputs = abs_, [x], [a]
+        o_neg = copy.copy(mul_like)
+        o_neg.opcodeIndex, o_neg.inputs, o_neg.outputs = mul, [a, minus], [neg]
+        before[made[int(plus.inputs[0])]] = [o_abs, o_neg]
+        exp.inputs = [neg]
+        # the comparison's place: relu(x); the choice's place: relu(x) + log(...)
+        eq.opcodeIndex, eq.inputs, eq.outputs, eq.builtinOptionsType, eq.builtinOptions = relu, [x], [r], S.BuiltinOptions.NONE, None
+        sel.opcodeIndex, sel.inputs = add, [r, lg]
+        sel.builtinOptionsType, sel.builtinOptions = add_like.builtinOptionsType, copy.copy(add_like.builtinOptions)
+        n += 1
+    ops = []
+    for k, o in enumerate(g.operators):
+        ops.extend(before.get(k, []))
+        ops.append(o)
+    g.operators = ops
+    return n
+
+
+def const_of(m, g, value: np.ndarray, name: str) -> int:
+    b = S.BufferT()
+    b.data = np.frombuffer(value.tobytes(), np.uint8)
+    m.buffers.append(b)
+    t = S.TensorT()
+    t.shape, t.buffer, t.name = list(value.shape), len(m.buffers) - 1, name.encode()
+    t.type = {np.dtype(np.float32): S.TensorType.FLOAT32, np.dtype(np.int32): S.TensorType.INT32}[value.dtype]
+    g.tensors.append(t)
+    return len(g.tensors) - 1
+
+
+def reshaped(g, t: int, shape: list[int]) -> None:
+    g.tensors[t].shape, g.tensors[t].shapeSignature = [int(x) for x in shape], None
+
+
+def repeat_places(m) -> list[dict]:
+    """reshape -> concatenation of one tensor with itself -> reshape, with the shapes of the docstring."""
+    g = m.subgraphs[0]
+    made = {int(t): k for k, o in enumerate(g.operators) for t in o.outputs}
+    readers: dict[int, list[int]] = {}
+    for k, o in enumerate(g.operators):
+        for t in o.inputs:
+            readers.setdefault(int(t), []).append(k)
+    out = []
+    for k, o in enumerate(g.operators):
+        if code_of(m, o) != B.CONCATENATION or len(o.inputs) < 2 or len({int(t) for t in o.inputs}) != 1:
+            continue
+        x4, y4, n = int(o.inputs[0]), int(o.outputs[0]), len(o.inputs)
+        p = {'cat': k, 'n': n, 'x4': x4, 'y4': y4, 'axis': int(o.builtinOptions.axis), 'chain': False}
+        before, after = made.get(x4), readers.get(y4, [])
+        if before is not None and len(after) == 1 and set(readers[x4]) == {k} and y4 not in g.outputs:
+            a, c = g.operators[before], g.operators[after[0]]
+            x3, y3 = int(a.inputs[0]), int(c.outputs[0])
+            s3, s4 = [int(v) for v in g.tensors[x3].shape], [int(v) for v in g.tensors[x4].shape]
+            if (code_of(m, a) == B.RESHAPE and code_of(m, c) == B.RESHAPE and p['axis'] == 1 and len(s3) == 3 and s3[1] == 1
+                    and s4 == [s3[0], 1, 1, s3[2]] and [int(v) for v in g.tensors[y3].shape] == [s3[0] * n, 1, s3[2]]):
+                p.update(chain=True, a=before, c=after[0], x3=x3, y3=y3, T=s3[0], C=s3[2])
+        out.append(p)
+    return out
+
+
+def repeat(m, how: str) -> int:
+    g, done, drop = m.subgraphs[0], 0, set()
+    like = lambda code: next(o for o in g.operators if code_of(m, o) == code)
+    for i, p in enumerate(repeat_places(m)):
+        o, n = g.operators[p['cat']], p['n']
+        if how == 'mul':
+            shape = [int(v) for v in g.tensors[p['x4']].shape]
+            if shape[p['axis']] != 1:
+                continue
+            ones = np.ones([n if d == p['axis'] else 1 for d in range(len(shape))], np.float32)
+            mul = like(B.MUL)
+            o.opcodeIndex, o.inputs = opcode(m, B.MUL), [p['x4'], const_of(m, g, ones, f'tpu_patch/ones_{i}')]
+            o.builtinOptionsType, o.builtinOptions = mul.builtinOptionsType, copy.copy(mul.builtinOptions)
+            done += 1
+            continue
+        if not p['chain']:
+            continue
+        a, c, T, C = g.operators[p['a']], g.operators[p['c']], p['T'], p['C']
+        if how == 'gather':
+            opt = S.GatherOptionsT()
+            opt.axis, opt.batchDims = 0, 0
+            a.opcodeIndex, a.inputs, a.outputs = opcode(m, B.GATHER), [p['x3'], const_of(m, g, np.repeat(np.arange(T, dtype=np.int32), n), f'tpu_patch/frames_{i}')], [p['y3']]
+            a.builtinOptionsType, a.builtinOptions = S.BuiltinOptions.GatherOptions, opt
+            drop |= {p['cat'], p['c']}
+        elif how == 'resize':
+            opt, ro = S.ResizeNearestNeighborOptionsT(), S.ReshapeOptionsT()
+            opt.alignCorners, opt.halfPixelCenters = False, False
+            ro.newShape = [1, T, 1, C]
+            a.inputs, a.builtinOptionsType, a.builtinOptions = [p['x3'], const_of(m, g, np.array([1, T, 1, C], np.int32), f'tpu_patch/shape_{i}')], S.BuiltinOptions.ReshapeOptions, ro
+            reshaped(g, p['x4'], [1, T, 1, C])
+            o.opcodeIndex, o.inputs = opcode(m, B.RESIZE_NEAREST_NEIGHBOR), [p['x4'], const_of(m, g, np.array([T * n, 1], np.int32), f'tpu_patch/size_{i}')]
+            o.builtinOptionsType, o.builtinOptions = S.BuiltinOptions.ResizeNearestNeighborOptions, opt
+            reshaped(g, p['y4'], [1, T * n, 1, C])
+        elif how == 'fc':
+            fc, tr = like(B.FULLY_CONNECTED), like(B.TRANSPOSE)
+            perm = const_of(m, g, np.array([2, 1, 0], np.int32), f'tpu_patch/perm_{i}')
+            w = np.zeros((T * n, T), np.float32)
+            w[np.arange(T * n), np.arange(T * n) // n] = 1.0
+            fo = copy.copy(fc.builtinOptions)
+            fo.keepNumDims = True
+            for t_op, src, dst in ((a, p['x3'], p['x4']), (c, p['y4'], p['y3'])):
+                t_op.opcodeIndex, t_op.inputs, t_op.outputs = opcode(m, B.TRANSPOSE), [src, perm], [dst]
+                t_op.builtinOptionsType, t_op.builtinOptions = tr.builtinOptionsType, copy.copy(tr.builtinOptions)
+            reshaped(g, p['x4'], [C, 1, T])
+            o.opcodeIndex = opcode(m, B.FULLY_CONNECTED)
+            o.inputs = [p['x4'], const_of(m, g, w, f'tpu_patch/repeat_{i}'), const_of(m, g, np.zeros(T * n, np.float32), f'tpu_patch/zeros_{i}')]
+            o.builtinOptionsType, o.builtinOptions = fc.builtinOptionsType, fo
+            reshaped(g, p['y4'], [C, 1, T * n])
+        done += 1
+    g.operators = [o for k, o in enumerate(g.operators) if k not in drop]
+    return done
+
+
+def compact(m) -> int:
+    """Tensors that nothing reads or makes any more are taken out."""
+    g = m.subgraphs[0]
+    keep = sorted({int(t) for o in g.operators for t in list(o.inputs) + list(o.outputs) if t >= 0} | {int(t) for t in g.inputs} | {int(t) for t in g.outputs})
+    at = {t: i for i, t in enumerate(keep)}
+    gone = len(g.tensors) - len(keep)
+    g.tensors = [g.tensors[t] for t in keep]
+    for o in g.operators:
+        o.inputs, o.outputs = [at[int(t)] if t >= 0 else -1 for t in o.inputs], [at[int(t)] for t in o.outputs]
+    g.inputs, g.outputs = [at[int(t)] for t in g.inputs], [at[int(t)] for t in g.outputs]
+    for sd in m.signatureDefs or []:
+        if sd.subgraphIndex == 0:
+            for x in list(sd.inputs) + list(sd.outputs):
+                x.tensorIndex = at[int(x.tensorIndex)]
+    return gone
+
+
+WAYS = {'gather': gather, 'softplus': softplus, 'repeat_mul': lambda m: repeat(m, 'mul'), 'repeat_gather': lambda m: repeat(m, 'gather'),
+        'repeat_resize': lambda m: repeat(m, 'resize'), 'repeat_fc': lambda m: repeat(m, 'fc')}
+
+
+def main() -> int:
+    m = load(sys.argv[1])
+    for what in sys.argv[3:]:
+        print(what, WAYS[what](m), flush=True)
+    compact(m)
+    save(m, sys.argv[2])
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -62,7 +62,7 @@ def fetch_models(dst: str) -> None:
         log('まとめては取れない（', str(e)[-60:].replace('\n', ' '), '）。1 件ずつ取る')
         listed = sh('kaggle', 'datasets', 'files', f'{user()}/{SRC_SLUG}', '--page-size', '200', '--csv', timeout=600)
         one = f'{dst}/.one'
-        for name in [l.split(',')[0] for l in listed.splitlines()[1:] if l.strip()]:
+        for name in [n for n in (l.split(',')[0] for l in listed.splitlines()) if re.fullmatch(r'[\w./-]+', n) and n != 'name']:   # the name column; not the header or a notice
             shutil.rmtree(one, ignore_errors=True)   # each file through a place of its own: the tool keeps or drops the folder, and zips big files
             os.makedirs(one)
             sh('kaggle', 'datasets', 'download', f'{user()}/{SRC_SLUG}', '-f', name, '-p', one, '-o', '-q', timeout=3600)

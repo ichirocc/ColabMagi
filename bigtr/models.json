@@ -160,7 +160,12 @@
    "selected": false,
    "note": "汎用モデル",
    "prompt": "chat",
-   "vllm": {}
+   "vllm": {},
+   "gguf": {
+    "repo": "Qwen/Qwen3-32B-GGUF",
+    "file": "Qwen3-32B-Q4_K_M.gguf",
+    "size_gb": 19.8
+   }
   }
  ]
 }

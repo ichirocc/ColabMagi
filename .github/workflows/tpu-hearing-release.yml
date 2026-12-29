@@ -1,8 +1,8 @@
 # アプリの「TPU で聞き取りを測る」が取る公開の Release（tpu-g5-hearing-N）を作る。中身は目録（manifest.json）と小さいファイルだけで、
 # 日本語の encoder（本物の重み、1.1 GB）は tpu-g5-encja-1 に置いたものを URL で指す（置き直さない。スマホも取り直さない）。
 # 足すもの: ネパール語の聞き取り encoder の形（重みは乱数、10 秒。非公開 Kaggle の magi-tpu-compiled-nevi、tpu-g5 n=16）。速さとメモリを測るだけで、文字は出ない。
-# json に "vi": "<場所>" があるとき: ベトナム語の聞き取り encoder の形（重みは乱数）も足す。<場所> は magi-tpu-compiled-vifix の中のフォルダ
-# （tpu-g5 でコンパイルが通った形。例 patch/vi_ext。asr/tpu_patch.py）。
+# json に "vi": "<場所>" があるとき: ベトナム語の聞き取り encoder の形（重みは乱数）も足す。<場所> は magi-tpu-compiled-vifix
+# （"vi_slug" で別のデータセットにできる）の中のフォルダ（tpu-g5 でコンパイルが通った形。例 patch/vi_s、url/encoder_vi_enc10_random）。
 # 起動: tools/tpu_hearing_release.json の n を上げて push
 name: TPU 版の聞き取り encoder の目録を公開する
 on:
@@ -32,11 +32,16 @@ jobs:
           cat /tmp/list
           while read -r f; do kaggle datasets download "$KAGGLE_USERNAME/magi-tpu-compiled-nevi" -f "$f" -p /tmp/c -o -q; done < /tmp/list
           VI=$(python -c "import json;print(json.load(open('tools/tpu_hearing_release.json')).get('vi', ''))")
+          VI_SLUG=$(python -c "import json;print(json.load(open('tools/tpu_hearing_release.json')).get('vi_slug', 'magi-tpu-compiled-vifix'))")
           echo "VI=$VI" >> "$GITHUB_ENV"
           if [ -n "$VI" ]; then
-            kaggle datasets files "$KAGGLE_USERNAME/magi-tpu-compiled-vifix" --page-size 200 --csv | tail -n +2 | cut -d, -f1 | grep "^$VI/$(basename "$VI")_Google_Tensor_G5.tflite$" > /tmp/list_vi || true
+            kaggle datasets files "$KAGGLE_USERNAME/$VI_SLUG" --page-size 200 --csv | tail -n +2 | cut -d, -f1 > /tmp/all_vi || true
+            grep "^$VI/$(basename "$VI")_Google_Tensor_G5.tflite$" /tmp/all_vi > /tmp/list_vi || true
+            # the listing shows the files of a folder, or the folder as one zip (patch.zip): then that zip is taken
+            [ -s /tmp/list_vi ] || grep "^${VI%%/*}.zip$" /tmp/all_vi > /tmp/list_vi || true
             cat /tmp/list_vi
-            while read -r f; do kaggle datasets download "$KAGGLE_USERNAME/magi-tpu-compiled-vifix" -f "$f" -p /tmp/c -o -q; done < /tmp/list_vi
+            [ -s /tmp/list_vi ] || { echo "no $VI in $VI_SLUG"; head -60 /tmp/all_vi; exit 1; }
+            while read -r f; do kaggle datasets download "$KAGGLE_USERNAME/$VI_SLUG" -f "$f" -p /tmp/c -o -q; done < /tmp/list_vi
             curl -fsSL -o /tmp/vi_orig.tflite "$VI_ORIG"
           fi
           for z in $(find /tmp/c -name '*.zip'); do unzip -qo "$z" -d "${z%.zip}" && rm "$z"; done

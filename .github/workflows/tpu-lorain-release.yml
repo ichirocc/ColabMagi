@@ -25,27 +25,29 @@ jobs:
         run: |
           pip install -q kaggle ai-edge-litert==2.4.1
           mkdir -p /tmp/c /tmp/s /tmp/r
-          # --dir-mode zip: each folder of a dataset is one zip; only the 16-layer set (w8) is taken, one file at a time
-          # (a whole-dataset download of a large new version can stay 404)
+          # only the 16-layer set (w8), one file at a time: a whole-dataset download of a large new version can stay 404.
+          # A dataset lists either the folder as one zip (w8.zip) or the files in it (w8/...); a big file arrives as a zip of its own
           for pair in "magi-tpu-compiled-lorain /tmp/c" "magi-tpu-src-lorain /tmp/s"; do
             set -- $pair
             kaggle datasets files "$KAGGLE_USERNAME/$1" --page-size 200 --csv | tail -n +2 | cut -d, -f1 | grep -E '^w8(\.zip|/)' > /tmp/list || true
             cat /tmp/list
             [ -s /tmp/list ] || { echo "$1: no w8"; kaggle datasets files "$KAGGLE_USERNAME/$1" --page-size 200 | head -40; exit 1; }
             while read -r f; do
-              mkdir -p "$2/$(dirname "$f")"
-              kaggle datasets download "$KAGGLE_USERNAME/$1" -f "$f" -p "$2/$(dirname "$f")" -o -q
+              rm -rf /tmp/one && mkdir -p /tmp/one "$2/$(dirname "$f")"
+              kaggle datasets download "$KAGGLE_USERNAME/$1" -f "$f" -p /tmp/one -o -q
+              got=$(find /tmp/one -type f)
+              if [ "${got%.zip}" != "$got" ] && [ "${f%.zip}" = "$f" ]; then unzip -qo "$got" -d /tmp/one && rm "$got"; got=$(find /tmp/one -type f); fi
+              [ -n "$got" ] && [ "$(printf '%s\n' "$got" | wc -l)" = 1 ] || { echo "$f: not one file"; find /tmp/one; exit 1; }
+              mv "$got" "$2/$f"
             done < /tmp/list
           done
-          for pass in 1 2; do   # a zip can arrive inside a zip of the same name
-            for z in $(find /tmp/c /tmp/s -name '*.zip'); do unzip -qo "$z" -d "${z%.zip}" && rm "$z"; done
-          done
+          for z in $(find /tmp/c /tmp/s -type f -name '*.zip'); do unzip -qo "$z" -d "${z%.zip}" && rm "$z"; done
           # big files are stored in parts beside a SHA256SUMS
-          for b in $(find /tmp/c /tmp/s -name '*.part*' | sed 's/\.part[^/]*$//' | sort -u); do cat "$b".part* > "$b" && rm "$b".part*; done
-          for s in $(find /tmp/c /tmp/s -name SHA256SUMS); do (cd "$(dirname "$s")" && sha256sum -c --quiet SHA256SUMS); done
-          M=$(find /tmp/c -name 'model_quantized_Google_Tensor_G5.tflite' | head -1)
-          E=$(find /tmp/s -name 'embedder_quantized.tflite' | head -1)
-          A=$(find /tmp/s -name 'auxiliary.tflite' | head -1)
+          for b in $(find /tmp/c /tmp/s -type f -name '*.part*' | sed 's/\.part[^/]*$//' | sort -u); do cat "$b".part* > "$b" && rm "$b".part*; done
+          for s in $(find /tmp/c /tmp/s -type f -name SHA256SUMS); do (cd "$(dirname "$s")" && sha256sum -c --quiet SHA256SUMS); done
+          M=$(find /tmp/c -type f -name 'model_quantized_Google_Tensor_G5.tflite' | head -1)
+          E=$(find /tmp/s -type f -name 'embedder_quantized.tflite' | head -1)
+          A=$(find /tmp/s -type f -name 'auxiliary.tflite' | head -1)
           [ -n "$M" ] && [ -n "$E" ] && [ -n "$A" ] || { find /tmp/c /tmp/s -maxdepth 4 | head -40; exit 1; }
           cp "$M" "$E" "$A" /tmp/r/
           curl -fsSL -o /tmp/r/LICENSE_PLaMo.txt https://huggingface.co/pfnet/plamo-3-translate-0.8b/raw/main/LICENSE/en

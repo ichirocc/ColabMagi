@@ -1,0 +1,57 @@
+# 動いている Colab の機械に相乗りして、空いている CPU で音声を文字にする（tools/colab_beside.py）。n を増やして push すると動く
+name: Colab に相乗りする
+on:
+  push:
+    branches: ['claude/project-thread-stneeq']
+    paths: ['tools/colab_beside.json']
+concurrency: magi-colab-beside
+permissions:
+  contents: read
+jobs:
+  beside:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+      KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+      PYTHONPATH: tr/runner:tr/tools
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: 40d67293906bfe774e1ce3ef90dbf64ac767b268   # 翻訳の側の道具（asr-colab-slots.yml と同じ版）
+          path: tr
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -q google-colab-cli==0.8.1 jupyter_kernel_client==0.9.0 kaggle six cryptography
+      - run: python tools/colab_beside.py link
+      - &seal
+        if: always()
+        run: |
+          python - <<'PY'
+          import glob, io, json, os, tarfile
+          from drop_decrypt import encrypt
+          from fetch_drop import key_to_pem
+          b = io.BytesIO()
+          with tarfile.open(fileobj=b, mode='w') as t:
+              for p in glob.glob('/tmp/beside/*.txt') + glob.glob('/tmp/beside/*.log'):
+                  t.add(p, os.path.basename(p))
+          open('/tmp/record.bin', 'wb').write(encrypt(b.getvalue(), key_to_pem(json.load(open('tools/colab_beside.json'))['key'])))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: record-link
+          path: /tmp/record.bin
+          retention-days: 1
+      - run: python tools/colab_beside.py go
+      - if: always()
+        run: python tools/colab_beside.py end
+      - *seal
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: record-go
+          path: /tmp/record.bin
+          retention-days: 7

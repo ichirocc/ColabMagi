@@ -59,6 +59,7 @@ def main():
     ap.add_argument('--model', default='large-v3')
     ap.add_argument('--lang', default=None)
     ap.add_argument('--batch', type=int, default=16)
+    ap.add_argument('--beam', type=int, default=5)
     ap.add_argument('--max-hours', type=float, default=5.0)
     a = ap.parse_args()
     import pyarrow.parquet as pq
@@ -104,7 +105,7 @@ def main():
                 w.writerow([idx, 0, '', '', '（音声を読めません）'] + extra)
                 continue
             dur = len(x) / SR
-            segs, info = pipe.transcribe(x, language=a.lang, batch_size=a.batch, beam_size=5,
+            segs, info = pipe.transcribe(x, language=a.lang, batch_size=a.batch, beam_size=a.beam,
                                          vad_filter=dur > 30, without_timestamps=dur <= 30)
             text = ' '.join(s.text.strip() for s in segs).replace('\t', ' ').replace('\n', ' ')
             w.writerow([idx, f'{dur:.1f}', info.language, f'{info.language_probability:.2f}', text] + extra)

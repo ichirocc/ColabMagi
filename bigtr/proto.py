@@ -503,7 +503,7 @@ class Hub:
         return self._ok(cmds=[{'cmd': c, 'by': 'user' if c in NEEDS_USER else 'any'} for c in CMDS])
 
     def c_models(self, a, now):
-        return self._ok(models=[{'id': m['id'], 'size_gb': m['size_gb'], 'score': m.get('score'),
+        return self._ok(models=[{'id': m['id'], 'name': m.get('name', m['id']), 'size_gb': m['size_gb'], 'score': m.get('score'),
                                  'downloaded': m['id'] in self.downloaded,
                                  'fits': m['size_gb'] <= self.vram * 0.9} for m in self.models])
 

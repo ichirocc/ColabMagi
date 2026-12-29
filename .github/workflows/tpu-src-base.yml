@@ -44,25 +44,48 @@ jobs:
           if [ "$LR" -gt 0 ]; then EXP="python tools/tpu/export_lora_inputs.py $LR"; else EXP="python -m litert_torch.generative.export_hf"; fi
           python tools/tpu/plamo_to_gemma3.py /tmp/hf "$LORA" /tmp/g3 | tail -1
           python tools/tpu/plamo_to_gemma3.py /tmp/hf "$LORA" /tmp/g3tiny "$TL" | tail -1
+          # with LoRA inputs, a second form of each (name + b): the products as batch matmuls
+          if [ "$LR" -gt 0 ]; then FORMS=":0 b:1"; else FORMS=":0"; fi
           for v in g3:w8 g3tiny:tiny2; do
-            $EXP /tmp/${v%%:*} --output_dir=/tmp/x_${v##*:} --target=npu --bundle_litert_lm=False \
-              --prefill_lengths="[$PL]" --cache_length=$CL --quantization_recipe=$RC > /tmp/x_${v##*:}.log 2>&1 || { tail -30 /tmp/x_${v##*:}.log; exit 1; }
+            for f in $FORMS; do
+              O=/tmp/x_${v##*:}${f%%:*}
+              LORA_BMM=${f##*:} $EXP /tmp/${v%%:*} --output_dir=$O --target=npu --bundle_litert_lm=False \
+                --prefill_lengths="[$PL]" --cache_length=$CL --quantization_recipe=$RC > $O.log 2>&1 || { tail -30 $O.log; exit 1; }
+            done
             rm -rf /tmp/${v%%:*}
           done
+          ls -d /tmp/x_*/ | sed 's#/tmp/x_##; s#/##' | tr '\n' ' ' > /tmp/variants; cat /tmp/variants
       - name: できたファイルの大きさ
         run: |
-          grep -h "LORA INPUTS" /tmp/x_w8.log /tmp/x_tiny2.log | sort | uniq -c || true
+          grep -h "LORA INPUTS" /tmp/x_*.log | sort | uniq -c || true
           python - <<'PY'
-          import glob, os
-          for v in ('w8', 'tiny2'):
-              d = os.path.dirname(glob.glob(f'/tmp/x_{v}/*/model_quantized.tflite')[0])
+          import collections, glob, os
+          try:
+              from ai_edge_litert import schema_py_generated as S
+          except ImportError:   # sizes only
+              S = None
+          names = {v: k for k, v in S.BuiltinOperator.__dict__.items() if not k.startswith('_')} if S else {}
+          for v in open('/tmp/variants').read().split():
+              p = glob.glob(f'/tmp/x_{v}/*/model_quantized.tflite')[0]
+              d = os.path.dirname(p)
               print(v, sorted((os.path.basename(f), os.path.getsize(f)) for f in glob.glob(d + '/*.tflite')))
+              if not S: continue
+              # what the products became: fully connected layers whose weights are not constants, and batch matmuls
+              m = S.ModelT.InitFromPackedBuf(open(p, 'rb').read(), 0)
+              for g in m.subgraphs[:2]:
+                  made = {int(t) for o in g.operators for t in o.outputs} | {int(t) for t in g.inputs}
+                  h = collections.Counter()
+                  for o in g.operators:
+                      n = names.get(max(m.operatorCodes[o.opcodeIndex].builtinCode, m.operatorCodes[o.opcodeIndex].deprecatedBuiltinCode), '?')
+                      if n == 'FULLY_CONNECTED': n += ' weights at run time' if int(o.inputs[1]) in made else ' constant weights'
+                      if n.startswith('FULLY') or n == 'BATCH_MATMUL': h[n] += 1
+                  print('  ', g.name.decode(), len(g.operators), 'operators,', len(g.inputs), 'inputs,', dict(h))
           PY
       - name: 非公開のデータセットに置く
         run: |
           D=$(python -c "import json;print(json.load(open('tools/tpu_src_base.json'))['dataset'])")
-          mkdir -p /tmp/ds/w8 /tmp/ds/tiny2
-          for v in w8 tiny2; do
+          for v in $(cat /tmp/variants); do
+            mkdir -p /tmp/ds/$v
             S=$(dirname $(ls /tmp/x_$v/*/model_quantized.tflite))
             (cd $S && sha256sum model_quantized.tflite embedder_quantized.tflite auxiliary.tflite > /tmp/ds/$v/SHA256SUMS)
             split -b 400M -d $S/model_quantized.tflite /tmp/ds/$v/model_quantized.tflite.part

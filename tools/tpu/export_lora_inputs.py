@@ -1,8 +1,14 @@
 """export_hf --target=npu with the LoRA matrices as run-time inputs of prefill and decode.
 usage: python export_lora_inputs.py <rank> <export_hf args...>
 Inputs per layer i: lora_a_{i}_{m} [rank, in], lora_b_{i}_{m} [out, rank] (B already times alpha/rank),
-m in qkv (rows q,k,v), o, gu (rows gate,up), down. All-zero inputs give the base model."""
-import sys, re, runpy, torch
+m in qkv (rows q,k,v), o, gu (rows gate,up), down. All-zero inputs give the base model.
+LORA_BMM=1: the same inputs and results, the products written as batch matmuls (a second form to try on the TPU)."""
+import os, sys, re, runpy, torch
+BMM = os.environ.get('LORA_BMM') == '1'   # the two products as batch matmuls of two run-time tensors (as attention has them), not as fully connected layers whose weights are run-time inputs
+def mm(x, w):   # x [..., in] times w [in, out]
+    if not BMM: return torch.matmul(x, w)
+    if x.dim() == 2: return torch.matmul(x.unsqueeze(0), w.unsqueeze(0)).squeeze(0)
+    return torch.matmul(x, w.reshape((1,) * (x.dim() - 2) + tuple(w.shape)))
 RANK = int(sys.argv[1]); sys.argv = [sys.argv[0]] + sys.argv[2:]
 from litert_torch.generative.export_hf.core.split_cache import exportable_module as em
 HOLD, XA = {}, {}
@@ -15,8 +21,8 @@ def linear_forward(self, x):
         key, r0, r1 = t
         c = XA.get(key)
         if c is None or c[0] is not x:
-            c = (x, torch.matmul(x, HOLD['a_' + key].transpose(0, 1))); XA[key] = c
-        y = y + torch.matmul(c[1], HOLD['b_' + key][r0:r1].transpose(0, 1))
+            c = (x, mm(x, HOLD['a_' + key].transpose(0, 1))); XA[key] = c
+        y = y + mm(c[1], HOLD['b_' + key][r0:r1].transpose(0, 1))
     return y
 torch.nn.Linear.forward = linear_forward
 def tag(model):

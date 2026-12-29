@@ -4,8 +4,10 @@
 steps（どれも GPU を動かさない。訳すのは作り物の例文だけ）:
   echo-new / echo-old … 試しのまとめ訳（公式と同じ呼び方 / 以前の呼び方）     big … 文の多い用件（本文の大きさの上限を見る）
   quota … GPU の残り       save-cpu … 「置くだけで動かさない」が本当に動かないかを CPU の本文で見る
+     → 2026-12-30 の実測: 「置くだけ」（QUICK_SAVE）でも機械は動き出し、error で終わった。動かさずに置く方法は無い。GPU 付きでは使わない。
   save-gpu … GPU 付きの本文を「置くだけ」で置き、設定が受け付けられたかを読む（save-cpu で動かないと分かったときだけ。終わったら消す）
-  engine … エンジンをしまう（CPU、10 分前後）    dry-install / dry-read … しまったエンジンをつないだ下見（CPU）
+  stream / stream-noout … 動いている途中に記録や出力が外から読めるか、終わりが見えるまで何秒か（出力のファイルあり / なし）
+  engine … エンジンをしまう（CPU、10 分前後）    dry-<下見の種類> … しまったエンジンをつないだ下見（CPU）。種類は kaggle_dry.py の先頭
   delete-check … 試しに使った物を消す"""
 import io, json, os, sys, tarfile, time
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -113,6 +115,69 @@ def save_gpu(api, user, ref):
     return r, {'push': p, 'meta': meta, 'delete': d, 'cpu': priv0}
 
 
+STREAM = """import json, os, sys, time
+OUT = os.environ.get("MAGI_OUT") or "/kaggle/working"
+N, NAP, FILES, JOB = @@N@@, @@NAP@@, @@FILES@@, "@@JOB@@"
+for i in range(N):
+    print("MAGI-MARK %s %d %d" % (JOB, i, int(time.time() * 1000)), flush=True)
+    if FILES and i == 1:
+        json.dump({"i": i, "job": JOB}, open(OUT + "/mark-%s.json" % JOB, "w"))
+    time.sleep(NAP)
+if FILES:
+    json.dump({"end": int(time.time() * 1000), "job": JOB}, open(OUT + "/end.json", "w"))
+print("MAGI-END %s %d" % (JOB, int(time.time() * 1000)), flush=True)
+"""
+
+
+def stream(api, user, files=True, n=8, nap=5, poll=2.0, max_s=240):
+    """いちばん下流の確かめ: 動いている途中に、記録（ログ）や出力のファイルが外から読めるか。終わってから「終わり」が見えるまで何秒か。
+    スクリプトは印を数秒おきに書くだけ（訳さない、GPU なし）。印が外から見えた時刻との差を返す。"""
+    import re
+    api.form = 'new'
+    job = 's%d' % int(time.time() * 1000)                       # 前の回の記録や出力と取り違えないための番号
+    text = STREAM.replace('@@N@@', str(int(n))).replace('@@NAP@@', str(int(nap))).replace('@@FILES@@', 'True' if files else 'False').replace('@@JOB@@', job)
+    body = kaggle_job._body(user, SLUG, text, 10)
+    t0 = time.time()
+    p = api.push(body)
+    r = {'ok': not p.get('error'), 'http': p.get('_http'), 'files': bool(files), 'seen': [], 'marks': [], 'file_mid': None, 'log_mid': False, 'old_mid': False}
+    if p.get('error'):
+        return r, {'push': p}
+    first, last, end_ms, done_at, raw = {}, None, None, None, {}
+    while time.time() - t0 < max_s:
+        st, why, _ = api.status(SLUG)
+        now = time.time()
+        if st != last:
+            r['seen'].append([round(now - t0, 1), st or '-'])
+            last = st
+        names, raw = api.outputs(SLUG)
+        log = raw.get('log') or ''
+        log = log if isinstance(log, str) else json.dumps(log)
+        for m in re.finditer(r'MAGI-MARK %s (\d+) (\d+)' % job, log):
+            first.setdefault(int(m.group(1)), (now, int(m.group(2))))
+        if 'running' in st and ('MAGI-' in log or names) and job not in log and not any(job in nm for nm, _ in names):
+            r['old_mid'] = True                                              # 動いている途中は、前の回の記録や出力が見えている
+        m = re.search(r'MAGI-END %s (\d+)' % job, log)
+        if m and end_ms is None:
+            end_ms = int(m.group(1))
+            r['end_seen_s'] = round(now - end_ms / 1000, 1)              # 終わりの印を書いてから、外から見えるまで
+        if 'running' in st:
+            if first:
+                r['log_mid'] = True                                          # 動いている途中に、記録が読めた
+            if any(nm == 'mark-%s.json' % job for nm, _ in names) and r['file_mid'] is None:
+                r['file_mid'] = round(now - t0, 1)                           # 動いている途中に、出力のファイルが見えた
+        if kaggle_api.done(st) or kaggle_api.failed(st):
+            done_at = now
+            break
+        time.sleep(poll)
+    r['marks'] = [[i, round(first[i][0] - first[i][1] / 1000, 1)] for i in sorted(first)]     # 印ごとの、書いてから見えるまでの秒
+    if done_at and end_ms:
+        r['end_to_done_s'] = round(done_at - end_ms / 1000, 1)                  # スクリプトが終わってから「終わり」が見えるまで
+    r['names'] = sorted(nm for nm, _ in (api.outputs(SLUG)[0] if done_at else []))[:10]
+    r['log_len'] = len(json.dumps(raw.get('log') or ''))
+    r['ok'] = bool(r['ok'] and done_at and kaggle_api.done(last or ''))
+    return r, {'push': p, 'log_tail': str(raw.get('log') or '')[-1500:]}
+
+
 STORE_KEYS = ('ok', 'why', 'gb', 'raw_gb', 'files', 'shards', 'zst', 'seconds', 'install_s', 'all_s', 'big', 'job')
 
 
@@ -168,6 +233,8 @@ def main(conf, out):
             elif step == 'quota':
                 q = api.quota()
                 r, priv = {'ok': not q.get('error'), 'http': q.get('_http'), 'keys': sorted(q)[:20]}, {'raw': q}
+            elif step in ('stream', 'stream-noout'):
+                r, priv = stream(api, user, files=step == 'stream')
             elif step == 'save-cpu':
                 r, priv = save_cpu(api, user, ref)
             elif step == 'save-gpu':

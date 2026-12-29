@@ -55,7 +55,7 @@ def _body(user, slug, text, minutes, gpu=False, stores=(), no_run=False):
     if stores:
         b['kernelDataSources'] = list(stores)
     if no_run:
-        b['kernelExecutionType'] = 'QUICK_SAVE'       # 置くだけで動かさない（公式クライアントの --no-run と同じ）
+        b['kernelExecutionType'] = 'QUICK_SAVE'       # 公式クライアントの --no-run と同じ指定。実測（2026-12-30、CPU）では機械が動き出して error で終わった = 動かさずに置く方法にはならない。GPU 付きでは使わない
     return b
 
 

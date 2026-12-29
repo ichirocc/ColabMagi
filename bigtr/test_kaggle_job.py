@@ -3,6 +3,7 @@
 import base64, json, os, shutil, subprocess, sys, tempfile, time
 TOP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, TOP + '/bigtr')
+import io
 import kaggle_job, kaggle_env, kaggle_store, kaggle_dry
 
 # 1) 送る本文の形
@@ -93,6 +94,32 @@ assert dr['ok'] and dr['found'] and len(dr['shards']) >= 1 and dr['read1']['thre
 dr = kaggle_dry.main(tmp + '/dry2.json', mode='install', job='d2', pattern=tmp + '/in/*/engine', env=tmp + '/env2')
 assert dr['ok'] and dr['install']['how'] == 'stored' and dr['import2'][0] == 0 and '0.0-fake' in dr['import2'][2] and isinstance(dr['import_top'], list), dr
 assert kaggle_dry.main(tmp + '/dry3.json', pattern=tmp + '/nai/*/engine')['found'] is False
+# 下見（元からある部品の一覧、通信の速さ）: 数字と設定だけを返す。通信は偽の相手で確かめる
+im = kaggle_dry.main(tmp + '/dry4.json', mode='image', job='d4')
+assert im['ok'] and 'pkgs' in im['image'] and 'tools' in im['image'] and 'df' in im['image'] and json.load(open(tmp + '/dry4.json'))['job'] == 'd4'
+
+
+class FakeRes:
+    def __init__(self, b):
+        self.b = io.BytesIO(b)
+
+    def read(self, n=-1):
+        return self.b.read(n)
+
+
+def fake_open(url, headers):
+    if '/api/models/' in url:
+        return FakeRes(json.dumps([{'path': 'config.json', 'size': 9}, {'path': 'model-1.safetensors', 'lfs': {'size': 5 << 20}}]).encode())
+    assert url.endswith('/resolve/main/model-1.safetensors') and 'Qwen' in url, url
+    a, b = [int(x) for x in headers['Range'][6:].split('-')]
+    return FakeRes(b'x' * (b - a + 1))
+
+
+nt = kaggle_dry.net('qwen32', conns=(2, 3), each=1 << 20, opener=fake_open)
+assert nt['ok'] and [x['conns'] for x in nt['runs']] == [2, 3] and all(x['full'] for x in nt['runs']), nt
+assert kaggle_dry.net('nai-model')['why'] == 'unknown'
+nd = kaggle_dry.main(tmp + '/dry5.json', mode='net-qwen32', job='d5', opener=lambda u, h: (_ for _ in ()).throw(OSError('down')))
+assert nd['ok'] is False and nd['net']['why'] == 'OSError'                      # つながらなくても、落ちずに結果を書く
 # 7) モデルをしまう段（偽の取り込み）
 calls = []
 def fake(repo, dst):
@@ -111,4 +138,4 @@ def flaky(repo, dst):
 assert kaggle_store.store_model('plamo8', tmp + '/models', fetch=flaky, nap=0)['ok'] and n[0] == 3                   # 2 回切れても 3 回目でしまう
 r, out, j = run(kaggle_job.model_body('someone', 'nai-model')['text'], tempfile.mkdtemp())
 assert r.returncode != 0 and j('store.json')['why'] == 'unknown'
-print('kaggle_job: 44 件 OK')
+print('kaggle_job: 48 件 OK')

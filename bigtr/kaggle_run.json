@@ -1,1 +1,1 @@
-{"n": 2, "big_n": 2000, "steps": ["big", "save-cpu", "engine", "dry-install", "dry-read"]}
+{"n": 3, "steps": ["stream", "stream-noout", "dry-image", "dry-net-qwen32", "dry-readx-16", "dry-readx-32", "dry-install-shm"]}

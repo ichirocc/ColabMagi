@@ -1,6 +1,6 @@
 """本物の Kaggle での確かめ（kaggle_run.py）と、呼び方の手本（kaggle_api.py）の机上検証。python3 bigtr/test_kaggle_run.py
 手元に偽の Kaggle を立てる。偽の Kaggle は、置かれた本文を実際に走らせて、その出力を返す（アプリ → 置く → 動く → 受け取る、を端から端まで通す）。"""
-import io, json, os, subprocess, sys, tarfile, tempfile, threading, time
+import io, json, os, shutil, subprocess, sys, tarfile, tempfile, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 TOP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, TOP + '/bigtr')
@@ -19,11 +19,15 @@ def start(slug, body):
     k['state'] = 'queued'
     def go():
         time.sleep(0.3); k['state'] = 'running'
+        shutil.rmtree(k['out'], ignore_errors=True)            # 新しい版が動き出すと、前の版の出力は見えなくなる
         os.makedirs(k['out'], exist_ok=True)
         tmp = tempfile.mkdtemp()
-        r = subprocess.run([sys.executable, '-c', body['text']], capture_output=True, text=True, timeout=300,
-                           env=dict(os.environ, MAGI_LOCAL_SRC=TOP, MAGI_OUT=k['out'], MAGI_TMP=tmp))
-        k['state'] = 'complete' if r.returncode == 0 else 'error'; k['fail'] = r.stderr[-200:]
+        k['log'] = os.path.join(tmp, 'log.txt')
+        with open(k['log'], 'wb') as lf:                       # 記録は、動いている途中から読める物として出す
+            r = subprocess.run([sys.executable, '-c', body['text']], stdout=lf, stderr=subprocess.PIPE, timeout=300,
+                               env=dict(os.environ, MAGI_LOCAL_SRC=TOP, MAGI_OUT=k['out'], MAGI_TMP=tmp))
+        time.sleep(0.4)                                        # 終わってから「終わり」が見えるまでの間
+        k['state'] = 'complete' if r.returncode == 0 else 'error'; k['fail'] = r.stderr.decode('utf-8', 'replace')[-200:]
     threading.Thread(target=go, daemon=True).start()
     return k
 
@@ -53,7 +57,9 @@ class H(BaseHTTPRequestHandler):
             return self.out(200, {'status': k['state'], 'failureMessage': k.get('fail', '') if k['state'] == 'error' else ''})
         if m == 'ListKernelSessionOutput':
             fs = [os.path.relpath(os.path.join(d, f), k['out']) for d, _, ff in os.walk(k['out']) for f in ff]
-            return self.out(200, {'files': [{'url': '%s/signed/%s/%s?sig=1' % (BASE, slug.replace('/', '_'), f), 'fileName': f} for f in sorted(fs)]})
+            log = open(k['log'], encoding='utf-8', errors='replace').read() if k.get('log') and os.path.exists(k['log']) else ''
+            return self.out(200, {'files': [{'url': '%s/signed/%s/%s?sig=1' % (BASE, slug.replace('/', '_'), f), 'fileName': f} for f in sorted(fs)],
+                                  'log': json.dumps([{'stream_name': 'stdout', 'time': 1.0, 'data': ln + '\n'} for ln in log.split('\n') if ln])})
         if m == 'GetKernel':
             b = k['body']
             return self.out(200, {'metadata': {'machineShape': b.get('machineShape', 'None'), 'enableGpu': bool(b.get('enableGpu')), 'isPrivate': b.get('isPrivate'),
@@ -110,6 +116,12 @@ r, _ = kaggle_run.save_gpu(api, 'someone', kaggle_job.REF)
 assert r['ok'] is False and r['why'] == 'quick save not proven' and 'someone/' + kaggle_run.GPU_SLUG not in K, r
 assert len([c for c in SEEN['calls'] if c == 'SaveKernel']) == before + 1                               # CPU の 1 回だけで、GPU 付きは送っていない
 globals()['start'] = real_start
+# いちばん下流の確かめ: 途中の記録と出力が読めるか、終わりが見えるまでの秒数（偽の Kaggle は途中でも読める作り）
+r, priv = kaggle_run.stream(api, 'someone', files=True, n=2, nap=1, poll=0.1)
+assert r['ok'] and r['log_mid'] and [i for i, _ in r['marks']] == [0, 1] and all(0 <= d < 2 for _, d in r['marks']), r
+assert r['file_mid'] is not None and 0.3 <= r['end_to_done_s'] < 3 and 'end.json' in r['names'], r
+r, priv = kaggle_run.stream(api, 'someone', files=False, n=1, nap=1, poll=0.1)
+assert r['ok'] and r['file_mid'] is None and r['names'] == [] and 'end_to_done_s' in r and [i for i, _ in r['marks']] == [0], r
 # 手本の部品: 設定を読む、消す、無い物、つながらない
 api = Real('someone', token='t', new=BASE + '/v1/kernels.KernelsApiService/')
 assert api.get('nai').get('error') and api.delete('nai').get('error')
@@ -128,4 +140,4 @@ assert r['ok'] and r['store']['gb'] == 9.87 and 'tail' not in r['store'] and r['
 r, priv = kaggle_run.dry(api, 'someone', kaggle_job.REF, 'install')
 assert r['ok'] and r['dry']['install']['unpack_s'] == 30.1 and 5 <= r['start_after_push_s'] <= 9, r
 srv.shutdown()
-print('kaggle_run: 27 件 OK')
+print('kaggle_run: 31 件 OK')

@@ -54,6 +54,10 @@ def inputs(more: tuple = ()) -> dict:
             rc, out = ka._kaggle('datasets', 'download', f'{ka._user()}/{slug}', '-p', f'{root}/{slug}', '--unzip', '-q', timeout=3600)
             if rc:
                 raise RuntimeError(f'{slug} を取れません: {out[-300:]}')
+    if not os.path.exists(f'{root}/{vt.MATERIAL}/stamp.json'):            # 先に作った材料（CPU のノートブックの出力）。無くても進む: 印が合わないときと同じく、その場で作る
+        rc, out = ka._kaggle('kernels', 'output', f'{ka._user()}/{vt.MATERIAL}', '-p', f'{root}/{vt.MATERIAL}', '-o', '-q', tries=1, timeout=3600)
+        if rc:
+            shutil.rmtree(f'{root}/{vt.MATERIAL}', ignore_errors=True)
     return {**os.environ, 'MAGI_INPUT': root}
 
 

@@ -2,6 +2,7 @@
 
   python asr/vi_train.py kernel DIR --sha SHA [--short]   Kaggle（GPU）に送るノートブックを作る。--short = 数歩だけの試し
   python asr/vi_train.py run --work W --out O [--short]   ノートブックの中身（材料を集め、学び、測る）
+  python asr/vi_train.py material --work W --out O        材料だけを先に作る（Kaggle の CPU。GPU の回は、印が合えば読むだけ）
   python asr/vi_train.py show OUT                         記録の要点と合否を出す（文は出さない）
 
 学ぶ材料（どれも仕事に使ってよいもの。音も文も配らない）:
@@ -32,6 +33,8 @@ import argparse
 import copy
 import csv
 import glob
+import hashlib
+import inspect
 import io
 import json
 import math
@@ -62,6 +65,7 @@ EPOCHS, LR, BATCH_S, LONGEST = 6, .002, 240, 20
 LIMIT = 0.3                                                             # 読み上げと方言の、誤りの増えの上限（ポイント）
 YODAS, V2 = 'magi-asr-vi-yodas', 'magi-asr-vi-v2'                     # Kaggle の非公開データセット。ない（v2 まで）ときは使わない
 SHORT, V3 = 'magi-asr-vi-short', 'magi-asr-vi-trained-vi-v3-half'       # 1〜3 語の切れ端（asr/web_vi.py pieces）、v3 の重み（v4 で比べる相手）
+MATERIAL = 'magi-asr-vi-material'                                       # 先に作った材料（CPU のノートブックの出力。無いか、印が合わなければその場で作る）
 YODAS_HOURS, TALK = 20, 600                                             # YODAS から学ぶ時間、ふだんの会話の試験の本数（割合を決める分も同じ数）
 
 
@@ -176,6 +180,52 @@ def material(work: str, short: bool, yodas_hours: float = YODAS_HOURS, pieces: i
     rng = np.random.default_rng(99)
     d['test_silence'] = [(augment.silence_chunk(rng), '') for _ in range(min(n, 300))]
     return {k: [(x, t) for x, t in v if .3 * SR < len(x) < (LONGEST if k == 'learn' else 29) * SR] for k, v in d.items()}
+
+
+def stamp(short: bool, yodas_hours: float, pieces: int, prev: str) -> str:
+    """材料の印: 設定、材料を作るプログラム、つないだデータセットの中身の一覧。どれかが変われば、先に作った材料は使わない。"""
+    from asr import augment
+    code = ''.join(inspect.getsource(f) for f in (material, fleurs, table, sound, written, said, augment.silence_chunk))
+    files = [[slug, sorted((os.path.basename(f), os.path.getsize(f)) for f in glob.glob(y + '/*'))]
+             for slug in (YODAS, *([SHORT] if pieces else [])) if (y := attached(slug, 'rows_0.json'))]
+    what = [short, float(yodas_hours), int(pieces), prev, MED, FLEURS, DIALECT, LONGEST, TALK, SR, hashlib.sha256(code.encode()).hexdigest(), files]
+    return hashlib.sha256(json.dumps(what, ensure_ascii=False).encode()).hexdigest()
+
+
+def keep(d: dict[str, list], out: str, mark: str) -> None:
+    """材料を置く: 組ごとに、音をつなげた 1 本（作ったときの型のまま）と、長さと文の一覧。印は最後に書く（途中で止まった物を読まないため）。"""
+    os.makedirs(out, exist_ok=True)
+    for k, v in d.items():
+        kind = {x.dtype.str for x, _ in v} or {'<f4'}
+        assert len(kind) == 1, (k, kind)
+        a = np.lib.format.open_memmap(f'{out}/audio_{k}.npy', 'w+', np.dtype(kind.pop()), (sum(len(x) for x, _ in v),))
+        at = 0
+        for x, _ in v:
+            a[at:at + len(x)] = x
+            at += len(x)
+        a.flush()
+        del a
+        json.dump([[len(x), t] for x, t in v], open(f'{out}/rows_{k}.json', 'w', encoding='utf-8'), ensure_ascii=False)
+    json.dump({'stamp': mark, 'sets': list(d)}, open(out + '/stamp.json', 'w'))
+
+
+def kept(mark: str) -> dict[str, list] | None:
+    """先に作った材料。印が合うときだけ（その場で作ったものと 1 標本も違わない）。"""
+    y = attached(MATERIAL, 'stamp.json')
+    if not y:
+        return None
+    s = json.load(open(y + '/stamp.json'))
+    if s['stamp'] != mark:
+        print('先に作った材料は印が合わないので、その場で作ります', flush=True)
+        return None
+    d: dict[str, list] = {}
+    for k in s['sets']:
+        a, at, d[k] = np.load(f'{y}/audio_{k}.npy', mmap_mode='r'), 0, []
+        for n, t in json.load(open(f'{y}/rows_{k}.json', encoding='utf-8')):
+            d[k].append((np.array(a[at:at + n]), t))
+            at += n
+    print('先に作った材料を読みました', flush=True)
+    return d
 
 
 def fbank(x: np.ndarray):
@@ -384,7 +434,7 @@ def run(work: str, out: str, short: bool, until: float = 0., yodas_hours: float 
     os.makedirs(work, exist_ok=True)
     os.makedirs(out, exist_ok=True)
     t0, dev = time.time(), 'cuda' if torch.cuda.is_available() else 'cpu'
-    d = material(work, short, yodas_hours, pieces)
+    d = kept(stamp(short, yodas_hours, pieces, prev)) or material(work, short, yodas_hours, pieces)
     print({k: (len(v), round(sum(len(x) for x, _ in v) / SR / 3600, 2)) for k, v in d.items()}, round(time.time() - t0), '秒', flush=True)
     model, recipe = build(work)
     model.to(dev)
@@ -478,13 +528,26 @@ def entry(sha: str, more: list[str]) -> str:
     return code
 
 
-def kernel(kdir: str, sha: str, short: bool) -> None:
+def material_kernel(kdir: str, sha: str, more: list[str]) -> None:
+    """材料だけを作る CPU のノートブック。出力を GPU の回につなぐ（kernel --with-material）。torch も k2 も要らない。"""
+    from asr.kaggle_asr import _user, _write
+    u = _user()
+    code = ENTRY.split('v, py, cu =')[0].replace('import torch\n', '').replace('__SHA__', sha) + (
+        "subprocess.run([sys.executable, '-u', '/tmp/code/asr/vi_train.py', 'material', '--work', W, '--out', OUT, *%r], check=True, cwd='/tmp/code')\n" % more)
+    compile(code, 'entry.py', 'exec')
+    _write(kdir, code, {
+        'id': f'{u}/{MATERIAL}', 'title': MATERIAL, 'code_file': 'entry.py', 'language': 'python', 'kernel_type': 'script', 'is_private': True,
+        'enable_gpu': False, 'enable_internet': True, 'dataset_sources': [f'{u}/{x}' for x in (YODAS, *([SHORT] if '--pieces' in more else []))],
+        'competition_sources': [], 'kernel_sources': [], 'model_sources': []})
+
+
+def kernel(kdir: str, sha: str, short: bool, with_material: bool = False) -> None:
     from asr.kaggle_asr import _user, _write
     u = _user()
     _write(kdir, entry(sha, ['--short'] if short else []), {
         'id': f'{u}/{SLUG}', 'title': SLUG, 'code_file': 'entry.py', 'language': 'python', 'kernel_type': 'script', 'is_private': True,
         'enable_gpu': True, 'enable_internet': True, 'dataset_sources': [f'{u}/{x}' for x in (YODAS, V2)], 'competition_sources': [],
-        'kernel_sources': [], 'model_sources': [], 'machine_shape': 'NvidiaTeslaT4'})
+        'kernel_sources': [f'{u}/{MATERIAL}'] if with_material else [], 'model_sources': [], 'machine_shape': 'NvidiaTeslaT4'})
 
 
 def show(out: str) -> int:
@@ -506,20 +569,31 @@ if __name__ == '__main__':
     p1.add_argument('dir')
     p1.add_argument('--sha', required=True)
     p1.add_argument('--short', action='store_true')
-    p2 = sub.add_parser('run')
-    p2.add_argument('--work', required=True)
-    p2.add_argument('--out', required=True)
-    p2.add_argument('--short', action='store_true')
+    p1.add_argument('--with-material', action='store_true', help='先に作った材料（material のノートブックの出力）をつなぐ')
+    p1.add_argument('--material', nargs=argparse.REMAINDER, help='材料だけを作る CPU のノートブックにする。後ろは material に渡す（--short --yodas-hours 10 --pieces 1200 --prev ...）')
+    p2, p4 = sub.add_parser('run'), sub.add_parser('material')
+    for q in (p2, p4):
+        q.add_argument('--work', required=True)
+        q.add_argument('--out', required=True)
+        q.add_argument('--short', action='store_true')
+        q.add_argument('--yodas-hours', type=float, default=YODAS_HOURS, help='YODAS から学ぶ時間（Colab で別の組を並べるとき）')
+        q.add_argument('--pieces', type=int, default=0, help='1〜3 語の切れ端を学ぶ本数（v4 から）')
+        q.add_argument('--prev', default=V2, help='比べる相手の重みのデータセット（v4 は magi-asr-vi-trained-vi-v3-half）')
     p2.add_argument('--until', type=float, default=0., help='学習を終える時刻（UNIX 時刻。0 = 決めない）')
-    p2.add_argument('--yodas-hours', type=float, default=YODAS_HOURS, help='YODAS から学ぶ時間（Colab で別の組を並べるとき）')
-    p2.add_argument('--pieces', type=int, default=0, help='1〜3 語の切れ端を学ぶ本数（v4 から）')
-    p2.add_argument('--prev', default=V2, help='比べる相手の重みのデータセット（v4 は magi-asr-vi-trained-vi-v3-half）')
     p3 = sub.add_parser('show')
     p3.add_argument('out')
     a = ap.parse_args()
-    if a.cmd == 'kernel':
-        kernel(a.dir, a.sha, a.short)
+    if a.cmd == 'kernel' and a.material is not None:
+        material_kernel(a.dir, a.sha, a.material)
+    elif a.cmd == 'kernel':
+        kernel(a.dir, a.sha, a.short, a.with_material)
     elif a.cmd == 'run':
         run(a.work, a.out, a.short, a.until, a.yodas_hours, a.pieces, a.prev)
+    elif a.cmd == 'material':
+        os.makedirs(a.work, exist_ok=True)
+        t0 = time.time()
+        d = material(a.work, a.short, a.yodas_hours, a.pieces)
+        keep(d, a.out, stamp(a.short, a.yodas_hours, a.pieces, a.prev))
+        print({k: (len(v), round(sum(len(x) for x, _ in v) / SR / 3600, 2)) for k, v in d.items()}, round(time.time() - t0), '秒', flush=True)
     else:
         sys.exit(show(a.out))

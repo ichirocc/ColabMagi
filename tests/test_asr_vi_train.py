@@ -35,3 +35,30 @@ def test_learning_ends_with_the_steps_or_the_time():
     assert v.progress(50, 100, 10., 0., 0.) == .5
     assert v.progress(10, 100, 60., 0., 100.) == .6
     assert v.progress(10, 100, 200., 0., 100.) == 1. == v.progress(0, 100, 11., 10., 8.)
+
+
+def test_material_made_before_is_read_only_when_its_stamp_fits(tmp_path, monkeypatch):
+    import numpy as np
+    monkeypatch.setenv('MAGI_INPUT', str(tmp_path))
+    d = {'learn': [(np.arange(5, dtype=np.float32) / 7, 'a b'), (np.ones(3, np.float32), 'c')], 'test_silence': [(np.zeros(4), '')], 'pick_talk': []}
+    mark = v.stamp(True, 10, 0, v.V2)
+    assert v.kept(mark) is None
+    v.keep(d, str(tmp_path / v.MATERIAL), mark)
+    got = v.kept(mark)
+    assert list(got) == list(d)
+    for k in d:
+        assert [(x.dtype, x.tolist(), t) for x, t in got[k]] == [(x.dtype, x.tolist(), t) for x, t in d[k]]
+    assert v.kept(v.stamp(True, 10, 1200, v.V2)) is None and v.kept(v.stamp(False, 10, 0, v.V2)) is None
+    assert len({v.stamp(True, 10, 0, v.V2), v.stamp(True, 20, 0, v.V2), v.stamp(True, 10, 0, v.V3)}) == 3
+
+
+def test_material_kernel_needs_no_gpu(tmp_path, monkeypatch):
+    monkeypatch.setenv('KAGGLE_USERNAME', 'someone')
+    v.material_kernel(str(tmp_path), 'abc', ['--pieces', '1200'])
+    code, meta = (tmp_path / 'entry.py').read_text(encoding='utf-8'), json.loads((tmp_path / 'kernel-metadata.json').read_text())
+    assert "'material'" in code and 'import torch' not in code and 'k2' not in code
+    assert not meta['enable_gpu'] and meta['dataset_sources'] == ['someone/magi-asr-vi-yodas', 'someone/magi-asr-vi-short']
+    v.kernel(str(tmp_path), 'abc', False, True)
+    assert json.loads((tmp_path / 'kernel-metadata.json').read_text())['kernel_sources'] == ['someone/magi-asr-vi-material']
+    v.kernel(str(tmp_path), 'abc', False)
+    assert json.loads((tmp_path / 'kernel-metadata.json').read_text())['kernel_sources'] == []

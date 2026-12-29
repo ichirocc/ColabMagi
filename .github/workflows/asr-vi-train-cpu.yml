@@ -47,3 +47,13 @@ jobs:
           print('前と同じ（1 台）:', r['o'] == r['o_before'], ' 前と同じ（2 台）:', r['o_two'] == r['o_before'])
           assert r['o'] == r['o_before'] and r['o_two'] == r['o_before'], {n: (x.get('pick'), x.get('share')) for n, x in r.items()}
           PY
+      # 先に作った材料（material）を読んだ回が、その場で作った回と同じ数になるか。読んだ回は、材料を取りに行かない
+      - run: |
+          python -u asr/vi_train.py material --work w --out input/magi-asr-vi-material --short | tail -1
+          python -u asr/vi_train.py run --work w_kept --out o_kept --short 2>&1 | grep -E "^先に作った材料|Error|error|Traceback|File " | cut -c1-300
+          python - <<'PY'
+          import json, os
+          r = {n: {k: v for k, v in json.load(open(f'{n}/result.json')).items() if k != 'elapsed_h'} for n in ('o', 'o_kept')}
+          print('その場で作った回と同じ:', r['o'] == r['o_kept'], ' 材料を取りに行かない:', not os.path.exists('w_kept/med_train.parquet'))
+          assert r['o'] == r['o_kept'] and not os.path.exists('w_kept/med_train.parquet'), {n: (x.get('pick'), x.get('share')) for n, x in r.items()}
+          PY

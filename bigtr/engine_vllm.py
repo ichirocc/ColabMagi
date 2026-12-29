@@ -41,6 +41,17 @@ def clean(tgt: str, text: str) -> str:
     return text.translate(NE_DIGITS) if tgt == 'ne' else text
 
 
+def stored(model, pattern=None):
+    """しまってあるモデルの置き場を返す。無ければ None。MAGI_STORE = 置き場の型（{id} がモデルの id）。"""
+    import glob
+    pattern = pattern or os.environ.get('MAGI_STORE', '')
+    for pat in [x for x in pattern.split(':') if x]:
+        for d in sorted(glob.glob(pat.replace('{id}', model))):
+            if os.path.exists(os.path.join(d, 'config.json')) and os.path.exists(os.path.join(d, 'STORED_OK')):
+                return d
+    return None
+
+
 class VllmEngine:
     def __init__(self, specs: dict, work='/content/bigtr', port=8211, start=None, post=None, fetch=None, max_tokens=400):
         self.specs, self.work, self.port, self.max_tokens = specs, work, port, max_tokens
@@ -58,6 +69,10 @@ class VllmEngine:
 
     def download(self, model: str, progress) -> None:
         if model in self.path:
+            return
+        kept = stored(model)                        # 先にしまってあれば（CPU の段で落とした物）、落とさずにそれを使う
+        if kept:
+            self.path[model] = kept
             return
         total = self.specs[model].get('size_gb', 0) * 1e9
         stop = [False]

@@ -4,6 +4,7 @@ Hub.handle(path, body, now) が JSON を受けて JSON を返す。HTTP でも�
 モデルは translate(src, tgt, text, extra) の関数として渡す（試験では偽物）。
 文と訳は保存せず、ログにも出さない（件数だけ）。
 """
+import re
 import zlib
 
 V = 1
@@ -15,6 +16,8 @@ CMDS = ('join', 'leave', 'route', 'preload', 'status', 'models', 'prepare', 'swi
         'fetch', 'selftest', 'glossary', 'reset', 'stats', 'rekey', 'forget', 'pending',
         'alt', 'mark', 'extend', 'clients', 'back', 'warm', 'term')
 LANGS = ('ja', 'ne', 'vi')
+ID_OK = re.compile(r'[A-Za-z0-9._-]{1,64}\Z')
+DONE_KEEP = 600               # 同じ id の返りを持つ秒数（送り直し用）
 
 
 def crc(text):
@@ -160,6 +163,11 @@ class Hub:
         """時計を進める。自動停止と、動いている job の完了を見る。"""
         if self.phase in ('stopped',):
             return
+        if self.phase in ('download', 'load'):
+            self.last_use = max(self.last_use, now)   # 準備の間は「使わない時間」を数えない
+        for s in self.sess.values():
+            for i in [i for i, r in s.done.items() if now - r.get('_at', now) > DONE_KEEP]:
+                del s.done[i]
         if now >= self.stop_at() or now >= self.idle_stop_at():
             self._stop()
 
@@ -280,7 +288,6 @@ class Hub:
     def health(self, now):
         m = self._model(self.model) if self.model else None
         out = self._ok(ready=self.phase == 'ready', phase=self.phase,
-                       model={'id': self.model} if self.model else None,
                        langs=list(LANGS), caps=list(m['caps']) if m else [],
                        options_schema=list(m.get('options_schema', [])) if m else [],
                        limits={'max_chars': self.max_chars, 'max_history': 6, 'max_glossary': 50,
@@ -289,6 +296,8 @@ class Hub:
                        queue=self.queue, window=self.window - self.queue,
                        carriers=list(self.carriers), push=self.push is not None,
                        engines=sorted(set(self.engines) - self.down), clients=len(self.clients))
+        if self.model:
+            out['model'] = {'id': self.model}    # 無い項目は省く（null を書かない）
         if self.job:
             out['job'] = self.job['id']
             out['progress'] = self.job.get('progress', 0)
@@ -330,7 +339,10 @@ class Hub:
         self.tick(now)
         if not isinstance(body, dict) or body.get('v') != V:
             return self._err('bad_request')
+        body = {k: v for k, v in body.items() if v is not None}   # null は「無い」と同じ
         if self.phase == 'stopped':
+            if path == '/health':
+                return self._ok(ready=False, phase='stopped')
             return self._err('not_ready', phase='stopped')
         for c in [c for c, seen in self.clients.items() if now - seen > self.client_idle]:
             del self.clients[c]          # 去った端末: 数から外し、その端末の会話・訳の控えも消す
@@ -370,6 +382,10 @@ class Hub:
         for k in ('id', 'src', 'tgt', 'text'):
             if k not in b:
                 return self._err('bad_request', missing=k)
+        if not isinstance(b['id'], str) or not ID_OK.match(b['id']):
+            return self._err('bad_request', missing='id')
+        if not isinstance(b['text'], str) or not b['text'].strip():
+            return self._err('bad_request', missing='text', id=b['id'])
         if b.get('new_talk'):
             self.history = []
         if 'ack' in b:
@@ -378,7 +394,7 @@ class Hub:
                 self.done.pop(self.undelivered[s]['id'], None)
                 del self.undelivered[s]
         if b['id'] in self.done:
-            return self.done[b['id']]
+            return {k: v for k, v in self.done[b['id']].items() if k != '_at'}
         if self.phase != 'ready':
             return self._err('not_ready', phase=self.phase, id=b['id'])
         if b['src'] not in LANGS or b['tgt'] not in LANGS or b['src'] == b['tgt']:
@@ -457,7 +473,7 @@ class Hub:
             res['rebooted'] = True       # アプリの覚えと違う起動 → 覚えを捨てて置き直す（訳は止めない）
         if b.get('check') == 'back':
             res['back'] = self.translate(b['tgt'], b['src'], out, {})
-        self.done[b['id']] = res
+        self.done[b['id']] = dict(res, _at=now)
         code, members = self.room_of(self.client)
         if code and b.get('share', True):
             # 同じ部屋の端末へ、元の文と訳を配る（それぞれの画面に同じ会話が出る）
@@ -482,7 +498,7 @@ class Hub:
         cmd, args, req = b.get('cmd'), b.get('args') or {}, b.get('req')
         if cmd not in CMDS:
             return self._err('unknown_cmd')
-        if req is None:
+        if not isinstance(req, str) or not ID_OK.match(req):
             return self._err('bad_request', missing='req')
         if req in self.seen_req:
             return self.seen_req[req]
@@ -553,6 +569,8 @@ class Hub:
                 return self._err('bad_request')
             self.idle_min = a['idle_min']
         if 'max_min' in a:
+            if type(a['max_min']) is not int or not 10 <= a['max_min'] <= 720:
+                return self._err('bad_request')
             self.max_min = a['max_min']
         return self._ok(idle_min=self.idle_min, max_min=self.max_min)
 

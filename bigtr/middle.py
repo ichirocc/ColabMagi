@@ -76,9 +76,17 @@ class Middle:
                 ok, err = False, 'oom'
             except Exception:
                 ok, err = False, 'download' if job['phase'] == 'download' else 'load'
+            if ok and job['phase'] == 'load':     # 自己試験の訳も鍵の外で（受け口をふさがない）
+                try:
+                    own = [(s, t, x, {}) for s, t, x in self.hub.own]
+                    for (s, t, x, _), out in zip(own, self.engine.translate_batch(own) if own else []):
+                        self.cache[(s, t, x)] = out
+                except Exception:
+                    ok, err = False, 'selftest'
             with self.lock:
                 if self.hub.job and self.hub.job['id'] == job['id']:   # 取りやめ・停止されていなければ
                     self.hub.advance_job(ok=ok, error=err)
+                self.cache.clear()
             self.wake.set()
             return
         with self.lock:

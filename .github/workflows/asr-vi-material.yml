@@ -15,7 +15,7 @@ env:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 200
+    timeout-minutes: 330
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -25,7 +25,13 @@ jobs:
       - name: 動かす
         run: |
           python asr/vi_train.py kernel /tmp/k --sha "$GITHUB_SHA" --material $(head -1 asr/VI_MATERIAL)
-          kaggle kernels push -p /tmp/k
+          # Kaggle の CPU は同時に 5 本まで。満杯なら 3 分おきに 2 時間まで待つ
+          for i in $(seq 40); do
+            O=$(kaggle kernels push -p /tmp/k 2>&1) && { echo "$O"; break; }
+            echo "$O" | grep -q 'session count' || { echo "$O"; exit 1; }
+            [ "$i" -lt 40 ] || { echo "$O"; exit 1; }
+            sleep 180
+          done
           sleep 20; kaggle kernels status "$KAGGLE_USERNAME/magi-asr-vi-material"
       - name: 終わるのを待つ
         run: |

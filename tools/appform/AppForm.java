@@ -165,10 +165,26 @@ public final class AppForm {
                 else if ("ja".equals(sl) && !"ok".equals(NanoViCheck.numbers(read, out))) flag = "hymt:number";
             }
         }
+        if (!out.isEmpty() && "ja".equals(sl) && "vi".equals(tl)) out = unsaid(shown, out);
         if (!out.isEmpty() && "ja".equals(tl)) out = JaTone.fit(text, sl, out);
         if (!out.isEmpty()) { String d = NeDigits.shown(tl, out); if (d != null) out = d; }
         return new String[]{label, flag, out};
     }
+
+    /** Translator が訳のあとに通す ViUnsaidSubject.drop（PR 518、magi.627 の後に main へ）。それより前の版のアプリには無いので、名前で探し、無ければ何もしない */
+    private static final java.lang.reflect.Method UNSAID = unsaidMethod();
+
+    private static java.lang.reflect.Method unsaidMethod() {
+        try {
+            return Class.forName("nie.translator.rtranslator.jane.ViUnsaidSubject").getMethod("drop", String.class, String.class);
+        } catch (ClassNotFoundException e) {
+            return null;
+        } catch (NoSuchMethodException e) {   // 名前が変わったら、黙って抜かさず止める
+            throw new IllegalStateException(e);
+        }
+    }
+
+    static String unsaid(String ja, String vi) throws Exception { return UNSAID == null ? vi : (String) UNSAID.invoke(null, ja, vi); }
 
     static String esc(String s) { return s.replace("\\", "\\\\").replace("\n", "\\n").replace("\t", "\\t").replace("\r", "\\r"); }
 

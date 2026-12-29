@@ -1,5 +1,5 @@
 {
- "n": 18,
+ "n": 19,
  "branch": "claude/project-thread-8bpmxw",
  "program": "tpu_compile.py",
  "machines": [
@@ -7,18 +7,20 @@
   ""
  ],
  "wait_min": 120,
- "max_hours": 0.8,
+ "max_hours": 1.5,
  "env": {
-  "TPU_SRC_SLUG": "",
-  "TPU_OUT_SLUG": "magi-tpu-compiled-vifix",
+  "TPU_SRC_SLUG": "magi-tpu-src-lorain",
+  "TPU_OUT_SLUG": "magi-tpu-compiled-lorain",
   "TPU_EXTRA": "",
-  "TPU_URLS": "https://github.com/ichirocc/ColabMagi/releases/download/gpu-encoder-speedtest-vi-1/encoder_vi_enc10_random.tflite",
-  "TPU_PATCHES": "url/encoder_vi_enc10_random.tflite=vi_ga:repeat_gather,vi_rs:repeat_resize,vi_mul:repeat_mul,vi_fc:repeat_fc",
-  "TPU_CUTS": "url/encoder_vi_enc10_random.tflite=o_cat2:663-664,o_cat4:1111-1112,o_cat8:1705-1706,o_cat3:2462-2463,o_up2:662-665,o_up4:1110-1113,o_up8:1704-1707,p663:0-663,p664:0-664,w380:380-662,w665:665-1110,w1113:1113-1704,w1707:1707-2454,w2457:2457-2468;patch/vi_ga.tflite=g_up2:662-663,g_up4:1108-1109,g_up8:1700-1701;patch/vi_rs.tflite=r_up2:662-665,r_up4:1110-1113,r_up8:1704-1707;patch/vi_mul.tflite=m_up2:662-665,m_up4:1110-1113,m_up8:1704-1707;patch/vi_fc.tflite=f_up2:662-665,f_up4:1110-1113,f_up8:1704-1707,f664:0-664,f1112:0-1112,f1706:0-1706,f2456:0-2456,f2463:0-2463",
+  "TPU_URLS": "",
+  "TPU_PATCHES": "tiny2/model_quantized.tflite=tiny2_same:same,tiny2_bmm:fcrt_bmm,tiny2_adj:fcrt_adj;w8/model_quantized.tflite=w8_bmm:fcrt_bmm,w8_adj:fcrt_adj",
+  "TPU_CUTS": "tiny2/model_quantized.tflite=l_fc_a:2-3@1,l_fc_b:4-5@1,l_chain:2-6@1,l_pfc_a:6-7@0,l_pfc_b:8-9@0,l_pchain:6-10@0;patch/tiny2_bmm.tflite=b_chain:2-13@1,b_pchain:6-17@0;patch/tiny2_adj.tflite=a_chain:2-11@1,a_pchain:6-15@0",
   "TPU_DROP_OUT": "cut/",
-  "TPU_FLAGS": "{}",
-  "TPU_MODELS": "cut/o_cat2.tflite,cut/o_cat4.tflite,cut/o_cat8.tflite,cut/o_cat3.tflite,cut/o_up2.tflite,cut/o_up4.tflite,cut/o_up8.tflite,cut/g_up2.tflite,cut/g_up4.tflite,cut/g_up8.tflite,cut/r_up2.tflite,cut/r_up4.tflite,cut/r_up8.tflite,cut/m_up2.tflite,cut/m_up4.tflite,cut/m_up8.tflite,cut/f_up2.tflite,cut/f_up4.tflite,cut/f_up8.tflite,cut/p663.tflite,cut/p664.tflite,patch/vi_ga.tflite,patch/vi_rs.tflite,patch/vi_mul.tflite,patch/vi_fc.tflite,cut/w380.tflite,cut/w665.tflite,cut/w1113.tflite,cut/w1707.tflite,cut/w2457.tflite,cut/f664.tflite,cut/f1112.tflite,cut/f1706.tflite,cut/f2456.tflite,cut/f2463.tflite"
+  "TPU_FLAGS_BY": "{\"cut/\": {}}",
+  "TPU_NEEDS": "{\"w8/model_quantized.tflite\": \"tiny2/model_quantized.tflite\", \"patch/w8_bmm.tflite\": \"patch/tiny2_bmm.tflite\", \"patch/w8_adj.tflite\": \"patch/tiny2_adj.tflite\"}",
+  "TPU_UNLESS": "{\"patch/w8_bmm.tflite\": [\"w8/model_quantized.tflite\"], \"patch/w8_adj.tflite\": [\"w8/model_quantized.tflite\", \"patch/w8_bmm.tflite\"]}",
+  "TPU_MODELS": "cut/l_fc_a.tflite,cut/l_fc_b.tflite,cut/l_chain.tflite,cut/l_pfc_a.tflite,cut/l_pfc_b.tflite,cut/l_pchain.tflite,cut/b_chain.tflite,cut/b_pchain.tflite,cut/a_chain.tflite,cut/a_pchain.tflite,tiny2/model_quantized.tflite,tiny2b/model_quantized.tflite,patch/tiny2_same.tflite,patch/tiny2_bmm.tflite,patch/tiny2_adj.tflite,w8/model_quantized.tflite,patch/w8_bmm.tflite,patch/w8_adj.tflite"
  },
  "key": "MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAnDUQ8GXzIGmsYD5liITWZ5BT5fPZf70CRYWBXlooSppRC172J7uCzBc_wd1tc2Owds-gBrOO_l4YlEoJlTO7ReXqjXEgY7JRLadQHoqiAxUP-yuFutb6BoahpZ_QC0tb4ustgyW6WIL36eA9Yf0czhrIKVdgY95ypnC_3ZIi9RWyhQX7Sc0Zrmbr7nudUpjmILylqGCC_BK_KlQIG9WQ_-9woxZHFBfoJCaNApAS1C04b52gyIZ_nbbdi_eBLQ5At6a4CG41UVN5G6Tw5Y721-0sLbGgYvAKHzDzWsy2GHs1lv5OmVCdVyIn2rHzzLpdWRS1xBIt17PdEI8GqVEjPmiDASvs-Zi-gDD6Xs4d7eNXKFyI80DxkSATHJJul3BcIt6hsKPIaq3yPAqoXoOgqjheDojgOX2JpKxx7Wok-bhA-McWh2LQ6k54LQtwHi07Kh7rzyTRNiJ902y5aukshtEdyqWpmZoRqDf6sMqg3ncCLyzWRzqzDv0IZg4POqPOrT9OaBl60twPKJd2hQ9lqynyUsnDWFBdsUZIac0Cu8WWHoiEuptIyAaDIqkA32HGFkJcf8SqBKAbcKI0ugJm8890rRJiTtL3eaZWcCKPwHrrjRk-4FS2UlO8IBUrOoiDGReXpAsndt7lPdRIW9PAZCiLqtC3HVNTCkYPOjg_ziMCAwEAAQ",
- "note": "G5 コンパイル 18 回目: ベトナム語の encoder。17 回目で切った 25 個はすべて通ったので、残る違い（同じ tensor を自分自身と連結する繰り返し）を単独で試し、同じ値になる 4 通りの書き換えを全体でもコンパイルする。設定なし"
+ "note": "G5 コンパイル 19 回目: PLaMo（元のモデル）に LoRA を「実行時の入力」として渡す形。重みが実行時に来る全結合（コンパイラが知らない形）を単独で試し、同じ計算の batch matmul に書き換えた 2 通りと並べる。2 層版で通った形だけを 16 層版でもコンパイルする"
 }

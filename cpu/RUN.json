@@ -1,8 +1,8 @@
 {
- "n": 8,
+ "n": 9,
  "action": "run",
  "only": [
-  "ne-digits"
+  "ne-overlap"
  ],
  "jobs": [
   {
@@ -106,6 +106,19 @@
    "cmd": "python asr/indic.py --out base.nemo && python asr/export_onnx.py --base base.nemo --out base --source 'ai4bharat/indicconformer_stt_ne_hybrid_rnnt_large (MIT)' > export.log 2>&1 && python -m asr.ne_digits --src '/kaggle/input/**/train-*.parquet' --base base --out \"$OUT\"",
    "key": "asr_ne.pub.pem",
    "max_min": 180
+  },
+  {
+   "name": "ne-overlap",
+   "kind": "cmd",
+   "sha": "a0c4763182e48b6c875ce0eb275a17b570cd336e",
+   "datasets": [
+    "ken147258/magi-asr-ne-voices"
+   ],
+   "input": "kit.key",
+   "pip": "numpy scipy pyarrow soundfile onnxruntime cryptography",
+   "cmd": "python -m asr.overlap_pairs_run --src '/kaggle/input/**/train-00000-*.parquet' --kit asr/overlap_kit.bin --key \"$IN/kit.key\" --out \"$OUT\" --each 40",
+   "key": "asr_ne.pub.pem",
+   "max_min": 90
   }
  ]
 }

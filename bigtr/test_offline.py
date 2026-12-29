@@ -1,0 +1,35 @@
+"""まとめ訳（kaggle_batch.py + engine_offline.py）の机上検証。偽の vLLM を差し込む。本物の GPU も vLLM も使っていない。python3 bigtr/test_offline.py"""
+import json, os, sys, tempfile, types
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+seen = {}
+class Tok:
+    def apply_chat_template(self, msg, tokenize=False, add_generation_prompt=True, enable_thinking=True):
+        seen['think'] = enable_thinking; return 'CHAT:' + msg[0]['content']
+class LLM:
+    def __init__(self, **kw): seen['kw'] = kw
+    def get_tokenizer(self): return Tok()
+    def generate(self, prompts, sp, use_tqdm=False):
+        seen['n'] = seen.get('n', 0) + len(prompts)
+        o = lambda p: types.SimpleNamespace(outputs=[types.SimpleNamespace(text='नमस्ते १२' if 'Nepali' in p else 'Xin chào')])
+        return [o(p) for p in prompts]
+sys.modules['vllm'] = types.SimpleNamespace(LLM=LLM, SamplingParams=lambda **kw: kw)
+import engine_offline, kaggle_batch
+d = tempfile.mkdtemp(); m = d + '/models/qwen32'; os.makedirs(m)
+open(m + '/config.json', 'w').write('{}')
+os.environ['MAGI_STORE'] = d + '/models/{id}'
+req = d + '/in.jsonl'; out = d + '/out.jsonl'
+rows = [{'path': '/cmd', 'body': {'req': 'p', 'cmd': 'prepare', 'args': {'model': 'qwen32'}, 'by': 'user'}}] + \
+       [{'path': '/translate', 'body': {'id': 't%d' % i, 'src': 'ja', 'tgt': 'ne' if i % 2 else 'vi', 'text': 'こんにちは %d' % i}} for i in range(30)]
+open(req, 'w', encoding='utf-8').write('\n'.join(json.dumps(r, ensure_ascii=False) for r in rows))
+st = kaggle_batch.main(req, out, vram=28, wait_s=20)                      # 印（STORED_OK）が無い置き場は使わない
+got = [json.loads(x) for x in open(out, encoding='utf-8')]
+assert not [r for r in got if r.get('text')], got[:2]
+open(m + '/STORED_OK', 'w').write('x')
+st = kaggle_batch.main(req, out, vram=28, wait_s=20)
+got = {r['id']: r for r in map(json.loads, open(out, encoding='utf-8')) if r.get('id', '').startswith('t')}
+assert st['bad'] == 0 and st['left'] == 0 and len(got) == 30, st
+assert got['t1']['text'] == 'नमस्ते 12' and got['t0']['text'] == 'Xin chào'   # ネパール語の数字は ASCII に
+k = seen['kw']
+assert k['tensor_parallel_size'] >= 1 and k['dtype'] == 'half' and k['enforce_eager'] is True and k['gpu_memory_utilization'] == 0.90 and k['model'] == m
+assert seen['think'] is False
+print('offline: 7 件 OK')

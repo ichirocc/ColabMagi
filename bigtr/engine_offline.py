@@ -1,0 +1,70 @@
+"""サーバーを立てずに、vLLM をプログラムの中から直接呼ぶ係（Kaggle のまとめ訳用）。python3 bigtr/test_offline.py
+先行の例（Kaggle のコンペで 32B の AWQ を T4 の 2 枚に載せたノートブック）の設定をそのまま使う:
+  2 枚にまたがる / 半精度 / GPU の記憶の 9 割 / 起動時の作り込みを省く（enforce_eager）。
+モデルは落とさない。CPU の段でしまってある物（engine_vllm.stored）だけを使う = GPU の時間を落とすのに使わない。
+受け口（ポート）は開かない。渡された文を訳して返すだけ。"""
+import os
+import engine_vllm
+from engine_vllm import plamo_prompt, chat_prompt, clean
+
+KAGGLE_T4 = dict(gpu_memory_utilization=0.90, dtype='half', enforce_eager=True, disable_log_stats=True)
+
+
+def make_llm(path, spec, gpus, max_len=1024):
+    import vllm
+    extra = dict(spec.get('vllm') or {})
+    kw = dict(KAGGLE_T4, model=path, tensor_parallel_size=max(1, gpus), max_model_len=max_len, seed=0,
+              trust_remote_code=bool(extra.get('trust_remote_code', False)))
+    return vllm.LLM(**kw)
+
+
+class OfflineEngine:
+    def __init__(self, specs, gpus=1, make=None, max_tokens=400, store=None):
+        self.specs, self.gpus, self.make, self.max_tokens, self.store = specs, gpus, make or make_llm, max_tokens, store
+        self.path, self.llm, self.model = {}, None, None
+
+    def download(self, model, progress):
+        d = engine_vllm.stored(model, self.store)
+        if not d:
+            raise RuntimeError('not stored')         # しまっていないモデルは使わない（ここでは落とさない）
+        self.path[model] = d
+
+    def load(self, model, progress):
+        if self.model == model and self.llm is not None:
+            return
+        self.unload()
+        try:
+            self.llm = self.make(self.path[model], self.specs[model], self.gpus)
+        except Exception as e:
+            if 'out of memory' in str(e).lower():
+                raise MemoryError()
+            raise
+        self.model = model
+
+    def _prompt(self, item):
+        src, tgt, text, _ = item
+        style = self.specs[self.model].get('prompt', 'chat')
+        if style == 'plamo':
+            return plamo_prompt(tgt, text)
+        content = chat_prompt(src, tgt, text) if style == 'chat' else f'<<<source>>>{src}<<<target>>>{tgt}<<<text>>>{text}'
+        tok, msg = self.llm.get_tokenizer(), [{'role': 'user', 'content': content}]
+        try:
+            return tok.apply_chat_template(msg, tokenize=False, add_generation_prompt=True, enable_thinking=False)
+        except TypeError:
+            return tok.apply_chat_template(msg, tokenize=False, add_generation_prompt=True)
+
+    def translate_batch(self, items):
+        import vllm
+        plamo = self.specs[self.model].get('prompt') == 'plamo'
+        sp = vllm.SamplingParams(temperature=0, max_tokens=self.max_tokens, seed=0,
+                                 stop=['<|plamo:tag|>', '<|plamo:bos|>'] if plamo else None)
+        outs = self.llm.generate([self._prompt(i) for i in items], sp, use_tqdm=False)
+        return [clean(i[1], o.outputs[0].text) for i, o in zip(items, outs)]
+
+    def unload(self):
+        self.llm, self.model = None, None
+        try:
+            import gc, torch
+            gc.collect(); torch.cuda.empty_cache()
+        except Exception:
+            pass

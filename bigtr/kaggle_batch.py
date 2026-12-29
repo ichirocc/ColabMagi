@@ -26,7 +26,29 @@ class Echo:
     def translate_batch(self, items): return ['試し（%s→%s）: %s' % (s, t, x) for s, t, x, e in items]
 
 
+def uptime():
+    try:
+        return int(float(open('/proc/uptime').read().split()[0]))
+    except Exception:
+        return -1
+
+
+def clock(engine, marks):
+    """エンジンの各段（探す、載せる、訳す）の始まりと終わりの時刻を控える。合計の時間の内訳を出すため。"""
+    for name in ('download', 'load', 'translate_batch'):
+        def wrap(f=getattr(engine, name), name=name):
+            def g(*a, **k):
+                marks.setdefault(name, [time.time(), 0])
+                try:
+                    return f(*a, **k)
+                finally:
+                    marks[name][1] = time.time()
+            return g
+        setattr(engine, name, wrap())
+
+
 def main(src, dst, engine=None, vram=None, wait_s=None):
+    t_start, up_start, marks = time.time(), uptime(), {}
     wait_s = wait_s or 60 * float(os.environ.get('MAGI_MAX_MIN') or 660)   # ここまでに終わらなければ、訳せた分だけ書いて終わる
     specs = {m['id']: m for m in json.load(open(HERE + '/models.json', encoding='utf-8'))['models'] if m.get('vllm') is not None or m.get('prompt')}
     n, v = gpus_and_vram()
@@ -35,6 +57,7 @@ def main(src, dst, engine=None, vram=None, wait_s=None):
     engine = engine or (Echo() if echo else engine_offline.OfflineEngine(specs, gpus=n))
     if echo:
         specs, v = {'echo': {'name': '試し（訳さない）', 'size_gb': 0}}, 99.0
+    clock(engine, marks)
     mid = middle.Middle([{'id': i, 'name': m.get('name', i), 'score': m.get('score'), 'size_gb': m.get('size_gb', 0), 'caps': []} for i, m in specs.items()],
                         engine, boot='k%d' % int(time.time()), own=[('ja', 'ne', 'こんにちは')], carriers=('file',),
                         vram_gb=v if vram is None else vram)
@@ -45,6 +68,14 @@ def main(src, dst, engine=None, vram=None, wait_s=None):
     st['seconds'] = int(time.time() - t0)
     st['step'] = getattr(engine, 'step', 0)
     st['fast'] = bool(getattr(engine, 'fast', False))
+    span = lambda k: round(marks[k][1] - marks[k][0], 1) if k in marks and marks[k][1] else None
+    st['times'] = {'t_start': int(t_start), 't_end': int(time.time()), 'up_start': up_start, 'up_end': uptime(),
+                   'find_s': span('download'), 'load_s': span('load'), 'translate_s': span('translate_batch'),
+                   't_env': int(float(os.environ.get('MAGI_T0') or 0)) or None}
+    try:                                             # 返事の隣に、段ごとの秒数を書く（会話の文は入らない）
+        json.dump(st, open(os.path.join(os.path.dirname(os.path.abspath(dst)), 'times.json'), 'w'))
+    except Exception:
+        pass
     print(json.dumps(st))                            # 数だけ（行の数、こわれた行、残り、かかった秒）
     return st
 

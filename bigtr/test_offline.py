@@ -30,7 +30,12 @@ got = {r['id']: r for r in map(json.loads, open(out, encoding='utf-8')) if r.get
 assert st['bad'] == 0 and st['left'] == 0 and len(got) == 30, st
 assert got['t1']['text'] == 'नमस्ते 12' and got['t0']['text'] == 'Xin chào'   # ネパール語の数字は ASCII に
 k = seen['kw']
-assert k.get('load_format') == 'runai_streamer'
+assert k.get('load_format') == 'runai_streamer' and k['model_loader_extra_config']['memory_limit'] == 4 << 30
+tm = json.load(open(d + '/times.json'))['times']                                # 段ごとの秒数が返事の隣に出る
+assert tm['t_end'] >= tm['t_start'] and tm['load_s'] is not None and tm['translate_s'] is not None, tm
+deep = d + '/deep/a/b/models/qwen32'; os.makedirs(deep); open(deep + '/config.json', 'w').write('{}'); open(deep + '/STORED_OK', 'w').write('x')
+import engine_vllm
+assert engine_vllm.stored('qwen32', d + '/deep/*/models/{id}') == deep           # つなぐ場所が 1 段深くても見つかる
 assert k['tensor_parallel_size'] >= 1 and k['dtype'] == 'half' and k['enforce_eager'] is True and k['gpu_memory_utilization'] == 0.90 and k['model'] == m
 assert seen['think'] is False
 n = [0]
@@ -48,4 +53,4 @@ def broken(path, spec, gpus, step, fast=False): n.append(1); raise RuntimeError(
 e = engine_offline.OfflineEngine({'qwen32': {}}, make=broken); e.download('qwen32', None)
 try: e.load('qwen32', None); raise AssertionError
 except RuntimeError: assert len(n) == 3 and not e.fast                                       # 記憶以外の失敗はやり直さない
-print('offline: 12 件 OK')
+print('offline: 15 件 OK')

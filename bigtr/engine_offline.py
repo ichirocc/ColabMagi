@@ -13,7 +13,7 @@ KAGGLE_T4 = dict(gpu_memory_utilization=0.90, dtype='half', enforce_eager=True, 
 LADDER = [dict(max_model_len=1024), dict(max_model_len=768, gpu_memory_utilization=0.95), dict(max_model_len=512, gpu_memory_utilization=0.97)]
 
 
-FAST = dict(load_format='runai_streamer', model_loader_extra_config={'concurrency': 16})   # 重みを並べて読む（NVIDIA の測定で 48 秒 → 14 秒、15 GB のモデル）
+FAST = dict(load_format='runai_streamer', model_loader_extra_config={'concurrency': 16, 'memory_limit': 4 << 30})   # 重みを並べて読む（NVIDIA の測定で 48 秒 → 14 秒、15 GB のモデル）
 
 
 def warm(path):

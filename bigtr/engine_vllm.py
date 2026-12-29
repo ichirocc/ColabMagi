@@ -41,11 +41,16 @@ def clean(tgt: str, text: str) -> str:
     return text.translate(NE_DIGITS) if tgt == 'ne' else text
 
 
+def deeper(pat):
+    """置き場の深さが 1〜2 段ちがっても見つかるように、深い型も足す（Kaggle がつなぐ場所の形は変わることがある）。"""
+    return [pat] + ([pat.replace('/*/', '/*/*/', 1), pat.replace('/*/', '/*/*/*/', 1)] if '/*/' in pat else [])
+
+
 def stored(model, pattern=None):
     """しまってあるモデルの置き場を返す。無ければ None。MAGI_STORE = 置き場の型（{id} がモデルの id）。"""
     import glob
     pattern = pattern or os.environ.get('MAGI_STORE', '')
-    for pat in [x for x in pattern.split(':') if x]:
+    for pat in [y for x in pattern.split(':') if x for y in deeper(x)]:
         for d in sorted(glob.glob(pat.replace('{id}', model))):
             if os.path.exists(os.path.join(d, 'config.json')) and os.path.exists(os.path.join(d, 'STORED_OK')):
                 return d

@@ -4,6 +4,10 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+# push と pull_request の両方で同じ枝が 2 本ずつ出ていた。同じ枝の新しい run が来たら古い run を止める（main は毎回）
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   desk-check:
     runs-on: ubuntu-latest

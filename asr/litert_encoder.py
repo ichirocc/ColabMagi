@@ -158,18 +158,69 @@ def write(enc, seconds: list, down: list, out: str) -> None:
     print(f'書き出しました: {out} {os.path.getsize(out):,} バイト（{about(down, seconds)}）', flush=True)
 
 
+@torch.no_grad()
+def real_ne(nemo: str, ckpt: str, ev: str, n_scan: int, n_check: int, seconds: int, out: str) -> None:
+    """アプリのネパール語 v2 と同じ重み（nemo + ckpt、asr/app_parakeet/make.sh の mix と同じ）の encoder を書き出す。
+    公開の読み上げの声（asr/ne_real.py の ev、FLEURS、read だけ）で、LayerNorm の縮め方を決め、確かめの組（入力と NeMo の出力）を out の横に置く。"""
+    import gzip
+    import json
+    import os
+    import sys
+
+    import numpy as np
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__))))
+    from export_onnx import load_model
+    m = load_model(nemo, None, ckpt, 17)
+    enc, pre, t = m.encoder.eval(), m.preprocessor.eval(), seconds * 100
+    rows = [r for r in json.load(open(ev + '/list.json', encoding='utf-8')) if r['kind'] == 'read' and r['dur'] <= seconds - 0.2]
+    clips = []
+    for r in rows[:max(n_scan, n_check)]:
+        x = torch.from_numpy(np.fromfile(f"{ev}/{r['file']}", '<i2').astype(np.float32) / 32768)[None]
+        f, n = pre(input_signal=x, length=torch.tensor([x.shape[1]]))
+        n = int(n)
+        feats, mask = torch.zeros(1, t, MEL), torch.zeros(1, t)
+        feats[0, :n], mask[0, :n] = f[0, :, :n].T, 1
+        y, k = enc(audio_signal=f[:, :, :n], length=torch.tensor([n]))
+        clips.append((feats, mask, y[0].T[:int(k)].contiguous(), r['file']))
+    down = scan(Encoder(enc, t).eval(), [c[:2] for c in clips[:n_scan]])
+    new = Encoder(enc, t, down).eval()
+    cos = []
+    for feats, mask, y, _ in clips:
+        z = new(feats, mask)[0, :len(y)]
+        cos.append(float(torch.nn.functional.cosine_similarity(z.flatten(), y.flatten(), 0)))
+    print(f'書き直した計算と NeMo の cos: 最小 {min(cos):.6f}', flush=True)
+    assert min(cos) > 0.9999, cos
+    write(enc, [seconds], down, out)
+    d = os.path.join(os.path.dirname(os.path.abspath(out)), 'check')
+    os.makedirs(d, exist_ok=True)
+    meta = []
+    for i, (feats, mask, y, f) in enumerate(clips[:n_check]):
+        for name, v in (('features', feats), ('mask', mask), ('output', y[None])):
+            with gzip.open(f'{d}/ne{i}_{name}.f32.gz', 'wb', mtime=0) as g:
+                g.write(v.numpy().astype('<f4').tobytes())
+        meta.append({'name': f'ne{i}', 'out_n': len(y), 'source': 'FLEURS ne_np test (Google, CC BY 4.0)'})
+    json.dump(meta, open(f'{d}/clips.json', 'w'), indent=1)
+
+
 def main() -> None:
-    """速さ・開く時間・メモリをスマホで測るための、重みが乱数のファイルを書き出す。文字は出ない。本物の重みは使わない。"""
+    """速さ・開く時間・メモリをスマホで測るためのファイルを書き出す。--random = 重みが乱数（文字は出ない）、--nemo = ネパール語 v2 の本物の重み。"""
     import argparse
 
     from nemo.collections.asr.modules import ConformerEncoder
     ap = argparse.ArgumentParser(description=main.__doc__)
-    ap.add_argument('--random', action='store_true', required=True, help='重みを乱数にする（いまは、これだけ）')
+    ap.add_argument('--random', action='store_true', help='重みを乱数にする')
+    ap.add_argument('--nemo', help='ネパール語の元のモデル（asr/kaggle_asr.py base）。--ckpt と --ev と一緒に')
+    ap.add_argument('--ckpt')
+    ap.add_argument('--ev', help='asr/ne_real.py prep の出力')
     ap.add_argument('--seconds', type=int, nargs='+', default=[10, 20, 30])
     ap.add_argument('--model', choices=('ja', 'ne'), default='ja', help='ja = 日本語の Parakeet、ne = ネパール語の IndicConformer の形')
     ap.add_argument('--layers', type=int, help='層の数（無ければ ja 24・ne 17）')
     ap.add_argument('--out', required=True)
     a = ap.parse_args()
+    if a.nemo:
+        real_ne(a.nemo, a.ckpt, a.ev, 24, 8, a.seconds[0], a.out)
+        return
+    assert a.random, '--random か --nemo のどちらか'
     torch.manual_seed(0)
     shape = {'ja': dict(n_layers=24, d_model=1024, subsampling='dw_striding', subsampling_factor=8, subsampling_conv_channels=256, conv_kernel_size=9),
              'ne': dict(n_layers=17, d_model=512, subsampling='striding', subsampling_factor=4, subsampling_conv_channels=512, conv_kernel_size=31)}[a.model]

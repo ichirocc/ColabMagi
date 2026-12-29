@@ -1,0 +1,77 @@
+# アプリのネパール語 v2（Parakeet_ne_v2.zip と同じ重み）の encoder を、スマホの TPU 用の形（LiteRT、10 秒、16 ビットの重み）にして Releases に置く。
+# 利用者の承認（12-29 23:46 JST、カード「置いてよい(v2 と同じ扱い)」）の後だけ。アプリの聞き取りは変えない。
+# 起動: asr/NE_TPU_ENCODER の 1 行目 = 番号（置いたファイルは替えない。作り直すときは番号を上げる）を書いて push
+name: ネパール語 v2 の encoder を TPU 用の形で置く
+on:
+  push:
+    branches: ['claude/project-thread-qxoyx9']
+    paths: ['asr/NE_TPU_ENCODER']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: asr-ne-tpu-encoder
+
+jobs:
+  make:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      MKL_CBWR: COMPATIBLE
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: ./.github/actions/ne-voices
+      - name: 道具を入れる（空きも作る）
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 > /dev/null && sudo swapon /swap2
+          pip install -q kaggle six cryptography
+          pip install -q --extra-index-url https://download.pytorch.org/whl/cpu torch==2.9.1+cpu torchaudio==2.9.1+cpu "nemo_toolkit[asr]==3.0.0" \
+            onnx==1.24.0 onnxruntime==1.32.0 onnxscript==0.7.2 litert-torch==0.12.0 ai-edge-litert==2.5.0 litert-quantizer==0.13.0 litert-converter==0.7.0 pytest
+          pip install -q --no-deps torchao==0.14.1
+      - name: 書き直した計算が NeMo と同じ値か
+        run: python -m pytest -q tests/test_asr_litert.py
+      - name: v2 と同じ重みを用意する（asr/app_parakeet/make.sh の mix before_s3a trained_s3n 1.0 と同じ）
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+        run: |
+          python3 -m asr.parakeet_app mix before_s3a trained_s3n 1.0 --out w > get.log 2>&1 || { tail -c 2000 get.log; exit 1; }
+          python3 asr/kaggle_asr.py base base.nemo > base.log 2>&1 || { tail -c 2000 base.log; exit 1; }
+          ls -l w/best.ckpt base.nemo
+      - name: 書き出して、手元の LiteRT で確かめる
+        run: |
+          mkdir -p out
+          python -m asr.litert_encoder --nemo base.nemo --ckpt w/best.ckpt --ev ev --seconds 10 --out out/encoder_ne_v2_enc10.tflite 2>&1 | grep -v NeMo | tail -8
+          python - <<'P'
+          import gzip, json
+          import numpy as np
+          from ai_edge_litert.interpreter import Interpreter
+          r = Interpreter('out/encoder_ne_v2_enc10.tflite', num_threads=4).get_signature_runner('enc10')
+          worst = 1.0
+          for c in json.load(open('out/check/clips.json')):
+              g = lambda n: np.frombuffer(gzip.open(f"out/check/{c['name']}_{n}.f32.gz").read(), '<f4')
+              (_, y), = r(features=g('features').reshape(1, 1000, 80), mask=g('mask').reshape(1, 1000)).items()
+              y, want = y[0, :c['out_n']].ravel(), g('output')
+              cos = float(y @ want / np.linalg.norm(y) / np.linalg.norm(want))
+              worst = min(worst, cos)
+              print(c['name'], c['out_n'], f'cos {cos:.5f}')
+          assert worst > 0.995, worst
+          P
+      - name: 置いて、取り直して確かめる
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          N=$(sed -n 1p asr/NE_TPU_ENCODER); [[ "$N" =~ ^[0-9]+$ ]] || { echo 'asr/NE_TPU_ENCODER の 1 行目は番号だけにしてください'; exit 1; }
+          TAG=parakeet-ne-v2-tpu-enc10-$N; F=encoder_ne_v2_enc10.tflite
+          cp asr/app_parakeet/LICENSE.txt out/LICENSE.txt
+          (cd out/check && tar -czf ../check.tar.gz --sort=name --mtime=@0 .)
+          gh release create "$TAG" out/$F out/check.tar.gz out/LICENSE.txt -R "$GITHUB_REPOSITORY" --prerelease --latest=false \
+            --title "Parakeet_ne v2 encoder for the phone TPU, 10 s ($N)" \
+            --notes "The encoder of Parakeet_ne v2 (same weights as parakeet-ne-v2/Parakeet_ne_v2.zip) as a LiteRT file for 10 s of sound, 16-bit weights. Signature enc10: features f32[1,1000,80] (the app's log-mel after normalisation), mask f32[1,1000] -> output_0 f32[1,250,512]. check.tar.gz: 8 FLEURS ne_np test clips (CC BY 4.0) with the input and the NeMo output. Licence and training data: LICENSE.txt (same as Parakeet_ne_v2.zip)."
+          curl -sSfL --retry 30 --retry-delay 10 --retry-all-errors -o back "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$F"
+          cmp back out/$F && echo "RESULT https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$F $(sha256sum < back | cut -c1-64) $(stat -c %s back) バイト"

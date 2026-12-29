@@ -76,8 +76,8 @@ jobs:
         if: steps.a.outputs.action == 'run'
         run: |
           python cpu/kernel.py build "$NAME" "$RUNNER_TEMP/k" "$RUNNER_TEMP/in"
-          # Kaggle が同時に動かせる CPU のノートブックは 5 本まで。満杯なら 3 分おきに 3 時間まで待つ
-          for i in $(seq 60); do
+          # Kaggle が同時に動かせる CPU のノートブックは 5 本まで。満杯なら 3 分おきに 5 時間まで待つ
+          for i in $(seq 100); do
             P=$(kaggle kernels push -p "$RUNNER_TEMP/k" 2>&1 || true); echo "$P"
             if echo "$P" | grep -q 'successfully pushed'; then break; fi
             if echo "$P" | grep -qE 'Maximum batch CPU session|429|Too Many Requests'; then sleep 180; else exit 1; fi

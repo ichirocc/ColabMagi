@@ -220,6 +220,15 @@ def bundle(runs: list, top: int = 8) -> None:
     os.replace(path + '.part', path)
 
 
+def partial(rid: str) -> None:
+    """動いている途中の run も入れて、受け取り用のファイルを作り直す（終わった条件だけが入る）。"""
+    path, done = os.path.join(OUT, 'state.json'), []
+    if os.path.exists(path):
+        with open(path, encoding='utf-8') as f:
+            done = json.load(f)['done']
+    bundle([r for r in done if r != rid] + [rid])
+
+
 # ---------------------------------------------------------------- 子: 材料の用意
 
 def download(url: str, dst: str) -> str:
@@ -733,6 +742,7 @@ class Session:
             self.dev = self.dev[::max(1, len(self.dev) // run['dev_max'])]
         self.clean = unlike(self.dev, self.answers())
         self.max_new = int(run.get('max_new', 256))
+        self.gen_bs = int(run.get('gen_bs', 64))  # 学習用の文を訳すとき 1 台で 1 度に訳す数。GPU 1 台で広げると速い（抽選の訳は束ごとの種で決まるので、64 のときと同じ訳にはならない）
         self.c = Chips()
         self.M = self.c.M
         self.all, self.made = [merged(v) for v in run['variants']], {}
@@ -971,7 +981,7 @@ class Session:
         c, ids = self.c, [self.enc.ids(p, True) for p in texts]
         ok = [i for i, x in enumerate(ids) if len(x) <= BUCKETS[-1]]
         out = [''] * len(ids)
-        gen = c.translate(self.base['bf16'], c.put([lora] * c.n), self.twos(), [[ids[i] for i in ok[d::c.n]] for d in range(c.n)], self.stops, self.max_new, draw=draw)
+        gen = c.translate(self.base['bf16'], c.put([lora] * c.n), self.twos(), [[ids[i] for i in ok[d::c.n]] for d in range(c.n)], self.stops, self.max_new, bs=self.gen_bs, draw=draw)
         for d in range(c.n):
             for i, g in zip(ok[d::c.n], gen[d]):
                 out[i] = text_of(self.tok, g)
@@ -1304,6 +1314,8 @@ class Session:
         for i in range(0, len(self.all), self.c.n):  # 条件が台の数より多いときは、順に分けて動かす
             self.use(self.all[i:i + self.c.n])
             self.part(ref, res, f'_{i}' if i else '')
+            if i + self.c.n < len(self.all):  # 条件を順に動かすとき: 終わった条件の点と重みを、run が打ち切られても受け取れるようにする
+                partial(self.run['id'])
 
     def part(self, ref: dict, res: dict, tag: str) -> None:
         c = self.c

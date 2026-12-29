@@ -1,33 +1,67 @@
 {
- "n": 3,
- "tag": "nr",
+ "n": 4,
+ "tag": "nw",
  "keep": 4,
  "idle_min": 0,
  "fix_min": 0,
  "run_max_h": 4.0,
- "why": "2026-12-28 夜: Kaggle TPU が 21 時間順番待ちのため、名前を除いた候補 nn_1（Colab 12-28 の v2/a0.9）から続けて学ぶ。自分の訳の順位づけ（hold 1）を重ねるのがこれまで効いた。本番 fix_1 など名前を含む重みは使わない。Kaggle の順番はそのまま（先に出た方を使う）",
+ "why": "2026-12-29: 名前を除いた材料に、自作の「だれが」の文（human_phrases_own_who.jsonl 560 行: 主語のない利用者さんの話、急変、薬と打ち消し、家族、「私」が正しい日常の文）を足して、元のモデルから学び直す。計画は 12-28 の nn と同じ（比べられるように）。Kaggle TPU にも同じ材料で並ぶ",
  "note": "Colab の GPU で動かす学習の計画（runner/colab_lab.py）。書き方は tools/tpu_train.json と同じ。keep = 保管場所に置く上位の重みの数、big_rows = general が more・pure のときの方向ごとの行数、refs = 物差しに測る重みの数（1 = 本番、2 = ＋元のモデル）。pull = 数を増やすと、保管場所の材料を取り直してから次の run に進む。動いている間に足した run も続けて動く。終わってから idle_min 分たっても足されなければ終わる past = 済んだ run の記録（動かさない）。新しい機械では runs にあるものを最初から全部動かすので、済んだものは past へ移す sha = 材料の中身の印（SHA-256 の始め）。保管場所の中身がこれと違うときは、届くまで待つか、始める前に止まる",
  "runs": [
   {
-   "id": "r0",
+   "id": "w1",
    "variants": [
     {
-     "name": "nn1",
-     "mix": [
-      [
-       "try:nn_1",
-       1.0
-      ]
-     ]
+     "name": "self",
+     "general": "self",
+     "p1": {
+      "lr": 0.0002
+     }
+    },
+    {
+     "name": "self-s2",
+     "general": "self",
+     "p1": {
+      "lr": 0.0002
+     },
+     "seed": 2
+    },
+    {
+     "name": "pure",
+     "general": "pure",
+     "p1": {
+      "lr": 0.0002
+     }
+    },
+    {
+     "name": "both",
+     "general": "both",
+     "p1": {
+      "lr": 0.0002
+     }
+    },
+    {
+     "name": "self-ep3",
+     "general": "self",
+     "p1": {
+      "lr": 0.0002,
+      "epochs": 3
+     }
     }
-   ]
+   ],
+   "sha": {
+    "human_phrases_own_who.jsonl": "1322500dcd29"
+   }
   },
   {
-   "id": "r1",
+   "id": "w2",
+   "from_best": [
+    "w1"
+   ],
    "variants": [
     {
-     "name": "again-num",
-     "init": "try:nn_1",
+     "name": "rank",
+     "init": "@best",
      "p1": null,
      "p2": null,
      "ann": null,
@@ -42,16 +76,15 @@
       "hold": 1.0,
       "usual": false,
       "rank": {
-       "seed": 8,
+       "seed": 6,
        "numbers": 0.3,
        "digits": 1500
-      },
-      "helped": null
+      }
      }
     },
     {
-     "name": "again-num-s9",
-     "init": "try:nn_1",
+     "name": "rank-help",
+     "init": "@best",
      "p1": null,
      "p2": null,
      "ann": null,
@@ -66,148 +99,262 @@
       "hold": 1.0,
       "usual": false,
       "rank": {
-       "seed": 9,
-       "numbers": 0.3,
-       "digits": 1500
-      },
-      "helped": null
-     }
-    },
-    {
-     "name": "again-num-x08",
-     "init": "try:nn_1",
-     "p1": null,
-     "p2": null,
-     "ann": null,
-     "cpo": {
-      "passes": 1,
-      "epochs": 1,
-      "lr": 3e-05,
-      "hard": null,
-      "easy": 0.0,
-      "nll": 0.2,
-      "drop": 0.0,
-      "hold": 1.0,
-      "usual": false,
-      "rank": {
-       "seed": 8,
-       "numbers": 0.3,
-       "digits": 1500
-      },
-      "helped": null
-     },
-     "scale": 0.8
-    },
-    {
-     "name": "again-help",
-     "init": "try:nn_1",
-     "p1": null,
-     "p2": null,
-     "ann": null,
-     "cpo": {
-      "passes": 1,
-      "epochs": 1,
-      "lr": 3e-05,
-      "hard": null,
-      "easy": 0.0,
-      "nll": 0.2,
-      "drop": 0.0,
-      "hold": 1.0,
-      "usual": false,
-      "rank": {
-       "seed": 8,
+       "seed": 6,
        "numbers": 0.3,
        "digits": 1500
       },
       "helped": {
        "src": 4000,
        "n": 2,
-       "seed": 4
+       "seed": 1
+      }
+     }
+    },
+    {
+     "name": "rank-help-hold3",
+     "init": "@best",
+     "p1": null,
+     "p2": null,
+     "ann": null,
+     "cpo": {
+      "passes": 1,
+      "epochs": 1,
+      "lr": 3e-05,
+      "hard": null,
+      "easy": 0.0,
+      "nll": 0.2,
+      "drop": 0.0,
+      "hold": 3.0,
+      "usual": false,
+      "rank": {
+       "seed": 6,
+       "numbers": 0.3,
+       "digits": 1500
+      },
+      "helped": {
+       "src": 4000,
+       "n": 2,
+       "seed": 1
+      }
+     }
+    },
+    {
+     "name": "usual-help",
+     "init": "@best",
+     "p1": null,
+     "p2": null,
+     "ann": null,
+     "cpo": {
+      "passes": 1,
+      "epochs": 1,
+      "lr": 3e-05,
+      "hard": 1.0,
+      "easy": 0.0,
+      "nll": 0.2,
+      "drop": 0.0,
+      "hold": 1.0,
+      "usual": true,
+      "rank": {
+       "seed": 6,
+       "numbers": 0.3,
+       "digits": 1500
+      },
+      "helped": {
+       "src": 4000,
+       "n": 2,
+       "seed": 1
       }
      }
     }
    ]
   },
   {
-   "id": "r2",
+   "id": "v1",
    "from_best": [
-    "r1"
-   ],
-   "variants": [
-    {
-     "name": "again2",
-     "init": "@best",
-     "p1": null,
-     "p2": null,
-     "ann": null,
-     "cpo": {
-      "passes": 1,
-      "epochs": 1,
-      "lr": 3e-05,
-      "hard": null,
-      "easy": 0.0,
-      "nll": 0.2,
-      "drop": 0.0,
-      "hold": 1.0,
-      "usual": false,
-      "rank": {
-       "seed": 10,
-       "numbers": 0.3,
-       "digits": 1500
-      },
-      "helped": null
-     }
-    },
-    {
-     "name": "again2-x09",
-     "init": "@best",
-     "p1": null,
-     "p2": null,
-     "ann": null,
-     "cpo": {
-      "passes": 1,
-      "epochs": 1,
-      "lr": 3e-05,
-      "hard": null,
-      "easy": 0.0,
-      "nll": 0.2,
-      "drop": 0.0,
-      "hold": 1.0,
-      "usual": false,
-      "rank": {
-       "seed": 10,
-       "numbers": 0.3,
-       "digits": 1500
-      },
-      "helped": null
-     },
-     "scale": 0.9
-    }
-   ]
-  },
-  {
-   "id": "m1",
-   "from_best": [
-    "r0",
-    "r1",
-    "r2"
+    "w1",
+    "w2"
    ],
    "mixes": [
+    {
+     "a": 0.9
+    },
+    {
+     "a": 0.8
+    },
     {
      "a": 0.5,
      "b": 0.5
     },
     {
-     "a": 0.7,
-     "r0": 0.3
+     "a": 0.34,
+     "b": 0.33,
+     "c": 0.33
     },
     {
+     "w1": 0.5,
+     "w2": 0.5
+    }
+   ]
+  },
+  {
+   "id": "w3",
+   "from_best": [
+    "w1",
+    "w2",
+    "v1"
+   ],
+   "variants": [
+    {
+     "name": "again-help",
+     "from": [
+      "w2",
+      "v1"
+     ],
+     "init": "@best",
+     "p1": null,
+     "p2": null,
+     "ann": null,
+     "cpo": {
+      "passes": 1,
+      "epochs": 1,
+      "lr": 3e-05,
+      "hard": null,
+      "easy": 0.0,
+      "nll": 0.2,
+      "drop": 0.0,
+      "hold": 1.0,
+      "usual": false,
+      "rank": {
+       "seed": 7,
+       "numbers": 0.3,
+       "digits": 1500
+      },
+      "helped": {
+       "src": 4000,
+       "n": 2,
+       "seed": 2
+      }
+     }
+    },
+    {
+     "name": "again-help-hold3",
+     "from": [
+      "w2",
+      "v1"
+     ],
+     "init": "@best",
+     "p1": null,
+     "p2": null,
+     "ann": null,
+     "cpo": {
+      "passes": 1,
+      "epochs": 1,
+      "lr": 3e-05,
+      "hard": null,
+      "easy": 0.0,
+      "nll": 0.2,
+      "drop": 0.0,
+      "hold": 3.0,
+      "usual": false,
+      "rank": {
+       "seed": 7,
+       "numbers": 0.3,
+       "digits": 1500
+      },
+      "helped": {
+       "src": 4000,
+       "n": 2,
+       "seed": 2
+      }
+     }
+    },
+    {
+     "name": "again-help-words",
+     "from": [
+      "w2",
+      "v1"
+     ],
+     "init": "@best",
+     "p1": null,
+     "p2": null,
+     "ann": null,
+     "cpo": {
+      "passes": 1,
+      "epochs": 1,
+      "lr": 3e-05,
+      "hard": null,
+      "easy": 0.0,
+      "nll": 0.2,
+      "drop": 0.0,
+      "hold": 3.0,
+      "usual": false,
+      "rank": {
+       "seed": 7,
+       "numbers": 0.3,
+       "digits": 1500
+      },
+      "helped": {
+       "src": 2000,
+       "n": 2,
+       "seed": 3,
+       "words": 12000
+      }
+     }
+    },
+    {
+     "name": "again-num",
+     "from": [
+      "w2",
+      "v1"
+     ],
+     "init": "@best",
+     "p1": null,
+     "p2": null,
+     "ann": null,
+     "cpo": {
+      "passes": 1,
+      "epochs": 1,
+      "lr": 3e-05,
+      "hard": null,
+      "easy": 0.0,
+      "nll": 0.2,
+      "drop": 0.0,
+      "hold": 1.0,
+      "usual": false,
+      "rank": {
+       "seed": 7,
+       "numbers": 0.3,
+       "digits": 1500
+      },
+      "helped": null
+     }
+    }
+   ]
+  },
+  {
+   "id": "v2",
+   "from_best": [
+    "w1",
+    "w2",
+    "v1",
+    "w3"
+   ],
+   "mixes": [
+    {
      "a": 0.9
+    },
+    {
+     "a": 0.5,
+     "b": 0.5
     },
     {
      "a": 0.34,
      "b": 0.33,
      "c": 0.33
+    },
+    {
+     "w3": 0.7,
+     "w2": 0.3
     }
    ]
   }
@@ -965,302 +1112,25 @@
    ]
   },
   {
-   "id": "w1",
+   "id": "r0",
    "variants": [
     {
-     "name": "self",
-     "general": "self",
-     "p1": {
-      "lr": 0.0002
-     }
-    },
-    {
-     "name": "self-s2",
-     "general": "self",
-     "p1": {
-      "lr": 0.0002
-     },
-     "seed": 2
-    },
-    {
-     "name": "pure",
-     "general": "pure",
-     "p1": {
-      "lr": 0.0002
-     }
-    },
-    {
-     "name": "both",
-     "general": "both",
-     "p1": {
-      "lr": 0.0002
-     }
-    },
-    {
-     "name": "self-ep3",
-     "general": "self",
-     "p1": {
-      "lr": 0.0002,
-      "epochs": 3
-     }
+     "name": "nn1",
+     "mix": [
+      [
+       "try:nn_1",
+       1.0
+      ]
+     ]
     }
    ]
   },
   {
-   "id": "w2",
-   "from_best": [
-    "w1"
-   ],
+   "id": "r1",
    "variants": [
-    {
-     "name": "rank",
-     "init": "@best",
-     "p1": null,
-     "p2": null,
-     "ann": null,
-     "cpo": {
-      "passes": 1,
-      "epochs": 1,
-      "lr": 3e-05,
-      "hard": null,
-      "easy": 0.0,
-      "nll": 0.2,
-      "drop": 0.0,
-      "hold": 1.0,
-      "usual": false,
-      "rank": {
-       "seed": 6,
-       "numbers": 0.3,
-       "digits": 1500
-      }
-     }
-    },
-    {
-     "name": "rank-help",
-     "init": "@best",
-     "p1": null,
-     "p2": null,
-     "ann": null,
-     "cpo": {
-      "passes": 1,
-      "epochs": 1,
-      "lr": 3e-05,
-      "hard": null,
-      "easy": 0.0,
-      "nll": 0.2,
-      "drop": 0.0,
-      "hold": 1.0,
-      "usual": false,
-      "rank": {
-       "seed": 6,
-       "numbers": 0.3,
-       "digits": 1500
-      },
-      "helped": {
-       "src": 4000,
-       "n": 2,
-       "seed": 1
-      }
-     }
-    },
-    {
-     "name": "rank-help-hold3",
-     "init": "@best",
-     "p1": null,
-     "p2": null,
-     "ann": null,
-     "cpo": {
-      "passes": 1,
-      "epochs": 1,
-      "lr": 3e-05,
-      "hard": null,
-      "easy": 0.0,
-      "nll": 0.2,
-      "drop": 0.0,
-      "hold": 3.0,
-      "usual": false,
-      "rank": {
-       "seed": 6,
-       "numbers": 0.3,
-       "digits": 1500
-      },
-      "helped": {
-       "src": 4000,
-       "n": 2,
-       "seed": 1
-      }
-     }
-    },
-    {
-     "name": "usual-help",
-     "init": "@best",
-     "p1": null,
-     "p2": null,
-     "ann": null,
-     "cpo": {
-      "passes": 1,
-      "epochs": 1,
-      "lr": 3e-05,
-      "hard": 1.0,
-      "easy": 0.0,
-      "nll": 0.2,
-      "drop": 0.0,
-      "hold": 1.0,
-      "usual": true,
-      "rank": {
-       "seed": 6,
-       "numbers": 0.3,
-       "digits": 1500
-      },
-      "helped": {
-       "src": 4000,
-       "n": 2,
-       "seed": 1
-      }
-     }
-    }
-   ]
-  },
-  {
-   "id": "v1",
-   "from_best": [
-    "w1",
-    "w2"
-   ],
-   "mixes": [
-    {
-     "a": 0.9
-    },
-    {
-     "a": 0.8
-    },
-    {
-     "a": 0.5,
-     "b": 0.5
-    },
-    {
-     "a": 0.34,
-     "b": 0.33,
-     "c": 0.33
-    },
-    {
-     "w1": 0.5,
-     "w2": 0.5
-    }
-   ]
-  },
-  {
-   "id": "w3",
-   "from_best": [
-    "w1",
-    "w2",
-    "v1"
-   ],
-   "variants": [
-    {
-     "name": "again-help",
-     "from": [
-      "w2",
-      "v1"
-     ],
-     "init": "@best",
-     "p1": null,
-     "p2": null,
-     "ann": null,
-     "cpo": {
-      "passes": 1,
-      "epochs": 1,
-      "lr": 3e-05,
-      "hard": null,
-      "easy": 0.0,
-      "nll": 0.2,
-      "drop": 0.0,
-      "hold": 1.0,
-      "usual": false,
-      "rank": {
-       "seed": 7,
-       "numbers": 0.3,
-       "digits": 1500
-      },
-      "helped": {
-       "src": 4000,
-       "n": 2,
-       "seed": 2
-      }
-     }
-    },
-    {
-     "name": "again-help-hold3",
-     "from": [
-      "w2",
-      "v1"
-     ],
-     "init": "@best",
-     "p1": null,
-     "p2": null,
-     "ann": null,
-     "cpo": {
-      "passes": 1,
-      "epochs": 1,
-      "lr": 3e-05,
-      "hard": null,
-      "easy": 0.0,
-      "nll": 0.2,
-      "drop": 0.0,
-      "hold": 3.0,
-      "usual": false,
-      "rank": {
-       "seed": 7,
-       "numbers": 0.3,
-       "digits": 1500
-      },
-      "helped": {
-       "src": 4000,
-       "n": 2,
-       "seed": 2
-      }
-     }
-    },
-    {
-     "name": "again-help-words",
-     "from": [
-      "w2",
-      "v1"
-     ],
-     "init": "@best",
-     "p1": null,
-     "p2": null,
-     "ann": null,
-     "cpo": {
-      "passes": 1,
-      "epochs": 1,
-      "lr": 3e-05,
-      "hard": null,
-      "easy": 0.0,
-      "nll": 0.2,
-      "drop": 0.0,
-      "hold": 3.0,
-      "usual": false,
-      "rank": {
-       "seed": 7,
-       "numbers": 0.3,
-       "digits": 1500
-      },
-      "helped": {
-       "src": 2000,
-       "n": 2,
-       "seed": 3,
-       "words": 12000
-      }
-     }
-    },
     {
      "name": "again-num",
-     "from": [
-      "w2",
-      "v1"
-     ],
-     "init": "@best",
+     "init": "try:nn_1",
      "p1": null,
      "p2": null,
      "ann": null,
@@ -1275,41 +1145,175 @@
       "hold": 1.0,
       "usual": false,
       "rank": {
-       "seed": 7,
+       "seed": 8,
        "numbers": 0.3,
        "digits": 1500
       },
       "helped": null
      }
+    },
+    {
+     "name": "again-num-s9",
+     "init": "try:nn_1",
+     "p1": null,
+     "p2": null,
+     "ann": null,
+     "cpo": {
+      "passes": 1,
+      "epochs": 1,
+      "lr": 3e-05,
+      "hard": null,
+      "easy": 0.0,
+      "nll": 0.2,
+      "drop": 0.0,
+      "hold": 1.0,
+      "usual": false,
+      "rank": {
+       "seed": 9,
+       "numbers": 0.3,
+       "digits": 1500
+      },
+      "helped": null
+     }
+    },
+    {
+     "name": "again-num-x08",
+     "init": "try:nn_1",
+     "p1": null,
+     "p2": null,
+     "ann": null,
+     "cpo": {
+      "passes": 1,
+      "epochs": 1,
+      "lr": 3e-05,
+      "hard": null,
+      "easy": 0.0,
+      "nll": 0.2,
+      "drop": 0.0,
+      "hold": 1.0,
+      "usual": false,
+      "rank": {
+       "seed": 8,
+       "numbers": 0.3,
+       "digits": 1500
+      },
+      "helped": null
+     },
+     "scale": 0.8
+    },
+    {
+     "name": "again-help",
+     "init": "try:nn_1",
+     "p1": null,
+     "p2": null,
+     "ann": null,
+     "cpo": {
+      "passes": 1,
+      "epochs": 1,
+      "lr": 3e-05,
+      "hard": null,
+      "easy": 0.0,
+      "nll": 0.2,
+      "drop": 0.0,
+      "hold": 1.0,
+      "usual": false,
+      "rank": {
+       "seed": 8,
+       "numbers": 0.3,
+       "digits": 1500
+      },
+      "helped": {
+       "src": 4000,
+       "n": 2,
+       "seed": 4
+      }
+     }
     }
    ]
   },
   {
-   "id": "v2",
+   "id": "r2",
    "from_best": [
-    "w1",
-    "w2",
-    "v1",
-    "w3"
+    "r1"
+   ],
+   "variants": [
+    {
+     "name": "again2",
+     "init": "@best",
+     "p1": null,
+     "p2": null,
+     "ann": null,
+     "cpo": {
+      "passes": 1,
+      "epochs": 1,
+      "lr": 3e-05,
+      "hard": null,
+      "easy": 0.0,
+      "nll": 0.2,
+      "drop": 0.0,
+      "hold": 1.0,
+      "usual": false,
+      "rank": {
+       "seed": 10,
+       "numbers": 0.3,
+       "digits": 1500
+      },
+      "helped": null
+     }
+    },
+    {
+     "name": "again2-x09",
+     "init": "@best",
+     "p1": null,
+     "p2": null,
+     "ann": null,
+     "cpo": {
+      "passes": 1,
+      "epochs": 1,
+      "lr": 3e-05,
+      "hard": null,
+      "easy": 0.0,
+      "nll": 0.2,
+      "drop": 0.0,
+      "hold": 1.0,
+      "usual": false,
+      "rank": {
+       "seed": 10,
+       "numbers": 0.3,
+       "digits": 1500
+      },
+      "helped": null
+     },
+     "scale": 0.9
+    }
+   ]
+  },
+  {
+   "id": "m1",
+   "from_best": [
+    "r0",
+    "r1",
+    "r2"
    ],
    "mixes": [
-    {
-     "a": 0.9
-    },
     {
      "a": 0.5,
      "b": 0.5
     },
     {
+     "a": 0.7,
+     "r0": 0.3
+    },
+    {
+     "a": 0.9
+    },
+    {
      "a": 0.34,
      "b": 0.33,
      "c": 0.33
-    },
-    {
-     "w3": 0.7,
-     "w2": 0.3
     }
    ]
   }
- ]
+ ],
+ "pull": 1
 }

@@ -28,7 +28,10 @@ WORK = '/content/tpu_io'
 LITERT = '2.4.1'      # Google の手順書（SDK v2.3、2026-12-03）と同じ版
 MODELS = os.environ.get('TPU_MODELS', 'tiny2/model_quantized.tflite,w8/model_quantized.tflite,url/encoder_speedtest_random.tflite').split(',')
 FLAGS = json.loads(os.environ.get('TPU_FLAGS', '{"google_tensor_enable_large_model_support": "true"}'))
+FLAGS_BY = json.loads(os.environ.get('TPU_FLAGS_BY', '{}'))   # e.g. {"cut/": {}}: other flags for the models whose name starts so (small pieces crash with the large-model flag)
 DROP = tuple(filter(None, os.environ.get('TPU_DROP_OUT', '').split(',')))   # e.g. cut/
+NEEDS = json.loads(os.environ.get('TPU_NEEDS', '{}'))     # {"big": "small"}: big is compiled only when small (earlier in the list) compiled
+UNLESS = json.loads(os.environ.get('TPU_UNLESS', '{}'))   # {"other form": ["first form"]}: not compiled when one of the listed ones compiled
 
 
 def log(*a) -> None:
@@ -77,7 +80,7 @@ def install(tar: str) -> None:
     log('コンパイラを入れました（版', LITERT, '）')
 
 
-def compile_one(src: str, out_dir: str) -> dict:
+def compile_one(src: str, out_dir: str, flags: dict) -> dict:
     code = f'''
 import json, sys, time
 from ai_edge_litert.aot import aot_compile as aot
@@ -91,7 +94,7 @@ r.export(sys.argv[2], model_name=sys.argv[4])
 print('SECONDS', round(time.time() - t0))
 '''
     os.makedirs(out_dir, exist_ok=True)
-    r = subprocess.run([sys.executable, '-c', code, src, out_dir, json.dumps(FLAGS), os.path.basename(src)[:-len('.tflite')]], capture_output=True, text=True, timeout=3 * 3600)
+    r = subprocess.run([sys.executable, '-c', code, src, out_dir, json.dumps(flags), os.path.basename(src)[:-len('.tflite')]], capture_output=True, text=True, timeout=3 * 3600)
     text = r.stdout + r.stderr
     with open(f'{out_dir}/compile_log.txt', 'w', encoding='utf-8') as f:
         f.write(text)
@@ -105,6 +108,10 @@ print('SECONDS', round(time.time() - t0))
     jsons = glob.glob(f'{out_dir}/**/*.json', recursive=True)
     return {'rc': r.returncode, 'report': rep.strip()[:9000], 'outputs_mb': outs, 'json': [os.path.basename(j) for j in jsons],
             'tail': '' if r.returncode == 0 else text[-1500:]}
+
+
+def compiled(s: dict | None) -> bool:
+    return bool(s) and s['rc'] == 0 and bool(s['outputs_mb']) and 'COMPILATION FAILURES' not in s['report']
 
 
 def save(out: str) -> None:
@@ -154,8 +161,11 @@ def run(max_hours: float) -> int:
         if not os.path.exists(src):
             log('無い:', m)
             continue
+        if (m in NEEDS and not compiled(summary.get(NEEDS[m]))) or any(compiled(summary.get(x)) for x in UNLESS.get(m, [])):
+            log('とばす:', m)
+            continue
         log('コンパイル:', m)
-        s = compile_one(src, f'{out}/{m[:-len(".tflite")]}')
+        s = compile_one(src, f'{out}/{m[:-len(".tflite")]}', next((v for k, v in FLAGS_BY.items() if m.startswith(k)), FLAGS))
         made = glob.glob(f'{out}/{m[:-len(".tflite")]}/**/*.tflite', recursive=True)
         for p in made:   # pieces compiled only to learn whether they compile: the report is kept, the files are not
             twin = p[:-len('_apply_plugin.tflite')] + '.tflite'   # the compiler leaves the same bytes under two names

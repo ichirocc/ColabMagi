@@ -12,6 +12,11 @@ repeat_*: one tensor concatenated with itself n times (each frame repeated n tim
   repeat_gather  the three become one GATHER of the frames by constant indices 0,0,..,1,1,..
   repeat_resize  reshape [1,T,1,C] -> RESIZE_NEAREST_NEIGHBOR to [T*n,1] -> reshape
   repeat_fc      transpose [C,1,T] -> FULLY_CONNECTED by a constant 0/1 matrix [T*n,T] -> transpose
+fcrt_*:   FULLY_CONNECTED whose weights are not constants but come at run time (x times W transposed, no bias; an
+          adapter given as inputs), in every subgraph, written as a batch matmul of two run-time tensors [1,rows,in]:
+  fcrt_bmm       W transposed by a TRANSPOSE, then BATCH_MATMUL
+  fcrt_adj       BATCH_MATMUL with its own switch for the transposed right side (adj_y), no TRANSPOSE
+same:     nothing (the file read and written back), to tell a refused rewrite from a refused re-writing of the file
 """
 from __future__ import annotations
 
@@ -27,7 +32,12 @@ B = S.BuiltinOperator
 
 def load(path: str):
     with open(path, 'rb') as f:
-        return S.ModelT.InitFromPackedBuf(f.read(), 0)
+        raw = f.read()
+    m = S.ModelT.InitFromPackedBuf(raw, 0)
+    for b in m.buffers:   # big exports keep their constants after the flatbuffer, by offset and size: brought inside
+        if b.size and b.offset > 1:
+            b.data, b.offset, b.size = np.frombuffer(raw, np.uint8, b.size, b.offset), 0, 0
+    return m
 
 
 def save(m, path: str) -> None:
@@ -233,25 +243,85 @@ def repeat(m, how: str) -> int:
     return done
 
 
+def fcrt(m, adj: bool) -> int:
+    done = 0
+    for g in m.subgraphs:
+        made = {int(t) for o in g.operators for t in o.outputs} | {int(t) for t in g.inputs}
+        ops = []
+
+        def tensor(like: int, shape: list[int], name: str) -> int:
+            t = tensor_like(g, like, name)
+            reshaped(g, t, shape)
+            return t
+
+        def reshape(src: int, dst: int) -> None:
+            shape = [int(v) for v in g.tensors[dst].shape]
+            o, opt = S.OperatorT(), S.ReshapeOptionsT()
+            opt.newShape = shape
+            o.opcodeIndex, o.inputs, o.outputs = opcode(m, B.RESHAPE), [src, const_of(m, g, np.array(shape, np.int32), f'tpu_patch/shape_{len(g.tensors)}')], [dst]
+            o.builtinOptionsType, o.builtinOptions = S.BuiltinOptions.ReshapeOptions, opt
+            ops.append(o)
+
+        for o in g.operators:
+            runtime = code_of(m, o) == B.FULLY_CONNECTED and int(o.inputs[1]) in made and all(t < 0 for t in o.inputs[2:])
+            if not runtime or o.builtinOptions.fusedActivationFunction != 0:
+                ops.append(o)
+                continue
+            x, w, y = int(o.inputs[0]), int(o.inputs[1]), int(o.outputs[0])
+            xs, (n_out, n_in), ys = [int(v) for v in g.tensors[x].shape], [int(v) for v in g.tensors[w].shape], [int(v) for v in g.tensors[y].shape]
+            rows = int(np.prod(xs)) // n_in
+            x3 = x
+            if xs != [1, rows, n_in]:
+                x3 = tensor(x, [1, rows, n_in], f'tpu_patch/x_{done}')
+                reshape(x, x3)
+            if adj:
+                right = tensor(w, [1, n_out, n_in], f'tpu_patch/w_{done}')
+                reshape(w, right)
+            else:
+                turned = tensor(w, [n_in, n_out], f'tpu_patch/wt_{done}')
+                t = S.OperatorT()
+                t.opcodeIndex, t.inputs, t.outputs = opcode(m, B.TRANSPOSE), [w, const_of(m, g, np.array([1, 0], np.int32), f'tpu_patch/perm_{done}')], [turned]
+                t.builtinOptionsType, t.builtinOptions = S.BuiltinOptions.TransposeOptions, S.TransposeOptionsT()
+                ops.append(t)
+                right = tensor(w, [1, n_in, n_out], f'tpu_patch/w_{done}')
+                reshape(turned, right)
+            y3 = y if ys == [1, rows, n_out] else tensor(y, [1, rows, n_out], f'tpu_patch/y_{done}')
+            opt = S.BatchMatMulOptionsT()
+            opt.adjX, opt.adjY, opt.asymmetricQuantizeInputs = False, adj, False
+            o.opcodeIndex, o.inputs, o.outputs = opcode(m, B.BATCH_MATMUL), [x3, right], [y3]
+            o.builtinOptionsType, o.builtinOptions = S.BuiltinOptions.BatchMatMulOptions, opt
+            ops.append(o)
+            if y3 != y:
+                reshape(y3, y)
+            done += 1
+        g.operators = ops
+    return done
+
+
 def compact(m) -> int:
     """Tensors that nothing reads or makes any more are taken out."""
-    g = m.subgraphs[0]
-    keep = sorted({int(t) for o in g.operators for t in list(o.inputs) + list(o.outputs) if t >= 0} | {int(t) for t in g.inputs} | {int(t) for t in g.outputs})
-    at = {t: i for i, t in enumerate(keep)}
-    gone = len(g.tensors) - len(keep)
-    g.tensors = [g.tensors[t] for t in keep]
-    for o in g.operators:
-        o.inputs, o.outputs = [at[int(t)] if t >= 0 else -1 for t in o.inputs], [at[int(t)] for t in o.outputs]
-    g.inputs, g.outputs = [at[int(t)] for t in g.inputs], [at[int(t)] for t in g.outputs]
-    for sd in m.signatureDefs or []:
-        if sd.subgraphIndex == 0:
-            for x in list(sd.inputs) + list(sd.outputs):
-                x.tensorIndex = at[int(x.tensorIndex)]
+    gone = 0
+    for gi, g in enumerate(m.subgraphs):
+        keep = sorted({int(t) for o in g.operators for t in list(o.inputs) + list(o.outputs) if t >= 0} | {int(t) for t in g.inputs} | {int(t) for t in g.outputs})
+        if len(keep) == len(g.tensors):
+            continue
+        at = {t: i for i, t in enumerate(keep)}
+        gone += len(g.tensors) - len(keep)
+        g.tensors = [g.tensors[t] for t in keep]
+        for o in g.operators:
+            o.inputs, o.outputs = [at[int(t)] if t >= 0 else -1 for t in o.inputs], [at[int(t)] for t in o.outputs]
+        g.inputs, g.outputs = [at[int(t)] for t in g.inputs], [at[int(t)] for t in g.outputs]
+        for sd in m.signatureDefs or []:
+            if sd.subgraphIndex == gi:
+                for x in list(sd.inputs) + list(sd.outputs):
+                    x.tensorIndex = at[int(x.tensorIndex)]
     return gone
 
 
 WAYS = {'gather': gather, 'softplus': softplus, 'repeat_mul': lambda m: repeat(m, 'mul'), 'repeat_gather': lambda m: repeat(m, 'gather'),
-        'repeat_resize': lambda m: repeat(m, 'resize'), 'repeat_fc': lambda m: repeat(m, 'fc')}
+        'repeat_resize': lambda m: repeat(m, 'resize'), 'repeat_fc': lambda m: repeat(m, 'fc'),
+        'fcrt_bmm': lambda m: fcrt(m, False), 'fcrt_adj': lambda m: fcrt(m, True),
+        'same': lambda m: 0}   # read and written back unchanged: the control for a rewrite that does not compile
 
 
 def main() -> int:

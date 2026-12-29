@@ -196,7 +196,7 @@ def real_ne(nemo: str, ckpt: str, ev: str, n_scan: int, n_check: int, seconds: i
     meta = []
     for i, (feats, mask, y, f) in enumerate(clips[:n_check]):
         for name, v in (('features', feats), ('mask', mask), ('output', y[None])):
-            with gzip.open(f'{d}/ne{i}_{name}.f32.gz', 'wb', mtime=0) as g:
+            with gzip.GzipFile(f'{d}/ne{i}_{name}.f32.gz', 'wb', mtime=0) as g:
                 g.write(v.numpy().astype('<f4').tobytes())
         meta.append({'name': f'ne{i}', 'out_n': len(y), 'source': 'FLEURS ne_np test (Google, CC BY 4.0)'})
     json.dump(meta, open(f'{d}/clips.json', 'w'), indent=1)

@@ -1,0 +1,30 @@
+# 日本語のモデルが、ほかの言語の声（FLEURS、CC BY 4.0）に書く字の点を測る。無料の CPU だけ。出すのは数字だけ。中身は asr/ja_other_lang.py
+name: 日本語のモデルが、ほかの言語の声に付ける点を測る
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']
+    paths: ['asr/ja_other_lang.py', '.github/workflows/asr-ja-other-lang.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: asr-ja-other-lang
+  cancel-in-progress: true
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: 測る
+        run: |
+          pip install -q numpy soundfile onnxruntime pytest
+          python -m pytest -q tests/test_asr_ja_other_lang.py
+          python -m asr.ja_other_lang --langs vi_vn ne_np ja_jp --count 200 > out.log 2>&1 || { tail -5 out.log; exit 1; }
+          grep RESULT out.log

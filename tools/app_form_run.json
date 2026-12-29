@@ -6,6 +6,7 @@
   "q4km-try_nn_1-appform"
  ],
  "jobs": 8,
+ "par": 4,
  "part": "choose",
  "sizes": {
   "flores": 0,
@@ -23,5 +24,5 @@
   "ask": 0,
   "newq": 100000
  },
- "run": "nn-1-appform-choose-1"
+ "run": "nn-1-appform-choose-2"
 }

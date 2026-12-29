@@ -2,6 +2,8 @@
 # 訳モデル（PLaMo 3 0.8B ＋ 本番の追加学習）を Gemma 3 の形に書き直し、Google Tensor の TPU 向けの形（コンパイル前、litert-torch export_hf --target=npu）に書き出して、
 # 非公開の Kaggle データセット <user>/magi-tpu-src に置く。コンパイル（ベータの道具）は Colab 側（ColabMagi claude/tpu-compile の asr/tpu_compile.py）。
 # 起動: tools/tpu_src_base.json を n+1 して push する。公開ログには大きさと sha256 の先頭だけを出す（重みと訳は出さない）
+# lora_rank が 1 以上のとき: 追加学習（LoRA の A と B）を「実行時の入力」として受け取る形で書き出す（tools/tpu/export_lora_inputs.py）。
+# 図に入る重みは元の PLaMo だけで、入力を全部 0 にすると元の PLaMo と同じ。追加学習そのものは、この workflow にもデータセットにも入らない。
 name: 訳モデルを TPU 向けの形にする
 on:
   push:
@@ -38,16 +40,18 @@ jobs:
           echo "LORA=none" >> "$GITHUB_ENV"
       - name: Gemma 3 の形に書き直して書き出す
         run: |
-          read PL CL RC TL < <(python -c "import json;r=json.load(open('tools/tpu_src_base.json'));print(','.join(map(str,r['prefill_lengths'])),r['cache_length'],r['recipe'],r['tiny_layers'])")
+          read PL CL RC TL LR < <(python -c "import json;r=json.load(open('tools/tpu_src_base.json'));print(','.join(map(str,r['prefill_lengths'])),r['cache_length'],r['recipe'],r['tiny_layers'],int(r.get('lora_rank',0)))")
+          if [ "$LR" -gt 0 ]; then EXP="python tools/tpu/export_lora_inputs.py $LR"; else EXP="python -m litert_torch.generative.export_hf"; fi
           python tools/tpu/plamo_to_gemma3.py /tmp/hf "$LORA" /tmp/g3 | tail -1
           python tools/tpu/plamo_to_gemma3.py /tmp/hf "$LORA" /tmp/g3tiny "$TL" | tail -1
           for v in g3:w8 g3tiny:tiny2; do
-            python -m litert_torch.generative.export_hf /tmp/${v%%:*} --output_dir=/tmp/x_${v##*:} --target=npu --bundle_litert_lm=False \
+            $EXP /tmp/${v%%:*} --output_dir=/tmp/x_${v##*:} --target=npu --bundle_litert_lm=False \
               --prefill_lengths="[$PL]" --cache_length=$CL --quantization_recipe=$RC > /tmp/x_${v##*:}.log 2>&1 || { tail -30 /tmp/x_${v##*:}.log; exit 1; }
             rm -rf /tmp/${v%%:*}
           done
       - name: できたファイルの大きさ
         run: |
+          grep -h "LORA INPUTS" /tmp/x_w8.log /tmp/x_tiny2.log | sort | uniq -c || true
           python - <<'PY'
           import glob, os
           for v in ('w8', 'tiny2'):

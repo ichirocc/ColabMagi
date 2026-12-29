@@ -17,7 +17,8 @@ def gpus_and_vram():
         return 1, 0.0
 
 
-def main(src, dst, engine=None, vram=None, wait_s=11 * 3600):
+def main(src, dst, engine=None, vram=None, wait_s=None):
+    wait_s = wait_s or 60 * float(os.environ.get('MAGI_MAX_MIN') or 660)   # ここまでに終わらなければ、訳せた分だけ書いて終わる
     specs = {m['id']: m for m in json.load(open(HERE + '/models.json', encoding='utf-8'))['models'] if m.get('vllm') is not None or m.get('prompt')}
     n, v = gpus_and_vram()
     v = float(os.environ.get('MAGI_VRAM_GB') or v)
@@ -30,6 +31,7 @@ def main(src, dst, engine=None, vram=None, wait_s=11 * 3600):
         st = filecarrier.run(mid, [x for x in f.read().split('\n') if x.strip()], lambda s: o.write(s + '\n'), wait_s=wait_s)
     mid.close(); engine.unload()
     st['seconds'] = int(time.time() - t0)
+    st['step'] = getattr(engine, 'step', 0)
     print(json.dumps(st))                            # 数だけ（行の数、こわれた行、残り、かかった秒）
     return st
 

@@ -10,11 +10,15 @@ from engine_vllm import plamo_prompt, chat_prompt, clean
 KAGGLE_T4 = dict(gpu_memory_utilization=0.90, dtype='half', enforce_eager=True, disable_log_stats=True)
 
 
-def make_llm(path, spec, gpus, max_len=1024):
+LADDER = [dict(max_model_len=1024), dict(max_model_len=768, gpu_memory_utilization=0.95), dict(max_model_len=512, gpu_memory_utilization=0.97)]
+
+
+def make_llm(path, spec, gpus, step=None):
     import vllm
     extra = dict(spec.get('vllm') or {})
-    kw = dict(KAGGLE_T4, model=path, tensor_parallel_size=max(1, gpus), max_model_len=max_len, seed=0,
+    kw = dict(KAGGLE_T4, model=path, tensor_parallel_size=max(1, gpus), seed=0,
               trust_remote_code=bool(extra.get('trust_remote_code', False)))
+    kw.update(step or LADDER[0])
     return vllm.LLM(**kw)
 
 
@@ -33,12 +37,19 @@ class OfflineEngine:
         if self.model == model and self.llm is not None:
             return
         self.unload()
-        try:
-            self.llm = self.make(self.path[model], self.specs[model], self.gpus)
-        except Exception as e:
-            if 'out of memory' in str(e).lower():
-                raise MemoryError()
-            raise
+        err = None
+        for n, step in enumerate(LADDER):            # 記憶が足りないときは、文の長さの上限を下げて載せ直す（3 段まで）
+            try:
+                self.llm = self.make(self.path[model], self.specs[model], self.gpus, step)
+                self.step, err = n, None
+                break
+            except Exception as e:
+                err = e
+                self.unload()
+                if 'memory' not in str(e).lower():
+                    raise
+        if err is not None:
+            raise MemoryError()
         self.model = model
 
     def _prompt(self, item):

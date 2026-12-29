@@ -127,7 +127,7 @@ def build(name: str, kdir: str, indir: str | None) -> None:
     open(os.path.join(kdir, 'entry.py'), 'w', encoding='utf-8').write(code)
     json.dump({'id': f'{u}/{slug(name)}', 'title': slug(name), 'code_file': 'entry.py', 'language': 'python', 'kernel_type': 'script',
                'is_private': True, 'enable_gpu': False, 'enable_internet': True,
-               'dataset_sources': [f'{u}/magi-store'] if j['kind'] == 'translate' else [], 'competition_sources': [], 'kernel_sources': [],
+               'dataset_sources': [f'{u}/magi-store'] if j['kind'] == 'translate' else list(j.get('datasets', [])), 'competition_sources': [], 'kernel_sources': [],
                'model_sources': []}, open(os.path.join(kdir, 'kernel-metadata.json'), 'w'))
 
 

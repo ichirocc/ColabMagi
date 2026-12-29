@@ -1,10 +1,8 @@
 {
- "n": 6,
+ "n": 7,
  "action": "run",
  "only": [
-  "hear-1",
-  "hear-2",
-  "hear-5"
+  "ne-digits"
  ],
  "jobs": [
   {
@@ -96,6 +94,18 @@
    "cmd": "python -m asr.chat_hear --count 13583 --out \"$OUT\" --shard 7/8",
    "key": "same_sound.pub.pem",
    "max_min": 660
+  },
+  {
+   "name": "ne-digits",
+   "kind": "cmd",
+   "sha": "b4af89818beddd7cdb15d647cabdadf8d371e57e",
+   "datasets": [
+    "ken147258/magi-asr-ne-voices"
+   ],
+   "pip": "--extra-index-url https://download.pytorch.org/whl/cpu torch==2.9.1+cpu torchaudio==2.9.1+cpu nemo_toolkit[asr]==3.0.0 onnx==1.24.0 onnxruntime==1.32.0 onnxscript==0.7.2 pyarrow soundfile scipy",
+   "cmd": "python asr/indic.py --out base.nemo && python asr/export_onnx.py --base base.nemo --out base --source 'ai4bharat/indicconformer_stt_ne_hybrid_rnnt_large (MIT)' > export.log 2>&1 && python -m asr.ne_digits --src '/kaggle/input/**/train-*.parquet' --base base --out \"$OUT\"",
+   "key": "asr_ne.pub.pem",
+   "max_min": 180
   }
  ]
 }

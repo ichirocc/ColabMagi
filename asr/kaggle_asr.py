@@ -941,11 +941,15 @@ if NATIVE:
     # s3hb = 出発点をアプリの第 2 版にする / s3hc = 学習率を半分にする / s3hd = 数の材料を 2 倍にする（s3t で本物の声の数が 93.6 → 91〜93 に落ちたため）
     S3_ARGS += (('s3hb', dict(S3_ARGS)['s3h']), ('s3hc', with_args(dict(S3_ARGS)['s3h'], {'--lr-head': '3e-5', '--lr-enc': '1e-5'})),
                 ('s3hd', with_args(dict(S3_ARGS)['s3h'], {'--count-max': '16000'})))
+    # 10 回目は不合格（12-28）。v2 は電話番号のように 1 桁ずつ読む数の桁を落とす（12-29、IndicVoices の 252 か所で全部合うのは 81、元のモデルは 243）。
+    # 持ち主 12-30 01:52「推奨で」= 短い学習で直しに行く。出発点はアプリの第 2 版、1 桁ずつ読む声（num_data.py の 桁読み）を足した数の声と介護の文だけを
+    # 1 周学ぶ（話し声は入れない: 会話が悪くなるのは話し声の正解文からで、IndicVoices の会話は重なりの検証に取っておく、持ち主 12-30 01:53）
+    S3_ARGS += (('s3k', with_args(dict(S3_ARGS)['s3y'], {'--talk-data': '', '--count-max': '12000'})),)
 # 出発点の混ぜ方: 学習する前の重み + x ×（いま採用中の重み − 学習する前の重み）。書いていない段は、いま採用中の重みから。
 # 3a は、本物の会話の 5 本に 1 本に何も書かなくなっていた（asr/ne_real.py）。0.7 で混ぜると、会話の語の誤りが 43% → 35%、数の正答が 76% → 82%、
 # FLEURS dev の誤りが 7.4% → 7.0% と良くなり、短い言葉の正答だけが 56% → 52% と落ちる（asr/mix_eval.py、実行 51308129985）。落ちる所は、この段で学び直す
 # s3y は、いま採用中の重み（s3x）から。s3v が採用されると「いま採用中の重み」が入れ替わるが、あとの 2 つはそれを使わないので、この順なら、どの出発点も動かない
-START_MIX = {**{k: ('trained_s3y', 'ailab', 0.3) for k in ('s3h', 's3t', 's3hc', 's3hd')}, 's3hb': ('before_s3a', 'trained_s3n', 1.0), 's3z': ('trained_s3y', 'kriti', 0.5), 's3n': ('before_s3a', 'model', 0.7), 's3v': ('before_s3a', 'model', 0.7), **{k: ('before_s3a', 'trained_s3n', 1.0) for k in ('s3w', 's3x')}}
+START_MIX = {**{k: ('trained_s3y', 'ailab', 0.3) for k in ('s3h', 's3t', 's3hc', 's3hd')}, **{k: ('before_s3a', 'trained_s3n', 1.0) for k in ('s3hb', 's3k')}, 's3z': ('trained_s3y', 'kriti', 0.5), 's3n': ('before_s3a', 'model', 0.7), 's3v': ('before_s3a', 'model', 0.7), **{k: ('before_s3a', 'trained_s3n', 1.0) for k in ('s3w', 's3x')}}
 S3_ALL = S3_ARGS
 if NATIVE:  # 動かすのは、まだの段だけ（3a は採用、3b と s3n は判定で不採用。s3n の重みは第 2 版に使った。s3v・s3w・s3x は採用、s3y・s3z は不採用）。済んだ段を残すと、データを作り直したときに、それも最初から学び直してしまう
     STAGE = os.environ.get('ASR_STAGE', 's3h')  # Kaggle では s3h（s3t は 12-28 に済み）。Colab で並べて動かすときは、1 本ごとに段を選ぶ（asr/colab_runs/*.json の env）

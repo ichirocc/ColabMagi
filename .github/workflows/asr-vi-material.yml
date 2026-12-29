@@ -4,7 +4,7 @@
 name: ベトナム語の学習の材料を先に作る（CPU）
 on:
   push:
-    branches: ['claude/project-thread-1ko3rt']
+    branches: ['claude/project-thread-1ko3rt', 'claude/project-thread-gsdg8a']  # gsdg8a = この仕組みを作った枝（実機の確かめ用）
     paths: ['asr/VI_MATERIAL']
 permissions:
   contents: read

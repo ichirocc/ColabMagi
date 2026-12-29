@@ -283,7 +283,7 @@ def どの段階でも終了できる():
 def 一往復目から訳せる():
     h = ready(hub())
     r = h.handle('/translate', {'v': 1, 'id': 'u1', 'src': 'ja', 'tgt': 'ne', 'text': 'a'}, 0)
-    assert r['text'] and r['boot'] == 'b1' and r['st']['phase'] == 'ready' and 'stop_in' in r['st']
+    assert r['text'] and r['boot'] == 'b1' and r['st']['phase'] == 'ready'
 
 @t
 def 言語は省略できる():
@@ -336,7 +336,7 @@ def 再接続は待ちなしで訳せる():
     tr(h, 'u1', seq=1)
     # 電波が切れて戻る: 握手も様子見もなしで、覚えている boot と gsum を付けて訳を送る
     r = tr(h, 'u2', seq=2, ack=1, boot='b1', gsum=g, now=40)
-    assert r['text'] and 'rebooted' not in r and 'need' not in r and r['st']['phase'] == 'ready'
+    assert r['text'] and 'rebooted' not in r and 'need' not in r and 'boot' not in r
     # Colab が作り直されていた場合: 同じ 1 往復で分かり、次の便で用語集を置き直す
     h2 = Hub(MODELS, fake, boot='b2', own=OWN); ready(h2)
     r = tr(h2, 'u3', seq=3, ack=2, boot='b1', gsum=g, now=50)
@@ -356,7 +356,7 @@ def 固定のデータを先に預ける():
     ps = r['psum']; assert r['counts'] == {'glossary': 3, 'keep': 1, 'defaults': 1}
     h.advance_job(); h.advance_job()
     r = tr(h, 'u1', psum=ps)                      # 以後は文だけ送る
-    assert set(r['used']) == {'glossary', 'style'} and 'need' not in r and r['st']['psum'] == ps
+    assert set(r['used']) == {'glossary', 'style'} and 'need' not in r and h._st(0)['psum'] == ps
     assert calls[-1][1]['keep'] == ['N1'] and calls[-1][1]['options'] == {'style': 'polite'}
     assert tr(h, 'u2', psum=ps, options={'style': 'plain'}) and calls[-1][1]['options'] == {'style': 'plain'}
     # 作り直された Colab には預け直しが要ると 1 往復で分かる
@@ -377,6 +377,7 @@ def 返事の要らない用件と混み始めの印():
     assert h.marks == {'num': 1} and 'slow' not in r['st']
     h.queue = 2
     assert tr(h, 'u2')['st']['slow'] is True
+    assert 'st' not in tr(h, 'u3')                 # 変わっていない状態はくり返さない
 
 def atr(h, i, seq, text, now=0, **more):
     return tr(h, i, text=text, now=now, seq=seq, **dict(more, **{'async': True}))
@@ -424,6 +425,68 @@ def 同じ文を二度受け付けない():
     h.finish('u1', 1)
     assert h.queue == 0 and atr(h, 'u1', 1, 'a')['text']        # 訳し終えた後の送り直しは結果が返る
 
+import json as _json
+
+@t
+def 一通あたりの余分な量():
+    h = ready(hub())
+    tr(h, 'u0', boot='b1')
+    text = 'お薬の時間です。'
+    req = {'v': 1, 'id': 'u1', 'text': text, 'boot': 'b1', 'seq': 1}
+    res = h.handle('/translate', req, 1)
+    size = lambda o: len(_json.dumps(o, ensure_ascii=False, separators=(',', ':')).encode())
+    up, down = size(req) - len(text.encode()), size(res) - len(res['text'].encode())
+    assert 'st' not in res and 'boot' not in res
+    assert up <= 60 and down <= 110, (up, down)
+    一通あたりの余分な量.out = (up, down)
+
+@t
+def 間に合わない文は預からない():
+    h = ready(hub()); h.note_speed(100, 10)          # 実測 10 字/秒
+    r = atr(h, 'u1', 1, 'あ' * 40, deadline_ms=8000)
+    assert r['state'] == 'accepted' and r['eta_ms'] == 4000
+    r = atr(h, 'u2', 2, 'い' * 60, deadline_ms=8000)   # 前の 40 字のあと 60 字 → 10 秒かかる
+    assert r['state'] == 'declined' and r['eta_ms'] == 10000 and 'u2' not in h.inflight
+    r = atr(h, 'u3', 3, 'はい', deadline_ms=8000)      # 短い文は前に入れるので間に合う
+    assert r['state'] == 'accepted' and r['eta_ms'] == 200
+    assert h.queue == 2
+
+@t
+def 列の中で古くなった文は捨てる():
+    h = ready(hub())
+    atr(h, 'u1', 1, 'あ' * 40, now=0, deadline_ms=8000)
+    r = h.finish('u1', 30)
+    assert r['error'] == 'expired' and h.queue == 0
+    assert cmd(h, 'pending', now=30)['results'][0]['error'] == 'expired'
+
+@t
+def 全二重_できた訳を押し出す():
+    got = []
+    h = ready(hub(push=lambda m: got.append(m) or True))
+    assert h.handle('/health', {'v': 1}, 0)['push'] is True
+    atr(h, 'u1', 1, 'ながい' * 30); atr(h, 'u2', 2, 'はい')
+    h.finish('u2', 1)                                  # 送っている最中にも下りが届く
+    atr(h, 'u3', 3, 'どうぞ', now=1)
+    assert [m['result']['id'] for m in got] == ['u2'] and got[0]['result']['qms'] == 1000
+    assert 2 in h.undelivered                          # 受け取りの知らせが来るまでは控える
+    atr(h, 'u4', 4, 'x', now=2, ack=[2]); assert 2 not in h.undelivered
+
+@t
+def 下りの道が切れたら取りに来る形へ戻る():
+    def broken(m): raise IOError()
+    h = ready(hub(push=broken))
+    atr(h, 'u1', 1, 'はい'); h.finish('u1', 1)
+    assert h.push is None and h.handle('/health', {'v': 1}, 1)['push'] is False
+    assert [x['id'] for x in cmd(h, 'pending', now=1)['results']] == ['u1']
+
+@t
+def 運び方が替わっても同じ会話が続く():
+    h = ready(hub(carriers=('bridge', 'comm', 'http')))
+    assert h.handle('/health', {'v': 1}, 0)['carriers'] == ['bridge', 'comm', 'http']
+    tr(h, 'u1', seq=1)                                 # 橋で送る
+    r = h.handle('/x', {'v': 1, 'frames': [{'path': '/translate', 'body': {'id': 'u2', 'text': 'b', 'seq': 2, 'ack': [1]}}]}, 1)
+    assert r['replies'][0]['text'] == '[ja>ne]b' and 'history' in r['replies'][0]['used']   # 別の道でも続き
+
 bad = 0
 for f in T:
     try:
@@ -431,4 +494,5 @@ for f in T:
     except AssertionError as e:
         bad += 1; print('NG  ', f.__name__, '|', e)
 print('%d 件中 %d 件が NG' % (len(T), bad))
+print('1 通の余分な量（上り, 下り バイト）', getattr(一通あたりの余分な量, 'out', None))
 sys.exit(1 if bad else 0)

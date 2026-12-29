@@ -22,7 +22,8 @@ def crc(text):
 
 
 class Hub:
-    def __init__(self, models, translate, boot, now=0.0, vram_gb=24, own=()):
+    def __init__(self, models, translate, boot, now=0.0, vram_gb=24, own=(), push=None,
+                 carriers=('bridge',)):
         self.models = models          # [{id, size_gb, caps, ...}]
         self.translate = translate
         self.boot = boot
@@ -52,6 +53,11 @@ class Hub:
         self.queue = 0
         self.error = None
         self.sticky = {}
+        self.push = push              # Colab → アプリの押し出し（全二重の下り）。無ければアプリが取りに来る
+        self.carriers = list(carriers)  # 使える運び方（bridge / comm / http / file）
+        self.rate = None              # 実測の速さ（字/秒）。訳し終えるたびに更新
+        self.said_model = None
+        self.last_st = {}             # 端末ごとに最後に送った状態（変わったときだけ送る）
         self.inflight = {}            # 受け付けて、まだ訳し終えていない文（id -> 要求）
         self.pre = {}                 # 先に預かった固定のデータ（止めたら消す）
         self.psum = 0
@@ -71,10 +77,13 @@ class Hub:
 
     def _st(self, now):
         # 返りに相乗りさせる短い状態（/health を別に聞かなくてよい）
-        st = {'phase': self.phase, 'window': self.window - self.queue,
-              'stop_in': int(min(self.stop_at(), self.idle_stop_at()) - now)}
-        if st['stop_in'] <= 300:
+        st = {'phase': self.phase, 'window': self.window - self.queue}
+        left = int(min(self.stop_at(), self.idle_stop_at()) - now)
+        if left <= 300:
             st['warn'] = 'stop_soon'
+            st['stop_in'] = left // 60 * 60
+        if self.rate:
+            st['rate'] = int(self.rate)
         if self.job:
             st['job'] = self.job['id']
         st['psum'] = self.psum
@@ -149,6 +158,21 @@ class Hub:
             return (0 if q.get('urgent') else 1, 0 if waited >= 10 else 1, len(q['text']))
         return [q['id'] for q in sorted(self.inflight.values(), key=key)]
 
+    def eta_ms(self, b, now):
+        if not self.rate:
+            return None
+        mine = (0 if b.get('urgent') else 1, 1, len(b['text']))
+        ahead = sum(len(q['text']) for q in self.inflight.values()
+                    if q['id'] != b['id'] and
+                    (0 if q.get('urgent') else 1, 0 if now - q.get('sent_at', now) >= 10 else 1,
+                     len(q['text'])) <= mine)
+        return int((ahead + len(b['text'])) / self.rate * 1000)
+
+    def note_speed(self, chars, seconds):
+        """実物の訳す係が、訳し終えるたびに実測を知らせる（ならして持つ）。"""
+        r = chars / max(seconds, 1e-3)
+        self.rate = r if not self.rate else 0.7 * self.rate + 0.3 * r
+
     def finish(self, id_, now):
         """裏の訳す係が 1 文を訳し終えたときに呼ぶ（できた順でよい）。"""
         q = self.inflight.pop(id_, None)
@@ -157,8 +181,23 @@ class Hub:
         self.queue -= 1
         saved, self.queue = self.queue, 0          # 受け付け済みの文は流れの加減で断らない
         q.pop('ttl_ms', None)
-        res = self._translate(q, now)
-        self.queue = saved
+        in_at = q.pop('in_at', now)
+        if 'deadline_ms' in q and (now - in_at) * 1000 > 3 * q['deadline_ms']:
+            # 列の中で古くなった文は、遅れて訳すより捨てる（アプリは端末内の訳をもう出している）
+            self.queue = saved
+            self.n['expired'] += 1
+            res = self._err('expired', id=q['id'], seq=q['seq'])
+            self.undelivered[q['seq']] = res
+        else:
+            res = self._translate(q, now)
+            self.queue = saved
+            res['qms'] = int((now - in_at) * 1000)
+        if self.push:
+            try:
+                if self.push({'type': 'result', 'result': res}):
+                    pass                 # 押し出せても、受け取りの知らせ（ack）が来るまでは控えを持つ
+            except Exception:
+                self.push = None         # 下りの道が切れたら、取りに来る形へ戻る
         return res
 
     def _model(self, mid):
@@ -175,7 +214,8 @@ class Hub:
                        options_schema=list(m.get('options_schema', [])) if m else [],
                        limits={'max_chars': self.max_chars, 'max_history': 6, 'max_glossary': 50},
                        stop_at=self.stop_at(), idle_stop_at=self.idle_stop_at(),
-                       queue=self.queue, window=self.window - self.queue)
+                       queue=self.queue, window=self.window - self.queue,
+                       carriers=list(self.carriers), push=self.push is not None)
         if self.job:
             out['job'] = self.job['id']
             out['progress'] = self.job.get('progress', 0)
@@ -196,13 +236,21 @@ class Hub:
                 r = self._one(f.get('path'), dict(f.get('body') or {}, v=V), now, client)
                 if not (f.get('noreply') and 'error' not in r):
                     outs.append(r)       # 返事の要らない用件（印・受け取りの知らせ・預け）は返りを省く
+            for r in outs:               # まとめ送りの中の返りは、版と起動の番号をくり返さない
+                r.pop('v', None); r.pop('boot', None)
             res = {'v': V, 'boot': self.boot, 'replies': outs}
             if self.phase != 'stopped':
                 res['st'] = self._st(now)
+                self.last_st[client] = res['st']
             return res
         res = self._one(path, body, now, client)
         if self.phase != 'stopped' and path != '/health':
-            res['st'] = self._st(now)
+            st = self._st(now)
+            if st != self.last_st.get(client) or (isinstance(body, dict) and body.get('st')):
+                res['st'] = st           # 状態は変わったときだけ（毎回は送らない）
+                self.last_st[client] = st
+            if isinstance(body, dict) and body.get('boot') == self.boot and 'error' not in res:
+                res.pop('boot', None)    # アプリの覚えと同じ起動なら、起動の番号は送り返さない
         return res
 
     def _one(self, path, body, now, client='a'):
@@ -265,12 +313,20 @@ class Hub:
             # 先頭詰まりを避ける形: 受け口はすぐ返し、訳は裏で進める。結果は pending で取る。
             if 'seq' not in b:
                 return self._err('bad_request', missing='seq', id=b['id'])
+            eta = self.eta_ms(b, now)
             if b['id'] not in self.inflight:
-                q = dict(b); del q['async']
+                if eta is not None and 'deadline_ms' in b and eta > b['deadline_ms']:
+                    # 間に合わないと分かっている文は預からない（溜めて遅らせない）。アプリはすぐ端末内で訳す
+                    self.n['declined'] = self.n.get('declined', 0) + 1
+                    return self._ok(id=b['id'], seq=b['seq'], state='declined', eta_ms=eta)
+                q = dict(b); del q['async']; q['in_at'] = now
                 self.inflight[b['id']] = q
                 self.queue += 1
             self.last_use = now
-            return self._ok(id=b['id'], seq=b['seq'], state='accepted')
+            res = self._ok(id=b['id'], seq=b['seq'], state='accepted')
+            if eta is not None:
+                res['eta_ms'] = eta      # いつ頃できるか。アプリはその頃に 1 回だけ取りに来る
+            return res
         caps = self._model(self.model)['caps']
         used = []
         gl = list(self.pre.get('glossary', [])) + list(self.glossary) + list(b.get('glossary', []))
@@ -292,8 +348,13 @@ class Hub:
                               'history': hist if 'history' in used else [],
                               'options': opts,
                               'keep': list(self.pre.get('keep', [])) + list(b.get('keep', []))})
-        res = self._ok(id=b['id'], text=out, model=self.model, ms=0, used=used,
-                       len=len(out), sum=crc(out))
+        res = self._ok(id=b['id'], text=out, used=used)
+        if 'sum' in b:                   # 中身の確かめは、頼まれたときだけ返す
+            res.update(len=len(out), sum=crc(out))
+        if self.model != self.said_model or 'boot' not in b:
+            res['model'] = self.model    # モデル名は替わったときと、覚えの無い相手にだけ
+            if 'boot' in b:
+                self.said_model = self.model
         if 'seq' in b:
             res['seq'] = b['seq']
             self.undelivered[b['seq']] = res

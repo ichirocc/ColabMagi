@@ -285,7 +285,7 @@ def log_marks(text, limit=80):
     return {'first': first, 'last': last, 'took': out}
 
 
-GPU_WANT = ('times.json', 'job.json', 'engine.json', 'warm.json', 'diag.json', 'batch_log.txt')
+GPU_WANT = ('times.json', 'job.json', 'engine.json', 'warm.json', 'diag.json', 'diag0.json', 'batch_log.txt')
 TIME_KEYS = ('ok', 'bad', 'left', 'seconds', 'step', 'fast', 'loader', 'phase', 'error', 'times', 'warm')
 
 
@@ -298,12 +298,14 @@ def gpu(api, user, ref, name, n=100, max_min=8, again=True):
     r.pop('files', None)
     r['why'] = len(r.get('why') or '') or None           # Kaggle の失敗の文は公開しない（長さだけ）。本文は暗号化した結果に入れる
     got, names, raw = ({}, [], {}) if (r.get('push') or {}).get('error') or 't_pushed' not in r else fetch_named(api, kaggle_job.SLUG, GPU_WANT)
-    jb, tm, eg, wm, dg, t2 = (load(got, k) for k in ('job.json', 'times.json', 'engine.json', 'warm.json', 'diag.json', 'again/times.json'))
+    jb, tm, eg, wm, dg, t2, d0 = (load(got, k) for k in ('job.json', 'times.json', 'engine.json', 'warm.json', 'diag.json', 'again/times.json', 'diag0.json'))
     mine = jb.get('job') == job
     r.update(names=len(names), job_ok=mine, invalid_sources=len((r.get('push') or {}).get('invalidKernelSources') or []))
     if mine:
         r.update(stage=jb.get('stage'), at=jb.get('at'), failed=jb.get('why'), again=jb.get('again'))
-        r['engine'] = {k: eg.get(k) for k in ('ok', 'why', 'how', 'seconds', 'unpack_s', 'tar_s', 'libs', 'big_how', 'warm', 'at') if k in eg}
+        r['engine'] = {k: eg.get(k) for k in ('ok', 'why', 'how', 'seconds', 'unpack_s', 'tar_s', 'libs', 'big_how', 'warm', 'at', 'py_here', 'py_store') if k in eg}
+        r['image'] = {k: d0.get(k) for k in ('python', 'libc', 'kernel', 'parts', 'ram_gb', 'cores') if k in d0}          # 元からある部品の版（エンジンを入れる前）
+        r['image']['gpus'] = [x.split(',')[0].strip() + ' / ' + x.split(',')[-1].strip() for x in d0.get('gpus')] if isinstance(d0.get('gpus'), list) else 0   # GPU の名前とドライバの版
         r['weights'] = {k: wm.get(k) for k in ('found', 'gb', 'seconds', 'mb_s', 't_start') if k in wm}
         r['machine'] = {k: dg.get(k) for k in ('ram_gb', 'ram_free_gb', 'cores', 'tmp_free_gb', 'parts', 'input_fs', 'vram_gb') if k in dg}
         r['machine']['gpus'] = len(dg.get('gpus') or []) if isinstance(dg.get('gpus'), list) else 0

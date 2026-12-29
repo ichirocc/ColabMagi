@@ -149,6 +149,7 @@ assert pub['model-nai']['ok'] is False and pub['model-nai']['store'].get('why') 
 g = pub['gpu-qwen32']
 assert g['ok'] and g['stage'] == 'done' and g['again'] == 'done' and g['job_ok'] and g['invalid_sources'] == 0, g
 assert g['engine']['big_how'] == 'link' and g['engine']['libs'] == 1 and g['weights']['found'] is True and g['machine']['gpus'] == 0, g
+assert g['image']['gpus'] == 0 and 'python' in g['image'] and 'py_store' not in g['engine']
 assert g['first']['left'] == 0 and g['second']['left'] == 0 and g['first']['times']['calls'] >= 1 and 'roots' in g['first']['caches'], g
 assert g['first']['log']['took'] == [['07:00:01', 'gpu_worker.py', 12.5], ['07:00:09', 'core.py', 7.25]] and g['first']['log']['first'] == '07:00:01', g['first']['log']
 b = K.get('someone/' + kaggle_job.SLUG); assert b is None and pub['delete-batch']['ok'] and pub['delete-batch']['gone'] is True      # 受け取ったあとに消すと、置き場ごと無くなる
@@ -192,4 +193,4 @@ assert r['ok'] and r['store']['gb'] == 9.87 and 'tail' not in r['store'] and r['
 r, priv = kaggle_run.dry(api, 'someone', kaggle_job.REF, 'install')
 assert r['ok'] and r['dry']['install']['unpack_s'] == 30.1 and 5 <= r['start_after_push_s'] <= 9, r
 srv.shutdown()
-print('kaggle_run: 44 件 OK')
+print('kaggle_run: 45 件 OK')

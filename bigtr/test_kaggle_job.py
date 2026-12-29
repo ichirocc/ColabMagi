@@ -56,7 +56,10 @@ assert j('job.json')['stage'] == 'done' and j('job.json')['job'] == 'a1' and j('
 tmp = tempfile.mkdtemp(); t0 = time.time()
 r, out, j = run(g['text'], tmp, MAGI_ENGINE_STORE=tmp + '/nai/*/engine', MAGI_STORE=tmp + '/nai/{id}')
 assert r.returncode == 0 and j('job.json')['stage'] == 'failed' and j('job.json')['why'] == 'engine' and j('engine.json')['why'] == 'no_store', (r.stdout, r.stderr)   # 普通に終える = 出力（失敗の理由）が必ず読める
-assert not os.path.exists(out + '/replies.jsonl') and time.time() - t0 < 60
+assert not os.path.exists(out + '/replies.jsonl') and time.time() - t0 < 60 and j('diag0.json')['job'] == 'a2' and 'python' in j('diag0.json')   # 機械のようすは、エンジンより先に書いてある
+os.makedirs(tmp + '/old/a/engine'); json.dump({'python': '2.7', 'form': 'tar', 'shards': 1}, open(tmp + '/old/a/engine/ENGINE_OK', 'w'))
+r, out, j = run(g['text'], tmp, MAGI_ENGINE_STORE=tmp + '/old/*/engine', MAGI_STORE=tmp + '/nai/{id}')
+assert j('engine.json')['why'] == 'python' and j('engine.json')['py_store'] == ['2.7'] and j('engine.json')['py_here'] == kaggle_env.PYV, j('engine.json')   # Python の版が違う置き場は、理由を分けて知らせる
 # 5) 本番の道を、偽のエンジンと偽のモデルで最後まで通す（展開 → その置き場の Python で訳す → 返事 → 残ったプロセスを止める）
 tmp = tempfile.mkdtemp(); site = tmp + '/site'; os.makedirs(site + '/vllm'); os.makedirs(site + '/torch')
 open(site + '/vllm/__init__.py', 'w', encoding='utf-8').write('''
@@ -190,4 +193,4 @@ def flaky(repo, dst):
 assert kaggle_store.store_model('plamo8', tmp + '/models', fetch=flaky, nap=0)['ok'] and n[0] == 3                   # 2 回切れても 3 回目でしまう
 r, out, j = run(kaggle_job.model_body('someone', 'nai-model')['text'], tempfile.mkdtemp())
 assert r.returncode != 0 and j('store.json')['why'] == 'unknown'
-print('kaggle_job: 79 件 OK')
+print('kaggle_job: 82 件 OK')

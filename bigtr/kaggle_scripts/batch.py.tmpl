@@ -31,6 +31,12 @@ if not source():
     mark("failed", why="source")
     raise SystemExit(0)                       # 失敗の理由は job.json に書いた。出力が必ず読めるように、スクリプトは普通に終える
 open(REQ, "wb").write(base64.b64decode(REQ_B64))
+sys.path.insert(0, SRC + "/bigtr")
+try:                                          # 元からある機械のようすを先に書く（エンジンをつなぐ所で止まっても、手がかりが残る。会話の文は入らない）
+    import kaggle_batch
+    json.dump(dict(kaggle_batch.diag(), job=JOB), open(OUT + "/diag0.json", "w"))
+except Exception:
+    pass
 env = dict(os.environ, MAGI_MAX_MIN=str(MAX_MIN), MAGI_STORE=os.environ.get("MAGI_STORE") or "/kaggle/input/*/models/{id}", MAGI_T0=str(T0), MAGI_JOB=JOB, MAGI_HARD_EXIT="1",
            VLLM_NO_USAGE_STATS="1", DO_NOT_TRACK="1",     # エンジンが利用のようすを外へ送らないようにする（通信を待たない）
            VLLM_ENABLE_STARTUP_PLAN="1")                  # エンジンが測った記憶の割り当てを控える（控えが残っていれば、次の立ち上げで測り直さない）
@@ -39,7 +45,6 @@ if ECHO:
     env["MAGI_ECHO"] = "1"
 else:
     mark("engine")
-    sys.path.insert(0, SRC + "/bigtr")
     import kaggle_env
     r = kaggle_env.install(ENV, os.environ.get("MAGI_ENGINE_STORE") or "/kaggle/input/*/engine", online=ONLINE)
     r["at"] = round(time.time() - T0, 1)

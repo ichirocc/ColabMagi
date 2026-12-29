@@ -26,6 +26,11 @@ def diag():
     """機械のようす（会話の文は入らない）。どれかが読めなくても、読めた分だけ返す。"""
     d = {'python': '%d.%d.%d' % sys.version_info[:3]}
     try:
+        import platform
+        d['libc'], d['kernel'] = '-'.join(platform.libc_ver()), os.uname().release.split('-')[0]
+    except Exception:
+        pass
+    try:
         r = subprocess.run(['nvidia-smi', '--query-gpu=name,memory.total,memory.used,driver_version', '--format=csv,noheader'],
                            capture_output=True, text=True, timeout=10)
         d['gpus'] = [x.strip() for x in r.stdout.strip().split('\n') if x.strip()]

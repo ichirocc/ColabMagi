@@ -253,17 +253,24 @@ def store(out, run=None, limit_gb=19.5, build='/tmp/magi_build', shards=8, zst=F
     return dict(r, install_s=install_s, seconds=int(time.time() - t0), big=big)
 
 
-def found(pattern=None):
-    """しまってある部品の置き場（印があり、Python の版が同じ物）。無ければ None。置き場が 1〜2 段深くても探す。"""
+def stores(pattern=None):
+    """印（ENGINE_OK）の読める置き場を全部: [(場所, 印の中身)]。置き場が 1〜2 段深くても探す。"""
+    out = []
     pats = [x for x in (pattern or os.environ.get('MAGI_ENGINE_STORE', '')).split(':') if x]
     for pat in [y for x in pats for y in [x] + ([x.replace('/*/', '/*/*/', 1), x.replace('/*/', '/*/*/*/', 1)] if '/*/' in x else [])]:
         for d in sorted(glob.glob(pat)):
             try:
-                ok = json.load(open(os.path.join(d, 'ENGINE_OK')))
-                if ok['python'] == PYV and ok.get('form') == 'tar' and (not ok.get('zst') or shutil.which('zstd')):
-                    return d
+                out.append((d, json.load(open(os.path.join(d, 'ENGINE_OK')))))
             except Exception:
                 pass
+    return out
+
+
+def found(pattern=None):
+    """しまってある部品の置き場（印があり、Python の版が同じ物）。無ければ None。"""
+    for d, ok in stores(pattern):
+        if ok.get('python') == PYV and ok.get('form') == 'tar' and (not ok.get('zst') or shutil.which('zstd')):
+            return d
     return None
 
 
@@ -288,7 +295,9 @@ def install(env, pattern=None, run=None, online=True, big=None, warm_threads=Non
             shutil.rmtree(site, ignore_errors=True)
             os.makedirs(site, exist_ok=True)
     if how == 'online' and not online:
-        return {'ok': False, 'why': 'no_store' if not d else 'unpack', 'seconds': int(time.time() - t0), 'unpack_s': un and un['seconds']}
+        other = sorted({str(ok.get('python')) for _, ok in stores(pattern)}) if not d else []      # 置き場はあるのに Python の版が違う = しまい直しが要る
+        return {'ok': False, 'why': 'unpack' if d else 'python' if other else 'no_store', 'seconds': int(time.time() - t0), 'unpack_s': un and un['seconds'],
+                'py_here': PYV, 'py_store': other}
     if how == 'online':
         rc, tail = _run([sys.executable, '-m', 'pip', '--python', py, 'install', '-q', '--compile'] + PKGS, run)
         if rc != 0:

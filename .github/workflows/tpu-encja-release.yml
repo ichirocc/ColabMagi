@@ -1,0 +1,78 @@
+# G5 の TPU 向けにコンパイルした日本語の聞き取り encoder（公開の parakeet-ja v5 と同じ重み、10 秒の形。非公開 Kaggle の
+# magi-tpu-compiled-encja）を、アプリの「TPU で聞き取りを測る」が取る公開の Release（tpu-g5-encja-N）に置く。
+# 照らし合わせ用に、FLEURS ja の 8 本（CC BY 4.0）の入力と、同じ重みを CPU で動かした出力を付ける（asr/tpu_check/encja）。
+# 起動: tools/tpu_encja_release.json の n を上げて push
+name: TPU 版の日本語の聞き取り encoder を公開する
+on:
+  push:
+    branches: ['claude/project-thread-8bpmxw']
+    paths: ['tools/tpu_encja_release.json']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+      KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+      GH_TOKEN: ${{ github.token }}
+      ORIG: https://github.com/ichirocc/ColabMagi/releases/download/parakeet-ja-v5-tpu-enc10-1/encoder_ja_v5_enc10.tflite
+    steps:
+      - uses: actions/checkout@v4
+      - name: 取り出す
+        run: |
+          pip install -q kaggle ai-edge-litert numpy
+          mkdir -p /tmp/c /tmp/r
+          kaggle datasets files "$KAGGLE_USERNAME/magi-tpu-compiled-encja" --page-size 200 --csv | tail -n +2 | cut -d, -f1 | grep -v apply_plugin > /tmp/list || true
+          cat /tmp/list
+          while read -r f; do kaggle datasets download "$KAGGLE_USERNAME/magi-tpu-compiled-encja" -f "$f" -p /tmp/c -o -q; done < /tmp/list
+          for z in $(find /tmp/c -name '*.zip'); do unzip -qo "$z" -d "${z%.zip}" && rm "$z"; done
+          find /tmp/c -type f | head
+          curl -fsSL -o /tmp/orig.tflite "$ORIG"
+          python - <<'PY'
+          import glob, hashlib, json, os, shutil
+          import numpy as np
+          from ai_edge_litert.interpreter import Interpreter
+          R = '/tmp/r'
+          def meta(p):
+              h = hashlib.sha256()
+              with open(p, 'rb') as f:
+                  for b in iter(lambda: f.read(1 << 20), b''): h.update(b)
+              return {'name': os.path.basename(p), 'size': os.path.getsize(p), 'sha256': h.hexdigest()}
+          c = [p for p in glob.glob('/tmp/c/**/encoder_ja_v5_enc10_Google_Tensor_G5.tflite', recursive=True)][0]
+          dst = f'{R}/encoder_ja_v5_enc10_Google_Tensor_G5.tflite'; shutil.copy(c, dst)
+          it = Interpreter(model_path='/tmp/orig.tflite')
+          sigs = []
+          for sig, io in it.get_signature_list().items():
+              r = it.get_signature_runner(sig)
+              ins = [{'name': n, 'n': int(np.prod(d['shape'])), 'shape': [int(x) for x in d['shape']], 'dtype': np.dtype(d['dtype']).name}
+                     for n, d in r.get_input_details().items()]
+              sigs.append({'sig': sig, 'inputs': ins, 'outputs': list(io['outputs'])})
+          # per clip: the inputs by name and the output of the same weights on a CPU; only the first out_n values hold speech
+          expect = []
+          for clip in json.load(open('asr/tpu_check/encja/clips.json')):
+              e = {'name': clip['name'], 'out_n': clip['out_frames'] * clip['shapes']['output'][2], 'inputs': {}}
+              for k in ('features', 'mask', 'output'):
+                  p = f"{R}/{clip['name']}_{k}.f32.gz"; shutil.copy(f"asr/tpu_check/encja/{clip['name']}_{k}.f32.gz", p)
+                  if k == 'output': e['output'] = meta(p)
+                  else: e['inputs'][k] = meta(p)
+              expect.append(e)
+          m = {'name': 'encoder_ja_v5_enc10', 'tpu': meta(dst), 'signatures': sigs, 'expect': expect}
+          print(json.dumps(m)[:1500])
+          json.dump({'models': [m]}, open(f'{R}/manifest.json', 'w'), indent=1)
+          PY
+          ls -la /tmp/r
+      - name: 公開する
+        run: |
+          N=$(python -c "import json;r=json.load(open('tools/tpu_encja_release.json'));print(r.get('tag', r['n']))")
+          gh release view parakeet-ja-v5-tpu-enc10-1 -R "$GITHUB_REPOSITORY" --json body -q .body > /tmp/src.md || true
+          {
+            echo 'The Japanese speech encoder of parakeet-ja v5 (the weights already published here), one 10-second signature, compiled for the Google Tensor G5 TPU. Used only by MagiTranslator'"'"'s trial screen that measures it on a phone; the app'"'"'s hearing is not changed. Licence: CC BY 4.0, as the file it was compiled from.'
+            echo
+            echo 'Check inputs and outputs: 8 clips of FLEURS ja_jp dev (Google, CC BY 4.0) as mel features and mask, and the output of the same weights on a CPU.'
+            echo
+            echo '--- from the release of the file it was compiled from (parakeet-ja-v5-tpu-enc10-1) ---'
+            cat /tmp/src.md
+          } > /tmp/notes.md
+          gh release create "tpu-g5-encja-$N" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false -t "Japanese speech encoder for the Tensor G5 TPU, 10 s ($N)" -F /tmp/notes.md /tmp/r/*

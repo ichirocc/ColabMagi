@@ -554,6 +554,51 @@ def 止めるのはどの端末からでも全部に効く():
     assert r['bye'] and [x['id'] for x in r['results']] == ['u1'] and h.sess == {}
     assert ctr(h, 'p1', 'u2', now=2)['error'] == 'not_ready'
 
+def ccmd(h, c, name, args=None, by='user', now=0):
+    cmd.n += 1
+    return h.handle('/cmd', {'v': 1, 'req': 'h-%d' % cmd.n, 'cmd': name, 'args': args or {}, 'by': by}, now, c)
+
+@t
+def ハブ_言語の組ごとに訳す係を分ける():
+    eng = {'main': fake, 'm2': lambda s_, t_, x, e: 'M2:' + x}
+    h = ready(hub(translate=eng))
+    assert h.handle('/health', {'v': 1}, 0)['engines'] == ['m2', 'main']
+    assert ccmd(h, 'a', 'route', {'routes': {'ja>vi': 'm2'}}, by='app')['error'] == 'needs_user'
+    assert ccmd(h, 'a', 'route', {'routes': {'ja>vi': 'nope'}})['error'] == 'bad_request'
+    assert ccmd(h, 'a', 'route', {'routes': {'ja>vi': 'm2'}})['ok']
+    r = ctr(h, 'a', 'u1', tgt='vi'); assert r['text'] == 'M2:こんにちは' and r['via'] == 'm2'
+    r = ctr(h, 'a', 'u2'); assert r['text'].startswith('[ja>ne]') and 'via' not in r
+
+@t
+def ハブ_係が倒れたら主の係へ回す():
+    def boom(*a): raise RuntimeError()
+    h = ready(hub(translate={'main': fake, 'm2': boom}))
+    ccmd(h, 'a', 'route', {'routes': {'ja>vi': 'm2'}})
+    r = ctr(h, 'a', 'u1', tgt='vi')
+    assert r['text'] == '[ja>vi]こんにちは' and 'via' not in r      # 会話は止まらない
+    assert h.handle('/health', {'v': 1}, 0)['engines'] == ['main']
+
+@t
+def ハブ_同じ会話を複数の端末で見る():
+    got = []
+    h = ready(hub(push=lambda m: got.append(m) or True))
+    assert ccmd(h, 'p1', 'join', {'room': 'abc'})['error'] == 'bad_request'      # 短い合言葉は断る
+    assert ccmd(h, 'p1', 'join', {'room': 'sakura-7'})['members'] == 1
+    assert ccmd(h, 'p2', 'join', {'room': 'sakura-7'})['members'] == 2
+    ctr(h, 'p3', 'x1')                                          # 部屋に入っていない端末
+    ctr(h, 'p1', 'u1', seq=1)
+    sh = [m for m in got if m['type'] == 'shared']
+    assert [(m['client'], m['result']['from']) for m in sh] == [('p2', 'p1')]
+    assert sh[0]['result']['src_text'] == 'こんにちは' and sh[0]['result']['text'].startswith('[ja>ne]')
+    r = ccmd(h, 'p2', 'pending')
+    assert len(r['shared']) == 1 and r['results'] == []          # 押し出しが落ちても取りに行ける
+    assert 'shared' not in ccmd(h, 'p3', 'pending')              # 部屋の外には配らない
+    ctr(h, 'p1', 'u2', share=False)                              # この文は配らない、もできる
+    assert 'shared' not in ccmd(h, 'p2', 'pending')
+    ccmd(h, 'p2', 'leave'); ctr(h, 'p1', 'u3')
+    assert 'shared' not in ccmd(h, 'p2', 'pending') and h.rooms == {'sakura-7': {'p1'}}
+    ccmd(h, 'p1', 'stop'); assert h.rooms == {}
+
 bad = 0
 for f in T:
     try:

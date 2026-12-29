@@ -9,9 +9,9 @@ import zlib
 V = 1
 ERRORS = ('auth', 'not_ready', 'too_long', 'lang', 'busy', 'expired', 'bad_sum',
           'needs_user', 'too_big', 'internal', 'bad_request', 'unknown_cmd', 'too_many')
-NEEDS_USER = ('prepare', 'switch', 'stop', 'fetch', 'rekey', 'forget', 'extend', 'set')
+NEEDS_USER = ('route', 'prepare', 'switch', 'stop', 'fetch', 'rekey', 'forget', 'extend', 'set')
 HEAVY = ('prepare', 'switch', 'fetch')
-CMDS = ('preload', 'status', 'models', 'prepare', 'switch', 'set', 'cancel', 'ping', 'stop', 'help',
+CMDS = ('join', 'leave', 'route', 'preload', 'status', 'models', 'prepare', 'switch', 'set', 'cancel', 'ping', 'stop', 'help',
         'fetch', 'selftest', 'glossary', 'reset', 'stats', 'rekey', 'forget', 'pending',
         'alt', 'mark', 'extend', 'clients', 'back', 'warm', 'term')
 LANGS = ('ja', 'ne', 'vi')
@@ -29,6 +29,7 @@ class Sess:
         self.undelivered = {}
         self.done = {}
         self.glossary = []
+        self.shared = []              # 同じ部屋のほかの端末から配られた文と訳（受け取るまで）
         self.qn = 0                   # この端末の、訳し終えていない文の数
 
 
@@ -51,7 +52,11 @@ class Hub:
         self.cur = Sess()             # いま扱っている端末の持ち物
         self.sess['a'] = self.cur
         self.models = models          # [{id, size_gb, caps, ...}]
-        self.translate = translate
+        # ハブ: 訳す係は 1 つでも複数でもよい（名前 -> 関数）。'main' が今のモデル
+        self.engines = translate if isinstance(translate, dict) else {'main': translate}
+        self.routes = {}              # 'ja>vi' -> 係の名前（無ければ main）
+        self.rooms = {}               # 部屋の合言葉 -> {client...}（同じ会話を複数の端末で見る）
+        self.down = set()             # 失敗した係（次の準備まで使わない）
         self.boot = boot
         self.vram = vram_gb
         self.own = list(own)          # selftest の文 [(src, tgt, text)]
@@ -90,6 +95,28 @@ class Hub:
         self.inflight = {}            # 受け付けて、まだ訳し終えていない文（id -> 要求）
         self.pre = {}                 # 先に預かった固定のデータ（止めたら消す）
         self.psum = 0
+
+    def translate(self, src, tgt, text, extra):
+        """行き先を決めて訳す。決めた係が失敗したら main へ回す（会話を止めない）。"""
+        name = self.routes.get('%s>%s' % (src, tgt), 'main')
+        if name in self.down or name not in self.engines:
+            name = 'main'
+        try:
+            out = self.engines[name](src, tgt, text, extra)
+        except Exception:
+            if name == 'main':
+                raise
+            self.down.add(name)
+            name = 'main'
+            out = self.engines['main'](src, tgt, text, extra)
+        self.via = name
+        return out
+
+    def room_of(self, client):
+        for code, members in self.rooms.items():
+            if client in members:
+                return code, members
+        return None, {client}
 
     # ---- 共通 ----
     def _err(self, code, **more):
@@ -142,6 +169,7 @@ class Hub:
         self.job = None
         self.sess = {}
         self.cur = Sess()
+        self.rooms = {}
         self.pre, self.psum = {}, 0
         self.inflight = {}
         self.queue = 0
@@ -259,7 +287,8 @@ class Hub:
                                'free_chars': self.free_chars},
                        stop_at=self.stop_at(), idle_stop_at=self.idle_stop_at(),
                        queue=self.queue, window=self.window - self.queue,
-                       carriers=list(self.carriers), push=self.push is not None)
+                       carriers=list(self.carriers), push=self.push is not None,
+                       engines=sorted(set(self.engines) - self.down), clients=len(self.clients))
         if self.job:
             out['job'] = self.job['id']
             out['progress'] = self.job.get('progress', 0)
@@ -306,6 +335,10 @@ class Hub:
         for c in [c for c, seen in self.clients.items() if now - seen > self.client_idle]:
             del self.clients[c]          # 去った端末: 数から外し、その端末の会話・訳の控えも消す
             self.sess.pop(c, None)
+            for code in list(self.rooms):
+                self.rooms[code].discard(c)
+                if not self.rooms[code]:
+                    del self.rooms[code]
             for i in [i for i, q in self.inflight.items() if q.get('client') == c]:
                 del self.inflight[i]
                 self.queue -= 1
@@ -402,6 +435,8 @@ class Hub:
                               'options': opts,
                               'keep': list(self.pre.get('keep', [])) + list(b.get('keep', []))})
         res = self._ok(id=b['id'], text=out, used=used)
+        if getattr(self, 'via', 'main') != 'main':
+            res['via'] = self.via        # main 以外の係が訳したときだけ知らせる
         if 'sum' in b:                   # 中身の確かめは、頼まれたときだけ返す
             res.update(len=len(out), sum=crc(out))
         if self.model != self.said_model or 'boot' not in b:
@@ -422,6 +457,19 @@ class Hub:
         if b.get('check') == 'back':
             res['back'] = self.translate(b['tgt'], b['src'], out, {})
         self.done[b['id']] = res
+        code, members = self.room_of(self.client)
+        if code and b.get('share', True):
+            # 同じ部屋の端末へ、元の文と訳を配る（それぞれの画面に同じ会話が出る）
+            self.room_seq = getattr(self, 'room_seq', 0) + 1
+            copy = dict(res, **{'from': self.client, 'src_text': text, 'src': b['src'], 'tgt': b['tgt']})
+            for c in members - {self.client}:
+                if c in self.sess:
+                    self.sess[c].shared.append(copy)
+                    if self.push:
+                        try:
+                            self.push({'type': 'shared', 'client': c, 'result': copy})
+                        except Exception:
+                            self.push = None
         self.history.append({'id': b['id'], 'src': b['src'], 'tgt': b['tgt']})
         self.history = self.history[-6:]
         self.n['translate'] += 1
@@ -551,6 +599,33 @@ class Hub:
         self.psum = crc(repr(sorted(self.pre.items())))
         return self._ok(psum=self.psum, counts={k: len(v) for k, v in self.pre.items()})
 
+    def c_join(self, a, now):
+        # 部屋に入る。合言葉（6 字以上）は最初の端末の画面に出し、もう 1 台に本人が入れる
+        code = a.get('room') or ''
+        if len(code) < 6:
+            return self._err('bad_request', missing='room')
+        self.c_leave(a, now)
+        self.rooms.setdefault(code, set()).add(self.client)
+        return self._ok(members=len(self.rooms[code]))
+
+    def c_leave(self, a, now):
+        for code in list(self.rooms):
+            self.rooms[code].discard(self.client)
+            if not self.rooms[code]:
+                del self.rooms[code]
+        self.cur.shared = []
+        return self._ok(state='done')
+
+    def c_route(self, a, now):
+        # 言語の組ごとに訳す係を決める（例: {"ja>vi": "m2"}）。空なら全部 main
+        routes = a.get('routes') or {}
+        for k, name in routes.items():
+            if name not in self.engines:
+                return self._err('bad_request', missing=name)
+        self.routes = dict(routes)
+        self.down = set()
+        return self._ok(routes=dict(self.routes), engines=sorted(self.engines))
+
     def c_reset(self, a, now):
         n = len(self.history) + len(self.glossary)
         self.history, self.glossary = [], []
@@ -574,6 +649,10 @@ class Hub:
             if r:
                 self.done.pop(r['id'], None)
         since = a.get('since', 0)
+        if self.cur.shared:
+            shared, self.cur.shared = self.cur.shared, []
+            return self._ok(results=[r for s, r in sorted(self.undelivered.items()) if s > since],
+                            shared=shared)
         return self._ok(results=[r for s, r in sorted(self.undelivered.items()) if s > since])
 
     def c_alt(self, a, now):

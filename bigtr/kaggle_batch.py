@@ -75,6 +75,60 @@ class Echo:
     def translate_batch(self, items): return ['試し（%s→%s）: %s' % (s, t, x) for s, t, x, e in items]
 
 
+def libs_used(text=None, mark='/big/'):
+    """このまとめ訳の間に実際に読み込まれた、大きな共有ライブラリの名前と、使われた量（MB）: {名前: MB}。
+    次の回から「先に読む物」を使った物だけに絞るための記録（名前だけ。会話の文は入らない）。text は机上の試験用。"""
+    import re
+    used = {}
+    try:
+        if text is not None:
+            blobs = [text]
+        else:
+            sid, blobs = os.getsid(0), []
+            for pid in [x for x in os.listdir('/proc') if x.isdigit()]:
+                try:
+                    if os.getsid(int(pid)) == sid:
+                        blobs.append(open('/proc/%s/smaps' % pid).read())
+                except Exception:
+                    pass
+        for blob in blobs:
+            mine, name = {}, None
+            for ln in blob.split('\n'):
+                m = re.match(r'^[0-9a-f]+-[0-9a-f]+ \S+ \S+ \S+ \S+(?:\s+(\S.*))?$', ln)
+                if m:                                # 区画の見出しの行（場所の無い区画もある）
+                    path = m.group(1) or ''
+                    name = os.path.basename(path) if mark in path and re.match(r'^\d{4}-', os.path.basename(path)) else None
+                elif name and ln.startswith('Rss:'):
+                    mine[name] = mine.get(name, 0) + int(ln.split()[1])
+            for k, v in mine.items():
+                used[k] = max(used.get(k, 0), v)
+    except Exception:
+        pass
+    return {k: round(v / 1024, 1) for k, v in sorted(used.items())}
+
+
+def caches(side, limit_mb=64):
+    """エンジンが動かしながら作った物（GPU 向けに組み立てた計算の部品 = Triton の作り置き）の数と大きさを返し、小さければ出力に写す。
+    毎回作り直しているなら、次の回から持ち込めば、その時間を省ける。会話の文は入らない（計算の部品だけ）。"""
+    import tarfile
+    d = os.environ.get('TRITON_CACHE_DIR') or os.path.join(os.path.expanduser('~'), '.triton', 'cache')
+    out = {'triton': None}
+    try:
+        n = mb = 0
+        for dp, _, fn in os.walk(d):
+            for f in fn:
+                n += 1
+                mb += os.path.getsize(os.path.join(dp, f)) / 1e6
+        out['triton'] = [n, round(mb, 1)]
+        if n and mb <= limit_mb:
+            with tarfile.open(os.path.join(side, 'triton_cache.tar'), 'w') as t:
+                t.add(d, arcname='cache')
+            out['saved'] = True
+    except Exception as e:
+        out['why'] = type(e).__name__
+    return out
+
+
 def uptime():
     try:
         return int(float(open('/proc/uptime').read().split()[0]))
@@ -132,6 +186,8 @@ def main(src, dst, engine=None, vram=None, wait_s=None, batch=BATCH):
     st['loader'] = getattr(engine, 'loader', None)
     st['phase'], st['error'] = mid.hub.phase, mid.hub.error
     st['warm'] = dict(getattr(engine, 'warm', None) or {})         # 保管場所から重みを読んだ大きさと秒数
+    st['libs_used'] = libs_used()                                  # 実際に読み込まれた大きな部品（次から、先に読む物を絞る材料）
+    st['caches'] = {} if echo else caches(side)                    # エンジンが作った計算の部品の作り置き（次から持ち込めるかを見る材料）
     span = lambda k: round(marks[k][1] - marks[k][0], 1) if k in marks and marks[k][1] else None
     st['times'] = {'t_start': int(t_start), 't_end': int(time.time()), 'up_start': up_start, 'up_end': uptime(),
                    'find_s': span('download'), 'load_s': span('load'), 'translate_s': span('translate_batch'),

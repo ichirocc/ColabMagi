@@ -30,7 +30,8 @@ if not source():
     mark("failed", why="source")
     raise SystemExit("source")
 open(REQ, "wb").write(base64.b64decode(REQ_B64))
-env = dict(os.environ, MAGI_MAX_MIN=str(MAX_MIN), MAGI_STORE=os.environ.get("MAGI_STORE") or "/kaggle/input/*/models/{id}", MAGI_T0=str(T0), MAGI_JOB=JOB, MAGI_HARD_EXIT="1")
+env = dict(os.environ, MAGI_MAX_MIN=str(MAX_MIN), MAGI_STORE=os.environ.get("MAGI_STORE") or "/kaggle/input/*/models/{id}", MAGI_T0=str(T0), MAGI_JOB=JOB, MAGI_HARD_EXIT="1",
+           VLLM_NO_USAGE_STATS="1", DO_NOT_TRACK="1")     # エンジンが利用のようすを外へ送らないようにする（通信を待たない）
 py, warm = sys.executable, None
 if ECHO:
     env["MAGI_ECHO"] = "1"
@@ -62,9 +63,10 @@ for kill in (lambda: os.killpg(p.pid, signal.SIGKILL), lambda: warm.kill()):   #
     except Exception:
         pass
 log.close()
-try:                                          # 記録は末尾だけ残す
-    tail = open(OUT + "/batch_log.txt", "rb").read()[-20000:]
-    open(OUT + "/batch_log.txt", "wb").write(tail)
+try:                                          # 記録は頭と末尾だけ残す（立ち上がりの段ごとの時刻は頭に、失敗の理由は末尾に出る）
+    whole = open(OUT + "/batch_log.txt", "rb").read()
+    if len(whole) > 60000:
+        open(OUT + "/batch_log.txt", "wb").write(whole[:30000] + b"\n...\n" + whole[-30000:])
 except Exception:
     pass
 try:

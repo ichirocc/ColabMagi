@@ -90,6 +90,26 @@ assert eg['ok'] and eg['how'] == 'stored' and wm['found'] is True and wm['gb'] =
 assert eg['big_how'] == 'link' and eg['libs'] == 1 and eg['warm']['full'], eg                              # 大きな部品は書かずにつなぎ、中身は先に読んである
 assert '明日の朝' not in open(out + '/batch_log.txt', encoding='utf-8', errors='replace').read()            # 記録に会話の文は出ない
 assert '明日の朝' not in r.stdout and '明日の朝' not in json.dumps([tm, eg, wm, j('diag.json'), j('job.json')], ensure_ascii=False)
+import kaggle_batch
+SM = """7f00-7f10 r-xp 00000000 00:2f 12   /kaggle/input/x/engine/big/0003-libcublas.so.13
+Size:               2048 kB
+Rss:                1024 kB
+7f10-7f20 r--p 00100000 00:2f 12   /kaggle/input/x/engine/big/0003-libcublas.so.13
+Rss:                 512 kB
+7f20-7f30 r-xp 00000000 00:2f 13   /tmp/magi_env/lib/python3.13/site-packages/vllm/small.so
+Rss:                 100 kB
+7f30-7f40 r-xp 00000000 00:2f 14   /kaggle/input/x/engine/big/0000-libtorch_cuda.so
+Rss:                4096 kB
+7f40-7f50 rw-p 00000000 00:00 0
+Rss:                 900 kB
+"""
+assert kaggle_batch.libs_used(SM) == {'0000-libtorch_cuda.so': 4.0, '0003-libcublas.so.13': 1.5} and kaggle_batch.libs_used('') == {}   # 使われた大きな部品だけを、名前で数える
+assert tm['libs_used'] == {}                                                                         # 偽のエンジンは大きな部品を読み込まない
+tc = tempfile.mkdtemp(); os.makedirs(tc + '/c/k1'); open(tc + '/c/k1/a.so', 'wb').write(b'x' * 3000); os.environ['TRITON_CACHE_DIR'] = tc + '/c'
+c = kaggle_batch.caches(tc); assert c['triton'] == [1, 0.0] and c['saved'] and os.path.getsize(tc + '/triton_cache.tar') > 3000, c       # 作り置きは出力へ写す
+assert 'saved' not in kaggle_batch.caches(tc, limit_mb=0.001); os.environ['TRITON_CACHE_DIR'] = tc + '/nai'
+assert kaggle_batch.caches(tc)['triton'] == [0, 0.0]; del os.environ['TRITON_CACHE_DIR']
+assert tm['caches'].get('triton') is not None and j('times.json')['caches'] == tm['caches']
 # 6) 下見（読む速さ、つなぐ時間、最初の読み込み）も、偽の置き場で通る
 dr = kaggle_dry.main(tmp + '/dry.json', mode='read', job='d1', pattern=tmp + '/in/*/engine')
 assert dr['ok'] and dr['found'] and len(dr['shards']) >= 1 and dr['read1']['threads'] == 1 and 'mb_s' in dr['read_rest'], dr
@@ -156,4 +176,4 @@ def flaky(repo, dst):
 assert kaggle_store.store_model('plamo8', tmp + '/models', fetch=flaky, nap=0)['ok'] and n[0] == 3                   # 2 回切れても 3 回目でしまう
 r, out, j = run(kaggle_job.model_body('someone', 'nai-model')['text'], tempfile.mkdtemp())
 assert r.returncode != 0 and j('store.json')['why'] == 'unknown'
-print('kaggle_job: 65 件 OK')
+print('kaggle_job: 71 件 OK')

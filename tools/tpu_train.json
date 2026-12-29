@@ -1,6 +1,6 @@
 {
  "ready": true,
- "n": 10,
+ "n": 11,
  "idle_min": 40,
  "fix_min": 180,
  "note": "runs の説明は runner/tpu_train.py。form: train=判定の書き方 / app=アプリの書き方 / mix=半々。general: 一般文（TED）の訳を human=人の訳 / self=元のモデル自身の訳 / none=使わない / both=両方 / more=人の訳をほぼ全部足す / pure=more から TED を外す。ctx=日ネの行に前の会話と似た例文を付ける割合。from_best=前の run でいちばん良かった条件に上書き（条件ごとに from で選ぶ run を変えられる）。cpo=強化学習（正しい訳と誤った訳の対。rank=自分に何通りも訳させ、人の訳にいちばん近い訳を正・いまの訳を誤にする対。usual=これまでの対）、ann=仕上げ（人手の実対訳と忘れた文）。hard=まだ見分けられていない対だけ学ぶ（値 = 差の境目）。hold=対と一緒に「変えたくない文」を流して、もとの訳し方を保つ力の強さ。nll=正しい訳そのものを覚える力の強さ。forgot=仕上げに足す「忘れた文」の数。mixes=上位（a・b・c…）と本番（p）の重みを割合で足す",
@@ -68,7 +68,10 @@
       "lr": 0.0003
      }
     }
-   ]
+   ],
+   "sha": {
+    "human_phrases_own_who.jsonl": "1322500dcd29"
+   }
   },
   {
    "id": "w2",

@@ -59,7 +59,7 @@ ok('fits は目安、too_big は重みだけで超えるとき', f == {'m': True
 h = hub(lambda s, t, x, e: GOOD[t]); cmd(h, 'set', 0, idle_min=10); cmd(h, 'prepare', 1, model='m')
 h.handle('/health', {'v': 1}, 300); r = h.handle('/health', {'v': 1}, 660)
 ok('準備中は「使わない時間」を数えない', r['phase'] == 'download')
-ok('準備中でも上限では止まる', h.handle('/health', {'v': 1}, 3601) == {'v': 1, 'boot': 'b1', 'ready': False, 'phase': 'stopped'})
+ok('準備中でも上限では止まる', h.handle('/health', {'v': 1}, 3601) == {'v': 1, 'boot': 'b1', 'ready': False, 'phase': 'stopped', 'why': 'max'})
 h = hub(lambda s, t, x, e: GOOD[t]); prep(h)
 ok('ready からは数える', h.handle('/health', {'v': 1}, 1 + 30 * 60 + 1)['phase'] == 'stopped')
 

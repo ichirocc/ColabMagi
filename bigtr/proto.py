@@ -179,10 +179,11 @@ class Hub:
             for i in [i for i, r in s.done.items() if now - r.get('_at', now) > DONE_KEEP]:
                 del s.done[i]
         if now >= self.stop_at() or now >= self.idle_stop_at():
-            self._stop()
+            self._stop('max' if now >= self.stop_at() else 'idle')
 
-    def _stop(self):
+    def _stop(self, why='user'):
         self.phase = 'stopped'
+        self.why = why                # user（止める合図）/ idle（使わない時間）/ max（上限）
         self.model = None
         self.job = None
         self.sess = {}
@@ -354,7 +355,7 @@ class Hub:
         body = {k: v for k, v in body.items() if v is not None}   # null は「無い」と同じ
         if self.phase == 'stopped':
             if path == '/health':
-                return self._ok(ready=False, phase='stopped')
+                return self._ok(ready=False, phase='stopped', why=self.why)
             return self._err('not_ready', phase='stopped')
         for c in [c for c, seen in self.clients.items() if now - seen > self.client_idle]:
             del self.clients[c]          # 去った端末: 数から外し、その端末の会話・訳の控えも消す

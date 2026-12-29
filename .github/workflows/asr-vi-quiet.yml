@@ -1,0 +1,26 @@
+# 小さい声で VietASR（v3・v4）が何も書かなくなるかを測る（asr/vi_quiet.py）。数字だけ
+name: ベトナム語の小さい声を測る
+on:
+  push:
+    branches: ['claude/project-thread-1ko3rt']
+    paths: ['asr/vi_quiet.py', '.github/workflows/asr-vi-quiet.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  quiet:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          pip install -q numpy scipy soundfile sherpa-onnx
+          Z=https://huggingface.co/zzasdf/viet_iter3_pseudo_label/resolve/main
+          mkdir public
+          for f in encoder decoder joiner; do curl -sSfL --retry 5 --retry-all-errors -o public/$f.int8.onnx $Z/exp/$f-epoch-12-avg-8.int8.onnx; done
+          curl -sSfL --retry 5 -o public/tokens.txt $Z/data/Vietnam_bpe_2000_new/tokens.txt
+          for v in v3 v4; do curl -sSfL --retry 5 -o $v.zip https://github.com/ichirocc/ColabMagi/releases/download/vietasr-$v/VietASR_$v.zip && unzip -q $v.zip -d $v; done
+      - run: set -o pipefail; python -u -m asr.vi_quiet --model v3=v3/VietASR --model v4=v4/VietASR --public public --work w | grep -vE "^(語の始まり)"

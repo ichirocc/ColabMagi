@@ -90,7 +90,7 @@ assert len(got) == 150 and all(v.get('text', '').startswith('[fake') for v in go
 tm, eg, wm = j('times.json'), j('engine.json'), j('warm.json')
 assert j('job.json') == dict(j('job.json'), stage='done', job='real-1') and tm['job'] == 'real-1' and tm['left'] == 0 and tm['times']['calls'] <= 6, tm
 assert eg['ok'] and eg['how'] == 'stored' and wm['found'] is True and wm['gb'] == 0.0 and j('diag.json')['parts'].get('vllm') is None
-assert eg['big_how'] == 'link' and eg['libs'] == 1 and eg['warm']['full'], eg                              # 大きな部品は書かずにつなぎ、中身は先に読んである
+assert eg['big_how'] == 'copy' and eg['libs'] == 1 and eg['copied'] == [1, 0.01] and eg['warm'] is None, eg      # 大きな部品は、並べて置き場へ写してある
 assert '明日の朝' not in open(out + '/batch_log.txt', encoding='utf-8', errors='replace').read()            # 記録に会話の文は出ない
 assert '明日の朝' not in r.stdout and '明日の朝' not in json.dumps([tm, eg, wm, j('diag.json'), j('job.json')], ensure_ascii=False)
 import kaggle_batch
@@ -130,20 +130,34 @@ assert j3('job.json')['stage'] == 'done' and 'again' not in j3('job.json') and n
 # 6) 下見（読む速さ、つなぐ時間、最初の読み込み）も、偽の置き場で通る
 dr = kaggle_dry.main(tmp + '/dry.json', mode='read', job='d1', pattern=tmp + '/in/*/engine')
 assert dr['ok'] and dr['found'] and len(dr['shards']) >= 1 and dr['read1']['threads'] == 1 and 'mb_s' in dr['read_rest'], dr
+site2 = tmp + '/env2/lib/python' + kaggle_env.PYV + '/site-packages'
 dr = kaggle_dry.main(tmp + '/dry2.json', mode='install', job='d2', pattern=tmp + '/in/*/engine', env=tmp + '/env2')
-assert dr['ok'] and dr['install']['how'] == 'stored' and dr['import2'][0] == 0 and '0.0-fake' in dr['import2'][2] and isinstance(dr['import_top'], list), dr
-assert dr['libs'] == [1, 0.01] and dr['install']['warm']['full'] and (dr['touched1'] is None or dr['touched1']['of_gb'] == 0.01), dr
-assert dr['dlcheck']['torch']['n'] == 1 and dr['dlcheck']['torch']['bad'][0][0] == 'libbig.so', dr['dlcheck']      # 偽の部品は読み込めない、と正しく数える
+assert dr['ok'] and dr['install']['how'] == 'stored' and dr['install']['big_how'] == 'copy' and dr['install']['copied'] == [1, 0.01], dr   # 本番と同じ道 = 大きな部品は並べて写す
+assert dr['import1']['rc'] == 0 and dr['import1']['v'][0] == '0.0-fake' and 'names' in dr['import1'] and dr['import1']['exit_s'] >= 0 and 'names' not in dr['import2'], dr
+assert not os.path.islink(site2 + '/torch/lib/libbig.so') and 'touched1' not in dr and 'Cached' in dr['mem_installed'] and dr['libs'] == [1, 0.01], dr
+ln = kaggle_dry.main(tmp + '/dry2a.json', mode='install-link', job='d2a', pattern=tmp + '/in/*/engine', env=tmp + '/env2')
+assert ln['ok'] and ln['install']['big_how'] == 'link' and ln['install']['warm']['full'] and (ln['touched1'] is None or ln['touched1']['of_gb'] == 0.01), ln
 lz = kaggle_dry.main(tmp + '/dry2b.json', mode='install-lazy', job='d2b', pattern=tmp + '/in/*/engine', env=tmp + '/env2')
-assert lz['ok'] and lz['install']['warm'] is None and lz['install']['big_how'] == 'link' and os.path.islink(tmp + '/env2/lib/python' + kaggle_env.PYV + '/site-packages/torch/lib/libbig.so'), lz
-cp = kaggle_dry.main(tmp + '/dry2c.json', mode='install-copy', job='d2c', pattern=tmp + '/in/*/engine', env=tmp + '/env2')
-assert cp['ok'] and cp['install']['big_how'] == 'copy' and not os.path.islink(tmp + '/env2/lib/python' + kaggle_env.PYV + '/site-packages/torch/lib/libbig.so'), cp
+assert lz['ok'] and lz['install']['warm'] is None and lz['install']['big_how'] == 'link' and os.path.islink(site2 + '/torch/lib/libbig.so'), lz
+keep = kaggle_dry.LAZY; kaggle_dry.LAZY = 'libbig'                                                    # 立ち上げで使わない物は写さない（リンクだけ）
+nd = kaggle_dry.main(tmp + '/dry2c.json', mode='install-need', job='d2c', pattern=tmp + '/in/*/engine', env=tmp + '/env2'); kaggle_dry.LAZY = keep
+assert nd['ok'] and nd['install']['big_how'] == 'copy' and nd['install']['lazy'] == 1 and nd['install']['copied'] == [0, 0.0] and os.path.islink(site2 + '/torch/lib/libbig.so'), nd
+wk = kaggle_dry.main(tmp + '/dry2w.json', mode='install-work', job='d2w', pattern=tmp + '/in/*/engine', env=tmp + '/env2', work=tmp + '/out/.magi_env')
+assert wk['ok'] and wk['cleaned'] and not os.path.exists(tmp + '/out/.magi_env') and json.load(open(tmp + '/dry2w.json'))['cleaned'], wk   # 出力の置き場の下に置いた物は、終わったら残さない
 rx = kaggle_dry.main(tmp + '/dry2d.json', mode='readx-4', job='d2d', pattern=tmp + '/in/*/engine')
 assert rx['ok'] and rx['readx']['threads'] == 4 and rx['readx']['gb'] == 0.01 and 0 <= rx['readx']['cpu'] <= 100, rx     # tar と大きな部品の両方を読む
 assert kaggle_dry.resident(store + '/big/0000-libbig.so') in (None, 9 << 20) and kaggle_dry.resident(tmp + '/nai') is None
 sy = kaggle_dry.main(tmp + '/dry2e.json', mode='sys', job='d2e', tune={'mb': 32, 'places': (tmp, tmp + '/in'), 'step': 16})
 assert sy['ok'] and sy['sys']['write'][0]['ok'] and len(sy['sys']['write'][0]['marks']) == 2 and len(sy['sys']['write_both']['mb_s']) == 2 and 'cap_eff' in sy['sys'], sy
 assert not os.path.exists(tmp + '/magi_w.bin') and 'someone' not in json.dumps(sy) and kaggle_dry.can_exec(tmp) is True and kaggle_dry.can_exec(tmp + '/nai') is False
+dk = kaggle_dry.main(tmp + '/dry2f.json', mode='disk', job='d2f', tune={'mb': 32, 'step': 16, 'places': (tmp, tmp + '/nai'), 'settle_s': 0})
+assert dk['ok'] and dk['disk']['write'][tmp]['ok'] and dk['disk']['write'][tmp]['mb'] == 32 and 'fs' in dk['disk']['place'][tmp] and tmp + '/nai' not in dk['disk']['place'], dk
+assert kaggle_dry.write_speed(tmp, 64, 16, limit_s=1e-9)['mb'] == 16 and 'gb' in kaggle_dry.place(tmp) and kaggle_dry.place('/proc')['fs'] == 'proc'      # 時間の上限で止まる
+ch = kaggle_dry.main(tmp + '/dry2g.json', mode='cache', job='d2g', pattern=tmp + '/in/*/engine', tune={'span': 2.0, 'ticks': (0.2, 1.0), 'n': 4, 'lo': 1})
+cs = ch['cache']['subjects']
+assert ch['ok'] and list(cs) == ['cdll'] and cs['cdll']['name'] == 'libbig.so' and 'err' in cs['cdll']['kid'] and 'res_end' in cs['cdll'] and ch['cache']['mem'], ch   # 偽の部品は読み込めない、と正しく残る
+pr = json.loads(subprocess.run([sys.executable, '-c', kaggle_dry.PROBE, store + '/big/0000-libbig.so', 'dl', str(time.time()), '0,0.1', '3'], capture_output=True, text=True).stdout)
+assert pr['how'] == 'dl' and len(pr['ticks']) == 2 and pr['ticks'][0][1] >= 0 and 'open_ms' in pr, pr                 # 映してさわる道具は、手元のファイルで通る
 assert kaggle_dry.main(tmp + '/dry3.json', pattern=tmp + '/nai/*/engine')['found'] is False
 # 下見（元からある部品の一覧、通信の速さ）: 数字と設定だけを返す。通信は偽の相手で確かめる
 im = kaggle_dry.main(tmp + '/dry4.json', mode='image', job='d4')
@@ -172,7 +186,7 @@ assert kaggle_dry.net('nai-model')['why'] == 'unknown'
 bo = kaggle_dry.main(tmp + '/dry6.json', mode='both-qwen32', job='d6', pattern=tmp + '/in/*/engine', opener=fake_open, tune={'each': 1 << 18})
 assert bo['ok'] and bo['readx']['gb'] == 0.01 and [x['conns'] for x in bo['net']['runs']] == [16, 16] and 0 <= bo['cpu'] <= 100, bo
 bz = kaggle_dry.main(tmp + '/dry7.json', mode='install-busy-qwen32', job='d7', pattern=tmp + '/in/*/engine', env=tmp + '/env2', opener=fake_open, tune={'each': 1 << 18})
-assert bz['ok'] and bz['import_busy'][0] == 0 and len(bz['net']['runs']) == 3 and bz['install']['big_how'] == 'link', bz
+assert bz['ok'] and bz['import1']['rc'] == 0 and len(bz['net']['runs']) == 3 and bz['install']['big_how'] == 'copy', bz
 nd = kaggle_dry.main(tmp + '/dry5.json', mode='net-qwen32', job='d5', opener=lambda u, h: (_ for _ in ()).throw(OSError('down')))
 assert nd['ok'] is False and nd['net']['why'] == 'OSError'                      # つながらなくても、落ちずに結果を書く
 # 7) モデルをしまう段（偽の取り込み）

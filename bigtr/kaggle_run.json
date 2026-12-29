@@ -1,1 +1,1 @@
-{"n": 3, "steps": ["engine", "dry-sys", "dry-install-lazy", "dry-install", "dry-install-copy", "dry-readx-16", "dry-both-qwen32", "dry-install-busy-qwen32"]}
+{"n": 3, "steps": ["fail-out", "dry-disk", "dry-cache", "dry-install", "dry-install-work", "dry-install-need", "dry-install-need-work", "dry-install-link", "delete-check"]}

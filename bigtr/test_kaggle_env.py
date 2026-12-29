@@ -34,7 +34,7 @@ assert kaggle_env.found(d + '/e*') is None                                      
 json.dump(ok, open(d + '/e1/ENGINE_OK', 'w'))
 os.makedirs(d + '/deep/x/y'); shutil.copytree(d + '/e1', d + '/deep/x/y/engine')
 assert kaggle_env.found(d + '/deep/*/engine') == d + '/deep/x/y/engine'                           # つなぐ場所が 1 段深くても見つかる
-calls.clear(); r = kaggle_env.install(d + '/env', d + '/e*', run=pip_ok)
+calls.clear(); r = kaggle_env.install(d + '/env', d + '/e*', run=pip_ok, big='link')                                       # リンクの形（書かない。決まりではない）
 site = d + '/env/lib/python' + kaggle_env.PYV + '/site-packages'
 assert r['ok'] and r['how'] == 'stored' and len(calls) == 1, (r, calls)                          # pip は呼ばない（展開だけ）
 assert open(site + '/torch/lib/big.so').read() == 'b' * 50000 and open(site + '/-odd name/ファイル.py').read() == 'x'
@@ -42,11 +42,21 @@ assert os.readlink(site + '/torch/lib/link.so') == 'big.so' and os.path.islink(s
 assert os.readlink(site + '/torch/lib/big.so') == d + '/e1/big/0000-big.so' and os.readlink(site + '/nvidia/cublas/lib/a.so') == d + '/e1/big/0001-a.so'   # 実物は保管場所のまま（書かない）
 assert r['big_how'] == 'link' and r['libs'] == 2 and r['warm']['full'] and r['warm']['files'] == 2, r                      # 中身は先に読んである
 assert open(site + '/nvidia/cublas/lib/a.so').read() == 'c' * 30000 and open(site + '/torchlink/lib/link.so').read() == 'b' * 50000
-r2 = kaggle_env.install(d + '/env2', d + '/e*', run=pip_ok, big='copy')                                                  # 逃げ道: 置き場へ写す
+r2 = kaggle_env.install(d + '/env2', d + '/e*', run=pip_ok)                                                              # 決まりの形: 細かく切って並べて置き場へ写す
 site2 = d + '/env2/lib/python' + kaggle_env.PYV + '/site-packages'
 assert r2['ok'] and r2['big_how'] == 'copy' and not os.path.islink(site2 + '/torch/lib/big.so') and open(site2 + '/torch/lib/big.so').read() == 'b' * 50000, r2
-r3 = kaggle_env.install(d + '/env3', d + '/e*', run=pip_ok, warm_threads=0)                                             # 先に読まない指定
+assert r2['copied'] == [2, 0.0] and r2['lazy'] == 0 and r2['warm'] is None and open(site2 + '/nvidia/cublas/lib/a.so').read() == 'c' * 30000, r2
+n, bad = kaggle_env.copy_big(d + '/e1', d + '/site6', kaggle_env.big_rows(d + '/e1'), threads=3, chunk=7001)                 # 切れ目をまたいでも中身は同じ
+assert (n, bad) == (80000, False) and open(d + '/site6/torch/lib/big.so').read() == 'b' * 50000 and open(d + '/site6/nvidia/cublas/lib/a.so').read() == 'c' * 30000
+assert kaggle_env.copy_big(d + '/e1', d + '/site7', [['x/none.so', '9999-none.so', 10]])[1] is True                          # 実物が無ければ失敗と分かる
+r3 = kaggle_env.install(d + '/env3', d + '/e*', run=pip_ok, big='link', warm_threads=0)                                 # 先に読まない指定
 assert r3['ok'] and r3['warm'] is None and os.path.islink(d + '/env3/lib/python' + kaggle_env.PYV + '/site-packages/torch/lib/big.so'), r3
+r4 = kaggle_env.install(d + '/env4', d + '/e*', run=pip_ok, lazy='cublas')                                               # 立ち上げで使わない物は写さず、リンクだけ張る
+site4 = d + '/env4/lib/python' + kaggle_env.PYV + '/site-packages'
+assert r4['ok'] and r4['copied'] == [1, 0.0] and r4['lazy'] == 1 and not os.path.islink(site4 + '/torch/lib/big.so') and os.readlink(site4 + '/nvidia/cublas/lib/a.so') == d + '/e1/big/0001-a.so', r4
+keep = os.environ.get('MAGI_BIG'); os.environ['MAGI_BIG'] = 'link'                                                       # 環境の指定でも切り替えられる
+assert kaggle_env.install(d + '/env5', d + '/e*', run=pip_ok)['big_how'] == 'link'
+os.environ.pop('MAGI_BIG') if keep is None else os.environ.__setitem__('MAGI_BIG', keep)
 old = kaggle_env.pack(site2, d + '/old', shards=3, big_min=None)                                                         # 全部を tar に入れた古い保管（今 Kaggle にある形）も、そのまま使える
 u = kaggle_env.unpack(d + '/old', d + '/site4')
 assert old['ok'] and old['libs'] == 0 and not os.path.exists(d + '/old/big.json') and u['ok'] and u['how'] == 'tar' and u['warm'] is None, (old, u)

@@ -148,7 +148,7 @@ f = pub['fail-out']; assert f['ok'] and f['ended'] == ['error'] and f['kept'] is
 assert pub['model-nai']['ok'] is False and pub['model-nai']['store'].get('why') in (None, 'unknown'), pub['model-nai']
 g = pub['gpu-qwen32']
 assert g['ok'] and g['stage'] == 'done' and g['again'] == 'done' and g['job_ok'] and g['invalid_sources'] == 0, g
-assert g['engine']['big_how'] == 'link' and g['engine']['libs'] == 1 and g['weights']['found'] is True and g['machine']['gpus'] == 0, g
+assert g['engine']['big_how'] == 'copy' and g['engine']['copied'] == [1, 0.01] and g['engine']['libs'] == 1 and g['weights']['found'] is True and g['machine']['gpus'] == 0, g
 assert g['image']['gpus'] == 0 and 'python' in g['image'] and 'py_store' not in g['engine']
 assert g['first']['left'] == 0 and g['second']['left'] == 0 and g['first']['times']['calls'] >= 1 and 'roots' in g['first']['caches'], g
 assert g['first']['log']['took'] == [['07:00:01', 'gpu_worker.py', 12.5], ['07:00:09', 'core.py', 7.25]] and g['first']['log']['first'] == '07:00:01', g['first']['log']

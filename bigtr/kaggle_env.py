@@ -2,12 +2,12 @@
   store(out)            … CPU の段。別の置き場に入れ終わった部品を、何本かの tar にして out へ置き、最後に印 ENGINE_OK を書く
   install(env, pattern) … GPU の段。しまった tar を並べて展開する。無い・版が合わない・こわれているときは通信で入れる（遅いが動く）
 Kaggle に元からある部品は触らない（別の置き場 env に入れる）。
-大きな共有ライブラリ（.so で BIG_MIN 以上。全体の大半）は tar に入れず、そのままの形で big/ にしまう。つなぐときは展開も写しもせず、
-置き場から保管場所の実物へリンクを張り、中身を並べて読んでメモリに載せておく（warm）。
-  実測（Kaggle の CPU、2026-12-30）: 保管場所からは並べて読むと毎秒 約 800 MB で読めるのに、ディスクへは毎秒 約 200 MB でしか書けず、
-  全部をディスクへ展開すると 48 秒かかった。メモリの上の置き場（/dev/shm）は 20 秒で展開できたが、そこの共有ライブラリは読み込めない（noexec）。
-  保管場所（gcsfuse）は読み込める置き場で、1 度読んだ中身は開き直してもメモリに残る。だから「書かずに読むだけ」にする。
-  先に読んでおかないと、使う所だけを少しずつ取りに行くので遅い（Google の案内も、重みは先にまとめて読む形を勧めている）。
+大きな共有ライブラリ（.so で BIG_MIN 以上。全体の大半）は tar に入れず、そのままの形で big/ にしまう。つなぐときは、tar の展開と同時に、
+細かく切って並べて置き場へ写す（big='copy'。いまの決まり）。保管場所の実物へリンクを張って中身を先に読むだけの形（big='link'）も残してある。
+  実測（Kaggle の CPU、2026-12-30）: 保管場所（gcsfuse）からは並べて読むと毎秒 約 800 MB で読める（CPU が頭打ち）。全部を tar にして /tmp へ
+  展開すると 48 秒。リンクの形は、つなぐのは 9〜21 秒で済むが、最初の読み込みが 3 秒から 40〜130 秒に延びた（読んでおいた中身が、
+  読み込みのときにメモリから消える。先に読まなければ 470 秒）。だからリンクの形は決まりにしない。
+  1 本ずつ順に写す形（3 回目までの copy）は 50 秒。並べて写す形の実測は 4 回目で取る。
 実測（Kaggle の CPU、2026-12-30）: 部品（wheel）から入れ直すと 226 秒、入れ終わった形を動かして読み込むと 3 秒。だから入れ終わった形でしまう。
 ファイルは約 10 万個あるので、そのままは置かずに tar にまとめる。"""
 import glob, json, os, shutil, subprocess, sys, threading, time
@@ -188,44 +188,103 @@ def warm(store, threads=16, chunk=32 << 20, rows=None):
             'full': total[0] == sum(r[2] for r in rows)}
 
 
-def unpack(store, site, big='link', warm_threads=16):
-    """しまった物をつなぐ: tar は並べて展開し、大きな共有ライブラリは保管場所の実物へリンクを張って、中身を先に読んでおく。
-    big = 'link'（リンク。書かない）/ 'copy'（置き場へ写す。遅いが、リンクで読み込めないときの逃げ道）。warm_threads=0 は先に読まない。"""
+def copy_big(store, site, rows, threads=16, chunk=32 << 20):
+    """大きな共有ライブラリを、細かく切って threads 本で並べて置き場へ写す。1 切れごとに開き直す（保管場所は、開いた 1 本を頭から順に読むときが速い）。
+    写した合計のバイト数と、1 つでも失敗したかを返す。"""
+    todo, lock, total, bad = [], threading.Lock(), [0], [False]
+    for path, name, size in rows:
+        dst = os.path.join(site, path)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        if os.path.lexists(dst):
+            os.remove(dst)
+        with open(dst, 'wb') as f:
+            f.truncate(size)
+        todo += [(os.path.join(store, 'big', name), dst, off, min(chunk, size - off)) for off in range(0, size, chunk)]
+    todo.reverse()
+
+    def go():
+        while not bad[0]:
+            with lock:
+                if not todo:
+                    return
+                src, dst, off, want = todo.pop()
+            n = 0
+            try:
+                fd, out = os.open(src, os.O_RDONLY), os.open(dst, os.O_WRONLY)
+                try:
+                    while n < want:
+                        buf = os.pread(fd, min(8 << 20, want - n), off + n)
+                        if not buf:
+                            break
+                        os.pwrite(out, buf, off + n)
+                        n += len(buf)
+                finally:
+                    os.close(fd)
+                    os.close(out)
+            except OSError:
+                pass
+            with lock:
+                total[0] += n
+                if n != want:
+                    bad[0] = True
+    ts = [threading.Thread(target=go, daemon=True) for _ in range(max(1, threads))]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    return total[0], bad[0]
+
+
+def unpack(store, site, big='copy', warm_threads=16, lazy=None):
+    """しまった物をつなぐ: tar は並べて展開し、同時に大きな共有ライブラリを用意する。
+    big = 'copy'（細かく切って並べて置き場へ写す）/ 'link'（保管場所の実物へリンクを張り、中身を先に読む。書かない）。warm_threads=0 は先に読まない。
+    lazy = 正規表現。場所がこれに合う大きな共有ライブラリは、写さず読まず、リンクだけ張る（立ち上げで使わない物。使われたら、その分だけ遅く読まれる）。"""
+    import re
     t0 = time.time()
     names = sorted(f for f in os.listdir(store) if f.startswith('engine') and '.tar' in f)
     os.makedirs(site, exist_ok=True)
-    rows, w, wt = big_rows(store), {}, None
-    if rows and big == 'link' and warm_threads:                # tar の展開と同時に読み始める
-        wt = threading.Thread(target=lambda: w.update(warm(store, warm_threads, rows=rows)), daemon=True)
-        wt.start()
+    rows, w, got, big_ok = big_rows(store), {}, {}, True
+    try:
+        have = {e.name: e.stat().st_size for e in os.scandir(os.path.join(store, 'big'))} if rows else {}
+    except OSError:
+        have = {}
+    if any(have.get(name) != size for path, name, size in rows):
+        rows, big_ok = [], False
+    late = [r for r in rows if lazy and re.search(lazy, r[0])]
+    now = [r for r in rows if r not in late]
     ps = []
     for f in names:
         src = os.path.join(store, f)
         cmd = ('zstd -dc "%s" | tar --no-same-owner -xf - -C "%s"' if f.endswith('.zst') else 'tar --no-same-owner -xf "%s" -C "%s"') % (src, site)
         ps.append(subprocess.Popen(['bash', '-o', 'pipefail', '-c', cmd], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    wt = None
+    if now and big == 'copy':                                  # tar の展開と同時に写し始める
+        wt = threading.Thread(target=lambda: got.update(zip(('bytes', 'bad'), copy_big(store, site, now))), daemon=True)
+    elif now and warm_threads:                                 # tar の展開と同時に読み始める
+        wt = threading.Thread(target=lambda: w.update(warm(store, warm_threads, rows=now)), daemon=True)
+    t1 = time.time()
+    if wt:
+        wt.start()
     bad = [p.wait() for p in ps]
-    tar_s, big_ok = round(time.time() - t0, 1), True
+    tar_s = round(time.time() - t0, 1)
+    if wt:
+        wt.join()
+    big_s = round(time.time() - t1, 1)
     try:
-        have = {e.name: e.stat().st_size for e in os.scandir(os.path.join(store, 'big'))} if rows else {}
-        for path, name, size in rows:
+        for path, name, size in (late if big == 'copy' else rows):
             dst = os.path.join(site, path)
-            if have.get(name) != size:
-                big_ok = False
-                break
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             if os.path.lexists(dst):
                 os.remove(dst)
-            if big == 'link':
-                os.symlink(os.path.join(store, 'big', name), dst)
-            else:
-                shutil.copyfile(os.path.join(store, 'big', name), dst)
+            os.symlink(os.path.join(store, 'big', name), dst)
     except OSError:
         big_ok = False
-    if wt:
-        wt.join()
+    if big == 'copy' and now and (got.get('bad') or got.get('bytes') != sum(r[2] for r in now)):
+        big_ok = False
     ok = bool(names) and not any(bad) and big_ok and all(os.path.exists(os.path.join(site, m)) for m in MUST)
     return {'ok': ok, 'shards': len(names), 'seconds': round(time.time() - t0, 1), 'tar_s': tar_s, 'libs': len(rows) if big_ok else -1,
-            'how': big if rows else 'tar', 'warm': w or None}
+            'how': big if rows else 'tar', 'warm': w or None, 'big_s': big_s if wt else None,
+            'copied': [len(now), round(sum(r[2] for r in now) / 1e9, 2)] if big == 'copy' and rows else None, 'lazy': len(late)}
 
 
 def store(out, run=None, limit_gb=19.5, build='/tmp/magi_build', shards=8, zst=False, big_min=BIG_MIN):
@@ -274,13 +333,14 @@ def found(pattern=None):
     return None
 
 
-def install(env, pattern=None, run=None, online=True, big=None, warm_threads=None):
+def install(env, pattern=None, run=None, online=True, big=None, warm_threads=None, lazy=None):
     """env に入れて、その Python の場所と、どう入れたか（stored / online）を返す。
     online=False のときは、しまった物が使えなければ入れ直さずに失敗を返す（GPU の時間を準備に使わない）。
-    big / warm_threads は unpack と同じ（言わなければ MAGI_BIG、MAGI_ENGINE_WARM、無ければ link と 16 本）。"""
+    big / warm_threads / lazy は unpack と同じ（言わなければ MAGI_BIG、MAGI_ENGINE_WARM、MAGI_BIG_LAZY、無ければ copy と 16 本と「なし」）。"""
     py = os.path.join(env, 'bin', 'python')
     t0 = time.time()
-    big = big or os.environ.get('MAGI_BIG') or 'link'
+    big = big or os.environ.get('MAGI_BIG') or 'copy'
+    lazy = os.environ.get('MAGI_BIG_LAZY') or None if lazy is None else lazy
     warm_threads = int(os.environ.get('MAGI_ENGINE_WARM') or 16) if warm_threads is None else warm_threads
     shutil.rmtree(env, ignore_errors=True)
     rc, tail, site = venv(env, run)
@@ -288,7 +348,7 @@ def install(env, pattern=None, run=None, online=True, big=None, warm_threads=Non
         return {'ok': False, 'why': 'venv', 'tail': tail}
     d, how, un = found(pattern), 'online', None
     if d:
-        un = unpack(d, site, big, warm_threads)
+        un = unpack(d, site, big, warm_threads, lazy)
         if un['ok']:
             how = 'stored'
         else:                                               # こわれた展開は捨てて、通信で入れ直す
@@ -302,6 +362,6 @@ def install(env, pattern=None, run=None, online=True, big=None, warm_threads=Non
         rc, tail = _run([sys.executable, '-m', 'pip', '--python', py, 'install', '-q', '--compile'] + PKGS, run)
         if rc != 0:
             return {'ok': False, 'why': 'install', 'tail': tail}
-    more = {k: un[k] for k in ('tar_s', 'libs', 'warm') if un and how == 'stored'}
+    more = {k: un[k] for k in ('tar_s', 'libs', 'warm', 'big_s', 'copied', 'lazy') if un and how == 'stored'}
     return dict({'ok': True, 'how': how, 'py': py, 'seconds': int(time.time() - t0), 'unpack_s': un and un['seconds'],
                  'big_how': un['how'] if un and how == 'stored' else None}, **more)

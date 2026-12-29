@@ -1,8 +1,12 @@
 """GPU を使わない下見: しまったエンジンをつないだ機械で、読む速さ・つなぐ時間・最初の読み込みを測る（モデルは使わない）。
-  main(out, t0, mode, job)   mode = install（本番と同じ道でつなぐ）/ install-lazy（先に読まずにつなぐ。最初の読み込みが何をどれだけ使うか）
-                                    install-copy（大きな部品を置き場へ写す逃げ道）/ read・readx-<本数>（保管場所から読む速さだけ）
+  main(out, t0, mode, job)   mode = install（本番と同じ道でつなぐ。大きな部品は並べて写す）/ install-need（立ち上げで使わない部品は写さない）
+                                    install-link（写さずにリンクを張って先に読む）/ install-lazy（リンクだけ。先に読まない）
+                                    どれも末尾に -work を付けると、置き場を /tmp でなく出力の置き場の下にする（書く速さの違いを見る。終わったら消す）
+                                    install-busy-<モデル>（最初の読み込みの間、通信で大きな物を取り続ける）
+                                    read・readx-<本数>（保管場所から読む速さだけ）/ cache（読んだ中身が、どんなときにメモリから消えるか）
                                     image（Kaggle に元から入っている部品と道具の一覧）/ net-<モデル>（通信で取る速さ。何も残さない）
                                     both-<モデル>（保管場所と通信を同時に。速さの上限が別々かどうか）/ sys（書く速さ、権限、設定）
+                                    disk（置き場ごとの装置と、書き続けたときの速さ）
 結果は数字と設定だけ（会話の文も利用者名も入らない）。python3 bigtr/test_kaggle_job.py で机上検証。"""
 import glob, json, os, shutil, subprocess, sys, threading, time, urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -265,8 +269,9 @@ def touched(store, top=12):
     return {'gb': round(total / 1e9, 2), 'of_gb': round(all_ / 1e9, 2), 'by': sorted(([k, int(v / 1e6)] for k, v in by.items()), key=lambda x: -x[1])[:top]}
 
 
-def write_speed(path, mb=4096, step=512):
-    """その置き場へ mb メガを書く速さ（書き終わりを待たない書き方）。step メガごとの経過秒を返す。途中から遅くなる所が、書き込みが待たされ始める量。"""
+def write_speed(path, mb=4096, step=512, limit_s=None):
+    """その置き場へ mb メガを書く速さ（書き終わりを待たない書き方）。step メガごとの経過秒を返す。途中から遅くなる所が、書き込みが待たされ始める量。
+    limit_s を過ぎたら、そこで止める（遅い置き場で時間を使い過ぎない）。"""
     f, buf, marks = os.path.join(path, 'magi_w.bin'), b'\0' * (16 << 20), []
     try:
         t0, n = time.time(), 0
@@ -276,7 +281,9 @@ def write_speed(path, mb=4096, step=512):
                 n += len(buf)
                 if n % (step << 20) == 0:
                     marks.append(round(time.time() - t0, 2))
-        return {'ok': True, 'mb': mb, 'marks': marks, 'mb_s': int(n / 1e6 / max(time.time() - t0, 1e-3))}
+                if limit_s and time.time() - t0 > limit_s:
+                    break
+        return {'ok': True, 'mb': n >> 20, 'marks': marks, 'mb_s': int(n / 1e6 / max(time.time() - t0, 1e-3))}
     except Exception as e:
         return {'ok': False, 'why': type(e).__name__, 'marks': marks}
     finally:
@@ -360,55 +367,235 @@ def system(mb=4096, places=('/tmp', '/kaggle/working', '/kaggle/temp'), step=512
     return R
 
 
-DLCHECK = r"""
-import ctypes, json, os, sys
-site, top, rows = sys.argv[1], sys.argv[3], json.load(open(sys.argv[2]))
-if top in ('torch', 'nvidia', 'cudnn', 'nccl', 'cuda', 'vllm'):
-    import torch
-bad, n = [], 0
-for path, name, size in rows:
-    if path.split(os.sep, 1)[0] != top:
-        continue
-    n += 1
+def meminfo(keys=('MemAvailable', 'Cached', 'Dirty', 'Writeback', 'Mapped', 'Shmem')):
+    """メモリのようす（GB）。ファイルを開かずに見られるので、読んだ中身がメモリに残っているかの目安になる。"""
     try:
-        ctypes.CDLL(os.path.join(site, path))
+        mem = dict(x.split(':')[0:2] for x in open('/proc/meminfo').read().split('\n') if ':' in x)
+        return {k: round(int(mem[k].split()[0]) / 1e6, 2) for k in keys if k in mem}
+    except Exception:
+        return {}
+
+
+def place(path):
+    """その置き場の装置と設定（保管場所の名前は出さない）: 種類、装置の番号、設定、大きさと空き（GB）、先読みの幅（KB）。"""
+    R, best = {}, None
+    try:
+        for ln in open('/proc/self/mountinfo'):
+            a = ln.split()
+            if '-' not in a or len(a) < 10:
+                continue
+            i = a.index('-')
+            mp = a[4]
+            if (path == mp or path.startswith(mp.rstrip('/') + '/')) and (best is None or len(mp) >= len(best[0])):
+                best = (mp, a[2], a[5], a[i + 1], a[i + 2], a[i + 3] if len(a) > i + 3 else '')
+    except Exception:
+        pass
+    if best:
+        short = lambda o: ','.join(x if '=' not in x or ('/' not in x and len(x) <= 40) else x.split('=', 1)[0] for x in o.split(','))
+        R.update(dev=best[1], opts=best[2], fs=best[3], src=best[4] if best[4].startswith('/dev/') else best[4][:12], sopts=short(best[5])[:300],
+                 depth=best[0].count('/'))
+        for q in ('/sys/dev/block/%s/queue/rotational', '/sys/dev/block/%s/../queue/rotational'):
+            try:
+                R['rotational'] = int(open(q % best[1]).read())
+                break
+            except Exception:
+                pass
+        try:
+            R['ra_kb'] = int(open('/sys/class/bdi/%s/read_ahead_kb' % best[1]).read())
+            R['ra_w'] = os.access('/sys/class/bdi/%s/read_ahead_kb' % best[1], os.W_OK)
+        except Exception:
+            pass
+    try:
+        u = shutil.disk_usage(path)
+        R['gb'] = [round(u.total / 1e9, 1), round(u.free / 1e9, 1)]
+    except Exception:
+        pass
+    return R
+
+
+def disks(mb=12288, step=512, limit_s=25, places=('/tmp', '/kaggle/working', '/dev/shm'), settle_s=20):
+    """置き場ごとの装置と、書き続けたときの速さ。書き終わりを待たない量を超えると、装置の速さまで落ちる。その境目と、落ちたあとの速さを見る。"""
+    R = {'place': {}, 'write': {}, 'mem': meminfo()}
+    for p in places:
+        if not os.path.isdir(p):
+            continue
+        R['place'][p] = place(p)
+        if os.access(p, os.W_OK):
+            w = write_speed(p, min(mb, 6144) if R['place'][p].get('fs') == 'tmpfs' else mb, step, limit_s)
+            w['dirty_gb'] = meminfo(('Dirty', 'Writeback'))
+            R['write'][p] = w
+            t = time.time()
+            while time.time() - t < settle_s and sum(meminfo(('Dirty', 'Writeback')).values()) > 0.3:      # 次の置き場を、書き残しの無い状態から測る
+                time.sleep(0.5)
+    return R
+
+
+PROBE = r"""
+import ctypes, json, mmap, os, random, sys, time
+path, how, t0, ticks, n = sys.argv[1], sys.argv[2], float(sys.argv[3]), [float(x) for x in sys.argv[4].split(',') if x], int(sys.argv[5])
+size, rnd, out = os.path.getsize(path), random.Random(7), {'how': how, 'ticks': []}
+t = time.time()
+if how == 'cdll':
+    try:
+        lib = ctypes.CDLL(path)
     except OSError as e:
-        bad.append([os.path.basename(path), str(e)[-140:]])
-print(json.dumps({'n': n, 'bad': bad}))
+        print(json.dumps(dict(out, err=str(e)[-80:])))
+        sys.exit(0)
+    real, spans = os.path.realpath(path), []
+    for ln in open('/proc/self/maps'):
+        a = ln.split(None, 5)
+        if len(a) == 6 and a[5].strip() == real and a[1].startswith('r'):
+            lo, hi = [int(x, 16) for x in a[0].split('-')]
+            spans.append((lo, hi))
+    if not spans:
+        print(json.dumps(dict(out, err='nomap')))
+        sys.exit(0)
+
+    def touch(k):
+        lo, hi = spans[k % len(spans)]
+        ctypes.string_at(lo + rnd.randrange(0, max(1, (hi - lo) // 4096)) * 4096, 1)
+else:
+    fd = os.open(path, os.O_RDONLY)
+    if how == 'dl':
+        os.read(fd, 832)
+        os.fstat(fd)
+    m = mmap.mmap(fd, size, flags=mmap.MAP_PRIVATE, prot=mmap.PROT_READ | mmap.PROT_EXEC)
+    os.close(fd)
+
+    def touch(k):
+        m[rnd.randrange(0, max(1, size // 4096)) * 4096]
+out['open_ms'] = round((time.time() - t) * 1000, 1)
+for tick in ticks:
+    while time.time() - t0 < tick:
+        time.sleep(0.05)
+    ms = []
+    for k in range(n):
+        a = time.time()
+        touch(k)
+        ms.append((time.time() - a) * 1000)
+    out['ticks'].append([round(time.time() - t0, 1), round(sum(ms), 1), round(max(ms), 1)])
+print(json.dumps(out))
 """
 
 
-def dlcheck(py, store, site):
-    """大きな共有ライブラリを、置き場の場所から 1 つずつ読み込めるか（部品ごとに別のプロセスで）。リンクのままで読み込めない物を見つけるため。
-    GPU の無い機械では GPU のドライバを要る物は読み込めないので、写した形（install-copy）の結果と比べて読む。"""
-    rows = kaggle_env.big_rows(store)
-    out, lst = {}, os.path.join(os.path.dirname(site), 'magi_rows.json')
-    json.dump(rows, open(lst, 'w'))
-    for top in sorted(set(r[0].split(os.sep, 1)[0] for r in rows)):
-        try:
-            p = subprocess.run([py, '-c', DLCHECK, site, lst, top], capture_output=True, text=True, timeout=300)
-            out[top] = json.loads(p.stdout.strip().split('\n')[-1]) if p.returncode == 0 else {'rc': p.returncode, 'tail': (p.stderr or '')[-200:]}
-        except Exception as e:
-            out[top] = {'rc': -1, 'tail': type(e).__name__}
-    return out
+def cache_life(store, span=150, ticks=(2, 8, 15, 25, 40, 65, 90, 120, 145), n=16, lo=16e6, hi=400e6):
+    """保管場所から読んだ中身が、どんなときにメモリから消えるかを確かめる（1 つの場面に 1 つのファイル）。
+    場面: idle_a / idle_b（読んだあと何もしない。b は直後の確認もしない）、poll（一定の間隔で開いて確かめる）、hold（開いたままにする）、
+    map（別のプロセスが実行できる形で映して、時々さわる）、dl（共有ライブラリの読み込みと同じ手順で映す）、cdll（本当に読み込む）、
+    other（途中で別のプロセスが開いて閉じる）、late（途中で別のプロセスが初めて映す）。
+    さわる 1 回ごとの待ち時間（ミリ秒）で、メモリから出たのか、保管場所へ取りに行ったのかが分かる。"""
+    rows = [r for r in kaggle_env.big_rows(store) if lo <= r[2] <= hi]
 
+    def take(pred=None):
+        for i, r in enumerate(rows):
+            if pred is None or pred(r):
+                return rows.pop(i)
+        return rows.pop(0) if rows else None
+    sub = {'cdll': take(lambda r: any(k in r[1] for k in ('libcurand', 'libnvJitLink', 'libcufft.', 'libllvmlite', 'libnvrtc.so')))}
+    rows.sort(key=lambda r: r[2])                                # 残りは小さい順（読む量を抑える）
+    for k in ('map', 'dl', 'late', 'other', 'hold', 'poll', 'idle_a', 'idle_b'):
+        sub[k] = take()
+    sub = {k: r for k, r in sub.items() if r}
+    path = {k: os.path.join(store, 'big', r[1]) for k, r in sub.items()}
+    pct = lambda k: None if resident(path[k]) is None else round(100.0 * resident(path[k]) / sub[k][2])
+    S = {k: {'name': r[1].split('-', 1)[-1], 'mb': int(r[2] / 1e6)} for k, r in sub.items()}
+    R = {'mem0': meminfo(('Cached', 'Mapped')), 'subjects': S, 'poll': [], 'mem': []}
 
-def importtime(py, top=14):
-    """最初の読み込みで、どの部品に時間がかかるか（上位だけ）。"""
-    p = subprocess.run([py, '-X', 'importtime', '-c', 'import vllm, torch'], capture_output=True, text=True, timeout=900)
-    rows = []
-    for ln in p.stderr.split('\n'):
-        if ln.startswith('import time:') and '|' in ln:
-            a = ln[len('import time:'):].split('|')
-            try:
-                rows.append((int(a[1]), int(a[0]), a[2].strip(), len(a[2]) - len(a[2].lstrip())))
-            except ValueError:
+    def read(k):
+        t = time.time()
+        with open(path[k], 'rb', buffering=0) as h:
+            while h.read(8 << 20):
                 pass
-    tops = sorted([r for r in rows if r[3] <= 1], reverse=True)[:top]        # いちばん外側の部品を、合計の長い順に
-    return [[name, round(cum / 1e6, 1)] for cum, self_us, name, depth in tops]
+        S[k]['read_s'] = round(time.time() - t, 1)
+    ts = [threading.Thread(target=read, args=(k,)) for k in sub]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    T = time.time()
+    for k in sub:
+        if k != 'idle_b':
+            S[k]['res0'] = pct(k)
+    arg = lambda k, how, tk: [sys.executable, '-c', PROBE, path[k], how, str(T), ','.join(str(x) for x in tk), str(n)]
+    kids = {k: subprocess.Popen(arg(k, k, ticks), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) for k in ('map', 'dl', 'cdll') if k in sub}
+    fd = os.open(path['hold'], os.O_RDONLY) if 'hold' in sub else None
+    other_at, late_at, every, nxt = span * 0.2, span * 0.47, max(0.2, span / 15.0), 0.0
+    while time.time() - T < span:
+        t = time.time() - T
+        if t >= nxt:
+            nxt += every
+            R['mem'].append([round(t, 1)] + list(meminfo(('Cached', 'Mapped')).values()))
+            if 'poll' in sub:
+                R['poll'].append([round(t, 1), pct('poll')])
+        if 'other' in sub and t >= other_at and 'other_at' not in S['other']:
+            S['other']['other_at'] = round(t, 1)
+            subprocess.run([sys.executable, '-c', 'import os,sys; os.close(os.open(sys.argv[1], os.O_RDONLY))', path['other']])
+        if 'late' in sub and t >= late_at and 'late' not in kids:
+            kids['late'] = subprocess.Popen(arg('late', 'dl', (round(t + span * 0.02, 2), round(t + span * 0.06, 2))), stdout=subprocess.PIPE,
+                                            stderr=subprocess.DEVNULL, text=True)
+        time.sleep(min(0.5, span / 50.0))
+    for k, p in kids.items():
+        try:
+            S[k]['kid'] = json.loads(p.communicate(timeout=60)[0].strip().split('\n')[-1])
+        except Exception as e:
+            p.kill()
+            S[k]['kid'] = {'err': type(e).__name__}
+    for k in sub:
+        S[k]['res_end'] = pct(k)                                 # hold は、まだ開いたままの状態
+    if fd is not None:
+        os.close(fd)
+        S['hold']['res_closed'] = pct('hold')
+    R['mem1'] = meminfo(('Cached', 'Mapped'))
+    return R
 
 
-def main(out, t0=None, mode='install', job=None, pattern='/kaggle/input/*/engine', env='/tmp/magi_env', run=None, opener=None, tune=None):
+IMPORT1 = r"""
+import json, os, sys, time
+t = time.time()
+import vllm, torch
+inner, names, mb, seen = round(time.time() - t, 1), [], 0, set()
+try:
+    for ln in open('/proc/self/maps'):
+        a = ln.split(None, 5)
+        p = a[5].strip() if len(a) == 6 else ''
+        if p.startswith('/') and '.so' in p and p not in seen:
+            seen.add(p)
+            try:
+                size = os.path.getsize(p)
+            except OSError:
+                continue
+            if size >= int(sys.argv[1]):
+                names.append(os.path.basename(p))
+                mb += size / 1e6
+except Exception:
+    pass
+print(json.dumps({'v': [str(vllm.__version__), str(torch.__version__)], 'inner': inner, 'big': [len(names), int(mb)], 'names': sorted(names), 'end': time.time()}))
+sys.stdout.flush()
+"""
+
+
+def import_once(py, names=False, big_min=kaggle_env.BIG_MIN):
+    """別のプロセスでエンジンを読み込む: 全体の秒数（wall）、読み込みの文そのものの秒数（inner）、終わるまでの秒数（exit_s）、
+    読み込まれた大きな共有ライブラリの数と合計 MB。names=True で、その名前も返す（立ち上げで要る物の一覧になる）。"""
+    t0 = time.time()
+    try:
+        p = subprocess.run([py, '-c', IMPORT1, str(big_min)], capture_output=True, text=True, timeout=900)
+        wall = time.time() - t0
+        d = json.loads(p.stdout.strip().split('\n')[-1]) if p.returncode == 0 else {'tail': (p.stderr or '')[-300:]}
+        if d.get('end'):
+            d['exit_s'] = round(t0 + wall - d.pop('end'), 1)
+        if not names:
+            d.pop('names', None)
+        return dict(d, rc=p.returncode, wall=round(wall, 1))
+    except Exception as e:
+        return {'rc': -1, 'why': type(e).__name__, 'wall': round(time.time() - t0, 1)}
+
+
+LAZY = r'cudnn_(engines|graph|ext|adv|cnn|ops|heuristic)|nvrtc|cutlass|tokenspeed|llvmlite|tilelang|cv2|opencv|z3'   # install-need で写さない物（立ち上げで使わない見込みの物）
+
+
+def main(out, t0=None, mode='install', job=None, pattern='/kaggle/input/*/engine', env='/tmp/magi_env', run=None, opener=None, tune=None,
+         work='/kaggle/working/.magi_env'):
     tune = tune or {}                                            # 机上の試験のときだけ: 書く量や取る量を小さくする
     R = {'job': job, 'mode': mode, 'ok': False, 't0': int(t0 or time.time()), 'at_start': round(time.time() - (t0 or time.time()), 1)}
 
@@ -432,6 +619,11 @@ def main(out, t0=None, mode='install', job=None, pattern='/kaggle/input/*/engine
         return R
     if mode == 'sys':
         R['sys'] = system(**tune)
+        R['ok'] = True
+        save()
+        return R
+    if mode == 'disk':
+        R['disk'] = disks(**tune)
         R['ok'] = True
         save()
         return R
@@ -468,6 +660,16 @@ def main(out, t0=None, mode='install', job=None, pattern='/kaggle/input/*/engine
         R['ok'] = bool(res.get('net', {}).get('ok'))
         save()
         return R
+    if mode == 'cache':
+        try:
+            R['kernel'] = os.uname().release
+        except Exception:
+            pass
+        R['place'] = place(d)
+        R['cache'] = cache_life(d, **tune)
+        R['ok'] = True
+        save()
+        return R
     if mode == 'read':
         R['read1'] = read_all(tars[:1], 1)                       # 1 本だけ（1 本あたりの速さ）
         R['read_rest'] = read_all(tars[1:], max(1, len(tars) - 1))   # 残りを並べて（並べたときの合計の速さ）
@@ -475,41 +677,44 @@ def main(out, t0=None, mode='install', job=None, pattern='/kaggle/input/*/engine
         R['ok'] = True
         save()
         return R
-    kw = {'install-lazy': {'warm_threads': 0}, 'install-copy': {'big': 'copy'}}.get(mode, {})
-    load = mode[13:] if mode.startswith('install-busy-') else None    # install-busy-<モデルの id>: 読み込みの間、通信で大きな物を取り続ける
-    c0 = cpu()
-    r = kaggle_env.install(env, pattern, run=run, online=False, **kw)    # 本番と同じ道（冷えた状態から）
-    py = r.pop('py', None)
-    R['install'] = r
-    R['install_cpu'] = busy(c0, cpu())
-    R['at_installed'] = round(time.time() - R['t0'], 1)
-    R['touched0'] = touched(d)
-    save()
-    if not r.get('ok'):
-        return R
-    code = 'import time; t=time.time(); import vllm, torch; print(vllm.__version__, torch.__version__, round(time.time()-t,1))'
-    bg, res = None, {}
-    if load:                                                     # 本番では、エンジンの立ち上げと重みを読む作業が重なる。そのときの遅れを見る
-        bg = threading.Thread(target=lambda: res.update(net=net(load, conns=(16, 16, 16), opener=opener, **tune)), daemon=True)
-        bg.start()
-        time.sleep(1.0 if not tune else 0)
+    in_work = mode.endswith('-work')                             # 置き場を出力の置き場の下にする（/tmp より速く書けるかを見る）。終わったら必ず消す
+    base = mode[:-5] if in_work else mode
+    kw = {'install-link': {'big': 'link'}, 'install-lazy': {'big': 'link', 'warm_threads': 0}, 'install-need': {'lazy': LAZY}}.get(base, {})
+    load = base[13:] if base.startswith('install-busy-') else None    # install-busy-<モデルの id>: 読み込みの間、通信で大きな物を取り続ける
+    env = work if in_work else env
     try:
-        R['import_top'] = importtime(py)                         # 最初の読み込み（どこが長いかも控える）
-    except Exception as e:
-        R['import_top'] = type(e).__name__
-    R['at_imported'] = round(time.time() - R['t0'], 1)
-    if bg:
-        R['import_busy'] = sh('%s -c "%s"' % (py, code))
-        bg.join()
-        R['net'] = res.get('net')
-    R['touched1'] = touched(d)                                   # 最初の読み込みのあと、大きな部品のどれだけがメモリに載っているか
-    R['import2'] = sh('%s -c "%s"' % (py, code))
-    R['import3'] = sh('%s -c "%s"' % (py, code))
-    R['ok'] = R['import2'][0] == 0
-    save()
-    if libs and mode in ('install', 'install-copy'):             # 大きな部品を 1 つずつ読み込めるか（リンクの形と写した形を比べる）
-        t = time.time()
-        R['dlcheck'] = dlcheck(py, d, os.path.join(env, 'lib', 'python' + kaggle_env.PYV, 'site-packages'))
-        R['dlcheck_s'] = round(time.time() - t, 1)
+        c0 = cpu()
+        r = kaggle_env.install(env, pattern, run=run, online=False, **kw)    # 本番と同じ道（冷えた状態から）
+        py = r.pop('py', None)
+        R['install'] = r
+        R['install_cpu'] = busy(c0, cpu())
+        R['at_installed'] = round(time.time() - R['t0'], 1)
+        R['mem_installed'] = meminfo()
         save()
-    return R
+        if not r.get('ok'):
+            return R
+        bg, res = None, {}
+        if load:                                                 # 本番では、エンジンの立ち上げと重みを読む作業が重なる。そのときの遅れを見る
+            bg = threading.Thread(target=lambda: res.update(net=net(load, conns=(16, 16, 16), opener=opener, **tune)), daemon=True)
+            bg.start()
+            time.sleep(1.0 if not tune else 0)
+        R['import1'] = import_once(py, names=True)               # 最初の読み込み（つないだ直後。間に何も挟まない）
+        R['at_imported'] = round(time.time() - R['t0'], 1)
+        R['mem_imported'] = meminfo()
+        if bg:
+            bg.join()
+            R['net'] = res.get('net')
+        if r.get('big_how') == 'link' or r.get('lazy'):
+            R['touched1'] = touched(d)                           # リンクのままの部品のうち、最初の読み込みのあとメモリに載っている分
+        R['import2'] = import_once(py)
+        R['import3'] = import_once(py)
+        R['ok'] = R['import1'].get('rc') == 0 and R['import2'].get('rc') == 0
+        save()
+        return R
+    finally:
+        if in_work:
+            t = time.time()
+            shutil.rmtree(env, ignore_errors=True)
+            R['clean_s'] = round(time.time() - t, 1)
+            R['cleaned'] = not os.path.exists(env)
+            save()

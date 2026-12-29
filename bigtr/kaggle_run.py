@@ -303,7 +303,7 @@ def gpu(api, user, ref, name, n=100, max_min=8, again=True):
     r.update(names=len(names), job_ok=mine, invalid_sources=len((r.get('push') or {}).get('invalidKernelSources') or []))
     if mine:
         r.update(stage=jb.get('stage'), at=jb.get('at'), failed=jb.get('why'), again=jb.get('again'))
-        r['engine'] = {k: eg.get(k) for k in ('ok', 'why', 'how', 'seconds', 'unpack_s', 'tar_s', 'libs', 'big_how', 'warm', 'at', 'py_here', 'py_store') if k in eg}
+        r['engine'] = {k: eg.get(k) for k in ('ok', 'why', 'how', 'seconds', 'unpack_s', 'tar_s', 'big_s', 'libs', 'big_how', 'copied', 'lazy', 'warm', 'at', 'py_here', 'py_store') if k in eg}
         r['image'] = {k: d0.get(k) for k in ('python', 'libc', 'kernel', 'parts', 'ram_gb', 'cores') if k in d0}          # 元からある部品の版（エンジンを入れる前）
         r['image']['gpus'] = [x.split(',')[0].strip() + ' / ' + x.split(',')[-1].strip() for x in d0.get('gpus')] if isinstance(d0.get('gpus'), list) else 0   # GPU の名前とドライバの版
         r['weights'] = {k: wm.get(k) for k in ('found', 'gb', 'seconds', 'mb_s', 't_start') if k in wm}

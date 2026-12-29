@@ -1,5 +1,5 @@
 {
- "n": 16,
+ "n": 17,
  "branch": "claude/project-thread-8bpmxw",
  "program": "tpu_compile.py",
  "machines": [
@@ -7,15 +7,16 @@
   ""
  ],
  "wait_min": 120,
- "max_hours": 0.6,
+ "max_hours": 0.5,
  "env": {
   "TPU_SRC_SLUG": "",
-  "TPU_OUT_SLUG": "magi-tpu-compiled-nevi",
+  "TPU_OUT_SLUG": "magi-tpu-compiled-vicut",
   "TPU_EXTRA": "",
-  "TPU_URLS": "https://github.com/ichirocc/ColabMagi/releases/download/gpu-encoder-speedtest-ne-1/encoder_speedtest_random.tflite,https://github.com/ichirocc/ColabMagi/releases/download/gpu-encoder-speedtest-vi-1/encoder_vi_enc10_random.tflite",
+  "TPU_URLS": "https://github.com/ichirocc/ColabMagi/releases/download/gpu-encoder-speedtest-vi-1/encoder_vi_enc10_random.tflite",
+  "TPU_CUTS": "url/encoder_vi_enc10_random.tflite=p005:0-5,p007:0-7,p008:0-8,p013:0-13,p064:0-64,p090:0-90,p093:0-93,p099:0-99,p101:0-101,p140:0-140,p380:0-380,o_relu:5-6,o_abs:7-8,o_exp:9-10,o_log:11-12,o_bmmc:88-89,o_gather:90-91,o_softmax:92-93,o_equal:99-100,o_select:100-101,o_eqsel:99-101,o_swoosh:95-103,o_tanh:110-111,o_concat:366-367,o_sum:369-370",
   "TPU_FLAGS": "{}",
-  "TPU_MODELS": "url/encoder_speedtest_random.tflite,url/encoder_vi_enc10_random.tflite"
+  "TPU_MODELS": "cut/p005.tflite,cut/p007.tflite,cut/p008.tflite,cut/p013.tflite,cut/p064.tflite,cut/p090.tflite,cut/p093.tflite,cut/p099.tflite,cut/p101.tflite,cut/p140.tflite,cut/p380.tflite,cut/o_relu.tflite,cut/o_abs.tflite,cut/o_exp.tflite,cut/o_log.tflite,cut/o_bmmc.tflite,cut/o_gather.tflite,cut/o_softmax.tflite,cut/o_equal.tflite,cut/o_select.tflite,cut/o_eqsel.tflite,cut/o_swoosh.tflite,cut/o_tanh.tflite,cut/o_concat.tflite,cut/o_sum.tflite"
  },
  "key": "MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAnDUQ8GXzIGmsYD5liITWZ5BT5fPZf70CRYWBXlooSppRC172J7uCzBc_wd1tc2Owds-gBrOO_l4YlEoJlTO7ReXqjXEgY7JRLadQHoqiAxUP-yuFutb6BoahpZ_QC0tb4ustgyW6WIL36eA9Yf0czhrIKVdgY95ypnC_3ZIi9RWyhQX7Sc0Zrmbr7nudUpjmILylqGCC_BK_KlQIG9WQ_-9woxZHFBfoJCaNApAS1C04b52gyIZ_nbbdi_eBLQ5At6a4CG41UVN5G6Tw5Y721-0sLbGgYvAKHzDzWsy2GHs1lv5OmVCdVyIn2rHzzLpdWRS1xBIt17PdEI8GqVEjPmiDASvs-Zi-gDD6Xs4d7eNXKFyI80DxkSATHJJul3BcIt6hsKPIaq3yPAqoXoOgqjheDojgOX2JpKxx7Wok-bhA-McWh2LQ6k54LQtwHi07Kh7rzyTRNiJ902y5aukshtEdyqWpmZoRqDf6sMqg3ncCLyzWRzqzDv0IZg4POqPOrT9OaBl60twPKJd2hQ9lqynyUsnDWFBdsUZIac0Cu8WWHoiEuptIyAaDIqkA32HGFkJcf8SqBKAbcKI0ugJm8890rRJiTtL3eaZWcCKPwHrrjRk-4FS2UlO8IBUrOoiDGReXpAsndt7lPdRIW9PAZCiLqtC3HVNTCkYPOjg_ziMCAwEAAQ",
- "note": "G5 コンパイル 16 回目: ネパール語とベトナム語の聞き取り encoder（乱数の重み、10 秒の形）。設定なし"
+ "note": "G5 コンパイル 17 回目: ベトナム語の encoder（乱数の重み）がコンパイラで落ちる原因探し。モデルを小さく切った 25 個を順にコンパイルする。設定なし"
 }

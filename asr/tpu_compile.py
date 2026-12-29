@@ -134,6 +134,9 @@ def run(max_hours: float) -> int:
     for url in filter(None, os.environ.get('TPU_URLS', '').split(',')):   # public models (e.g. PP-OCRv5 tflite), saved as url/<name>
         os.makedirs(f'{WORK}/src/url', exist_ok=True)
         sh('curl', '-sSfL', '-o', f'{WORK}/src/url/{url.rsplit("/", 1)[-1]}', url, timeout=900)
+    for spec in filter(None, os.environ.get('TPU_CUTS', '').split(';')):   # <model>=name:a-b,name:a-b: pieces of a model that fails, saved as cut/<name>.tflite (asr/tpu_cut.py)
+        src, cuts = spec.split('=')
+        log(sh(sys.executable, f'{HERE}/tpu_cut.py', f'{WORK}/src/{src}', f'{WORK}/src/cut', *cuts.split(','), timeout=900).strip())
     if any(m.startswith('repo/') for m in MODELS):   # small public models kept in this repo (e.g. asr/tpu_bisect), saved as repo/<path>
         shutil.copytree(ROOT, f'{WORK}/src/repo', ignore=shutil.ignore_patterns('.git'), dirs_exist_ok=True)
     out = f'{WORK}/out'

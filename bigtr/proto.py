@@ -77,6 +77,8 @@ class Hub:
         if self.job:
             st['job'] = self.job['id']
         st['psum'] = self.psum
+        if self.queue * 2 >= self.window:
+            st['slow'] = True            # 混み始めの印。アプリは訳し戻しや長い続きを先に控える
         return st
 
     def gsum(self):
@@ -168,8 +170,11 @@ class Hub:
             # まとめ送り: 1 往復に複数の用件（訳・受け取りの知らせ・コマンド）
             if not isinstance(body, dict) or body.get('v') != V:
                 return self._err('bad_request')
-            outs = [self._one(f.get('path'), dict(f.get('body') or {}, v=V), now, client)
-                    for f in body.get('frames', [])]
+            outs = []
+            for f in body.get('frames', []):
+                r = self._one(f.get('path'), dict(f.get('body') or {}, v=V), now, client)
+                if not (f.get('noreply') and 'error' not in r):
+                    outs.append(r)       # 返事の要らない用件（印・受け取りの知らせ・預け）は返りを省く
             res = {'v': V, 'boot': self.boot, 'replies': outs}
             if self.phase != 'stopped':
                 res['st'] = self._st(now)

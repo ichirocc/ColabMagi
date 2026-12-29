@@ -366,6 +366,18 @@ def 固定のデータを先に預ける():
     cmd(h, 'stop', by='user'); assert h.pre == {} and h.psum == 0
     assert cmd(hub(), 'preload', {'parts': {'rules': []}})['error'] == 'bad_request'
 
+@t
+def 返事の要らない用件と混み始めの印():
+    h = ready(hub())
+    r = h.handle('/x', {'v': 1, 'frames': [
+        {'path': '/cmd', 'noreply': True, 'body': {'req': 'm1', 'cmd': 'mark', 'args': {'kind': 'num'}}},
+        {'path': '/cmd', 'noreply': True, 'body': {'req': 'm2', 'cmd': 'mark', 'args': {'kind': 'bad'}}},
+        {'path': '/translate', 'body': {'id': 'u1', 'src': 'ja', 'tgt': 'ne', 'text': 'x'}}]}, 0)
+    assert len(r['replies']) == 2 and r['replies'][0]['error'] == 'bad_request' and r['replies'][1]['text']
+    assert h.marks == {'num': 1} and 'slow' not in r['st']
+    h.queue = 2
+    assert tr(h, 'u2')['st']['slow'] is True
+
 bad = 0
 for f in T:
     try:

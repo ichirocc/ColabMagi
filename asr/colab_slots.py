@@ -54,7 +54,7 @@ def swap(path: str, pairs: list[tuple[str, str]], out: str = '') -> None:
 def fit(name: str, tr: str, sha: str, branch: str) -> None:
     c = load(name)
     with open(f'{tr}/tools/colab_remote.json', 'w', encoding='utf-8') as f:
-        json.dump({**c, 'action': 'start'}, f)
+        json.dump({**c, 'action': 'usage' if c.get('action') == 'usage' else 'start'}, f)   # usage = 残りのユニットを読むだけ（Colab を開かない）
     swap(f'{tr}/tools/colab_remote.py', [("NAME, WATCH_S, PAUSE_S = 'magi',", f"NAME, WATCH_S, PAUSE_S = 'magi-{name}',"),
                                          ('    if colab_lock.is_held(lock):', '    if False:   # 並べて動かすものは、共通の札を見ない')])
     swap(f'{HERE}/colab_cell.py', [("SHA = ''", f'SHA = {sha!r}'), ("RUN, SLOT = 'asr/COLAB_RUN.json', ''", f"RUN, SLOT = '{RUNS}/{name}.json', {name!r}"),

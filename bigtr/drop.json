@@ -1,6 +1,8 @@
 {
- "n": 1,
- "action": "put",
- "names": [],
+ "n": 2,
+ "action": "get",
+ "names": [
+  "stage1"
+ ],
  "note": "大きなモデルの比べの、非公開の置き場 magi-bigtr-drop の出し入れ。action: put（暗号文を受け取って置く）/ get（names を取り出して bigtr/key.pub.pem で暗号化し artifact に）/ delete。n を増やして push"
 }

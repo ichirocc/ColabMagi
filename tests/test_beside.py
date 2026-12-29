@@ -10,9 +10,9 @@ CONF = json.load(open(f'{ROOT}/tools/colab_beside.json', encoding='utf-8'))
 
 def run_cell(step, conf, capsys):
     s = open(f'{ROOT}/tools/beside_cell.py', encoding='utf-8').read()
-    assert s.count("STEP, C = 'check', {}") == 1
+    assert s.count("STEP, C, KEYS = 'check', {}, {}") == 1
     g = {'__name__': 'cell'}
-    exec(s.replace("STEP, C = 'check', {}", f'STEP, C = {step!r}, {conf!r}', 1).replace('sleep(sec)', 'sleep(0.05)'), g)
+    exec(s.replace("STEP, C, KEYS = 'check', {}, {}", f'STEP, C, KEYS = {step!r}, {conf!r}, {{}}', 1).replace('sleep(sec)', 'sleep(0.05)'), g)
     return json.loads(capsys.readouterr().out.splitlines()[-1][7:]), g
 
 
@@ -36,11 +36,11 @@ def test_launch_script_is_valid_shell(capsys, monkeypatch, tmp_path):
     g['launch']()
     monkeypatch.undo()
     assert subprocess.run(['bash', '-n', '-c', seen['a'][-1]]).returncode == 0
-    assert 'KAGGLE_API_TOKEN' not in seen['env'] and '--beside /content/magi_runner.pid' in seen['a'][-1]
+    assert 'KAGGLE_API_TOKEN' not in seen['env'] and 'asr.beside_run 0.' in seen['a'][-1]
 
 
 def test_half_of_physical_cores(tmp_path, monkeypatch):
-    spec = importlib.util.spec_from_file_location('cpu', f'{ROOT}/asr/drive_parquet_cpu.py')
+    spec = importlib.util.spec_from_file_location('cpu', f'{ROOT}/asr/beside_run.py')
     m = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(m)
     for c in range(24):   # 12 コア × 2
@@ -49,8 +49,3 @@ def test_half_of_physical_cores(tmp_path, monkeypatch):
         (d / 'thread_siblings_list').write_text(f'{c % 12},{c % 12 + 12}\n')
     monkeypatch.setattr(os, 'sched_getaffinity', lambda _: set(range(24)))
     assert m.half_cores(str(tmp_path)) == [6, 7, 8, 9, 10, 11, 18, 19, 20, 21, 22, 23]
-
-
-def test_public_log_never_shows_the_link():
-    s = open(f'{ROOT}/tools/colab_beside.py', encoding='utf-8').read()
-    assert not [ln for ln in s.splitlines() if 'print(' in ln and 'unauthorized_redirect_uri' in ln and "'できました' if" not in ln]

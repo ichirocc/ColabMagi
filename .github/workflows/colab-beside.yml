@@ -25,9 +25,10 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install -q google-colab-cli==0.8.1 jupyter_kernel_client==0.9.0 kaggle six cryptography
-      - run: python tools/colab_beside.py link
-      - &seal
-        if: always()
+      - run: python tools/colab_beside.py go
+      - if: always()
+        run: python tools/colab_beside.py end
+      - if: always()
         run: |
           python - <<'PY'
           import glob, io, json, os, tarfile
@@ -39,16 +40,6 @@ jobs:
                   t.add(p, os.path.basename(p))
           open('/tmp/record.bin', 'wb').write(encrypt(b.getvalue(), key_to_pem(json.load(open('tools/colab_beside.json'))['key'])))
           PY
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: record-link
-          path: /tmp/record.bin
-          retention-days: 1
-      - run: python tools/colab_beside.py go
-      - if: always()
-        run: python tools/colab_beside.py end
-      - *seal
       - uses: actions/upload-artifact@v4
         if: always()
         with:

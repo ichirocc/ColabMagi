@@ -1,11 +1,10 @@
 """もう動いている Colab の機械に、2 つ目のカーネルで相乗りして、空いている CPU で音声を文字にする（.github/workflows/colab-beside.yml）。
 
-  python tools/colab_beside.py link   # 学習の機械を見つけて用意を始め、ドライブの許可のページを作る（$DIR/link.txt）
-  python tools/colab_beside.py go     # ご本人が許可するのを待ってつなぎ、終わるまで見守る
+  python tools/colab_beside.py go     # 学習の機械を見つけ、文字起こしを裏で始め、終わるまで見守る
   python tools/colab_beside.py end    # test のとき、自分で開けた機械を返す
 
 条件は tools/colab_beside.json。action: test = 自分で安い CPU の機械を開けて試す / beside = 動いている TPU の機械に相乗りする。
-学習の機械は作り直さない・返さない・学習のカーネルに触らない。許可のページと細かい記録は暗号にして渡し、公開の記録には進みだけを出す。
+学習の機械は作り直さない・返さない・学習のカーネルに触らない。書き起こしの表と細かい記録は暗号にして渡し、公開の記録には進みだけを出す。
 使う道具は、翻訳の側の colab_permit.py（許可）と、Google 公式の google-colab-cli。"""
 from __future__ import annotations
 
@@ -48,28 +47,8 @@ def find(endpoint: str = ''):
     return hit[0] if hit else None
 
 
-def propagate(endpoint: str, dry: bool) -> dict:
-    """ドライブの許可を機械に渡す（google-colab-cli の drivemount と同じやりとり）。dry = 許可が済んでいるかをたずねるだけ。"""
-    from colab_cli.auth import get_credentials
-    from colab_cli.commands.automation import _parse_propagation_response as parse
-    s = state()
-    http, url = get_credentials(provider=s.auth_provider), f'{s.client.colab_domain}/tun/m/credentials-propagation/{endpoint}'
-    p = {'authuser': '0', 'authtype': 'dfs_ephemeral', 'version': '2', 'dryrun': 'true', 'propagate': 'true', 'record': 'false'}
-    r = http.request('GET', url, params=p)
-    token = parse(r).get('token')
-    if r.status_code != 200 or not token:
-        keep('propagate GET', r.status_code, r.text[:300])
-        return {}
-    r = http.request('POST', url, params={**p, 'dryrun': str(dry).lower()}, headers={'x-goog-colab-token': token}, files={'file_id': (None, 'empty.ipynb')})
-    if r.status_code != 200:
-        keep('propagate POST', r.status_code, r.text[:300])
-        return {}
-    return {'success': True} if not dry else parse(r)
-
-
 def cell(step: str, timeout: float = 120) -> dict:
     """自分のカーネルでセルを 1 つ動かす。学習のカーネルと同じものにつながったら、何も送らずに止まる。"""
-    from colab_cli.commands.automation import _send_colab_reply
     from colab_cli.runtime import ColabRuntime
     with open(AT) as f:
         at = json.load(f)
@@ -89,20 +68,16 @@ def cell(step: str, timeout: float = 120) -> dict:
             with open(AT, 'w') as f:
                 json.dump(at, f)
 
-        def hook(msg, ws):
-            if msg.get('content', {}).get('request', {}).get('authType') != 'dfs_ephemeral':
-                return False
-            keep('許可を渡した', propagate(at['endpoint'], False))
-            _send_colab_reply(ws, msg, msg.get('metadata', {}).get('colab_msg_id'))
-            return True
-
-        rt.colab_request_hook = hook
         with open(f'{HERE}/beside_cell.py', encoding='utf-8') as f:
-            code = f.read().replace("STEP, C = 'check', {}", f'STEP, C = {step!r}, {at["conf"]!r}', 1)
-        out = rt.execute_code(code, allow_stdin=True, timeout=timeout)
+            keys = {k: os.environ[k] for k in ('KAGGLE_API_TOKEN', 'KAGGLE_USERNAME')} if step == 'launch' else {}
+            code = f.read().replace("STEP, C, KEYS = 'check', {}, {}", f'STEP, C, KEYS = {step!r}, {at["conf"]!r}, {keys!r}', 1)
+        out = rt.execute_code(code, timeout=timeout)
     finally:
         rt.stop()
     text = ''.join(o.get('text', '') for o in out)
+    if step == 'result':
+        with open(f'{DIR}/result.txt', 'w', encoding='utf-8') as f:
+            f.write(text)
     keep(step, text[-6000:], *[f"{o.get('ename')}: {o.get('evalue')}" for o in out if o.get('output_type') == 'error'])
     ans = [ln for ln in text.splitlines() if ln.startswith('BESIDE ')]
     return json.loads(ans[-1][7:]) if ans else {'error': step}
@@ -138,7 +113,7 @@ def open_test() -> str:
     return end
 
 
-def link() -> int:
+def go() -> int:
     import colab_permit
     c, t0 = conf(), time.time()
     os.makedirs(DIR, exist_ok=True)
@@ -156,7 +131,7 @@ def link() -> int:
             time.sleep(45)
     print(f'学習の機械が見つかりました（{(time.time() - t0) / 60:.0f} 分）', flush=True)
     with open(AT, 'w') as f:
-        json.dump({'endpoint': end, 'conf': {k: c[k] for k in ('branch', 'name', 'out', 'plan', 'max_hours', 'train_min', 'sample')}}, f)
+        json.dump({'endpoint': end, 'conf': {k: c[k] for k in ('branch', 'max_hours')}}, f)
     for _ in range(20):   # 機械が付いてから学習が始まるまで、少しかかる
         s = cell('check')
         if s.get('train'):
@@ -166,56 +141,27 @@ def link() -> int:
         print('学習が動いていません')
         return 1
     print(f"学習を確認。CPU {s['cpus']} 個のうち学習が使っているのは {s['busy']}、空きメモリ {s['MemAvailable']} GB", flush=True)
-    if s['MemAvailable'] < 12 or not s['ffmpeg'] or not s['uv']:
+    if s['MemAvailable'] < 12 or not s['uv']:
         print('相乗りの条件を満たしません')
         return 1
-    print('用意を始めました', cell('launch').get('launched'), flush=True)
-    r = propagate(end, True)
-    with open(f'{DIR}/link.txt', 'w') as f:
-        f.write(r.get('unauthorized_redirect_uri') or ('済み' if r.get('success') else 'なし'))
-    print('許可のページ:', 'できました' if r.get('unauthorized_redirect_uri') else '許可は済み' if r.get('success') else '作れませんでした', flush=True)
-    return 0
-
-
-def go() -> int:
-    c, t0 = conf(), time.time()
-    with open(AT) as f:
-        end = json.load(f)['endpoint']
-    if c['action'] == 'test':
-        got = try_cell('sample', 300)
-    else:
-        n = 0
-        while not propagate(end, True).get('success'):
-            n += 1
-            if n % 15 == 0:
-                s = try_cell('watch')
-                print(f"許可を待っています（{(time.time() - t0) / 60:.0f} 分）", flush=True)
-                if s.get('gone') or s.get('train') is False:
-                    print('許可の前に学習が終わりました')
-                    return 1
-            time.sleep(20)
-        print('許可を受け取りました', flush=True)
-        got = try_cell('drive', 900)
-    print('音声のファイル:', f"{got['copied_mb']} MB を写しました（{got['sec']} 秒）" if 'copied_mb' in got else '写せませんでした', flush=True)
-    if 'copied_mb' not in got:
-        return 1
+    cell('launch')
+    print('文字起こしを始めました', flush=True)
     lost = 0
     while True:
+        time.sleep(60 if c['action'] == 'test' else 150)
         s = try_cell('watch')
         lost = lost + 1 if 'error' in s else 0
         if s.get('gone') or lost > 10:
-            print('機械が返されました（保存はドライブに 1 分ごとに済んでいます）' if s.get('gone') else '機械につながらなくなりました')
-            return 0
-        st = s.get('status') or {}
-        if not lost:
-            print(f"文字起こし {st.get('done', 0)}/{st.get('total', '?')} 件（{st.get('setting') or '用意中'}、残り約 {st.get('left_min')} 分）、学習の CPU {s['busy']}、空きメモリ {s['free_gb']} GB", flush=True)
-            if not s['mine']:
-                break
-        time.sleep(60 if c['action'] == 'test' else 240)
-    if c['action'] != 'test':
-        print('ドライブを外しました' if try_cell('close', 300).get('mounted') is False else 'ドライブを外せませんでした')
-    print('終わり:', st.get('state'))
-    return 0 if st.get('state') in ('finished', 'stopped') else 1
+            print('機械が返されました' if s.get('gone') else '機械につながらなくなりました')
+            return 1
+        if lost:
+            continue
+        print(f"文字起こし {s['done']} 本、学習の CPU {s['busy']}、空きメモリ {s['free_gb']} GB", flush=True)
+        if not s['mine']:
+            break
+    got = try_cell('result', 300).get('table') or []
+    print('書き起こしの表:', '受け取りました' if got and ' ' in got[-1] and 'end ' in got[-1] else 'ありません')
+    return 0 if got else 1
 
 
 def end() -> int:
@@ -228,7 +174,7 @@ def end() -> int:
 
 if __name__ == '__main__':
     try:
-        rc = {'link': link, 'go': go, 'end': end}[sys.argv[1]]()
+        rc = {'go': go, 'end': end}[sys.argv[1]]()
     except Exception as e:  # noqa: BLE001  公開の記録に、接続先の入った文を出さない
         import traceback
         os.makedirs(DIR, exist_ok=True)

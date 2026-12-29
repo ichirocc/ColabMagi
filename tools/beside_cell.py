@@ -1,16 +1,15 @@
 """学習が動いている Colab の機械の、2 つ目のカーネルで動くセル（tools/colab_beside.py が送る）。学習のファイルとプロセスには触らない。
-STEP: check = 空きと学習の様子 / launch = 部品とモデルの用意を裏で始める / drive = ドライブから写す / sample = 公開の見本を写す / watch = 進み / close = ドライブを外す
+STEP: check = 空きと学習の様子 / launch = 文字起こしを裏で始める / watch = 進み / result = 書き起こしの表（🔎 の行）
 答えは最後の「BESIDE {json}」の 1 行。"""
-import glob
 import json
 import os
 import shutil
 import subprocess
 import time
 
-STEP, C = 'check', {}   # 送る側が書き込む
+STEP, C, KEYS = 'check', {}, {}   # 送る側が書き込む
 TOP, PID, LOG = '/content/beside', '/content/magi_runner.pid', '/content/magi_runner.log'
-SRC, OK, ST = f'{TOP}/src.parquet', f'{TOP}/src.ok', f'{TOP}/status.json'
+MARK = '🔎'
 
 
 def read(p: str, n: int = 4000) -> str:
@@ -53,56 +52,29 @@ def launch() -> dict:
 cd {TOP}
 git clone -q --depth 1 -b {C["branch"]} https://github.com/ichirocc/ColabMagi code
 uv venv -q venv
-uv pip install -q --python venv/bin/python faster-whisper==1.2.1 pyarrow scipy
+export PATH={TOP}/venv/bin:$PATH
+uv pip install -q --python venv/bin/python kaggle six numpy scipy pyarrow soundfile onnxruntime
 echo "部品OK $SECONDS 秒"
-for m in {" ".join(p.rsplit(":", 1)[0] for p in C["plan"].split(","))}; do venv/bin/python -c "import sys; from faster_whisper import download_model; download_model(sys.argv[1])" $m; echo "モデルOK $m $SECONDS 秒"; done
-touch ready
-while [ ! -e {OK} ]; do kill -0 $(cat {PID}) || exit 3; sleep 3; done
-E=$(ps -o etimes= -p $(cat {PID}) || echo 0)
-FIT=$(( {C["train_min"]} - E / 60 )); [ $FIT -ge 20 ] || FIT=20
 cd code
-exec ../venv/bin/python -u -m asr.drive_parquet_cpu --src {SRC} --out "{C["out"]}" --plan {C["plan"]} --fit-min $FIT --max-hours {C["max_hours"]} --beside {PID} --status {ST}
+exec ../venv/bin/python -u -m asr.beside_run {C["max_hours"]}
 '''
     env = {k: v for k, v in os.environ.items() if not k.startswith(('MAGI_', 'KAGGLE', 'PYTHON', 'JAX', 'TPU', 'UV_'))}
-    env.update(HF_HOME=f'{TOP}/hf', HF_HUB_DISABLE_PROGRESS_BARS='1')
+    env.update(KEYS, PYTHONPATH=f'{TOP}/code')
     p = subprocess.Popen(['nice', '-n', '19', 'bash', '-c', sh], stdout=open(f'{TOP}/log', 'wb'), stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True, env=env)
     with open(f'{TOP}/pid', 'w') as f:
         f.write(str(p.pid))
     return {'launched': True}
 
 
-def take(path: str) -> dict:
-    t0 = time.time()
-    shutil.copyfile(path, SRC)
-    open(OK, 'w').close()
-    return {'copied_mb': os.path.getsize(SRC) >> 20, 'sec': round(time.time() - t0)}
-
-
-def drive() -> dict:
-    from google.colab import drive as d
-    d.mount('/content/drive', timeout_ms=300000)
-    top = '/content/drive/MyDrive'
-    hits = glob.glob(f'{top}/{C["name"]}') or glob.glob(f'{top}/*/{C["name"]}') or glob.glob(f'{top}/**/{C["name"]}', recursive=True)
-    return take(hits[0]) if hits else {'error': 'ファイルが見つかりません'}
-
-
-def sample() -> dict:
-    import urllib.request
-    urllib.request.urlretrieve(C['sample'], '/content/sample.parquet')
-    return take('/content/sample.parquet')
-
-
 def watch() -> dict:
-    s = json.loads(read(ST) or '{}')
+    log = [ln for ln in read(f'{TOP}/log', 10 ** 8).splitlines() if not ln.startswith((MARK, '----'))]
     mem = next(int(ln.split()[1]) for ln in open('/proc/meminfo') if ln.startswith('MemAvailable')) >> 20
-    return {'train': alive(PID), 'mine': alive(f'{TOP}/pid'), 'ready': os.path.exists(f'{TOP}/ready'), 'busy': busy(5), 'free_gb': mem, 'status': s,
-            'log': read(f'{TOP}/log', 1500), 'train_log': read(LOG, 600)}
+    done = {ln.split(':')[0]: int(ln.split()[-2]) for ln in log if ln.startswith('分担 ')}
+    return {'train': alive(PID), 'mine': alive(f'{TOP}/pid'), 'done': sum(done.values()), 'busy': busy(5), 'free_gb': mem, 'log': log[-12:], 'train_log': read(LOG, 600)}
 
 
-def close() -> dict:
-    from google.colab import drive as d
-    d.flush_and_unmount()
-    return {'mounted': os.path.exists('/content/drive/MyDrive')}
+def result() -> dict:
+    return {'table': [ln for ln in read(f'{TOP}/log', 10 ** 8).splitlines() if ln.startswith(MARK)]}
 
 
-print('BESIDE ' + json.dumps({'check': check, 'launch': launch, 'drive': drive, 'sample': sample, 'watch': watch, 'close': close}[STEP](), ensure_ascii=False))
+print('BESIDE ' + json.dumps({'check': check, 'launch': launch, 'watch': watch, 'result': result}[STEP](), ensure_ascii=False))

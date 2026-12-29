@@ -29,6 +29,8 @@ MODELS = {
     # 4 ビット済み（GPTQ W4A16、17 GB）: 作者の測定で bf16 と chrF++ がほぼ同じ（62.39 対 62.51）。元は Infomaniak-AI/vllm-translategemma-27b-it
     'tg27': ('upshift/infomaniak-translategemma-27b-it-W4A16', {'limit_mm_per_prompt': {'image': 0}}),
     'qwen32': ('Qwen/Qwen3-32B-AWQ', {}),
+    # PFN の翻訳専用（2026-11、53 言語に ja・ne・vi を含む）。INT4 で 17.2 GB。作者は BF16 の活性で評価（--dtype bfloat16）。PLaMo Community License
+    'plamo31': ('pfnet/plamo-3-translate-31b-W4A16', {'trust_remote_code': True, 'dtype': 'bfloat16'}),
     # T4（15 GB、bf16 なし）向け: 12B の 4 ビット（8.4 GB）。作者の測定で 27B とほぼ同じ（chrF++ 60.88 対 62.39）
     'tg12': ('upshift/infomaniak-translategemma-12b-it-W4A16', {'limit_mm_per_prompt': {'image': 0}}),
 }
@@ -74,9 +76,16 @@ def one(model: str, src: str, out: str, timing: str) -> int:
     say(f'{model}: 読み込み {t["load_s"]} 秒')
     keep = lambda: json.dump(t, open(timing, 'w'))   # 時間切れでも、そこまでの秒数を残す
     keep()
-    sp = SamplingParams(temperature=0, max_tokens=400)
+    plamo = model.startswith('plamo')
+    sp = SamplingParams(temperature=0, max_tokens=400, stop=['<|plamo:tag|>', '<|plamo:bos|>'] if plamo else None)
     kw = {'chat_template_kwargs': {'enable_thinking': False}} if model.startswith('qwen') else {}
     msg = lambda r: [{'role': 'user', 'content': prompt(r[1], r[2], r[3]) if model.startswith('qwen') else f'<<<source>>>{r[1]}<<<target>>>{r[2]}<<<text>>>{r[3]}'}]
+
+    def ask(rows: list) -> list:
+        if plamo:   # README の PFML3 を手で書き、Completions と同じく先頭の印はトークナイザーに足させる
+            return llm.generate([f'<|plamo:tag|>dataset<|plamo:msg|>translation<|plamo:tag|>input<|plamo:msg|>{r[3].strip()}'
+                                 f'<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>{r[2]}<|plamo:msg|>' for r in rows], sp, use_tqdm=False)
+        return llm.chat([msg(r) for r in rows], sp, use_tqdm=False, **kw)
 
     def fix(r, text: str) -> str:
         import re
@@ -86,11 +95,11 @@ def one(model: str, src: str, out: str, timing: str) -> int:
         return text.translate(NE_DIGITS) if r[2] == 'ne' else text
 
     own = read_tsv(f'{TOP}/bigtr/own.tsv')
-    llm.chat([msg(own[0])], sp, use_tqdm=False, **kw)   # 1 回目は準備が入るので測らない
+    ask([own[0]])   # 1 回目は準備が入るので測らない
     ms, toks = [], []
     for r in own:   # アプリと同じく 1 文ずつ: 話してから訳が返るまでの時間の目安
         t1 = time.time()
-        o = llm.chat([msg(r)], sp, use_tqdm=False, **kw)[0].outputs[0]
+        o = ask([r])[0].outputs[0]
         ms.append(round((time.time() - t1) * 1000))
         toks.append(len(o.token_ids))
         say(f'  {r[0]} {r[1]}>{r[2]} {ms[-1]} ms {toks[-1]} tok | {fix(r, o.text)}')
@@ -106,7 +115,7 @@ def one(model: str, src: str, out: str, timing: str) -> int:
         with open(out, 'w', encoding='utf-8') as f:
             for k in range(0, len(rows), 100):   # 100 文ごとに書く
                 part = rows[k:k + 100]
-                outs = llm.chat([msg(r) for r in part], sp, use_tqdm=False, **kw)
+                outs = ask(part)
                 cut += sum(1 for o in outs if o.outputs[0].finish_reason == 'length')
                 for r, o in zip(part, outs):
                     f.write(json.dumps({'id': r[0], 'pred': fix(r, o.outputs[0].text), 'model': f'{model}:{repo}'}, ensure_ascii=False) + '\n')
@@ -137,7 +146,7 @@ def run(hours: float) -> int:
         except Exception as e:  # noqa: BLE001
             say(f'⚠️ 判定の文を取れません（自分の文だけ測ります）: {type(e).__name__}')
     t0 = time.time()
-    r = subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', os.environ.get('BIGTR_VLLM', 'vllm')], capture_output=True, text=True)
+    r = subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', os.environ.get('BIGTR_VLLM', 'vllm'), 'numba'], capture_output=True, text=True)
     say(f'vLLM を入れた: {round(time.time() - t0)} 秒（終了コード {r.returncode}）' + (' ' + r.stderr[-800:] if r.returncode else ''))
     if r.returncode:
         open(SAVED, 'w').close()

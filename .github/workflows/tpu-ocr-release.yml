@@ -32,9 +32,12 @@ jobs:
               out[key] = {'tpu': dict(m['tpu'], url=SMALL + m['tpu']['name']), 'cpu': dict(m['cpu'], url=m['cpu_url']),
                           'input': m['signatures'][0]['inputs'][0]['name'], 'output': m['signatures'][0]['outputs'][0],
                           'sig': m['signatures'][0]['sig']}
-          for p in sorted(glob.glob('asr/tpu_check/ocr/*')): shutil.copy(p, R)
+          for p in sorted(glob.glob('asr/tpu_check/ocr/*')):
+              if not p.endswith('.txt'): shutil.copy(p, R)
           out['signs'] = meta(f'{R}/signs.json')
-          out['pages'] = [meta(p) for p in sorted(glob.glob(f'{R}/*.png'))]
+          # "text": what the page says (made-up sentences), for the agreement with the right answer
+          out['pages'] = [dict(meta(p), text=open('asr/tpu_check/ocr/' + os.path.basename(p)[:-4] + '.txt', encoding='utf-8').read())
+                          for p in sorted(glob.glob(f'{R}/*.png'))]
           json.dump(out, open(f'{R}/manifest.json', 'w'), indent=1)
           print(json.dumps(out, indent=1))
           PY

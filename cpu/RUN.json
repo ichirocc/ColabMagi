@@ -1,15 +1,9 @@
 {
- "n": 3,
+ "n": 4,
  "action": "run",
  "only": [
-  "hear-0",
-  "hear-1",
-  "hear-2",
-  "hear-3",
-  "hear-4",
-  "hear-5",
-  "hear-6",
-  "hear-7"
+  "tr-ja-own",
+  "tr-ne-neg"
  ],
  "jobs": [
   {

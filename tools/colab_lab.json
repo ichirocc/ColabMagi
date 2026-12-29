@@ -1,6 +1,6 @@
 {
- "n": 4,
- "tag": "nw",
+ "n": 5,
+ "tag": "ng",
  "keep": 4,
  "idle_min": 0,
  "fix_min": 0,
@@ -50,7 +50,7 @@
     }
    ],
    "sha": {
-    "human_phrases_own_who.jsonl": "1322500dcd29"
+    "human_phrases_own_who.jsonl": "415406b48c52"
    }
   },
   {

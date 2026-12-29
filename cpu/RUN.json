@@ -1,16 +1,8 @@
 {
- "n": 1,
+ "n": 2,
  "action": "run",
  "only": [
-  "tr-ja-own",
-  "chat-0",
-  "chat-1",
-  "chat-2",
-  "chat-3",
-  "chat-4",
-  "chat-5",
-  "chat-6",
-  "chat-7"
+  "tr-ne-neg"
  ],
  "jobs": [
   {
@@ -102,6 +94,15 @@
    "input": "x.txt",
    "key": "same_sound.pub.pem",
    "max_min": 1
+  },
+  {
+   "name": "tr-ne-neg",
+   "kind": "translate",
+   "sha": "462e19dcdc655a0230f31108ea8941ce8942e3ed",
+   "input": "draw_sources.jsonl",
+   "part": "ne_neg_sweep_v1",
+   "key": "colab_tr.pub.pem",
+   "max_min": 300
   }
  ]
 }

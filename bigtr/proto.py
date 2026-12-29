@@ -363,7 +363,8 @@ class Hub:
         b = dict(b)
         for k in ('src', 'tgt'):         # 言語は前と同じなら省略できる
             if k in b:
-                self.sticky[k] = b[k]
+                if b[k] in LANGS:        # 間違った言語の名前は覚えない（次の文まで巻き込まない）
+                    self.sticky[k] = b[k]
             elif k in self.sticky:
                 b[k] = self.sticky[k]
         for k in ('id', 'src', 'tgt', 'text'):

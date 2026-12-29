@@ -39,6 +39,12 @@ def run(mid, lines, write, wait_s=3600.0, nap=0.01) -> dict:
             continue
         try:
             f = json.loads(ln)
+            if 'magi' in f:                             # 先頭の名札（どの形の何版か）。版が違えば全部やめる
+                if f.get('v') != 1:
+                    write(json.dumps({'v': 1, 'error': 'bad_request'}))
+                    break
+                write(json.dumps({'magi': 'bigtr-file', 'v': 1, 'kind': 'res'}))
+                continue
             path, body = f['path'], dict(f.get('body') or {}, v=1)
         except (ValueError, KeyError, TypeError):
             bad += 1

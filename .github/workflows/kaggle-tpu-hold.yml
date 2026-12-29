@@ -40,6 +40,8 @@ jobs:
       - name: 順番待ちを取り消すだけ（並び直さない）
         if: ${{ env.ACTION == 'cancel' }}
         run: |
+          kaggle kernels status "$KAGGLE_USERNAME/$KERNEL" 2>&1 | tee before.txt || true
+          if grep -q 'RUNNING' before.txt; then echo 'もう動いているので、止めずにそのままにします'; exit 1; fi
           python tools/tpu_ctl.py delete "$KERNEL"
           kaggle kernels status "$KAGGLE_USERNAME/$KERNEL" 2>&1 | tee now.txt || true
           if grep -Eq 'QUEUED|RUNNING' now.txt; then echo '取り消せていません'; exit 1; fi

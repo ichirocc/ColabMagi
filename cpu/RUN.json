@@ -1,8 +1,8 @@
 {
- "n": 13,
+ "n": 14,
  "action": "run",
  "only": [
-  "engine-store"
+  "engine-target"
  ],
  "jobs": [
   {
@@ -128,6 +128,14 @@
    "kind": "cmd",
    "sha": "62a9d9538f3fd7cd90bef5b8816914e1332e71e2",
    "cmd": "cd bigtr && python -c \"import kaggle_env,json,os,time,shutil; r=kaggle_env.store('/tmp/eng'); t=time.time(); i=kaggle_env.install('/tmp/env','/tmp/eng'); v=os.popen(i.get('py','true')+' -c \\\"import vllm,torch;print(vllm.__version__,torch.__version__)\\\" 2>&1').read()[-300:]; open(os.environ['OUT']+'/check.txt','w').write(json.dumps([r,i,v,shutil.disk_usage('/tmp').free//10**9],ensure_ascii=False))\"",
+   "key": "bigtr.pub.pem",
+   "max_min": 45
+  },
+  {
+   "name": "engine-target",
+   "kind": "cmd",
+   "sha": "be08188f996d3f555dce4eef533270df2a95d42c",
+   "cmd": "python -c \"import subprocess,sys,time,os,json,shutil; t=time.time(); r=subprocess.run([sys.executable,'-m','pip','install','-q','--target','/tmp/a/site','vllm','numba','huggingface_hub'],capture_output=True,text=True); t1=time.time()-t; os.rename('/tmp/a','/tmp/b'); n=sum(len(f) for _,_,f in os.walk('/tmp/b')); t=time.time(); v=subprocess.run([sys.executable,'-c','import vllm,torch,sys;print(vllm.__version__,torch.__version__,torch.__file__)'],capture_output=True,text=True,env=dict(os.environ,PYTHONPATH='/tmp/b/site')); open(os.environ['OUT']+'/check.txt','w').write(json.dumps([r.returncode,r.stderr[-500:],int(t1),n,round(time.time()-t,1),v.stdout[-300:],v.stderr[-500:]]))\"",
    "key": "bigtr.pub.pem",
    "max_min": 45
   }

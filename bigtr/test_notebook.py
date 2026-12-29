@@ -22,7 +22,7 @@ class Fake:
     def unload(self): Fake.unloaded = True
 
 
-os.environ.update(MAGI_LOCAL=TOP, MAGI_WORK=tempfile.mkdtemp())
+os.environ.update(MAGI_LOCAL=TOP, MAGI_WORK=tempfile.mkdtemp(), MAGI_VRAM_GB='24')
 g = {'MAGI_ENGINE': Fake(), '__name__': 'cell'}
 t0 = time.time(); exec(compile(cell, 'cell', 'exec'), g); dt = time.time() - t0
 assert dt < 1.0, dt                                            # ▶ はすぐ終わる
@@ -39,6 +39,8 @@ while not call('/health')['ready'] and time.time() - t0 < 10: time.sleep(0.05)
 r = call('/translate', {'id': 't1', 'src': 'ja', 'tgt': 'ne', 'text': 'はい'})
 assert r['text'] == '[ja>ne]はい' and r['model'] == 'plamo31', r
 assert call('/translate', {'id': 't2', 'text': 'いいえ'}, client='b')['error'] == 'bad_request'   # 別の端末は言語を引き継がない
+boot = call('/health')['boot']; n = len(shown); exec(compile(cell, 'cell', 'exec'), g)      # セルの実行し直し = つなぎ直し
+h = call('/health'); assert h['boot'] == boot and h['ready'] and len(shown) == n + 1, h
 r = call('/cmd', {'req': 's', 'cmd': 'stop', 'args': {}, 'by': 'user'})
 assert r['bye'] is True
 t0 = time.time()

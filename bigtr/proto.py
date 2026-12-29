@@ -20,6 +20,15 @@ ID_OK = re.compile(r'[A-Za-z0-9._-]{1,64}\Z')
 DONE_KEEP = 600               # 同じ id の返りを持つ秒数（送り直し用）
 
 
+def strict_check(src, tgt, text, out):
+    """壊れていないことの確かめ（良さの確かめではない）: そのまま返していない、訳す言語の字で書かれている、書き続けていない。"""
+    deva = any('\u0900' <= c <= '\u097f' for c in out)
+    kana = any('\u3040' <= c <= '\u30ff' or '\u4e00' <= c <= '\u9fff' for c in out)
+    latin = any(c.isalpha() and c < '\u0250' or '\u1ea0' <= c <= '\u1ef9' for c in out)
+    script = {'ne': deva, 'ja': kana, 'vi': latin and not kana and not deva}[tgt]
+    return out.strip() != text.strip() and script and len(out) <= len(text) * 10 + 20
+
+
 def crc(text):
     return zlib.crc32(text.encode('utf-8')) & 0xffffffff
 
@@ -50,7 +59,8 @@ class Hub:
     glossary = _per_client('glossary')
 
     def __init__(self, models, translate, boot, now=0.0, vram_gb=24, own=(), push=None,
-                 carriers=('bridge',)):
+                 carriers=('bridge',), check=None):
+        self.check = check            # 自己試験の追加の確かめ (src, tgt, text, out) -> bool
         self.sess = {}                # client -> Sess
         self.cur = Sess()             # いま扱っている端末の持ち物
         self.sess['a'] = self.cur
@@ -213,6 +223,8 @@ class Hub:
             if not out.strip():
                 empty += 1
             if any(ch in out for ch in '०१२३४५६७८९') and tgt == 'ne':
+                bad += 1
+            elif out.strip() and self.check and not self.check(src, tgt, text, out):
                 bad += 1
         return {'ok': empty == 0 and bad == 0, 'n': len(self.own), 'empty': empty, 'bad_digits': bad}
 
@@ -521,13 +533,13 @@ class Hub:
     def c_models(self, a, now):
         return self._ok(models=[{'id': m['id'], 'name': m.get('name', m['id']), 'size_gb': m['size_gb'], 'score': m.get('score'),
                                  'downloaded': m['id'] in self.downloaded,
-                                 'fits': m['size_gb'] <= self.vram * 0.9} for m in self.models])
+                                 'fits': m['size_gb'] + 2.5 <= self.vram * 0.92} for m in self.models])
 
     def _start(self, cmd, a, now):
         m = self._model(a.get('model'))
         if not m:
             return self._err('bad_request', missing='model')
-        if m['size_gb'] > self.vram * 0.9:
+        if m['size_gb'] > self.vram * 0.92:      # 重みだけで枠を超える（GPU が無いときも）
             return self._err('too_big')
         if self.job:
             return self._err('busy', job=self.job['id'])

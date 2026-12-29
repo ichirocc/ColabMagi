@@ -3,12 +3,12 @@
   "week_hours": 30.0,
   "margin_hours": 0.0,
   "caps": {
-   "translation": 4.0,
-   "asr": 26.0
+   "translation": 1.5,
+   "asr": 28.5
   },
   "borrow": true,
   "borrow_from_weekday": 3,
-  "note": "今週だけ（2027-01-02 09:00 JST まで）asr 26 / translation 4 / 予備 0（利用者のカード 12-28 15:38 と 22:5x「予備も音声に回す」）。来週は asr 16 / translation 12 / 予備 2（margin_hours 2.0）に戻す（Kaggle スレッドが戻す）"
+  "note": "今週だけ（2027-01-02 09:00 JST まで）asr 28.5 / translation 1.5 / 予備 0（利用者のカード 12-28 15:38・22:5x・12-29 07:1x）。来週は asr 16 / translation 12 / 予備 2（margin_hours 2.0）に戻す（Kaggle スレッドが戻す）"
  },
  "entries": [
   {

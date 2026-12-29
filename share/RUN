@@ -1,8 +1,8 @@
-hours 4.2
-# 起動 2026-12-29 09:25 JST。グループ会話の検出器 tv-real の conv / gru を 4 時間ずつ同居（担当の sha d81244b 以降）。c は a か b が早く抜けたときだけ
-job a claude/project-thread-hsho9c python -m asr.overlap.kernels gpu {DIR} --sha {SHA} --hours 4 --args "--arch conv --batch 96 --tv-p 0.3 --tv-kinds 3 --tv-real 1"
-job b claude/project-thread-hsho9c python -m asr.overlap.kernels gpu {DIR} --sha {SHA} --hours 4 --args "--arch gru --batch 96 --tv-p 0.3 --tv-kinds 3 --tv-real 1"
-spare c claude/project-thread-hsho9c python -m asr.overlap.kernels gpu {DIR} --sha {SHA} --hours 4 --args "--arch conv --batch 96 --seconds 8 --tv-p 0.3 --tv-kinds 3 --tv-real 1"
+hours 2.2
+# 起動 2026-12-29 16:45 JST。グループ会話の検出器、場面づくりの誤りを直した版（--same-spk 1、担当の sha 4a6f30c）の conv / gru を 2 時間ずつ同居。c は a か b が早く抜けたときだけ
+job a claude/project-thread-hsho9c python -m asr.overlap.kernels gpu {DIR} --sha {SHA} --hours 2 --args "--arch conv --batch 96 --tv-p 0.3 --tv-kinds 3 --tv-real 1 --same-spk 1"
+job b claude/project-thread-hsho9c python -m asr.overlap.kernels gpu {DIR} --sha {SHA} --hours 2 --args "--arch gru --batch 96 --tv-p 0.3 --tv-kinds 3 --tv-real 1 --same-spk 1"
+spare c claude/project-thread-hsho9c python -m asr.overlap.kernels gpu {DIR} --sha {SHA} --hours 2 --args "--arch gru --batch 96 --tv-p 0.3 --tv-kinds 3 --tv-real 1 --same-spk 1 --dim 384"
 pub a asr/overlap/HANDOFF_PUB.pem
 pub b asr/overlap/HANDOFF_PUB.pem
 pub c asr/overlap/HANDOFF_PUB.pem

@@ -36,7 +36,7 @@ e.load('plamo31', lambda ph, pc: None, alive=lambda: True)
 out = e.translate_batch([('ja', 'ne', '十二', {}), ('ja', 'vi', 'はい', {})])
 assert out == ['12 ok', '१२ ok'], out
 p = sent[0][1]
-assert sent[0][0] == '/v1/completions' and p['temperature'] == 0 and p['stop'] == ['<|plamo:tag|>', '<|plamo:bos|>']
+assert sent[0][0] == '/v1/completions' and p['temperature'] == 0 and p['stop'] == ['<|plamo:tag|>', '<|plamo:bos|>'] and p['add_special_tokens'] is True
 assert {b['prompt'] for _, b in sent[:2]} == {plamo_prompt('ne', '十二'), plamo_prompt('vi', 'はい')}
 
 # 2) モデルを替えると、前のプロセスを先に降ろす。会話の形のモデルは考えの文と引用符を落とす
@@ -67,7 +67,7 @@ real = subprocess.Popen; engine_vllm.subprocess.Popen = P2
 e = VllmEngine(SPECS, work=tempfile.mkdtemp(), post=post, fetch=lambda r, p: '/m'); e.download('plamo31', lambda *a: None)
 e.load('plamo31', lambda *a: None, alive=lambda: True); engine_vllm.subprocess.Popen = real
 c = seen[0]
-assert c[c.index('--host') + 1] == '127.0.0.1' and '--disable-log-requests' in c and '--trust-remote-code' in c
+assert c[c.index('--host') + 1] == '127.0.0.1' and '--enable-log-requests' not in c and '--disable-log-requests' not in c and '--trust-remote-code' in c
 assert c[c.index('--dtype') + 1] == 'bfloat16', c
 
 # 5) 仲立ちとつないで、準備から訳まで（受け口はすぐ返る）

@@ -86,7 +86,7 @@ class VllmEngine:
         extra = dict(self.specs[model].get('vllm') or {})
         cmd = [sys.executable, '-m', 'vllm.entrypoints.openai.api_server', '--model', path, '--served-model-name', model,
                '--host', '127.0.0.1', '--port', str(self.port), '--max-model-len', '1024', '--gpu-memory-utilization', '0.95',
-               '--max-num-seqs', '16', '--seed', '0', '--disable-log-requests']
+               '--max-num-seqs', '16', '--seed', '0']   # 要求の中身は既定で記録されない（0.36 で確認。--enable-log-requests を付けない）
         if extra.pop('trust_remote_code', False):
             cmd.append('--trust-remote-code')
         for k, v in extra.items():
@@ -148,7 +148,8 @@ class VllmEngine:
         style = self.specs[self.model].get('prompt', 'chat')
         if style == 'plamo':
             o = self._post('/v1/completions', {'model': self.model, 'prompt': plamo_prompt(tgt, text), 'temperature': 0,
-                                               'max_tokens': self.max_tokens, 'stop': ['<|plamo:tag|>', '<|plamo:bos|>']})
+                                               'max_tokens': self.max_tokens, 'stop': ['<|plamo:tag|>', '<|plamo:bos|>'],
+                                               'add_special_tokens': True})   # 配布元の説明どおり: 先頭の印は vLLM に足させる
             return clean(tgt, o['choices'][0]['text'])
         content = chat_prompt(src, tgt, text) if style == 'chat' else f'<<<source>>>{src}<<<target>>>{tgt}<<<text>>>{text}'
         body = {'model': self.model, 'messages': [{'role': 'user', 'content': content}], 'temperature': 0, 'max_tokens': self.max_tokens}

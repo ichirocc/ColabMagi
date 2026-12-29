@@ -1,0 +1,82 @@
+# アプリの「TPU で聞き取りを測る」が取る公開の Release（tpu-g5-hearing-N）を作る。中身は目録（manifest.json）と小さいファイルだけで、
+# 日本語の encoder（本物の重み、1.1 GB）は tpu-g5-encja-1 に置いたものを URL で指す（置き直さない。スマホも取り直さない）。
+# 足すもの: ネパール語の聞き取り encoder の形（重みは乱数、10 秒。非公開 Kaggle の magi-tpu-compiled-nevi、tpu-g5 n=16）。速さとメモリを測るだけで、文字は出ない。
+# 起動: tools/tpu_hearing_release.json の n を上げて push
+name: TPU 版の聞き取り encoder の目録を公開する
+on:
+  push:
+    branches: ['claude/project-thread-8bpmxw']
+    paths: ['tools/tpu_hearing_release.json']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+      KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+      GH_TOKEN: ${{ github.token }}
+      JA: https://github.com/ichirocc/ColabMagi/releases/download/tpu-g5-encja-1/
+      NE_ORIG: https://github.com/ichirocc/ColabMagi/releases/download/gpu-encoder-speedtest-ne-1/encoder_speedtest_random.tflite
+    steps:
+      - uses: actions/checkout@v4
+      - name: 取り出す
+        run: |
+          pip install -q kaggle ai-edge-litert numpy
+          mkdir -p /tmp/c /tmp/r /tmp/ja
+          kaggle datasets files "$KAGGLE_USERNAME/magi-tpu-compiled-nevi" --page-size 200 --csv | tail -n +2 | cut -d, -f1 | grep encoder_speedtest_random | grep -v apply_plugin > /tmp/list || true
+          cat /tmp/list
+          while read -r f; do kaggle datasets download "$KAGGLE_USERNAME/magi-tpu-compiled-nevi" -f "$f" -p /tmp/c -o -q; done < /tmp/list
+          for z in $(find /tmp/c -name '*.zip'); do unzip -qo "$z" -d "${z%.zip}" && rm "$z"; done
+          find /tmp/c -type f | head
+          curl -fsSL -o /tmp/ja/manifest.json "${JA}manifest.json"
+          curl -fsSL -o /tmp/ne_orig.tflite "$NE_ORIG"
+          python - <<'PY'
+          import glob, hashlib, json, os, shutil, subprocess
+          import numpy as np
+          from ai_edge_litert.interpreter import Interpreter
+          R, JA = '/tmp/r', os.environ['JA']
+          def meta(p):
+              h = hashlib.sha256()
+              with open(p, 'rb') as f:
+                  for b in iter(lambda: f.read(1 << 20), b''): h.update(b)
+              return {'name': os.path.basename(p), 'size': os.path.getsize(p), 'sha256': h.hexdigest()}
+          # Japanese: the entry of tpu-g5-encja-1 as it is, its big file by URL, its check files attached here again
+          ja = json.load(open('/tmp/ja/manifest.json'))['models'][0]
+          ja['tpu_url'] = JA + ja['tpu']['name']
+          small = [e['output'] for e in ja['expect']] + [f for e in ja['expect'] for f in e['inputs'].values()]
+          for f in small:
+              subprocess.run(['curl', '-fsSL', '-o', f"{R}/{f['name']}", JA + f['name']], check=True)
+              assert meta(f"{R}/{f['name']}") == f, f['name']
+          # Nepali: the compiled shape under a name of its own (the source file's name is a general one)
+          c = [p for p in glob.glob('/tmp/c/**/encoder_speedtest_random_Google_Tensor_G5.tflite', recursive=True)][0]
+          dst = f'{R}/encoder_ne_enc10_random_Google_Tensor_G5.tflite'; shutil.copy(c, dst)
+          it = Interpreter(model_path='/tmp/ne_orig.tflite')
+          sigs = []
+          for sig, io in it.get_signature_list().items():
+              r = it.get_signature_runner(sig)
+              ins = [{'name': n, 'n': int(np.prod(d['shape'])), 'shape': [int(x) for x in d['shape']], 'dtype': np.dtype(d['dtype']).name}
+                     for n, d in r.get_input_details().items()]
+              sigs.append({'sig': sig, 'inputs': ins, 'outputs': list(io['outputs'])})
+          ne = {'name': 'encoder_ne_enc10_random', 'tpu': meta(dst), 'signatures': sigs}
+          print(json.dumps(ne))
+          print(json.dumps({k: v for k, v in ja.items() if k != 'expect'}), len(ja['expect']), 'clips')
+          json.dump({'models': [ja, ne]}, open(f'{R}/manifest.json', 'w'), indent=1)
+          PY
+          ls -la /tmp/r | head -40
+      - name: 公開する
+        run: |
+          N=$(python -c "import json;r=json.load(open('tools/tpu_hearing_release.json'));print(r.get('tag', r['n']))")
+          cat > /tmp/notes.md <<'MD'
+          The list MagiTranslator's trial screen "hearing on the TPU" reads, for the Google Tensor G5.
+
+          - Japanese: the speech encoder of parakeet-ja v5 compiled for the TPU. The file itself is in the release
+            `tpu-g5-encja-1` (licence and source there); here are only the check inputs and outputs: 8 clips of
+            FLEURS ja_jp dev (Google, CC BY 4.0) as mel features and mask, and the output of the same weights on a CPU.
+          - Nepali: random weights with the shape of the Nepali speech encoder (one 10-second signature), compiled for
+            the TPU, only for measuring speed and memory. It recognises nothing.
+
+          The app's default hearing is not changed.
+          MD
+          gh release create "tpu-g5-hearing-$N" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false -t "Hearing encoders for the Tensor G5 TPU ($N)" -F /tmp/notes.md /tmp/r/*

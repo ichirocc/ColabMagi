@@ -1,10 +1,11 @@
 # 日本語のモデルの encoder と同じ形・同じ大きさで、重みだけが乱数の tflite を作り、Releases（試し用）に置く。
 # スマホの GPU での速さ・開く時間・メモリを測るためだけのもので、文字は出ない。本物の重みは入れない（公開は、利用者の承認の後に別の道で行う）。
-# 起動: asr/GPU_ENCODER を書いて push（1 行目 = 試し用の番号。置いたファイルは、あとから中身を替えない。作り直すときは番号を上げる。2 行目 = 入れる長さ（秒）。無ければ 10 20 30）
+# 起動: asr/GPU_ENCODER を書いて push（1 行目 = 試し用の番号。置いたファイルは、あとから中身を替えない。作り直すときは番号を上げる。2 行目 = 入れる長さ（秒）。無ければ 10 20 30。
+# 3 行目 = 形（ja または ne。無ければ ja。ne の置き場は gpu-encoder-speedtest-ne-<番号>）
 name: スマホの GPU の速さを測るための encoder（重みは乱数）
 on:
   push:
-    branches: ['claude/project-thread-eqbu74']
+    branches: ['claude/project-thread-eqbu74', 'claude/project-thread-qxoyx9']
     paths: ['asr/GPU_ENCODER']
 
 permissions:
@@ -34,8 +35,9 @@ jobs:
       - name: 変換する
         run: |
           SEC=$(sed -n 2p asr/GPU_ENCODER); [[ "${SEC:-10 20 30}" =~ ^[0-9\ ]+$ ]] || { echo 'asr/GPU_ENCODER の 2 行目は、秒の数字だけにしてください'; exit 1; }
-          python -m asr.litert_encoder --random --seconds ${SEC:-10 20 30} --out encoder_speedtest_random.tflite 2>&1 | grep -v NeMo | tail -8
-          SEC="${SEC:-10 20 30}" python - <<'P'
+          M=$(sed -n 3p asr/GPU_ENCODER); M=${M:-ja}; [[ "$M" =~ ^(ja|ne)$ ]] || { echo 'asr/GPU_ENCODER の 3 行目は ja か ne にしてください'; exit 1; }
+          python -m asr.litert_encoder --random --model $M --seconds ${SEC:-10 20 30} --out encoder_speedtest_random.tflite 2>&1 | grep -v NeMo | tail -8
+          SEC="${SEC:-10 20 30}" M=$M python - <<'P'
           import os
           import numpy as np
           from ai_edge_litert.interpreter import Interpreter
@@ -45,14 +47,15 @@ jobs:
               o = r(features=np.random.randn(1, s * 100, 80).astype('f'), mask=np.ones((1, s * 100), 'f'))
               (name, y), = o.items()
               print(f'enc{s}: 出力 {name} {y.shape}')
-              assert y.shape == (1, s * 100 // 8, 1024) and np.isfinite(y).all()
+              f, d = {'ja': (8, 1024), 'ne': (4, 512)}[os.environ['M']]
+              assert y.shape == (1, s * 100 // f, d) and np.isfinite(y).all()
           P
       - name: 置いて、取り直して確かめる
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           N=$(sed -n 1p asr/GPU_ENCODER); [[ "$N" =~ ^[0-9]+$ ]] || { echo 'asr/GPU_ENCODER の 1 行目は番号だけにしてください'; exit 1; }
-          F=encoder_speedtest_random.tflite; TAG=gpu-encoder-speedtest-$N
+          M=$(sed -n 3p asr/GPU_ENCODER); F=encoder_speedtest_random.tflite; TAG=gpu-encoder-speedtest-$N; [ "$M" = ne ] && TAG=gpu-encoder-speedtest-ne-$N
           gh release create "$TAG" "$F" -R "$GITHUB_REPOSITORY" --prerelease --latest=false --title "GPU speed test $N (random weights, not a speech model)" \
             --notes 'Random weights with the shape of a speech encoder, only for measuring speed and memory on a phone. It recognises nothing.'
           curl -sSfL --retry 30 --retry-delay 10 --retry-all-errors -o back "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$F"

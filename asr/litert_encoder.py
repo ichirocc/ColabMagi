@@ -9,6 +9,7 @@ GPU で動かすために、NeMo の encoder と同じ計算を、次の形で�
 signature: enc10・enc20・enc30
 入力:  features f32[1, T, 80]（いまのアプリと同じメル。正規化のあと）、mask f32[1, T]     T = 100 × 秒
 出力:  output_0 f32[1, T/8, 1024]（いまの encoder.int8.onnx の outputs を、時間を先に並べ替えたもの）
+ネパール語（IndicConformer、--model ne）は 17 層・幅 512・畳み込み 31・striding で 4 分の 1。出力は f32[1, T/4, 512]。
 """
 from __future__ import annotations
 
@@ -18,7 +19,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-HEADS, DIM, MEL = 8, 1024, 80
+HEADS, MEL = 8, 80
 MASKED = 1e4      # NeMo の INF_VAL と同じ。16 ビットの小数にも入る
 
 
@@ -38,35 +39,37 @@ class Attention(nn.Module):
     def __init__(self, a, pos: torch.Tensor):
         super().__init__()
         self.q, self.k, self.v, self.out = a.linear_q, a.linear_k, a.linear_v, a.linear_out
+        self.dim = a.linear_q.in_features
         self.u = nn.Parameter(a.pos_bias_u.data[None, :, None])      # [1, 頭, 1, 128]
         self.vb = nn.Parameter(a.pos_bias_v.data[None, :, None])
-        p = a.linear_pos(pos).view(1, -1, HEADS, DIM // HEADS).permute(0, 2, 3, 1)
+        p = a.linear_pos(pos).view(1, -1, HEADS, self.dim // HEADS).permute(0, 2, 3, 1)
         self.pos = nn.Parameter(p.detach().contiguous())             # [1, 頭, 128, 2T-1]
 
     def forward(self, x, far):
-        t = x.shape[1]
-        q, k, v = (f(x).view(1, t, HEADS, DIM // HEADS).permute(0, 2, 1, 3) for f in (self.q, self.k, self.v))
+        t, dim = x.shape[1], self.dim
+        q, k, v = (f(x).view(1, t, HEADS, dim // HEADS).permute(0, 2, 1, 3) for f in (self.q, self.k, self.v))
         near = torch.matmul(q + self.u, k.transpose(2, 3))
         rel = F.pad(torch.matmul(q + self.vb, self.pos), (1, 0)).view(1, HEADS, 2 * t, t)[:, :, 1:].reshape(1, HEADS, t, 2 * t - 1)[:, :, :, :t]
-        w = torch.softmax((near + rel) * (1 / math.sqrt(DIM // HEADS)) - far, -1)
-        return self.out(torch.matmul(w, v).permute(0, 2, 1, 3).reshape(1, t, DIM))
+        w = torch.softmax((near + rel) * (1 / math.sqrt(dim // HEADS)) - far, -1)
+        return self.out(torch.matmul(w, v).permute(0, 2, 1, 3).reshape(1, t, dim))
 
 
 class Conv(nn.Module):
     def __init__(self, c):
         super().__init__()
-        self.wide, self.mix = nn.Linear(DIM, 2 * DIM), nn.Linear(DIM, DIM)
+        self.dim = dim = c.pointwise_conv2.out_channels
+        self.wide, self.mix = nn.Linear(dim, 2 * dim), nn.Linear(dim, dim)
         for new, old in ((self.wide, c.pointwise_conv1), (self.mix, c.pointwise_conv2)):
             new.weight.data, new.bias.data = old.weight.data[:, :, 0], old.bias.data
         d, bn = c.depthwise_conv, c.batch_norm
         s = bn.weight.data / torch.sqrt(bn.running_var + bn.eps)
         n = d.weight.shape[2]
-        self.deep = nn.Conv2d(DIM, DIM, (1, n), padding=(0, n // 2), groups=DIM)
+        self.deep = nn.Conv2d(dim, dim, (1, n), padding=(0, n // 2), groups=dim)
         self.deep.weight.data = (d.weight.data * s[:, None, None])[:, :, None]
         self.deep.bias.data = (d.bias.data - bn.running_mean) * s + bn.bias.data
 
     def forward(self, x, mask):
-        a, b = self.wide(x).split(DIM, -1)
+        a, b = self.wide(x).split(self.dim, -1)
         x = (a * torch.sigmoid(b) * mask).transpose(1, 2)[:, :, None]
         return self.mix(F.silu(self.deep(x))[:, :, 0].transpose(1, 2))
 
@@ -87,12 +90,12 @@ class Layer(nn.Module):
 
 
 class Encoder(nn.Module):
-    """enc: NeMo の ConformerEncoder（eval）。t: メルの長さ（8 の倍数）。down: LayerNorm ごとの縮め方（scan で決める）。"""
+    """enc: NeMo の ConformerEncoder（eval）。t: メルの長さ（縮める倍率の倍数）。down: LayerNorm ごとの縮め方（scan で決める）。"""
 
     def __init__(self, enc, t: int, down: list | None = None):
         super().__init__()
-        assert t % 8 == 0 and enc.self_attention_model == 'rel_pos'
-        n = t // 8
+        assert t % enc.subsampling_factor == 0 and enc.self_attention_model == 'rel_pos'
+        n = t // enc.subsampling_factor
         enc.pos_enc.extend_pe(n, torch.device('cpu'), torch.float32)
         mid = enc.pos_enc.pe.shape[1] // 2
         pos = enc.pos_enc.pe[:, mid + 1 - n: mid + n]
@@ -163,12 +166,15 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=main.__doc__)
     ap.add_argument('--random', action='store_true', required=True, help='重みを乱数にする（いまは、これだけ）')
     ap.add_argument('--seconds', type=int, nargs='+', default=[10, 20, 30])
-    ap.add_argument('--layers', type=int, default=24)
+    ap.add_argument('--model', choices=('ja', 'ne'), default='ja', help='ja = 日本語の Parakeet、ne = ネパール語の IndicConformer の形')
+    ap.add_argument('--layers', type=int, help='層の数（無ければ ja 24・ne 17）')
     ap.add_argument('--out', required=True)
     a = ap.parse_args()
     torch.manual_seed(0)
-    enc = ConformerEncoder(feat_in=MEL, n_layers=a.layers, d_model=DIM, subsampling='dw_striding', subsampling_factor=8, subsampling_conv_channels=256,
-                           self_attention_model='rel_pos', n_heads=HEADS, conv_kernel_size=9, pos_emb_max_len=max(a.seconds) * 13).eval()
+    shape = {'ja': dict(n_layers=24, d_model=1024, subsampling='dw_striding', subsampling_factor=8, subsampling_conv_channels=256, conv_kernel_size=9),
+             'ne': dict(n_layers=17, d_model=512, subsampling='striding', subsampling_factor=4, subsampling_conv_channels=512, conv_kernel_size=31)}[a.model]
+    a.layers = shape['n_layers'] = a.layers or shape['n_layers']
+    enc = ConformerEncoder(feat_in=MEL, **shape, self_attention_model='rel_pos', n_heads=HEADS, pos_emb_max_len=max(a.seconds) * (100 // shape['subsampling_factor'] + 1)).eval()
     write(enc, a.seconds, [[32.0] * 5] * a.layers, a.out)
 
 

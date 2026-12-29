@@ -4,12 +4,15 @@ torch = pytest.importorskip('torch')
 pytest.importorskip('nemo')
 
 
-@pytest.fixture(scope='module')
-def parts():
+SHAPES = {'ja': dict(d_model=1024, subsampling='dw_striding', subsampling_factor=8, subsampling_conv_channels=256, conv_kernel_size=9),
+          'ne': dict(d_model=512, subsampling='striding', subsampling_factor=4, subsampling_conv_channels=512, conv_kernel_size=31)}
+
+
+@pytest.fixture(scope='module', params=sorted(SHAPES))
+def parts(request):
     from nemo.collections.asr.modules import ConformerEncoder
     torch.manual_seed(1)
-    enc = ConformerEncoder(feat_in=80, n_layers=2, d_model=1024, subsampling='dw_striding', subsampling_factor=8, subsampling_conv_channels=256,
-                           self_attention_model='rel_pos', n_heads=8, conv_kernel_size=9, pos_emb_max_len=100).eval()
+    enc = ConformerEncoder(feat_in=80, n_layers=2, **SHAPES[request.param], self_attention_model='rel_pos', n_heads=8, pos_emb_max_len=100).eval()
     clips = []
     for n in (37, 100, 160):      # 短い声、半端な長さ、いっぱいの長さ
         x, m = torch.zeros(1, 160, 80), torch.zeros(1, 160)
@@ -27,7 +30,8 @@ def test_same_as_nemo_with_and_without_scaling(parts):
         new = le.Encoder(enc, 160, d).eval()
         for x, m, n in clips:
             y, k = enc(audio_signal=x[:, :n].transpose(1, 2), length=torch.tensor([n]))
-            assert int(k) == (n + 7) // 8
+            f = enc.subsampling_factor
+            assert int(k) == (n + f - 1) // f
             assert torch.allclose(new(x, m)[:, :int(k)], y.transpose(1, 2), atol=2e-4)
 
 

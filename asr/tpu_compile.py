@@ -32,7 +32,7 @@ FLAGS_BY = json.loads(os.environ.get('TPU_FLAGS_BY', '{}'))   # e.g. {"cut/": {}
 DROP = tuple(filter(None, os.environ.get('TPU_DROP_OUT', '').split(',')))   # e.g. cut/
 NEEDS = json.loads(os.environ.get('TPU_NEEDS', '{}'))     # {"big": "small"}: big is compiled only when small (earlier in the list) compiled
 UNLESS = json.loads(os.environ.get('TPU_UNLESS', '{}'))   # {"other form": ["first form"]}: not compiled when one of the listed ones compiled
-BISECT = os.environ.get('TPU_BISECT', '')   # <model>=lo-hi: operators [0, lo) compile and [0, hi) do not: find the shortest piece that does not (skipped by UNLESS["bisect"])
+BISECT = os.environ.get('TPU_BISECT', '')   # <model>=lo-hi[;<model>=lo-hi]: operators [0, lo) compile and [0, hi) do not: find the shortest piece that does not (skipped by UNLESS["bisect"])
 
 
 def log(*a) -> None:
@@ -137,7 +137,8 @@ def compiled(s: dict | None) -> bool:
 
 def bisect(spec: str, out: str, until: float) -> dict:
     """The shortest run of operators that does not compile: first the earliest end e at which [0, e) fails, then the latest
-    start s at which [s, e) still fails. Every piece is cut (asr/tpu_cut.py) and compiled with no flags; only reports stay."""
+    start s at which [s, e) still fails. Every piece is cut (asr/tpu_cut.py) and compiled with no flags; only reports stay.
+    lo and hi are where to begin: [0, hi) must fail; if [0, lo) fails too, the search starts from the first operator."""
     src, span = spec.split('=')
     lo, hi = (int(x) for x in span.split('-'))
     seen: dict[tuple[int, int], bool] = {}
@@ -160,9 +161,11 @@ def bisect(spec: str, out: str, until: float) -> dict:
 
     r: dict = {'model': src}
     try:
-        if fails(0, lo) or not fails(0, hi):
-            r['error'] = 'the ends are not as given'
+        if not fails(0, hi):
+            r['error'] = f'[0, {hi}) compiles'
             return r
+        if fails(0, lo):   # not as given: search from the first operator
+            r['note'], lo = f'[0, {lo}) does not compile either', 0
         while hi - lo > 1:   # [0, lo) compiles, [0, hi) does not
             mid = (lo + hi) // 2
             lo, hi = (lo, mid) if fails(0, mid) else (mid, hi)
@@ -246,8 +249,10 @@ def run(max_hours: float) -> int:
         summary[m] = s
         log(json.dumps(s, ensure_ascii=False, indent=1))
     if BISECT and not any(compiled(summary.get(x)) for x in UNLESS.get('bisect', [])):
-        found = bisect(BISECT, out, began + max_hours * 3600 - 600)
-        log('切り分けの結果:', json.dumps(found, ensure_ascii=False, indent=1))
+        found = []
+        for spec in BISECT.split(';'):
+            found.append(bisect(spec, out, began + max_hours * 3600 - 600))
+            log('切り分けの結果:', json.dumps(found[-1], ensure_ascii=False, indent=1))
         json.dump(found, open(f'{out}/bisect.json', 'w'), ensure_ascii=False, indent=1)
     json.dump(summary, open(f'{out}/summary.json', 'w'), ensure_ascii=False, indent=1)
     save(out)

@@ -1,8 +1,8 @@
 # アプリの「TPU で聞き取りを測る」が取る公開の Release（tpu-g5-hearing-N）を作る。中身は目録（manifest.json）と小さいファイルだけで、
 # 日本語の encoder（本物の重み、1.1 GB）は tpu-g5-encja-1 に置いたものを URL で指す（置き直さない。スマホも取り直さない）。
 # 足すもの: ネパール語の聞き取り encoder の形（重みは乱数、10 秒。非公開 Kaggle の magi-tpu-compiled-nevi、tpu-g5 n=16）。速さとメモリを測るだけで、文字は出ない。
-# json に "vi": "<名前>" があるとき: ベトナム語の聞き取り encoder の形（重みは乱数）も足す。<名前> は magi-tpu-compiled-vifix の patch/<名前>（tpu-g5 で
-# コンパイルが通った書き換え。asr/tpu_patch.py）。
+# json に "vi": "<場所>" があるとき: ベトナム語の聞き取り encoder の形（重みは乱数）も足す。<場所> は magi-tpu-compiled-vifix の中のフォルダ
+# （tpu-g5 でコンパイルが通った形。例 patch/vi_ext。asr/tpu_patch.py）。
 # 起動: tools/tpu_hearing_release.json の n を上げて push
 name: TPU 版の聞き取り encoder の目録を公開する
 on:
@@ -34,7 +34,7 @@ jobs:
           VI=$(python -c "import json;print(json.load(open('tools/tpu_hearing_release.json')).get('vi', ''))")
           echo "VI=$VI" >> "$GITHUB_ENV"
           if [ -n "$VI" ]; then
-            kaggle datasets files "$KAGGLE_USERNAME/magi-tpu-compiled-vifix" --page-size 200 --csv | tail -n +2 | cut -d, -f1 | grep "^patch/$VI/${VI}_Google_Tensor_G5.tflite$" > /tmp/list_vi || true
+            kaggle datasets files "$KAGGLE_USERNAME/magi-tpu-compiled-vifix" --page-size 200 --csv | tail -n +2 | cut -d, -f1 | grep "^$VI/$(basename "$VI")_Google_Tensor_G5.tflite$" > /tmp/list_vi || true
             cat /tmp/list_vi
             while read -r f; do kaggle datasets download "$KAGGLE_USERNAME/magi-tpu-compiled-vifix" -f "$f" -p /tmp/c -o -q; done < /tmp/list_vi
             curl -fsSL -o /tmp/vi_orig.tflite "$VI_ORIG"
@@ -75,7 +75,7 @@ jobs:
           models = [ja, {'name': 'encoder_ne_enc10_random', 'tpu': meta(dst), 'signatures': signatures('/tmp/ne_orig.tflite')}]
           vi = os.environ.get('VI', '')
           if vi:   # Vietnamese: the compiled rewrite (same values as the public original, whose signature it keeps)
-              c = glob.glob(f'/tmp/c/**/{vi}_Google_Tensor_G5.tflite', recursive=True)[0]
+              c = glob.glob(f'/tmp/c/**/{os.path.basename(vi)}_Google_Tensor_G5.tflite', recursive=True)[0]
               dst = f'{R}/encoder_vi_enc10_random_Google_Tensor_G5.tflite'; shutil.copy(c, dst)
               models.append({'name': 'encoder_vi_enc10_random', 'tpu': meta(dst), 'signatures': signatures('/tmp/vi_orig.tflite')})
           for x in models[1:]: print(json.dumps(x))

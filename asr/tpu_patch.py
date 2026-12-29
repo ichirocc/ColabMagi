@@ -20,6 +20,12 @@ same:     nothing (the file read and written back), to tell a refused rewrite fr
 fp16:     the constant float weights of FULLY_CONNECTED / CONV_2D / DEPTHWISE_CONV_2D kept in 16 bits, each read through
           a DEQUANTIZE (the form of the encoders that compile; the TPU computes in 16 bits anyway; half the file)
 unshare:  a constant of 4 KB or more that several operators read gets a copy for each reader
+pad_*:    CONCATENATION of a tensor with constant zeros along the last axis (more channels, all zero) written another way:
+  pad_pad        PAD by zeros at the end of the last axis
+  pad_fc         FULLY_CONNECTED by a constant 0/1 matrix [C + p, C] (nothing of the shape is left for the compiler to see through)
+slice_fc: SLICE that keeps a run of channels (last axis only) of a tensor [T,1,C] made by an ADD (the places where the
+          model narrows between stacks, not the splits inside a layer) written as a FULLY_CONNECTED by a constant 0/1
+          matrix [C', C]
 ext:      the constants of 1 KB or more are written after the flatbuffer, found by offset and size (as the converter
           writes big models), not inside it. Not a rewrite: only where the bytes are
 """
@@ -267,6 +273,60 @@ def repeat(m, how: str) -> int:
     return done
 
 
+def pads(m, how: str) -> int:
+    g, n = m.subgraphs[0], 0
+    like = lambda code: next(o for o in g.operators if code_of(m, o) == code)
+    for i, o in enumerate(g.operators):
+        if code_of(m, o) != B.CONCATENATION or len(o.inputs) != 2 or o.builtinOptions.fusedActivationFunction != 0:
+            continue
+        x, z = int(o.inputs[0]), int(o.inputs[1])
+        zeros, xs, p = m.buffers[g.tensors[z].buffer].data, [int(v) for v in g.tensors[x].shape], int(g.tensors[z].shape[-1])
+        if zeros is None or len(zeros) == 0 or np.any(np.asarray(zeros)) or o.builtinOptions.axis not in (-1, len(xs) - 1):
+            continue
+        if how == 'pad':
+            by = np.zeros((len(xs), 2), np.int32)
+            by[-1, 1] = p
+            o.opcodeIndex, o.inputs = opcode(m, B.PAD), [x, const_of(m, g, by, f'tpu_patch/pad_{i}')]
+            o.builtinOptionsType, o.builtinOptions = S.BuiltinOptions.PadOptions, S.PadOptionsT()
+        else:
+            fc, C = like(B.FULLY_CONNECTED), xs[-1]
+            w = np.zeros((C + p, C), np.float32)
+            w[np.arange(C), np.arange(C)] = 1.0
+            fo = copy.copy(fc.builtinOptions)
+            fo.keepNumDims, fo.fusedActivationFunction = True, 0
+            o.opcodeIndex = opcode(m, B.FULLY_CONNECTED)
+            o.inputs = [x, const_of(m, g, w, f'tpu_patch/wider_{i}'), const_of(m, g, np.zeros(C + p, np.float32), f'tpu_patch/wider_zeros_{i}')]
+            o.builtinOptionsType, o.builtinOptions = fc.builtinOptionsType, fo
+        n += 1
+    return n
+
+
+def slice_fc(m) -> int:
+    g, n = m.subgraphs[0], 0
+    made = {int(t): o for o in g.operators for t in o.outputs}
+    fc = next(o for o in g.operators if code_of(m, o) == B.FULLY_CONNECTED)
+    for i, o in enumerate(g.operators):
+        if code_of(m, o) != B.SLICE:
+            continue
+        x = int(o.inputs[0])
+        xs, ys = [int(v) for v in g.tensors[x].shape], [int(v) for v in g.tensors[int(o.outputs[0])].shape]
+        begin = m.buffers[g.tensors[int(o.inputs[1])].buffer].data
+        if begin is None or len(xs) != 3 or xs[1] != 1 or xs[:2] != ys[:2] or x not in made or code_of(m, made[x]) != B.ADD:
+            continue
+        b = [int(v) for v in np.frombuffer(np.asarray(begin, np.uint8).tobytes(), np.int32)]
+        if b[:2] != [0, 0]:
+            continue
+        w = np.zeros((ys[2], xs[2]), np.float32)
+        w[np.arange(ys[2]), b[2] + np.arange(ys[2])] = 1.0
+        fo = copy.copy(fc.builtinOptions)
+        fo.keepNumDims, fo.fusedActivationFunction = True, 0
+        o.opcodeIndex = opcode(m, B.FULLY_CONNECTED)
+        o.inputs = [x, const_of(m, g, w, f'tpu_patch/narrow_{i}'), const_of(m, g, np.zeros(ys[2], np.float32), f'tpu_patch/narrow_zeros_{i}')]
+        o.builtinOptionsType, o.builtinOptions = fc.builtinOptionsType, fo
+        n += 1
+    return n
+
+
 def fcrt(m, adj: bool) -> int:
     done = 0
     for g in m.subgraphs:
@@ -415,7 +475,7 @@ WAYS = {'gather': gather, 'softplus': softplus, 'repeat_mul': lambda m: repeat(m
         'repeat_resize': lambda m: repeat(m, 'resize'), 'repeat_fc': lambda m: repeat(m, 'fc'),
         'fcrt_bmm': lambda m: fcrt(m, False), 'fcrt_adj': lambda m: fcrt(m, True),
         'same': lambda m: 0,   # read and written back unchanged: the control for a rewrite that does not compile
-        'fp16': fp16, 'unshare': unshare,
+        'fp16': fp16, 'unshare': unshare, 'pad_pad': lambda m: pads(m, 'pad'), 'pad_fc': lambda m: pads(m, 'fc'), 'slice_fc': slice_fc,
         'ext': lambda m: 1024}   # not a rewrite: tells save() where the constants go
 
 

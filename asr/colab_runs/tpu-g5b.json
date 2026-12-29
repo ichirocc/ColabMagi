@@ -1,0 +1,28 @@
+{
+ "n": 1,
+ "branch": "claude/project-thread-8bpmxw",
+ "program": "tpu_compile.py",
+ "machines": [
+  "--high-mem",
+  ""
+ ],
+ "wait_min": 120,
+ "max_hours": 1.5,
+ "env": {
+  "TPU_SRC_SLUG": "",
+  "TPU_OUT_SLUG": "magi-tpu-compiled-vifix",
+  "TPU_EXTRA": "",
+  "TPU_URLS": "https://github.com/ichirocc/ColabMagi/releases/download/gpu-encoder-speedtest-vi-1/encoder_vi_enc10_random.tflite",
+  "TPU_PATCHES": "url/encoder_vi_enc10_random.tflite=vi_p:pad_pad,vi_s:slice_fc,vi_ps:pad_pad+slice_fc,vi_pf:pad_fc,vi_fc_p:repeat_fc+pad_pad,vi_ga_p:repeat_gather+pad_pad,vi_mul_p:repeat_mul+pad_pad,vi_fc_s:repeat_fc+slice_fc,vi_fc_pf:repeat_fc+pad_fc,vi_fc_ps:repeat_fc+pad_pad+slice_fc,vi_fc_pfs:repeat_fc+pad_fc+slice_fc,vi_fc:repeat_fc",
+  "TPU_CUTS": "",
+  "TPU_DROP_OUT": "",
+  "TPU_FLAGS": "{}",
+  "TPU_FLAGS_BY": "{}",
+  "TPU_NEEDS": "{}",
+  "TPU_UNLESS": "{\"patch/vi_s.tflite\": [\"patch/vi_p.tflite\"], \"patch/vi_ps.tflite\": [\"patch/vi_p.tflite\", \"patch/vi_s.tflite\"], \"patch/vi_pf.tflite\": [\"patch/vi_p.tflite\", \"patch/vi_s.tflite\", \"patch/vi_ps.tflite\"], \"patch/vi_fc_p.tflite\": [\"patch/vi_p.tflite\", \"patch/vi_s.tflite\", \"patch/vi_ps.tflite\", \"patch/vi_pf.tflite\"], \"patch/vi_ga_p.tflite\": [\"patch/vi_p.tflite\", \"patch/vi_s.tflite\", \"patch/vi_ps.tflite\", \"patch/vi_pf.tflite\", \"patch/vi_fc_p.tflite\"], \"patch/vi_mul_p.tflite\": [\"patch/vi_p.tflite\", \"patch/vi_s.tflite\", \"patch/vi_ps.tflite\", \"patch/vi_pf.tflite\", \"patch/vi_fc_p.tflite\", \"patch/vi_ga_p.tflite\"], \"patch/vi_fc_s.tflite\": [\"patch/vi_p.tflite\", \"patch/vi_s.tflite\", \"patch/vi_ps.tflite\", \"patch/vi_pf.tflite\", \"patch/vi_fc_p.tflite\", \"patch/vi_ga_p.tflite\", \"patch/vi_mul_p.tflite\"], \"patch/vi_fc_pf.tflite\": [\"patch/vi_p.tflite\", \"patch/vi_s.tflite\", \"patch/vi_ps.tflite\", \"patch/vi_pf.tflite\", \"patch/vi_fc_p.tflite\", \"patch/vi_ga_p.tflite\", \"patch/vi_mul_p.tflite\", \"patch/vi_fc_s.tflite\"], \"patch/vi_fc_ps.tflite\": [\"patch/vi_p.tflite\", \"patch/vi_s.tflite\", \"patch/vi_ps.tflite\", \"patch/vi_pf.tflite\", \"patch/vi_fc_p.tflite\", \"patch/vi_ga_p.tflite\", \"patch/vi_mul_p.tflite\", \"patch/vi_fc_s.tflite\", \"patch/vi_fc_pf.tflite\"], \"patch/vi_fc_pfs.tflite\": [\"patch/vi_p.tflite\", \"patch/vi_s.tflite\", \"patch/vi_ps.tflite\", \"patch/vi_pf.tflite\", \"patch/vi_fc_p.tflite\", \"patch/vi_ga_p.tflite\", \"patch/vi_mul_p.tflite\", \"patch/vi_fc_s.tflite\", \"patch/vi_fc_pf.tflite\", \"patch/vi_fc_ps.tflite\"], \"bisect\": [\"patch/vi_p.tflite\", \"patch/vi_s.tflite\", \"patch/vi_ps.tflite\", \"patch/vi_pf.tflite\", \"patch/vi_fc_p.tflite\", \"patch/vi_ga_p.tflite\", \"patch/vi_mul_p.tflite\", \"patch/vi_fc_s.tflite\", \"patch/vi_fc_pf.tflite\", \"patch/vi_fc_ps.tflite\", \"patch/vi_fc_pfs.tflite\"]}",
+  "TPU_BISECT": "url/encoder_vi_enc10_random.tflite=664-1706;patch/vi_fc.tflite=1706-2456;patch/vi_fc_pfs.tflite=1706-2468",
+  "TPU_MODELS": "patch/vi_p.tflite,patch/vi_s.tflite,patch/vi_ps.tflite,patch/vi_pf.tflite,patch/vi_fc_p.tflite,patch/vi_ga_p.tflite,patch/vi_mul_p.tflite,patch/vi_fc_s.tflite,patch/vi_fc_pf.tflite,patch/vi_fc_ps.tflite,patch/vi_fc_pfs.tflite"
+ },
+ "key": "MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAnDUQ8GXzIGmsYD5liITWZ5BT5fPZf70CRYWBXlooSppRC172J7uCzBc_wd1tc2Owds-gBrOO_l4YlEoJlTO7ReXqjXEgY7JRLadQHoqiAxUP-yuFutb6BoahpZ_QC0tb4ustgyW6WIL36eA9Yf0czhrIKVdgY95ypnC_3ZIi9RWyhQX7Sc0Zrmbr7nudUpjmILylqGCC_BK_KlQIG9WQ_-9woxZHFBfoJCaNApAS1C04b52gyIZ_nbbdi_eBLQ5At6a4CG41UVN5G6Tw5Y721-0sLbGgYvAKHzDzWsy2GHs1lv5OmVCdVyIn2rHzzLpdWRS1xBIt17PdEI8GqVEjPmiDASvs-Zi-gDD6Xs4d7eNXKFyI80DxkSATHJJul3BcIt6hsKPIaq3yPAqoXoOgqjheDojgOX2JpKxx7Wok-bhA-McWh2LQ6k54LQtwHi07Kh7rzyTRNiJ902y5aukshtEdyqWpmZoRqDf6sMqg3ncCLyzWRzqzDv0IZg4POqPOrT9OaBl60twPKJd2hQ9lqynyUsnDWFBdsUZIac0Cu8WWHoiEuptIyAaDIqkA32HGFkJcf8SqBKAbcKI0ugJm8890rRJiTtL3eaZWcCKPwHrrjRk-4FS2UlO8IBUrOoiDGReXpAsndt7lPdRIW9PAZCiLqtC3HVNTCkYPOjg_ziMCAwEAAQ",
+ "note": "G5 コンパイル（別枠 tpu-g5b の 1 回目）: ベトナム語の聞き取り encoder（重みは乱数）。元のままの前半が落ち、連結を書き換えた前半は通ると分かったので、チャンネルを 0 で広げる連結と、狭める切り出しを別の書き方にした 11 通りを、変更の小さい順に試す（1 つ通ったら残りはとばす）。どれも通らなければ、落ちる最小の範囲を自動で絞り込む（元のファイル、連結を書き換えたもの、全部書き換えたものの 3 本）"
+}

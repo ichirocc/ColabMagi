@@ -1,0 +1,49 @@
+# 作り物のお知らせ 6 枚と文字の一覧を、アプリの「TPU で写真を読んで比べる」が取る公開の Release（tpu-g5-ocr-N）に置く。
+# モデル（det / rec の TPU 版と元）は tpu-g5-small-2 と ppocrv5-tflite-1 に既にあるので、manifest に URL・大きさ・SHA-256 だけ書く。
+# 起動: tools/tpu_ocr_release.json の n を上げて push
+name: TPU の写真読みの見本を公開する
+on:
+  push:
+    branches: ['claude/project-thread-8bpmxw']
+    paths: ['tools/tpu_ocr_release.json']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: 集める
+        run: |
+          mkdir -p /tmp/r
+          python - <<'PY'
+          import glob, hashlib, json, os, shutil, urllib.request
+          R = '/tmp/r'
+          SMALL = 'https://github.com/ichirocc/ColabMagi/releases/download/tpu-g5-small-2/'
+          def meta(p):
+              return {'name': os.path.basename(p), 'size': os.path.getsize(p), 'sha256': hashlib.sha256(open(p, 'rb').read()).hexdigest()}
+          small = {m['name']: m for m in json.load(urllib.request.urlopen(SMALL + 'manifest.json'))['models']}
+          out = {}
+          for key, name in (('det', 'det_1024_fp32'), ('rec', 'rec_48x320_fp32')):
+              m = small[name]
+              out[key] = {'tpu': dict(m['tpu'], url=SMALL + m['tpu']['name']), 'cpu': dict(m['cpu'], url=m['cpu_url']),
+                          'input': m['signatures'][0]['inputs'][0]['name'], 'output': m['signatures'][0]['outputs'][0],
+                          'sig': m['signatures'][0]['sig']}
+          for p in sorted(glob.glob('asr/tpu_check/ocr/*')): shutil.copy(p, R)
+          out['signs'] = meta(f'{R}/signs.json')
+          out['pages'] = [meta(p) for p in sorted(glob.glob(f'{R}/*.png'))]
+          json.dump(out, open(f'{R}/manifest.json', 'w'), indent=1)
+          print(json.dumps(out, indent=1))
+          PY
+      - name: 公開する
+        run: |
+          N=$(python -c "import json;r=json.load(open('tools/tpu_ocr_release.json'));print(r.get('tag', r['n']))")
+          cat > /tmp/notes.md <<'MD'
+          Six made-up notice pages (no real people or places) and the character list of PP-OCRv5 mobile recognition
+          (PaddleOCR, Apache-2.0), used only by MagiTranslator's trial screen that reads a page with the detection and
+          recognition models on the Tensor G5 TPU and on the CPU and shows both readings.
+          MD
+          gh release create "tpu-g5-ocr-$N" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease -t "Pages for reading on the Tensor G5 TPU ($N)" -F /tmp/notes.md /tmp/r/*

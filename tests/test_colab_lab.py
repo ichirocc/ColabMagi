@@ -102,3 +102,18 @@ def test_waits_until_a_file_has_its_new_content(tmp_path, monkeypatch):
     monkeypatch.delenv('TPU_PACK')
     with pytest.raises(FileNotFoundError, match=T.HINTED):
         T.fetch_wanted(run)
+
+
+def test_a_run_cut_short_still_hands_over_its_finished_conditions(tmp_path, monkeypatch):
+    out = tmp_path / 'out'
+    _run(out, 'r0', {'mix': {'n': 0.2}})
+    _run(out, 'r1', {'cpo': {'a': 1.0}})
+    x = json.loads((out / 'r1' / 'result.json').read_text())
+    x['run']['variants'].append({'name': 'later'})   # まだ動かしていない条件（点も重みも無い）
+    (out / 'r1' / 'result.json').write_text(json.dumps(x))
+    (out / 'state.json').write_text(json.dumps({'done': ['r0'], 'failed': {}}))
+    monkeypatch.setattr(T, 'OUT', str(out))
+    T.partial('r1')
+    with tarfile.open(out / 'top.tar') as t:
+        assert {'r0/result.json', 'r1/result.json', 'r1/a/adapter_model.safetensors', 'r0/n/adapter_model.safetensors'} <= set(t.getnames())
+        assert not any(n.startswith('r1/later') for n in t.getnames())

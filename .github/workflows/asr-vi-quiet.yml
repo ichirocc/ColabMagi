@@ -17,7 +17,7 @@ jobs:
         with:
           python-version: '3.12'
       - run: |
-          pip install -q numpy scipy soundfile sherpa-onnx
+          pip install -q numpy scipy soundfile sherpa-onnx onnxruntime; pip install -q --index-url https://download.pytorch.org/whl/cpu torch torchaudio
           Z=https://huggingface.co/zzasdf/viet_iter3_pseudo_label/resolve/main
           mkdir public
           for f in encoder decoder joiner; do curl -sSfL --retry 5 --retry-all-errors -o public/$f.int8.onnx $Z/exp/$f-epoch-12-avg-8.int8.onnx; done

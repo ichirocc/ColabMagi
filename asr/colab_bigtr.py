@@ -26,7 +26,8 @@ NE_DIGITS = str.maketrans('०१२३४५६७८९', '0123456789')   # �
 
 MODELS = {
     # 名前: (Hugging Face の置き場（ログイン不要）, vLLM に渡す設定)
-    'tg27': ('Infomaniak-AI/vllm-translategemma-27b-it', {'quantization': 'bitsandbytes', 'limit_mm_per_prompt': {'image': 0}}),
+    # 4 ビット済み（GPTQ W4A16、17 GB）: 作者の測定で bf16 と chrF++ がほぼ同じ（62.39 対 62.51）。元は Infomaniak-AI/vllm-translategemma-27b-it
+    'tg27': ('upshift/infomaniak-translategemma-27b-it-W4A16', {'limit_mm_per_prompt': {'image': 0}}),
     'qwen32': ('Qwen/Qwen3-32B-AWQ', {}),
 }
 NAMES = {'ja': 'Japanese', 'ne': 'Nepali', 'vi': 'Vietnamese'}
@@ -127,7 +128,7 @@ def run(hours: float) -> int:
         except Exception as e:  # noqa: BLE001
             say(f'⚠️ 判定の文を取れません（自分の文だけ測ります）: {type(e).__name__}')
     t0 = time.time()
-    r = subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', os.environ.get('BIGTR_VLLM', 'vllm'), 'bitsandbytes'], capture_output=True, text=True)
+    r = subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', os.environ.get('BIGTR_VLLM', 'vllm')], capture_output=True, text=True)
     say(f'vLLM を入れた: {round(time.time() - t0)} 秒（終了コード {r.returncode}）' + (' ' + r.stderr[-800:] if r.returncode else ''))
     if r.returncode:
         open(SAVED, 'w').close()

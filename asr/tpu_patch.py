@@ -17,6 +17,11 @@ fcrt_*:   FULLY_CONNECTED whose weights are not constants but come at run time (
   fcrt_bmm       W transposed by a TRANSPOSE, then BATCH_MATMUL
   fcrt_adj       BATCH_MATMUL with its own switch for the transposed right side (adj_y), no TRANSPOSE
 same:     nothing (the file read and written back), to tell a refused rewrite from a refused re-writing of the file
+fp16:     the constant float weights of FULLY_CONNECTED / CONV_2D / DEPTHWISE_CONV_2D kept in 16 bits, each read through
+          a DEQUANTIZE (the form of the encoders that compile; the TPU computes in 16 bits anyway; half the file)
+unshare:  a constant of 4 KB or more that several operators read gets a copy for each reader
+ext:      the constants of 1 KB or more are written after the flatbuffer, found by offset and size (as the converter
+          writes big models), not inside it. Not a rewrite: only where the bytes are
 """
 from __future__ import annotations
 
@@ -40,11 +45,30 @@ def load(path: str):
     return m
 
 
-def save(m, path: str) -> None:
-    fb = flatbuffers.Builder(1 << 20)
-    fb.Finish(m.Pack(fb), b'TFL3')
+def save(m, path: str, outside: int = 0) -> None:
+    """outside: constants of this many bytes or more go after the flatbuffer, each at a multiple of 64 (0: all inside)."""
+    def pack() -> bytes:
+        fb = flatbuffers.Builder(1 << 20)
+        fb.Finish(m.Pack(fb), b'TFL3')
+        return bytes(fb.Output())
+    put = []
+    for b in m.buffers if outside else []:
+        if b.data is not None and len(b.data) >= outside:
+            put.append((b, np.asarray(b.data, np.uint8)))
+            b.data, b.offset, b.size = None, 2, len(b.data)   # the place comes below: any value above 1 takes the same room
+    head = pack()
+    at = len(head)
+    for b, d in put:
+        b.offset = at = at + -at % 64
+        at += len(d)
+    if put:
+        first, head = len(head), pack()
+        assert len(head) == first
     with open(path, 'wb') as f:
-        f.write(fb.Output())
+        f.write(head)
+        for b, d in put:
+            f.write(bytes(b.offset - f.tell()))
+            f.write(d.tobytes())
 
 
 def code_of(m, o) -> int:
@@ -298,6 +322,64 @@ def fcrt(m, adj: bool) -> int:
     return done
 
 
+def fp16(m) -> int:
+    n = 0
+    for g in m.subgraphs:
+        first: dict[int, int] = {}   # tensor -> the first operator that reads it
+        for k, o in enumerate(g.operators):
+            for t in o.inputs:
+                first.setdefault(int(t), k)
+        before: dict[int, list] = {}
+        for o in g.operators:
+            if code_of(m, o) not in (B.FULLY_CONNECTED, B.CONV_2D, B.DEPTHWISE_CONV_2D) or len(o.inputs) < 2:
+                continue
+            w = int(o.inputs[1])
+            t = g.tensors[w]
+            data = m.buffers[t.buffer].data
+            if t.type != S.TensorType.FLOAT32 or data is None or len(data) < 4096:
+                continue
+            v = np.frombuffer(np.asarray(data, np.uint8).tobytes(), np.float32)
+            if not np.isfinite(v).all() or float(np.abs(v).max()) > 6.5e4:   # would not fit in 16 bits
+                continue
+            b = S.BufferT()
+            b.data = np.frombuffer(v.astype(np.float16).tobytes(), np.uint8)
+            m.buffers.append(b)
+            half = S.TensorT()
+            half.shape, half.type, half.buffer, half.name = list(t.shape), S.TensorType.FLOAT16, len(m.buffers) - 1, t.name + b'_f16'
+            g.tensors.append(half)
+            t.buffer = 0   # the 32-bit tensor is now made by the DEQUANTIZE (its old bytes go in unread())
+            d = S.OperatorT()
+            d.opcodeIndex, d.inputs, d.outputs = opcode(m, B.DEQUANTIZE), [len(g.tensors) - 1], [w]
+            before.setdefault(first[w], []).append(d)
+            n += 1
+        g.operators = [x for k, o in enumerate(g.operators) for x in before.get(k, []) + [o]]
+    return n
+
+
+def unshare(m) -> int:
+    n = 0
+    for g in m.subgraphs:
+        met: set[int] = set()
+        for o in g.operators:
+            o.inputs = [int(t) for t in o.inputs]
+            for i, t in enumerate(o.inputs):
+                data = m.buffers[g.tensors[t].buffer].data if t >= 0 else None
+                if data is None or len(data) < 4096:
+                    continue
+                if t not in met:
+                    met.add(t)
+                    continue
+                b = S.BufferT()
+                b.data = np.array(data, np.uint8)
+                m.buffers.append(b)
+                own = copy.copy(g.tensors[t])
+                own.name, own.buffer = g.tensors[t].name + f'_{n}'.encode(), len(m.buffers) - 1
+                g.tensors.append(own)
+                o.inputs[i] = len(g.tensors) - 1
+                n += 1
+    return n
+
+
 def compact(m) -> int:
     """Tensors that nothing reads or makes any more are taken out."""
     gone = 0
@@ -318,18 +400,35 @@ def compact(m) -> int:
     return gone
 
 
+def unread(m) -> int:
+    """Constants that no tensor points to any more are emptied (their place in the list stays)."""
+    held = {0} | {int(t.buffer) for g in m.subgraphs for t in g.tensors} | {int(x.buffer) for x in m.metadata or []}
+    gone = 0
+    for i, b in enumerate(m.buffers):
+        if i not in held and b.data is not None and len(b.data):
+            gone += len(b.data)
+            b.data = None
+    return gone
+
+
 WAYS = {'gather': gather, 'softplus': softplus, 'repeat_mul': lambda m: repeat(m, 'mul'), 'repeat_gather': lambda m: repeat(m, 'gather'),
         'repeat_resize': lambda m: repeat(m, 'resize'), 'repeat_fc': lambda m: repeat(m, 'fc'),
         'fcrt_bmm': lambda m: fcrt(m, False), 'fcrt_adj': lambda m: fcrt(m, True),
-        'same': lambda m: 0}   # read and written back unchanged: the control for a rewrite that does not compile
+        'same': lambda m: 0,   # read and written back unchanged: the control for a rewrite that does not compile
+        'fp16': fp16, 'unshare': unshare,
+        'ext': lambda m: 1024}   # not a rewrite: tells save() where the constants go
 
 
 def main() -> int:
     m = load(sys.argv[1])
+    outside = 0
     for what in sys.argv[3:]:
-        print(what, WAYS[what](m), flush=True)
+        n = WAYS[what](m)
+        outside = n if what == 'ext' else outside
+        print(what, n, flush=True)
     compact(m)
-    save(m, sys.argv[2])
+    unread(m)
+    save(m, sys.argv[2], outside)
     return 0
 
 

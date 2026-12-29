@@ -32,6 +32,7 @@ FLAGS_BY = json.loads(os.environ.get('TPU_FLAGS_BY', '{}'))   # e.g. {"cut/": {}
 DROP = tuple(filter(None, os.environ.get('TPU_DROP_OUT', '').split(',')))   # e.g. cut/
 NEEDS = json.loads(os.environ.get('TPU_NEEDS', '{}'))     # {"big": "small"}: big is compiled only when small (earlier in the list) compiled
 UNLESS = json.loads(os.environ.get('TPU_UNLESS', '{}'))   # {"other form": ["first form"]}: not compiled when one of the listed ones compiled
+BISECT = os.environ.get('TPU_BISECT', '')   # <model>=lo-hi: operators [0, lo) compile and [0, hi) do not: find the shortest piece that does not (skipped by UNLESS["bisect"])
 
 
 def log(*a) -> None:
@@ -114,6 +115,56 @@ def compiled(s: dict | None) -> bool:
     return bool(s) and s['rc'] == 0 and bool(s['outputs_mb']) and 'COMPILATION FAILURES' not in s['report']
 
 
+def bisect(spec: str, out: str, until: float) -> dict:
+    """The shortest run of operators that does not compile: first the earliest end e at which [0, e) fails, then the latest
+    start s at which [s, e) still fails. Every piece is cut (asr/tpu_cut.py) and compiled with no flags; only reports stay."""
+    src, span = spec.split('=')
+    lo, hi = (int(x) for x in span.split('-'))
+    seen: dict[tuple[int, int], bool] = {}
+
+    def fails(a: int, b: int) -> bool:
+        if (a, b) not in seen:
+            if time.time() > until:
+                raise TimeoutError
+            name = f'b{a}_{b}'
+            sh(sys.executable, f'{HERE}/tpu_cut.py', f'{WORK}/src/{src}', f'{WORK}/src/cut', f'{name}:{a}-{b}', timeout=900)
+            piece = f'{WORK}/src/cut/{name}.tflite'
+            t0, mb = time.time(), os.path.getsize(piece) / 2 ** 20
+            s = compile_one(piece, f'{out}/bisect/{name}', {})
+            made = max(s['outputs_mb'].values(), default=0)
+            for p in glob.glob(f'{out}/bisect/{name}/**/*.tflite', recursive=True) + [piece]:
+                os.remove(p)
+            seen[(a, b)] = not compiled(s)
+            log(f'切り分け [{a}, {b}) {b - a} 個 {mb:.1f} MB:', f'落ちた（{time.time() - t0:.0f} 秒）' if seen[(a, b)] else f'通った（{made} MB、{time.time() - t0:.0f} 秒）')
+        return seen[(a, b)]
+
+    r: dict = {'model': src}
+    try:
+        if fails(0, lo) or not fails(0, hi):
+            r['error'] = 'the ends are not as given'
+            return r
+        while hi - lo > 1:   # [0, lo) compiles, [0, hi) does not
+            mid = (lo + hi) // 2
+            lo, hi = (lo, mid) if fails(0, mid) else (mid, hi)
+        r['end'] = e = hi
+        a, b = 0, e - 1   # [a, e) does not compile, [b, e) does
+        if fails(b, e):
+            r['start'] = b   # the last operator alone does not compile
+        else:
+            while b - a > 1:
+                mid = (a + b) // 2
+                a, b = (mid, b) if fails(mid, e) else (a, mid)
+            r['start'] = a
+        r['ops'] = sh(sys.executable, f'{HERE}/tpu_cut.py', f'{WORK}/src/{src}', '--list', str(r['start']), str(min(r['start'] + 3, e))) \
+            + '...\n' + sh(sys.executable, f'{HERE}/tpu_cut.py', f'{WORK}/src/{src}', '--list', str(max(e - 3, r['start'])), str(e))
+    except TimeoutError:
+        r['error'] = f'out of time: the prefix search stood at {lo}-{hi}' if 'end' not in r else f'out of time: the end is {r["end"]}, the start search stood at {a}-{b}'
+    except (RuntimeError, subprocess.TimeoutExpired) as x:
+        r['error'] = str(x)[-400:]
+    r['tried'] = {f'{a}-{b}': 'fails' if v else 'compiles' for (a, b), v in seen.items()}
+    return r
+
+
 def save(out: str) -> None:
     json.dump({'title': OUT_SLUG, 'id': f'{user()}/{OUT_SLUG}', 'licenses': [{'name': 'other'}]}, open(f'{out}/dataset-metadata.json', 'w'))
     try:
@@ -125,6 +176,7 @@ def save(out: str) -> None:
 
 def run(max_hours: float) -> int:
     log('▶️ G5 向けコンパイル')
+    began = time.time()
     shutil.rmtree(WORK, ignore_errors=True)
     os.makedirs(f'{WORK}/src')
     tar = f'{WORK}/litert_plugin_compiler.tar.gz'
@@ -173,6 +225,10 @@ def run(max_hours: float) -> int:
                 os.remove(p)
         summary[m] = s
         log(json.dumps(s, ensure_ascii=False, indent=1))
+    if BISECT and not any(compiled(summary.get(x)) for x in UNLESS.get('bisect', [])):
+        found = bisect(BISECT, out, began + max_hours * 3600 - 600)
+        log('切り分けの結果:', json.dumps(found, ensure_ascii=False, indent=1))
+        json.dump(found, open(f'{out}/bisect.json', 'w'), ensure_ascii=False, indent=1)
     json.dump(summary, open(f'{out}/summary.json', 'w'), ensure_ascii=False, indent=1)
     save(out)
     open('/content/asr_saved', 'w').close() if os.path.isdir('/content') else None   # colab_cell: saved, do not run again

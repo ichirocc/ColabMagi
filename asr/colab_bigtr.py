@@ -79,7 +79,10 @@ def one(model: str, src: str, out: str, timing: str) -> int:
     msg = lambda r: [{'role': 'user', 'content': prompt(r[1], r[2], r[3]) if model.startswith('qwen') else f'<<<source>>>{r[1]}<<<target>>>{r[2]}<<<text>>>{r[3]}'}]
 
     def fix(r, text: str) -> str:
-        text = text.strip()
+        import re
+        text = re.sub(r'<think>.*?(</think>|$)', '', text, flags=re.S).strip()   # 考えの文は入れない（空の訳は空のまま）
+        if len(text) > 1 and text[0] + text[-1] in ('""', '「」', '“”'):
+            text = text[1:-1].strip()
         return text.translate(NE_DIGITS) if r[2] == 'ne' else text
 
     own = read_tsv(f'{TOP}/bigtr/own.tsv')

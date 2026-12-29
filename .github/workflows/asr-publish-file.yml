@@ -1,0 +1,39 @@
+# 利用者が公開を承認したモデルのファイル（TPU 用の encoder など）を、このリポジトリの Releases に置く。
+# 作業用の機械でしか作れないファイルを 90 MB ずつに分けて、使い捨てのコミット（asr/_parts/）で渡す。公開が済んだら、そのコミットは枝から外す。
+# 起動: 利用者の承認の後に、asr/_parts/part.* と asr/PUBLISH_FILE と asr/PUBLISH_FILE_NOTES.txt を 1 つのコミットで push。
+#   1 行目 = 承認されたファイルの SHA-256   2 行目 = Release の目印（tag）   3 行目 = ファイルの名前
+# SHA-256 が 1 文字でも違えば、何も公開しない。置いたファイルは、あとから中身を替えない。
+name: モデルのファイルを公開する（利用者の承認の後だけ）
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']
+    paths: ['asr/PUBLISH_FILE']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: asr-publish-file
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: つないで、承認されたファイルと同じかを確かめ、公開して、取り直す
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          WANT=$(sed -n 1p asr/PUBLISH_FILE); TAG=$(sed -n 2p asr/PUBLISH_FILE); FILE=$(sed -n 3p asr/PUBLISH_FILE)
+          [[ "$WANT" =~ ^[0-9a-f]{64}$ && "$TAG" =~ ^[a-z0-9][a-z0-9.-]+$ && "$FILE" =~ ^[A-Za-z0-9][A-Za-z0-9._-]+$ ]] || { echo 'asr/PUBLISH_FILE の書き方が違います'; exit 1; }
+          [ -s asr/PUBLISH_FILE_NOTES.txt ] || { echo '使用許諾の説明（asr/PUBLISH_FILE_NOTES.txt）がありません'; exit 1; }
+          cat asr/_parts/part.* > "$FILE"
+          echo "$WANT  $FILE" | sha256sum -c -
+          URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$FILE"
+          if curl -sSfL -o back "$URL" 2> /dev/null; then echo 'もう公開されています'; else
+            gh release create "$TAG" "$FILE" -R "$GITHUB_REPOSITORY" --prerelease --latest=false --title "$TAG" --notes-file asr/PUBLISH_FILE_NOTES.txt
+            curl -sSfL --retry 30 --retry-delay 10 --retry-all-errors -o back "$URL" 2> curl.log || { tail -1 curl.log; exit 1; }
+          fi
+          echo "$WANT  back" | sha256sum -c -
+          echo "RESULT $URL $WANT $(stat -c %s back) バイト"

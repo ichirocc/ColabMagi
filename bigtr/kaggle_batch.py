@@ -68,6 +68,7 @@ def main(src, dst, engine=None, vram=None, wait_s=None):
     st['seconds'] = int(time.time() - t0)
     st['step'] = getattr(engine, 'step', 0)
     st['fast'] = bool(getattr(engine, 'fast', False))
+    st['warm'] = dict(getattr(engine, 'warm', None) or {})         # 保管場所から重みを読んだ大きさと秒数
     span = lambda k: round(marks[k][1] - marks[k][0], 1) if k in marks and marks[k][1] else None
     st['times'] = {'t_start': int(t_start), 't_end': int(time.time()), 'up_start': up_start, 'up_end': uptime(),
                    'find_s': span('download'), 'load_s': span('load'), 'translate_s': span('translate_batch'),

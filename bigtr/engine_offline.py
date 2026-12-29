@@ -16,20 +16,51 @@ LADDER = [dict(max_model_len=1024), dict(max_model_len=768, gpu_memory_utilizati
 FAST = dict(load_format='runai_streamer', model_loader_extra_config={'concurrency': 16, 'memory_limit': 4 << 30})   # 重みを並べて読む（NVIDIA の測定で 48 秒 → 14 秒、15 GB のモデル）
 
 
-def warm(path):
-    """しまった重みを先に読んでおく（エンジンの立ち上がりと並べて進める）。失敗しても何もしない。"""
-    import threading
+def warm(path, threads=16, chunk=128 << 20, info=None):
+    """しまった重みを先に読んでおく（エンジンの立ち上がりと並べて進める）。何本も並べて読む。失敗しても何もしない。
+    info に、読んだ大きさ（GB）とかかった秒数を入れる（保管場所から読む速さの実測になる）。"""
+    import queue, threading, time
+    info = {} if info is None else info
+    q, t0, total = queue.Queue(), time.time(), 0
+    try:
+        for f in sorted(os.listdir(path)):
+            if f.endswith('.safetensors'):
+                size = os.path.getsize(os.path.join(path, f))
+                total += size
+                for off in range(0, size, chunk):
+                    q.put((os.path.join(path, f), off))
+    except Exception:
+        return []
+    left = [threads]
+    lock = threading.Lock()
+
     def go():
-        try:
-            for f in sorted(os.listdir(path)):
-                if f.endswith('.safetensors'):
-                    with open(os.path.join(path, f), 'rb') as h:
-                        while h.read(64 << 20):
-                            pass
-        except Exception:
-            pass
-    t = threading.Thread(target=go, daemon=True); t.start()
-    return t
+        while True:
+            try:
+                f, off = q.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                fd = os.open(f, os.O_RDONLY)
+                try:
+                    n = 0
+                    while n < chunk:
+                        got = len(os.pread(fd, min(8 << 20, chunk - n), off + n))
+                        if not got:
+                            break
+                        n += got
+                finally:
+                    os.close(fd)
+            except Exception:
+                pass
+        with lock:
+            left[0] -= 1
+            if left[0] == 0:
+                info.update(gb=round(total / 1e9, 2), seconds=round(time.time() - t0, 1))
+    ts = [threading.Thread(target=go, daemon=True) for _ in range(threads)]
+    for t in ts:
+        t.start()
+    return ts
 
 
 def make_llm(path, spec, gpus, step=None, fast=False):
@@ -48,6 +79,7 @@ class OfflineEngine:
         self.specs, self.gpus, self.make, self.max_tokens, self.store = specs, gpus, make or make_llm, max_tokens, store
         self.path, self.llm, self.model = {}, None, None
         self.fast = os.environ.get('MAGI_FAST', '1') == '1'
+        self.warm = {}
 
     def download(self, model, progress):
         d = engine_vllm.stored(model, self.store)
@@ -55,7 +87,7 @@ class OfflineEngine:
             raise RuntimeError('not stored')         # しまっていないモデルは使わない（ここでは落とさない）
         self.path[model] = d
         if os.environ.get('MAGI_WARM', '1') == '1':
-            warm(d)
+            warm(d, info=self.warm)
 
     def load(self, model, progress):
         if self.model == model and self.llm is not None:

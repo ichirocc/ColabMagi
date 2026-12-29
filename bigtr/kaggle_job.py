@@ -16,13 +16,14 @@ T4X2 = 'NvidiaTeslaT4'           # 公式クライアントの説明で「GPU T4
 def script(lines, echo=False, ref=REF, max_min=60):
     """Kaggle で動かすスクリプトの本文。lines = 用件の行（1 行目が prepare）。"""
     return '''# 高精度で訳す: まとめ訳（自動で作られた本文。訳して終わる。待ち受けなし）
-import json, os, subprocess, sys
+import json, os, subprocess, sys, time
+T0 = time.time()
 REQ = json.loads(%s)
 ECHO, REF, MAX_MIN = %r, %r, %r
 SRC = "/tmp/magi_src"
 subprocess.run("git init -q %%s && cd %%s && git fetch -q --depth 1 https://github.com/ichirocc/ColabMagi %%s && git checkout -q FETCH_HEAD" %% (SRC, SRC, REF), shell=True, check=True)
 open("/tmp/requests.jsonl", "w", encoding="utf-8").write("\\n".join(REQ))
-env = dict(os.environ, MAGI_MAX_MIN=str(MAX_MIN), MAGI_STORE="/kaggle/input/*/models/{id}")
+env = dict(os.environ, MAGI_MAX_MIN=str(MAX_MIN), MAGI_STORE="/kaggle/input/*/models/{id}", MAGI_T0=str(T0))
 py = sys.executable
 if ECHO:
     env["MAGI_ECHO"] = "1"

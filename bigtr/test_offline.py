@@ -53,4 +53,8 @@ def broken(path, spec, gpus, step, fast=False): n.append(1); raise RuntimeError(
 e = engine_offline.OfflineEngine({'qwen32': {}}, make=broken); e.download('qwen32', None)
 try: e.load('qwen32', None); raise AssertionError
 except RuntimeError: assert len(n) == 3 and not e.fast                                       # 記憶以外の失敗はやり直さない
-print('offline: 15 件 OK')
+w = d + '/w'; os.makedirs(w); open(w + '/a.safetensors', 'wb').write(b'x' * 300000); open(w + '/b.safetensors', 'wb').write(b'y' * 100001); open(w + '/c.txt', 'w').write('no')
+info = {}; ts = engine_offline.warm(w, threads=4, chunk=65536, info=info)
+for t in ts: t.join(10)
+assert info['gb'] == round(400001 / 1e9, 2) and 'seconds' in info and engine_offline.warm(d + '/nai') == []   # 並べて先読みし、読んだ量と秒数を控える
+print('offline: 17 件 OK')

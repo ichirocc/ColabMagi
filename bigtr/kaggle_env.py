@@ -47,6 +47,30 @@ def lists(site, n):
     return [x for x in out if x], len(items), total
 
 
+def sizes(site, top=25):
+    """部品ごとの大きさ（MB）の大きい順。どれが場所を取っているかを見るため。"""
+    out = []
+    try:
+        for name in os.listdir(site):
+            p, n = os.path.join(site, name), 0
+            if os.path.isdir(p) and not os.path.islink(p):
+                for dp, _, fn in os.walk(p):
+                    for f in fn:
+                        try:
+                            n += os.lstat(os.path.join(dp, f)).st_size
+                        except OSError:
+                            pass
+            else:
+                try:
+                    n = os.lstat(p).st_size
+                except OSError:
+                    pass
+            out.append([name, int(n / 1e6)])
+    except OSError:
+        pass
+    return sorted(out, key=lambda x: -x[1])[:top]
+
+
 def pack(site, out, shards=8, zst=False):
     """入れ終わった部品を shards 本の tar にして out へ置く（並べて作る）。zst=True は圧縮する（zstd が要る）。"""
     os.makedirs(out, exist_ok=True)
@@ -96,6 +120,7 @@ def store(out, run=None, limit_gb=19.5, build='/tmp/magi_build', shards=8, zst=F
     if not all(os.path.exists(os.path.join(site, m)) for m in MUST):
         return {'ok': False, 'why': 'no_vllm', 'tail': tail}
     install_s = round(time.time() - t0, 1)
+    big = sizes(site)
     shutil.rmtree(out, ignore_errors=True)
     r = pack(site, out, shards, zst)
     shutil.rmtree(build, ignore_errors=True)
@@ -105,7 +130,7 @@ def store(out, run=None, limit_gb=19.5, build='/tmp/magi_build', shards=8, zst=F
         return {'ok': False, 'why': 'too_big', 'gb': r['gb']}
     json.dump({'python': PYV, 'form': 'tar', 'shards': r['shards'], 'zst': r['zst'], 'files': r['files'], 'pkgs': PKGS},
               open(os.path.join(out, 'ENGINE_OK'), 'w'))
-    return dict(r, install_s=install_s, seconds=int(time.time() - t0))
+    return dict(r, install_s=install_s, seconds=int(time.time() - t0), big=big)
 
 
 def found(pattern=None):
@@ -122,8 +147,9 @@ def found(pattern=None):
     return None
 
 
-def install(env, pattern=None, run=None):
-    """env に入れて、その Python の場所と、どう入れたか（stored / online）を返す。"""
+def install(env, pattern=None, run=None, online=True):
+    """env に入れて、その Python の場所と、どう入れたか（stored / online）を返す。
+    online=False のときは、しまった物が使えなければ入れ直さずに失敗を返す（GPU の時間を準備に使わない）。"""
     py = os.path.join(env, 'bin', 'python')
     t0 = time.time()
     shutil.rmtree(env, ignore_errors=True)
@@ -138,6 +164,8 @@ def install(env, pattern=None, run=None):
         else:                                               # こわれた展開は捨てて、通信で入れ直す
             shutil.rmtree(site, ignore_errors=True)
             os.makedirs(site, exist_ok=True)
+    if how == 'online' and not online:
+        return {'ok': False, 'why': 'no_store' if not d else 'unpack', 'seconds': int(time.time() - t0), 'unpack_s': un and un['seconds']}
     if how == 'online':
         rc, tail = _run([sys.executable, '-m', 'pip', '--python', py, 'install', '-q', '--compile'] + PKGS, run)
         if rc != 0:

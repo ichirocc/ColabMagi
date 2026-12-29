@@ -1,20 +1,114 @@
-"""アプリ → Kaggle の形（kaggle_job.py）の机上検証。作った本文を、偽の git の代わりに手元の写しで実際に走らせる。python3 bigtr/test_kaggle_job.py"""
-import json, os, subprocess, sys, tempfile
+"""アプリ → Kaggle の形（kaggle_job.py と kaggle_scripts/ のひな形）の机上検証。python3 bigtr/test_kaggle_job.py
+作った本文を、手元で実際に走らせる: 試し（訳さない）と、偽のエンジン・偽のモデルをしまった置き場を使う本番の道（GPU も本物の vLLM も使っていない）。"""
+import base64, json, os, shutil, subprocess, sys, tempfile, time
 TOP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, TOP + '/bigtr')
-import kaggle_job
-b = kaggle_job.push_body('someone', kaggle_job.sample_lines(), echo=True)
-assert b['isPrivate'] is True and b['kernelType'] == 'script' and 'machineShape' not in b and 'kernelDataSources' not in b   # 試しは GPU なし
-g = kaggle_job.push_body('someone', kaggle_job.sample_lines('qwen32'), stores=['someone/a', 'someone/b'])
-assert g['machineShape'] == 'NvidiaTeslaT4' and g['kernelDataSources'] == ['someone/a', 'someone/b'] and g['isPrivate'] is True
-compile(g['text'], 'job', 'exec')
-tricky = ["'''\\\n\"\"\" %s %d", 'नेपाली 🙂']                                     # 引用符や絵文字が入っても本文がこわれない
-ns = {}; exec(kaggle_job.script(tricky, True).split('ECHO')[0], ns); assert ns['REQ'] == tricky
-d = tempfile.mkdtemp()
-t = b['text'].replace('"/tmp/magi_src"', repr(TOP)).replace('subprocess.run("git init', 'dict(a="git init').replace('/kaggle/working', d).replace('/tmp/requests.jsonl', d + '/req.jsonl')
-r = subprocess.run([sys.executable, '-c', t], capture_output=True, text=True)
-st = json.loads(r.stdout.strip().split('\n')[-1]); assert st['bad'] == 0 and st['left'] == 0, (r.stdout, r.stderr)
-got = {x['id']: x for x in map(json.loads, open(d + '/replies.jsonl', encoding='utf-8')) if x.get('id', '').startswith('s')}
+import kaggle_job, kaggle_env, kaggle_store, kaggle_dry
+
+# 1) 送る本文の形
+b = kaggle_job.push_body('someone', kaggle_job.sample_lines(), echo=True, job='a1')
+assert b['isPrivate'] is True and b['kernelType'] == 'script' and 'machineShape' not in b and 'kernelDataSources' not in b and 'enableGpu' not in b   # 試しは GPU なし
+g = kaggle_job.batch_body('someone', kaggle_job.sample_lines('qwen32'), 'qwen32', job='a2')
+assert g['machineShape'] == 'NvidiaTeslaT4' and g['enableGpu'] is True and g['isPrivate'] is True
+assert g['kernelDataSources'] == ['someone/magi-bigtr-engine', 'someone/magi-bigtr-model-qwen32'] and g['sessionTimeoutSeconds'] == 25 * 60
+e, m, d = kaggle_job.engine_body('someone'), kaggle_job.model_body('someone', 'qwen32'), kaggle_job.dry_body('someone', 'read')
+assert all('machineShape' not in x and 'enableGpu' not in x and x['isPrivate'] for x in (e, m, d))                 # 準備と下見は CPU だけ
+assert e['slug'] == 'someone/magi-bigtr-engine' and m['slug'] == 'someone/magi-bigtr-model-qwen32' and d['kernelDataSources'] == ['someone/magi-bigtr-engine']
+assert kaggle_job.push_body('someone', [], echo=True, no_run=True)['kernelExecutionType'] == 'QUICK_SAVE'
+for x in (b, g, e, m, d):
+    compile(x['text'], 'job', 'exec')
+    rest = '\n'.join(ln for ln in x['text'].split('\n') if not ln.startswith('REQ_B64 = ')).lower()        # 用件の所を除いた本文に、鍵にあたる物が無い
+    assert '@@' not in x['text'] and 'key' not in rest and 'token' not in rest and 'kgat' not in rest
+for bad in (dict(job='a b'), dict(job='x' * 65), dict(ref='a;rm -rf /'), dict(ref='$(x)')):                            # 埋める値は決めた字だけ
+    try: kaggle_job.script([], **bad); raise SystemExit('埋める値の確かめが抜けた')
+    except AssertionError: pass
+try: kaggle_job.model_body('someone', 'q"; import os'); raise SystemExit('モデルの id の確かめが抜けた')
+except AssertionError: pass
+assert kaggle_job.max_min_for(100) == 10 and kaggle_job.max_min_for(2000) == 58 and kaggle_job.max_min_for(10 ** 6) == 60
+# 2) アプリ側の作り方（ひな形の @@…@@ を文字の置き換えで埋めるだけ）と同じ本文になる
+tricky = ["'''\\ \"\"\" %s %d @@JOB@@", 'नेपाली 🙂', '{"path": "/translate"}']                # 引用符や絵文字が入っても本文がこわれない
+tmpl = open(TOP + '/bigtr/kaggle_scripts/batch.py.tmpl', encoding='utf-8').read()
+mine = tmpl
+for k, v in (('REQ_B64', base64.b64encode('\n'.join(tricky).encode('utf-8')).decode()), ('ECHO', 'True'), ('REF', 'v1'), ('MAX_MIN', '12'), ('JOB', 'j-9'), ('ONLINE', 'False')):
+    mine = mine.replace('@@%s@@' % k, v)
+assert mine == kaggle_job.script(tricky, True, 'v1', 12, 'j-9')
+ns = {}; exec(mine.split('LOCAL =')[0], ns); assert base64.b64decode(ns['REQ_B64']).decode('utf-8').split('\n') == tricky and ns['JOB'] == 'j-9'
+
+
+def run(text, tmp, **env):
+    out = tmp + '/out'; os.makedirs(out, exist_ok=True)
+    r = subprocess.run([sys.executable, '-c', text], capture_output=True, text=True, timeout=300,
+                       env=dict(os.environ, MAGI_LOCAL_SRC=TOP, MAGI_OUT=out, MAGI_TMP=tmp, **env))
+    j = lambda n: json.load(open(out + '/' + n)) if os.path.exists(out + '/' + n) else None
+    return r, out, j
+
+
+# 3) 試し（訳さない）を手元で走らせる
+tmp = tempfile.mkdtemp()
+r, out, j = run(b['text'], tmp)
+assert r.returncode == 0, r.stderr
+st = json.loads(r.stdout.strip().split('\n')[-1]); assert st['bad'] == 0 and st['left'] == 0 and st['job'] == 'a1', r.stdout
+got = {x['id']: x for x in map(json.loads, open(out + '/replies.jsonl', encoding='utf-8')) if x.get('id', '').startswith('s')}
 assert len(got) == 4 and got['s0']['text'].startswith('試し（ja→ne）: 明日'), got
-assert 'key' not in b['text'].lower() and 'token' not in b['text'].lower()
-print('kaggle_job: 9 件 OK')
+assert j('job.json')['stage'] == 'done' and j('job.json')['job'] == 'a1' and j('times.json')['job'] == 'a1' and j('diag.json')['echo'] is True
+# 4) 本番の道: しまったエンジンが無ければ、入れ直さずにすぐ終わる（GPU の時間を準備に使わない）
+tmp = tempfile.mkdtemp(); t0 = time.time()
+r, out, j = run(g['text'], tmp, MAGI_ENGINE_STORE=tmp + '/nai/*/engine', MAGI_STORE=tmp + '/nai/{id}')
+assert r.returncode != 0 and j('job.json')['stage'] == 'failed' and j('job.json')['why'] == 'engine' and j('engine.json')['why'] == 'no_store', (r.stdout, r.stderr)
+assert not os.path.exists(out + '/replies.jsonl') and time.time() - t0 < 60
+# 5) 本番の道を、偽のエンジンと偽のモデルで最後まで通す（展開 → その置き場の Python で訳す → 返事 → 残ったプロセスを止める）
+tmp = tempfile.mkdtemp(); site = tmp + '/site'; os.makedirs(site + '/vllm'); os.makedirs(site + '/torch')
+open(site + '/vllm/__init__.py', 'w', encoding='utf-8').write('''
+import types
+__version__ = "0.0-fake"
+class _Tok:
+    def apply_chat_template(self, msg, tokenize=False, add_generation_prompt=True, enable_thinking=True): return "CHAT:" + msg[0]["content"]
+    def encode(self, text): return list(text)[::4]
+class LLM:
+    def __init__(self, **kw): self.kw = kw
+    def get_tokenizer(self): return _Tok()
+    def generate(self, prompts, sp, use_tqdm=False):
+        return [types.SimpleNamespace(outputs=[types.SimpleNamespace(text="[fake %d] " % len(p) + ("ne" if "Nepali" in p else "x"))]) for p in prompts]
+def SamplingParams(**kw): return kw
+''')
+open(site + '/torch/__init__.py', 'w').write('__version__ = "0.0-fake"\nclass cuda:\n    @staticmethod\n    def empty_cache(): pass\n')
+store = tmp + '/in/a/engine'
+p = kaggle_env.pack(site, store, shards=2); assert p['ok'] and p['shards'] >= 1
+json.dump({'python': kaggle_env.PYV, 'form': 'tar', 'shards': p['shards'], 'zst': False, 'files': p['files'], 'pkgs': []}, open(store + '/ENGINE_OK', 'w'))
+md = tmp + '/in/b/models/qwen32'; os.makedirs(md); open(md + '/config.json', 'w').write('{}'); open(md + '/STORED_OK', 'w').write('x'); open(md + '/w.safetensors', 'wb').write(b'w' * 70000)
+lines = kaggle_job.sample_lines('qwen32', n=150)
+r, out, j = run(kaggle_job.batch_body('someone', lines, 'qwen32', job='real-1', max_min=3)['text'], tmp,
+                MAGI_ENGINE_STORE=tmp + '/in/*/engine', MAGI_STORE=tmp + '/in/*/models/{id}', MAGI_VRAM_GB='30')
+assert r.returncode == 0, (r.stdout[-600:], r.stderr[-600:], open(out + '/batch_log.txt').read()[-900:] if os.path.exists(out + '/batch_log.txt') else '')
+got = {x['id']: x for x in map(json.loads, open(out + '/replies.jsonl', encoding='utf-8')) if x.get('id', '').startswith('s')}
+assert len(got) == 150 and all(v.get('text', '').startswith('[fake') for v in got.values()), len(got)
+tm, eg, wm = j('times.json'), j('engine.json'), j('warm.json')
+assert j('job.json') == dict(j('job.json'), stage='done', job='real-1') and tm['job'] == 'real-1' and tm['left'] == 0 and tm['times']['calls'] <= 6, tm
+assert eg['ok'] and eg['how'] == 'stored' and wm['found'] is True and wm['gb'] == 0.0 and j('diag.json')['parts'].get('vllm') is None
+assert '明日の朝' not in open(out + '/batch_log.txt', encoding='utf-8', errors='replace').read()            # 記録に会話の文は出ない
+assert '明日の朝' not in r.stdout and '明日の朝' not in json.dumps([tm, eg, wm, j('diag.json'), j('job.json')], ensure_ascii=False)
+# 6) 下見（読む速さ、つなぐ時間、最初の読み込み）も、偽の置き場で通る
+dr = kaggle_dry.main(tmp + '/dry.json', mode='read', job='d1', pattern=tmp + '/in/*/engine')
+assert dr['ok'] and dr['found'] and len(dr['shards']) >= 1 and dr['read1']['threads'] == 1 and 'mb_s' in dr['read_rest'], dr
+dr = kaggle_dry.main(tmp + '/dry2.json', mode='install', job='d2', pattern=tmp + '/in/*/engine', env=tmp + '/env2')
+assert dr['ok'] and dr['install']['how'] == 'stored' and dr['import2'][0] == 0 and '0.0-fake' in dr['import2'][2] and isinstance(dr['import_top'], list), dr
+assert kaggle_dry.main(tmp + '/dry3.json', pattern=tmp + '/nai/*/engine')['found'] is False
+# 7) モデルをしまう段（偽の取り込み）
+calls = []
+def fake(repo, dst):
+    calls.append(repo); os.makedirs(dst, exist_ok=True); open(dst + '/config.json', 'w').write('{}'); os.makedirs(dst + '/.cache'); open(dst + '/a.safetensors', 'wb').write(b'x' * 1000)
+s = kaggle_store.store_model('qwen32', tmp + '/models', fetch=fake)
+assert s['ok'] and s['files'] == 3 and os.path.exists(tmp + '/models/qwen32/STORED_OK') and not os.path.exists(tmp + '/models/qwen32/.cache') and len(calls) == 1
+assert kaggle_store.store_model('nai', tmp + '/models', fetch=fake)['why'] == 'unknown' and len(calls) == 1       # 一覧に無い id は落とさない
+def full(repo, dst): raise OSError(28, 'No space left on device')
+s = kaggle_store.store_model('plamo31', tmp + '/models', fetch=full, nap=0)
+assert s['why'] == 'fetch' and not os.path.exists(tmp + '/models/plamo31/STORED_OK')                                 # 途中で切れたら印を付けない
+n = [0]
+def flaky(repo, dst):
+    n[0] += 1
+    if n[0] < 3: raise OSError('切れた')
+    fake(repo, dst)
+assert kaggle_store.store_model('plamo8', tmp + '/models', fetch=flaky, nap=0)['ok'] and n[0] == 3                   # 2 回切れても 3 回目でしまう
+r, out, j = run(kaggle_job.model_body('someone', 'nai-model')['text'], tempfile.mkdtemp())
+assert r.returncode != 0 and j('store.json')['why'] == 'unknown'
+print('kaggle_job: 44 件 OK')

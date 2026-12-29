@@ -1,11 +1,16 @@
 """Kaggle のまとめ訳: 用件のファイルを読み、訳して、返事のファイルを書いて終わる。待ち続けない。入口も開かない。
-  python3 bigtr/kaggle_batch.py <用件.jsonl> <返事.jsonl> [--gpus N]
+  python3 bigtr/kaggle_batch.py <用件.jsonl> <返事.jsonl>
 用件のファイルは通信の取り決め v1 の「file」の形（1 行目が prepare。どのモデルかは、その行で利用者が決めた id）。
-モデルは CPU の段でしまってある物だけを使う（MAGI_STORE）。会話の文は画面にも記録にも出さない（数だけ出す）。"""
+モデルは CPU の段でしまってある物だけを使う（MAGI_STORE）。会話の文は画面にも記録にも出さない（数だけ出す）。
+返事の隣に 2 つ書く（どちらも会話の文は入らない）:
+  diag.json  … 動かす前の機械のようす（GPU の名前と枚数、ドライバの版、記憶、置き場の空き、部品の版）。思わぬ失敗の手がかり
+  times.json … 段ごとの秒数、行の数、どの用件の物か（job）"""
 import json, os, subprocess, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import middle, filecarrier, engine_offline
+
+BATCH = 64            # 1 度にモデルへ渡す文の数。まとめ訳は急がないので、会話用（4）より大きくして、まとめて計算させる
 
 
 def gpus_and_vram():
@@ -15,6 +20,50 @@ def gpus_and_vram():
         return max(1, len(mibs)), sum(mibs) * 1.048576 / 1000 - 2.5 * (len(mibs) - 1)
     except Exception:
         return 1, 0.0
+
+
+def diag():
+    """機械のようす（会話の文は入らない）。どれかが読めなくても、読めた分だけ返す。"""
+    d = {'python': '%d.%d.%d' % sys.version_info[:3]}
+    try:
+        r = subprocess.run(['nvidia-smi', '--query-gpu=name,memory.total,memory.used,driver_version', '--format=csv,noheader'],
+                           capture_output=True, text=True, timeout=10)
+        d['gpus'] = [x.strip() for x in r.stdout.strip().split('\n') if x.strip()]
+    except Exception as e:
+        d['gpus'] = 'none: ' + type(e).__name__
+    try:
+        mem = dict(x.split(':')[0:2] for x in open('/proc/meminfo').read().split('\n') if ':' in x)
+        d['ram_gb'] = round(int(mem['MemTotal'].split()[0]) / 1e6, 1)
+        d['ram_free_gb'] = round(int(mem['MemAvailable'].split()[0]) / 1e6, 1)
+        d['cores'] = os.cpu_count()
+    except Exception:
+        pass
+    import shutil
+    for name, path in (('tmp_free_gb', '/tmp'), ('work_free_gb', '/kaggle/working')):
+        try:
+            d[name] = round(shutil.disk_usage(path).free / 1e9, 1)
+        except Exception:
+            pass
+    try:
+        from importlib import metadata
+        d['parts'] = {}
+        for p in ('vllm', 'torch', 'transformers', 'runai-model-streamer'):
+            try:
+                d['parts'][p] = metadata.version(p)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    try:                                             # つないだ保管場所の形（どんな種類の置き場か、名前は出さずに数だけ）
+        fs = {}
+        for ln in open('/proc/mounts'):
+            a = ln.split()
+            if len(a) > 2 and a[1].startswith('/kaggle/input'):
+                fs[a[2]] = fs.get(a[2], 0) + 1
+        d['input_fs'] = fs
+    except Exception:
+        pass
+    return d
 
 
 class Echo:
@@ -38,46 +87,65 @@ def clock(engine, marks):
     for name in ('download', 'load', 'translate_batch'):
         def wrap(f=getattr(engine, name), name=name):
             def g(*a, **k):
-                marks.setdefault(name, [time.time(), 0])
+                m = marks.setdefault(name, [time.time(), 0, 0, 0.0])
+                t = time.time()
                 try:
                     return f(*a, **k)
                 finally:
-                    marks[name][1] = time.time()
+                    m[1] = time.time(); m[2] += 1; m[3] += m[1] - t
             return g
         setattr(engine, name, wrap())
 
 
-def main(src, dst, engine=None, vram=None, wait_s=None):
+def main(src, dst, engine=None, vram=None, wait_s=None, batch=BATCH):
     t_start, up_start, marks = time.time(), uptime(), {}
+    side = os.path.dirname(os.path.abspath(dst))
     wait_s = wait_s or 60 * float(os.environ.get('MAGI_MAX_MIN') or 660)   # ここまでに終わらなければ、訳せた分だけ書いて終わる
     specs = {m['id']: m for m in json.load(open(HERE + '/models.json', encoding='utf-8'))['models'] if m.get('vllm') is not None or m.get('prompt')}
     n, v = gpus_and_vram()
     v = float(os.environ.get('MAGI_VRAM_GB') or v)
     echo = os.environ.get('MAGI_ECHO') == '1'
+    try:
+        json.dump(dict(diag(), echo=echo, vram_gb=round(v, 1), job=os.environ.get('MAGI_JOB') or None), open(os.path.join(side, 'diag.json'), 'w'))
+    except Exception:
+        pass
     engine = engine or (Echo() if echo else engine_offline.OfflineEngine(specs, gpus=n))
     if echo:
         specs, v = {'echo': {'name': '試し（訳さない）', 'size_gb': 0}}, 99.0
     clock(engine, marks)
     mid = middle.Middle([{'id': i, 'name': m.get('name', i), 'score': m.get('score'), 'size_gb': m.get('size_gb', 0), 'caps': []} for i, m in specs.items()],
                         engine, boot='k%d' % int(time.time()), own=[('ja', 'ne', 'こんにちは')], carriers=('file',),
-                        vram_gb=v if vram is None else vram)
+                        max_batch=batch, vram_gb=v if vram is None else vram)
+    mid.hub.window = batch                                               # まとめ訳は、受け付ける数も 1 度に渡す数に合わせる
+    mid.hub.max_min = max(mid.hub.max_min, int(wait_s / 60) + 10)        # 仲立ちの時間切れより先に、こちらの上限で終わらせる
+    mid.hub.idle_min = max(mid.hub.idle_min, int(wait_s / 60) + 10)
     t0 = time.time()
     with open(src, encoding='utf-8') as f, open(dst, 'w', encoding='utf-8') as o:
-        st = filecarrier.run(mid, [x for x in f.read().split('\n') if x.strip()], lambda s: o.write(s + '\n'), wait_s=wait_s)
-    mid.close(); engine.unload()
+        def write(s):
+            o.write(s + '\n'); o.flush()                                 # 途中で止められても、訳せた分は残る
+        st = filecarrier.run(mid, [x for x in f.read().split('\n') if x.strip()], write, wait_s=wait_s)
+    mid.close()
     st['seconds'] = int(time.time() - t0)
+    st['job'] = os.environ.get('MAGI_JOB') or None
     st['step'] = getattr(engine, 'step', 0)
     st['fast'] = bool(getattr(engine, 'fast', False))
+    st['loader'] = getattr(engine, 'loader', None)
+    st['phase'], st['error'] = mid.hub.phase, mid.hub.error
     st['warm'] = dict(getattr(engine, 'warm', None) or {})         # 保管場所から重みを読んだ大きさと秒数
     span = lambda k: round(marks[k][1] - marks[k][0], 1) if k in marks and marks[k][1] else None
     st['times'] = {'t_start': int(t_start), 't_end': int(time.time()), 'up_start': up_start, 'up_end': uptime(),
                    'find_s': span('download'), 'load_s': span('load'), 'translate_s': span('translate_batch'),
+                   'calls': marks.get('translate_batch', [0, 0, 0])[2], 'gen_s': round(marks.get('translate_batch', [0, 0, 0, 0.0])[3], 1),
                    't_env': int(float(os.environ.get('MAGI_T0') or 0)) or None}
     try:                                             # 返事の隣に、段ごとの秒数を書く（会話の文は入らない）
-        json.dump(st, open(os.path.join(os.path.dirname(os.path.abspath(dst)), 'times.json'), 'w'))
+        json.dump(st, open(os.path.join(side, 'times.json'), 'w'))
     except Exception:
         pass
     print(json.dumps(st))                            # 数だけ（行の数、こわれた行、残り、かかった秒）
+    sys.stdout.flush()
+    if os.environ.get('MAGI_HARD_EXIT') == '1':      # 書き終えたら、すぐ終わる（エンジンの後片付けで止まって GPU の時間を使わないように）
+        os._exit(0)
+    engine.unload()
     return st
 
 

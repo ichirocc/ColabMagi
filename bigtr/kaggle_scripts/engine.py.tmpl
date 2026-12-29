@@ -1,0 +1,27 @@
+# 高精度で訳す: エンジンをしまう（1 回だけの準備。CPU だけで動かす。GPU は使わない）
+# 終わると、出力の engine/ に、入れ終わった部品を tar にした物と印（ENGINE_OK）が残る。まとめ訳は、これをつないで使う。
+import json, os, subprocess, sys, time
+T0 = time.time()
+REF, JOB = "@@REF@@", "@@JOB@@"
+LOCAL = os.environ.get("MAGI_LOCAL_SRC")      # 机上の試験のときだけ: 手元の写しを使う（Kaggle では無い）
+OUT, SRC = os.environ.get("MAGI_OUT") or "/kaggle/working", LOCAL or "/tmp/magi_src"
+
+
+def source():                                # この保管庫の決めた版を取ってくる（切れたら 3 回まで）
+    for turn in range(0 if LOCAL else 3):
+        if subprocess.run("rm -rf /tmp/magi_src && git init -q /tmp/magi_src && cd /tmp/magi_src && git fetch -q --depth 1 https://github.com/ichirocc/ColabMagi %s && git checkout -q FETCH_HEAD" % REF, shell=True).returncode == 0:
+            return True
+        time.sleep(3)
+    return bool(LOCAL)
+
+
+if not source():
+    raise SystemExit("source")
+sys.path.insert(0, SRC + "/bigtr")
+import kaggle_env
+r = kaggle_env.store(OUT + "/engine")
+r.update(job=JOB, t0=int(T0), all_s=round(time.time() - T0, 1))
+json.dump(r, open(OUT + "/store.json", "w"))
+print(json.dumps({k: r.get(k) for k in ("ok", "why", "gb", "files", "seconds")}))
+if not r.get("ok"):
+    raise SystemExit("store")

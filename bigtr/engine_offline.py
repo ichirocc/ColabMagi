@@ -2,24 +2,35 @@
 先行の例（Kaggle のコンペで 32B の AWQ を T4 の 2 枚に載せたノートブック）の設定をそのまま使う:
   2 枚にまたがる / 半精度 / GPU の記憶の 9 割 / 起動時の作り込みを省く（enforce_eager）。
 モデルは落とさない。CPU の段でしまってある物（engine_vllm.stored）だけを使う = GPU の時間を落とすのに使わない。
-受け口（ポート）は開かない。渡された文を訳して返すだけ。"""
-import os
+受け口（ポート）は開かない。渡された文を訳して返すだけ。
+
+重みの読み方（vLLM 0.36.0 の中身を読んで決めた。どれが速いかは GPU の機械でまだ測っていない）:
+  prefetch  … 既定。vLLM 自身が、重みのファイルを何本も並べて先にメモリへ読む（1 回読むだけで済む）
+  threads   … 重みのファイルを並べて読み込む（enable_multithread_load）
+  streamer  … Run:ai の読み方（GPU ごとに全部を読むので、保管場所が遅いと不利になりうる）
+  plain     … 何も足さない
+MAGI_LOADER で選ぶ。選んだ読み方が使えなければ plain に戻す（記憶不足は別扱いで、段を下げて載せ直す）。"""
+import os, sys, time
 import engine_vllm
 from engine_vllm import plamo_prompt, chat_prompt, clean
 
 KAGGLE_T4 = dict(gpu_memory_utilization=0.90, dtype='half', enforce_eager=True, disable_log_stats=True)
 
-
 LADDER = [dict(max_model_len=1024), dict(max_model_len=768, gpu_memory_utilization=0.95), dict(max_model_len=512, gpu_memory_utilization=0.97)]
 
-
-FAST = dict(load_format='runai_streamer', model_loader_extra_config={'concurrency': 16, 'memory_limit': 4 << 30})   # 重みを並べて読む（NVIDIA の測定で 48 秒 → 14 秒、15 GB のモデル）
+LOADERS = {
+    'prefetch': dict(safetensors_load_strategy='prefetch', safetensors_prefetch_num_threads=16),
+    'threads': dict(model_loader_extra_config={'enable_multithread_load': True, 'num_threads': 8}),
+    'streamer': dict(load_format='runai_streamer', model_loader_extra_config={'concurrency': 16, 'memory_limit': 4 << 30}),
+    'plain': {},
+}
+MIN_OUT = 64          # 訳に残す最小の長さ（トークン）。これも残らない長い文は断る
 
 
 def warm(path, threads=16, chunk=128 << 20, info=None):
     """しまった重みを先に読んでおく（エンジンの立ち上がりと並べて進める）。何本も並べて読む。失敗しても何もしない。
     info に、読んだ大きさ（GB）とかかった秒数を入れる（保管場所から読む速さの実測になる）。"""
-    import queue, threading, time
+    import queue, threading
     info = {} if info is None else info
     q, t0, total = queue.Queue(), time.time(), 0
     try:
@@ -63,14 +74,13 @@ def warm(path, threads=16, chunk=128 << 20, info=None):
     return ts
 
 
-def make_llm(path, spec, gpus, step=None, fast=False):
+def make_llm(path, spec, gpus, step=None, loader='plain'):
     import vllm
     extra = dict(spec.get('vllm') or {})
     kw = dict(KAGGLE_T4, model=path, tensor_parallel_size=max(1, gpus), seed=0,
               trust_remote_code=bool(extra.get('trust_remote_code', False)))
     kw.update(step or LADDER[0])
-    if fast:
-        kw.update(FAST)
+    kw.update(LOADERS.get(loader) or {})
     return vllm.LLM(**kw)
 
 
@@ -78,8 +88,14 @@ class OfflineEngine:
     def __init__(self, specs, gpus=1, make=None, max_tokens=400, store=None):
         self.specs, self.gpus, self.make, self.max_tokens, self.store = specs, gpus, make or make_llm, max_tokens, store
         self.path, self.llm, self.model = {}, None, None
-        self.fast = os.environ.get('MAGI_FAST', '1') == '1'
-        self.warm = {}
+        self.loader = os.environ.get('MAGI_LOADER') or 'prefetch'
+        if self.loader not in LOADERS:
+            self.loader = 'plain'
+        self.warm, self.step, self.max_len = {}, 0, LADDER[0]['max_model_len']
+
+    @property
+    def fast(self):
+        return self.loader != 'plain'
 
     def download(self, model, progress):
         d = engine_vllm.stored(model, self.store)
@@ -97,17 +113,17 @@ class OfflineEngine:
         for n, step in enumerate(LADDER):            # 記憶が足りないときは、文の長さの上限を下げて載せ直す（3 段まで）
             try:
                 try:
-                    if not self.fast:
+                    if self.loader == 'plain':
                         raise LookupError
-                    self.llm = self.make(self.path[model], self.specs[model], self.gpus, step, True)
+                    self.llm = self.make(self.path[model], self.specs[model], self.gpus, step, self.loader)
                 except MemoryError:
                     raise
                 except Exception as e:
                     if 'memory' in str(e).lower():
                         raise
-                    self.unload(); self.fast = False     # 速い読み方が使えなければ、ふつうの読み方に戻す
-                    self.llm = self.make(self.path[model], self.specs[model], self.gpus, step)
-                self.step, err = n, None
+                    self.unload(); self.loader = 'plain'     # 選んだ読み方が使えなければ、何も足さない読み方に戻す
+                    self.llm = self.make(self.path[model], self.specs[model], self.gpus, step, 'plain')
+                self.step, self.max_len, err = n, step['max_model_len'], None
                 break
             except Exception as e:
                 err = e
@@ -130,18 +146,64 @@ class OfflineEngine:
         except TypeError:
             return tok.apply_chat_template(msg, tokenize=False, add_generation_prompt=True)
 
+    def _room(self, prompt):
+        """この文に残る訳の長さ（トークン）。入らない長さなら 0。数えられないときは、上限いっぱいを返す。"""
+        try:
+            n = len(self.llm.get_tokenizer().encode(prompt))
+        except Exception:
+            return self.max_tokens
+        room = self.max_len - n - 8
+        return 0 if room < MIN_OUT else min(self.max_tokens, room)
+
     def translate_batch(self, items):
+        """訳の並びを返す。長すぎて入らない文の所は None（ほかの文はそのまま訳す）。"""
         import vllm
         plamo = self.specs[self.model].get('prompt') == 'plamo'
-        sp = vllm.SamplingParams(temperature=0, max_tokens=self.max_tokens, seed=0,
-                                 stop=['<|plamo:tag|>', '<|plamo:bos|>'] if plamo else None)
-        outs = self.llm.generate([self._prompt(i) for i in items], sp, use_tqdm=False)
-        return [clean(i[1], o.outputs[0].text) for i, o in zip(items, outs)]
+        prompts = [self._prompt(i) for i in items]
+        rooms = [self._room(p) for p in prompts]
+        keep = [k for k, r in enumerate(rooms) if r > 0]
+        out = [None] * len(items)
+        if keep:
+            sps = [vllm.SamplingParams(temperature=0, max_tokens=rooms[k], seed=0,
+                                       stop=['<|plamo:tag|>', '<|plamo:bos|>'] if plamo else None) for k in keep]
+            outs = self.llm.generate([prompts[k] for k in keep], sps, use_tqdm=False)
+            for k, o in zip(keep, outs):
+                out[k] = clean(items[k][1], o.outputs[0].text)
+        return out
 
     def unload(self):
         self.llm, self.model = None, None
         try:
             import gc, torch
             gc.collect(); torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+
+def model_of(req_file):
+    """用件のファイルの中の prepare から、利用者が決めたモデルの id を読む。無ければ None。"""
+    import json
+    try:
+        for ln in open(req_file, encoding='utf-8'):
+            if ln.strip():
+                b = (json.loads(ln).get('body') or {})
+                if b.get('cmd') == 'prepare':
+                    return (b.get('args') or {}).get('model')
+    except Exception:
+        pass
+    return None
+
+
+if __name__ == '__main__' and len(sys.argv) > 2 and sys.argv[1] == 'warm':
+    # エンジンをつないでいる間に、重みを先にメモリへ読んでおく（別のプロセスで並べて進める）:
+    #   python engine_offline.py warm <用件.jsonl> [読んだ量と秒数を書くファイル]
+    import json
+    d = engine_vllm.stored(model_of(sys.argv[2]) or '')
+    info = {'found': bool(d), 't_start': int(time.time())}
+    for t in (warm(d, info=info) if d else []):
+        t.join()
+    if len(sys.argv) > 3:
+        try:
+            json.dump(info, open(sys.argv[3], 'w'))
         except Exception:
             pass

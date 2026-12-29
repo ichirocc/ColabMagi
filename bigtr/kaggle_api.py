@@ -5,6 +5,10 @@
     GetKernelSessionStatus   本文 {userName, kernelSlug}。答え {status, failureMessage}
     ListKernelSessionOutput  本文 {userName, kernelSlug}。答え {files: [{url, fileName}], log, nextPageToken}
     GetAcceleratorQuotaStatistics   GPU の残り
+    GetKernel                本文 {userName, kernelSlug}。答え {metadata: {machineShape, enableGpu, kernelDataSources, currentVersionNumber…}}
+    DeleteKernel             本文 {userName, kernelSlug}。置いた物を版の記録ごと消す
+  動いている物を止める呼び方（CancelKernelSession）は、止める相手の番号が公開の答えに出てこないので使えない。
+  歯止めは、本文の sessionTimeoutSeconds と、スクリプト自身の上限の時間。
   出力のファイルは files[].url（署名つき）を、認証を付けずに GET する。
   認証: 新しい形の鍵 = Authorization: Bearer <鍵>。古い形 = Basic 利用者名:鍵。
 form='old' は以前の形（https://www.kaggle.com/api/v1/kernels/…）。今も通るかを確かめるためだけに残してある。
@@ -106,6 +110,15 @@ class Api:
 
     def quota(self):
         return self.call('GetAcceleratorQuotaStatistics', {})
+
+    def get(self, slug):
+        """置いてある物の設定（どの機械で動くか、つないだ物、今の版）。答えの metadata を返す。"""
+        o = self.call('GetKernel', {'userName': self.user, 'kernelSlug': slug})
+        return dict(o.get('metadata') or {}, _http=o.get('_http'), **({'error': o['error']} if o.get('error') else {}))
+
+    def delete(self, slug):
+        """置いた物を、版の記録ごと消す（用件の文を Kaggle に残さないため）。"""
+        return self.call('DeleteKernel', {'userName': self.user, 'kernelSlug': slug})
 
 
 def done(status):

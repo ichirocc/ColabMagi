@@ -1,6 +1,7 @@
-# 高精度で訳すモード: Kaggle への呼び方を、本物の Kaggle で確かめる。bigtr/kaggle_run.json を書き換えて push すると動く。
-# アプリと同じ呼び方（bigtr/kaggle_api.py）で、非公開のスクリプトを置き、終わるのを待ち、出力を受け取る。GPU は使わない。訳すのは作り物の例文だけ。
-# 公開のログには、段ごとの秒数・状態・HTTP の番号だけを出す。くわしい結果は bigtr/key.pub.pem で暗号化して artifact に載せる。
+# 高精度で訳すモード: Kaggle への呼び方と準備の段を、本物の Kaggle で確かめる。bigtr/kaggle_run.json を書き換えて push すると動く。
+# アプリと同じ呼び方（bigtr/kaggle_api.py）で、非公開のスクリプトを置き、終わるのを待ち、出力を受け取る。GPU は動かさない。訳すのは作り物の例文だけ。
+# steps の意味は bigtr/kaggle_run.py の先頭。エンジンをしまう段（engine）は CPU で 10 分前後かかる。
+# 公開のログには、段ごとの秒数・状態・HTTP の番号・数字だけを出す。くわしい結果は bigtr/key.pub.pem で暗号化して artifact に載せる。
 name: 大きなモデルの Kaggle の道の確かめ
 on:
   push:

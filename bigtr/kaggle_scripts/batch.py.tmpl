@@ -1,0 +1,77 @@
+# 高精度で訳す: まとめ訳（アプリが作った本文。訳して終わる。待ち受けなし。入口も開かない）
+# 用件は REQ_B64（UTF-8 の行を改行でつないで base64 にした物）。鍵はここに入れない。出力に会話の文は書かない（返事のファイルを除く）。
+import base64, json, os, signal, subprocess, sys, time
+T0 = time.time()
+REQ_B64 = "@@REQ_B64@@"
+ECHO, REF, MAX_MIN, JOB, ONLINE = @@ECHO@@, "@@REF@@", @@MAX_MIN@@, "@@JOB@@", @@ONLINE@@
+LOCAL = os.environ.get("MAGI_LOCAL_SRC")      # 机上の試験のときだけ: 手元の写しを使う（Kaggle では無い）
+OUT, SRC = os.environ.get("MAGI_OUT") or "/kaggle/working", LOCAL or "/tmp/magi_src"
+REQ, ENV = os.path.join(os.environ.get("MAGI_TMP") or "/tmp", "requests.jsonl"), os.path.join(os.environ.get("MAGI_TMP") or "/tmp", "magi_env")
+state = {"job": JOB, "t0": int(T0), "echo": ECHO, "ref": REF}
+
+
+def mark(stage, **more):                      # どこまで進んだかを出力に残す（途中で止まっても、どの段かが分かる）
+    state.update(stage=stage, at=round(time.time() - T0, 1), **more)
+    json.dump(state, open(OUT + "/job.json", "w"))
+
+
+mark("source")
+
+
+def source():                                # この保管庫の決めた版を取ってくる（切れたら 3 回まで）
+    for turn in range(0 if LOCAL else 3):
+        if subprocess.run("rm -rf /tmp/magi_src && git init -q /tmp/magi_src && cd /tmp/magi_src && git fetch -q --depth 1 https://github.com/ichirocc/ColabMagi %s && git checkout -q FETCH_HEAD" % REF, shell=True).returncode == 0:
+            return True
+        time.sleep(3)
+    return bool(LOCAL)
+
+
+if not source():
+    mark("failed", why="source")
+    raise SystemExit("source")
+open(REQ, "wb").write(base64.b64decode(REQ_B64))
+env = dict(os.environ, MAGI_MAX_MIN=str(MAX_MIN), MAGI_STORE=os.environ.get("MAGI_STORE") or "/kaggle/input/*/models/{id}", MAGI_T0=str(T0), MAGI_JOB=JOB, MAGI_HARD_EXIT="1")
+py, warm = sys.executable, None
+if ECHO:
+    env["MAGI_ECHO"] = "1"
+else:
+    # 重みを読む作業を、エンジンをつなぐ作業と同時に進める（別のプロセス）
+    warm = subprocess.Popen([sys.executable, SRC + "/bigtr/engine_offline.py", "warm", REQ, OUT + "/warm.json"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    env["MAGI_WARM"] = "0"
+    mark("engine")
+    sys.path.insert(0, SRC + "/bigtr")
+    import kaggle_env
+    r = kaggle_env.install(ENV, os.environ.get("MAGI_ENGINE_STORE") or "/kaggle/input/*/engine", online=ONLINE)
+    r["at"] = round(time.time() - T0, 1)
+    json.dump(r, open(OUT + "/engine.json", "w"))
+    if not r["ok"]:
+        warm.kill()
+        mark("failed", why="engine")
+        raise SystemExit("engine")
+    py = r["py"]
+mark("batch")
+log = open(OUT + "/batch_log.txt", "wb")      # エンジンの記録（要求の中身は記録されない設定）。思わぬ失敗の手がかり
+p = subprocess.Popen([py, SRC + "/bigtr/kaggle_batch.py", REQ, OUT + "/replies.jsonl"], env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+try:
+    why = None if p.wait(timeout=MAX_MIN * 60 + 180) == 0 else "batch"
+except subprocess.TimeoutExpired:
+    why = "time"
+for kill in (lambda: os.killpg(p.pid, signal.SIGKILL), lambda: warm.kill()):   # 残ったプロセスを止める（GPU の時間を使わせない）
+    try:
+        kill()
+    except Exception:
+        pass
+log.close()
+try:                                          # 記録は末尾だけ残す
+    tail = open(OUT + "/batch_log.txt", "rb").read()[-20000:]
+    open(OUT + "/batch_log.txt", "wb").write(tail)
+except Exception:
+    pass
+try:
+    print(open(OUT + "/times.json").read()[:2000])          # 数だけ（会話の文は出さない）
+except Exception:
+    why = why or "batch"
+if why:
+    mark("failed", why=why)
+else:
+    mark("done")

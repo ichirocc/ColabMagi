@@ -1,0 +1,22 @@
+# 高精度で訳す: GPU を使わない下見（しまったエンジンをつないだ状態で、始まる速さ・読む速さ・つなぐ時間を測る。モデルは使わない）
+import json, os, subprocess, sys, time
+T0 = time.time()
+MODE, REF, JOB = "@@MODE@@", "@@REF@@", "@@JOB@@"
+LOCAL = os.environ.get("MAGI_LOCAL_SRC")      # 机上の試験のときだけ: 手元の写しを使う（Kaggle では無い）
+OUT, SRC = os.environ.get("MAGI_OUT") or "/kaggle/working", LOCAL or "/tmp/magi_src"
+
+
+def source():                                # この保管庫の決めた版を取ってくる（切れたら 3 回まで）
+    for turn in range(0 if LOCAL else 3):
+        if subprocess.run("rm -rf /tmp/magi_src && git init -q /tmp/magi_src && cd /tmp/magi_src && git fetch -q --depth 1 https://github.com/ichirocc/ColabMagi %s && git checkout -q FETCH_HEAD" % REF, shell=True).returncode == 0:
+            return True
+        time.sleep(3)
+    return bool(LOCAL)
+
+
+if not source():
+    raise SystemExit("source")
+sys.path.insert(0, SRC + "/bigtr")
+import kaggle_dry
+r = kaggle_dry.main(OUT + "/dry.json", t0=T0, mode=MODE, job=JOB)
+print(json.dumps({"ok": bool(r.get("ok")), "mode": MODE}))

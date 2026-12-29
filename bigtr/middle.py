@@ -43,6 +43,8 @@ class Middle:
             return self.cache.pop(k)
         try:
             out = self.engine.translate_batch([(src, tgt, text, extra)])[0]
+            if not isinstance(out, str):
+                raise ValueError('no output')
         except Exception:
             self.fails += 1
             if self.fails >= 3 and self.hub.phase == 'ready':   # モデルのサーバーが続けて失敗: 使えますのままにしない
@@ -89,6 +91,8 @@ class Middle:
                 try:
                     own = [(s, t, x, {}) for s, t, x in self.hub.own]
                     for (s, t, x, _), out in zip(own, self.engine.translate_batch(own) if own else []):
+                        if not isinstance(out, str):
+                            raise ValueError('no output')
                         self.cache[(s, t, x)] = out
                 except Exception:
                     ok, err = False, 'selftest'
@@ -106,15 +110,45 @@ class Middle:
         if not reqs:
             return
         t0 = self.clock()
-        outs = self.engine.translate_batch([(q['src'], q['tgt'], q['text'], {}) for q in reqs])
+        items = [(q['src'], q['tgt'], q['text'], {}) for q in reqs]
+        try:
+            outs = list(self.engine.translate_batch(items))
+            if len(outs) != len(items):
+                raise ValueError('count')
+        except Exception:
+            # まとめて失敗したら 1 文ずつやり直す（1 文のせいで、ほかの文まで止めない）。だめな文は False
+            outs, miss = [], 0
+            for it in items:
+                if miss >= 2:                     # 2 文続けてだめなら、訳す係そのものが動いていない: 残りは試さない
+                    outs.append(False)
+                    continue
+                try:
+                    outs.append(self.engine.translate_batch([it])[0])
+                    miss = 0
+                except Exception:
+                    outs.append(False)
+                    miss += 1
         dt = self.clock() - t0
+        good = [q for q, o in zip(reqs, outs) if isinstance(o, str)]
         with self.lock:
-            hub.note_speed(sum(len(q['text']) for q in reqs), dt)
+            if good:
+                self.fails = 0
+                hub.note_speed(sum(len(q['text']) for q in good), dt)
+            elif any(o is False for o in outs):
+                self.fails += 1
             for q, out in zip(reqs, outs):
-                if q['key'] in hub.inflight:  # 途中で止められた・端末が去った文は捨てる
+                if q['key'] not in hub.inflight:  # 途中で止められた・端末が去った文は捨てる
+                    continue
+                if isinstance(out, str):
                     self.cache[(q['src'], q['tgt'], q['text'])] = out
                     hub.finish(q['key'], self.clock())
+                else:                             # None = 長すぎて入らない / False = 訳す係が失敗した
+                    hub.fail(q['key'], self.clock(), 'too_long' if out is None else 'internal')
             self.cache.clear()
+            if self.fails >= 3 and hub.phase == 'ready':     # 訳す係が続けて失敗: 使えますのままにしない。待っている文は断る
+                hub.phase, hub.error, hub.model = 'error', 'load', None
+                for k in list(hub.inflight):
+                    hub.fail(k, self.clock(), 'not_ready')
         self.wake.set()
 
     def close(self):

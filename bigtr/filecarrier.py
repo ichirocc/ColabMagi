@@ -28,6 +28,11 @@ def run(mid, lines, write, wait_s=3600.0, nap=0.01) -> dict:
             with mid.lock:
                 free = mid.hub.window - len(mid.hub.inflight) if mid.hub.phase == 'ready' else 0
                 busy = mid.hub.phase in ('download', 'load', 'selftest') or mid.hub.job
+                dead = mid.hub.phase in ('error', 'stopped') and not busy and not mid.hub.inflight
+            if dead and inflight and not got:           # もう進まない（モデルが使えなくなった、止まった）: 残りは訳せなかったと書いて先へ
+                for i in sorted(inflight):
+                    write(json.dumps({'v': 1, 'error': 'not_ready', 'id': i}))
+                inflight.clear()
             if (free >= room and not busy) or (not inflight and not busy):
                 return True
             if time.time() > t_end:

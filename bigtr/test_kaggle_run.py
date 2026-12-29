@@ -1,0 +1,131 @@
+"""本物の Kaggle での確かめ（kaggle_run.py）と、呼び方の手本（kaggle_api.py）の机上検証。python3 bigtr/test_kaggle_run.py
+手元に偽の Kaggle を立てる。偽の Kaggle は、置かれた本文を実際に走らせて、その出力を返す（アプリ → 置く → 動く → 受け取る、を端から端まで通す）。"""
+import io, json, os, subprocess, sys, tarfile, tempfile, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+TOP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, TOP + '/bigtr')
+import kaggle_api, kaggle_job, kaggle_run
+
+ROOT = tempfile.mkdtemp()
+K = {}            # slug -> {body, version, state, out}
+SEEN = {'signed_auth': set(), 'auth': set(), 'calls': []}
+
+
+def start(slug, body):
+    k = K.setdefault(slug, {'version': 0, 'state': '', 'out': os.path.join(ROOT, slug.replace('/', '_'))})
+    k['version'] += 1; k['body'] = body
+    if body.get('kernelExecutionType') == 'QUICK_SAVE':
+        return k                                               # 置くだけ: 動かさない
+    k['state'] = 'queued'
+    def go():
+        time.sleep(0.3); k['state'] = 'running'
+        os.makedirs(k['out'], exist_ok=True)
+        tmp = tempfile.mkdtemp()
+        r = subprocess.run([sys.executable, '-c', body['text']], capture_output=True, text=True, timeout=300,
+                           env=dict(os.environ, MAGI_LOCAL_SRC=TOP, MAGI_OUT=k['out'], MAGI_TMP=tmp))
+        k['state'] = 'complete' if r.returncode == 0 else 'error'; k['fail'] = r.stderr[-200:]
+    threading.Thread(target=go, daemon=True).start()
+    return k
+
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+
+    def out(self, code, obj=None, raw=None):
+        data = raw if raw is not None else json.dumps(obj).encode()
+        self.send_response(code); self.send_header('Content-Length', str(len(data))); self.end_headers(); self.wfile.write(data)
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers.get('Content-Length') or 0)) or b'{}')
+        SEEN['auth'].add(self.headers.get('Authorization'))
+        m = self.path.rsplit('/', 1)[1]; SEEN['calls'].append(m)
+        slug = body.get('slug') or '%s/%s' % (body.get('userName'), body.get('kernelSlug'))
+        if m == 'SaveKernel':
+            bad = [x for x in body.get('kernelDataSources') or [] if x not in K]
+            k = start(slug, body)
+            return self.out(200, {'ref': '/' + slug, 'url': 'x', 'versionNumber': k['version'], 'error': '', 'invalidKernelSources': bad})
+        if m == 'GetAcceleratorQuotaStatistics':
+            return self.out(200, {'quotaRefreshTime': '2027-01-02T00:00:00Z', 'gpuQuota': {'timeUsed': '10s', 'totalTimeAllowed': '108000s'}})
+        if slug not in K:
+            return self.out(404, {'code': 404, 'message': 'no such kernel'})
+        k = K[slug]
+        if m == 'GetKernelSessionStatus':
+            return self.out(200, {'status': k['state'], 'failureMessage': k.get('fail', '') if k['state'] == 'error' else ''})
+        if m == 'ListKernelSessionOutput':
+            fs = [os.path.relpath(os.path.join(d, f), k['out']) for d, _, ff in os.walk(k['out']) for f in ff]
+            return self.out(200, {'files': [{'url': '%s/signed/%s/%s?sig=1' % (BASE, slug.replace('/', '_'), f), 'fileName': f} for f in sorted(fs)]})
+        if m == 'GetKernel':
+            b = k['body']
+            return self.out(200, {'metadata': {'machineShape': b.get('machineShape', 'None'), 'enableGpu': bool(b.get('enableGpu')), 'isPrivate': b.get('isPrivate'),
+                                               'enableInternet': b.get('enableInternet'), 'kernelDataSources': b.get('kernelDataSources') or [], 'currentVersionNumber': k['version']}})
+        if m == 'DeleteKernel':
+            del K[slug]; return self.out(200, {})
+        self.out(404, {'code': 404, 'message': 'no'})
+
+    def do_GET(self):
+        if self.path.startswith('/signed/'):
+            SEEN['signed_auth'].add(self.headers.get('Authorization'))
+            return self.out(200, raw=open(os.path.join(ROOT, self.path[len('/signed/'):].split('?')[0]), 'rb').read())
+        self.out(404, {'code': 404, 'message': 'no'})
+
+
+srv = ThreadingHTTPServer(('127.0.0.1', 0), H); BASE = 'http://127.0.0.1:%d' % srv.server_port
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+Real = kaggle_api.Api
+kaggle_run.kaggle_api.Api = lambda user, **kw: Real(user, new=BASE + '/v1/kernels.KernelsApiService/', old=BASE + '/api/v1/kernels/', **kw)
+kaggle_run.WATCH.update(cpu=1.5, gpu=1.5, poll=0.3)
+os.environ.update(KAGGLE_USERNAME='someone', KAGGLE_API_TOKEN='KGAT_secret'); os.environ.pop('GITHUB_SHA', None)
+K['someone/' + kaggle_job.ENGINE] = {'version': 1, 'state': 'complete', 'out': ROOT, 'body': {}}       # しまったエンジンは、もうある物とする
+conf = ROOT + '/conf.json'; out = ROOT + '/out.bin'
+json.dump({'n': 1, 'big_n': 300, 'steps': ['echo-new', 'big', 'quota', 'save-cpu', 'save-gpu', 'delete-check', 'nai']}, open(conf, 'w'))
+buf = io.StringIO(); real_out = sys.stdout; sys.stdout = buf
+try:
+    rc = kaggle_run.main(conf, out)
+finally:
+    sys.stdout = real_out
+pub = {r['step']: r for r in map(json.loads, buf.getvalue().strip().split('\n'))}
+assert rc == 0 and pub['echo-new']['ok'] and pub['echo-new']['replies_ok'] and pub['echo-new']['job_ok'], pub['echo-new']
+assert [s for _, s in pub['echo-new']['seen']][-1] == 'complete' and 'job.json' in pub['echo-new']['names'] and 'start_after_push_s' in pub['echo-new']
+assert pub['big']['ok'] and pub['big']['text_kb'] > 30, pub['big']                                    # 300 文の用件も、同じ道で通る
+assert pub['quota']['ok'] and 'gpuQuota' in pub['quota']['keys']
+c = pub['save-cpu']
+assert c['ok'] and c['ran'] is False and c['output_changed'] is False and c['had_output'] is True and c['version'] == 3, c   # 置くだけ = 版は増えるが、動かない
+g = pub['save-gpu']
+assert g['ok'] and g['ran'] is False and g['meta']['machineShape'] == 'NvidiaTeslaT4' and g['meta']['enableGpu'] is True and g['meta_sources'] == 1 and g['invalid_sources'] == 0, g
+assert g['delete_http'] == 200 and 'someone/' + kaggle_run.GPU_SLUG not in K and pub['delete-check']['ok'] and 'someone/' + kaggle_run.SLUG not in K   # 試しの物は消してある
+assert pub['nai']['ok'] is False
+text = buf.getvalue()
+assert 'someone' not in text and 'KGAT' not in text and 'http://' not in text and '明日の朝' not in text and 'sig=' not in text   # 公開の記録に、利用者名・鍵・URL・文は出ない
+assert SEEN['auth'] == {'Bearer KGAT_secret'} and SEEN['signed_auth'] == {None}                        # 署名つきの URL には鍵を送らない
+assert open(out, 'rb').read()[:1] != b'{' and len(open(out, 'rb').read()) > 500                        # くわしい結果は暗号化した物だけ
+# 「置くだけ」が効かない相手だった場合: GPU 付きは置かない
+real_start = start
+def always_run(slug, body):
+    return real_start(slug, dict(body, kernelExecutionType=None))
+globals()['start'] = always_run
+api = Real('someone', token='KGAT_secret', new=BASE + '/v1/kernels.KernelsApiService/')
+r, _ = kaggle_run.echo(api, 'new', 'someone', kaggle_job.REF); assert r['ok']
+before = len([c for c in SEEN['calls'] if c == 'SaveKernel'])
+r, _ = kaggle_run.save_gpu(api, 'someone', kaggle_job.REF)
+assert r['ok'] is False and r['why'] == 'quick save not proven' and 'someone/' + kaggle_run.GPU_SLUG not in K, r
+assert len([c for c in SEEN['calls'] if c == 'SaveKernel']) == before + 1                               # CPU の 1 回だけで、GPU 付きは送っていない
+globals()['start'] = real_start
+# 手本の部品: 設定を読む、消す、無い物、つながらない
+api = Real('someone', token='t', new=BASE + '/v1/kernels.KernelsApiService/')
+assert api.get('nai').get('error') and api.delete('nai').get('error')
+p = api.push(kaggle_job.push_body('someone', kaggle_job.sample_lines(), echo=True, slug='x-1', no_run=True)); assert p['versionNumber'] == 1
+assert api.get('x-1')['currentVersionNumber'] == 1 and api.status('x-1')[0] == '' and not api.delete('x-1').get('error') and api.get('x-1').get('error')
+# エンジンをしまう・下見の段は、受け取った数字を公開用に絞る（中身は偽の答えで確かめる）
+def fake_run(api, body, want=(), poll_s=5, max_s=0):
+    job = [ln for ln in body['text'].split('\n') if 'JOB = ' in ln][0].split('"')[-2]
+    data = {'store.json': {'ok': True, 'gb': 9.87, 'files': 100443, 'seconds': 368, 'install_s': 321.2, 'job': job, 'tail': '/home/someone/x', 'big': [['nvidia', 4500]]},
+            'dry.json': {'ok': True, 'job': job, 't0': int(time.time()) + 7, 'install': {'ok': True, 'unpack_s': 30.1}}}
+    return {'ok': True, 'stage': 'done', 'seen': [[1.0, 'complete']], 'push_s': 1.0, 'push': {'_http': 200}, 't_pushed': int(time.time()), 'done_s': 9.0,
+            'names': ['engine/ENGINE_OK', 'engine/engine0.tar', 'store.json'], 'files': {w: json.dumps(data[w]).encode() for w in want}}
+kaggle_run.kaggle_api.run = fake_run
+r, priv = kaggle_run.engine(api, 'someone', kaggle_job.REF)
+assert r['ok'] and r['store']['gb'] == 9.87 and 'tail' not in r['store'] and r['store']['big'] == [['nvidia', 4500]], r
+r, priv = kaggle_run.dry(api, 'someone', kaggle_job.REF, 'install')
+assert r['ok'] and r['dry']['install']['unpack_s'] == 30.1 and 5 <= r['start_after_push_s'] <= 9, r
+srv.shutdown()
+print('kaggle_run: 27 件 OK')

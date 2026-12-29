@@ -292,6 +292,26 @@ class Hub:
                 self.push = None         # 下りの道が切れたら、取りに来る形へ戻る
         return res
 
+    def fail(self, id_, now, code='internal'):
+        """裏の訳す係が、その 1 文をどうしても訳せなかったときに呼ぶ（ほかの文は続ける。待たせたままにしない）。"""
+        if not isinstance(id_, tuple):
+            id_ = (self.client, id_)
+        q = self.inflight.pop(id_, None)
+        if q is None:
+            return None
+        self.queue -= 1
+        self.client = q.get('client', self.client)
+        self.cur = self.sess.setdefault(self.client, Sess())
+        self.cur.qn -= 1
+        res = self._err(code, id=q['id'], seq=q['seq'])
+        self.undelivered[q['seq']] = res
+        if self.push:
+            try:
+                self.push({'type': 'result', 'client': self.client, 'result': res})
+            except Exception:
+                self.push = None
+        return res
+
     def _model(self, mid):
         for m in self.models:
             if m['id'] == mid:

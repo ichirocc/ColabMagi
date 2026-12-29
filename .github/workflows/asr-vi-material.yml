@@ -36,3 +36,10 @@ jobs:
             sleep 60
           done
           echo "まだ動いています: $S"; exit 1
+      - name: 出力を確かめる（名前と大きさだけ。中身は表示しない）
+        run: |
+          kaggle kernels output "$KAGGLE_USERNAME/magi-asr-vi-material" -p /tmp/o > /dev/null
+          ( cd /tmp/o && find . -type f -printf '%s\t%p\n' | sort -k2 | head -40 )
+          F=$(find /tmp/o -name stamp.json | head -1); test -n "$F"
+          python -c "import json,sys; print('印:', str(json.load(open(sys.argv[1])))[:200])" "$F"
+          rm -rf /tmp/o

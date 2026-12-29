@@ -32,6 +32,8 @@ jobs:
       - name: 前の順番を取り消す（並んだときの材料のままなので）
         if: ${{ env.ACTION == 'requeue' }}
         run: |
+          kaggle kernels status "$KAGGLE_USERNAME/$OLD" 2>&1 | tee before.txt || true
+          if grep -q 'RUNNING' before.txt; then echo 'もう動いているので、止めずにそのままにします'; exit 1; fi
           python tools/tpu_ctl.py delete "$OLD"
           kaggle kernels status "$KAGGLE_USERNAME/$OLD" 2>&1 | tee old.txt || true
           if grep -Eq 'QUEUED|RUNNING' old.txt; then echo '取り消せていないので、並びません'; exit 1; fi

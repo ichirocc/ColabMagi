@@ -1,5 +1,5 @@
 {
- "n": 20,
+ "n": 21,
  "branch": "claude/project-thread-8bpmxw",
  "program": "tpu_compile.py",
  "machines": [
@@ -7,22 +7,21 @@
   ""
  ],
  "wait_min": 120,
- "max_hours": 1.2,
+ "max_hours": 1.5,
  "env": {
-  "TPU_SRC_SLUG": "",
-  "TPU_OUT_SLUG": "magi-tpu-compiled-vifix",
+  "TPU_SRC_SLUG": "magi-tpu-src-lorain",
+  "TPU_OUT_SLUG": "magi-tpu-compiled-lorain",
   "TPU_EXTRA": "",
-  "TPU_URLS": "https://github.com/ichirocc/ColabMagi/releases/download/gpu-encoder-speedtest-vi-1/encoder_vi_enc10_random.tflite",
-  "TPU_PATCHES": "url/encoder_vi_enc10_random.tflite=vi_ext:ext,vi_un:unshare,vi_f16:fp16,vi_f16x:fp16+ext,vi_unf16x:unshare+fp16+ext",
-  "TPU_CUTS": "",
-  "TPU_DROP_OUT": "",
-  "TPU_FLAGS": "{}",
-  "TPU_FLAGS_BY": "{\"url/\": {\"google_tensor_enable_large_model_support\": \"true\"}}",
-  "TPU_NEEDS": "{}",
-  "TPU_UNLESS": "{\"patch/vi_unf16x.tflite\": [\"url/encoder_vi_enc10_random.tflite\", \"patch/vi_ext.tflite\", \"patch/vi_un.tflite\", \"patch/vi_f16.tflite\", \"patch/vi_f16x.tflite\"], \"bisect\": [\"url/encoder_vi_enc10_random.tflite\", \"patch/vi_ext.tflite\", \"patch/vi_un.tflite\", \"patch/vi_f16.tflite\", \"patch/vi_f16x.tflite\", \"patch/vi_unf16x.tflite\"]}",
-  "TPU_BISECT": "url/encoder_vi_enc10_random.tflite=1706-2468",
-  "TPU_MODELS": "url/encoder_vi_enc10_random.tflite,patch/vi_ext.tflite,patch/vi_un.tflite,patch/vi_f16.tflite,patch/vi_f16x.tflite,patch/vi_unf16x.tflite"
+  "TPU_URLS": "",
+  "TPU_PATCHES": "tiny2/model_quantized.tflite=tiny2_same:same,tiny2_same_x:same+ext,tiny2_bmm_x:fcrt_bmm+ext,tiny2_bmm:fcrt_bmm,tiny2_adj_x:fcrt_adj+ext,tiny2_adj:fcrt_adj;w8/model_quantized.tflite=w8_bmm_x:fcrt_bmm+ext,w8_bmm:fcrt_bmm,w8_adj_x:fcrt_adj+ext,w8_adj:fcrt_adj",
+  "TPU_CUTS": "tiny2/model_quantized.tflite=l_fc_a:2-3@1,l_fc_b:4-5@1,l_chain:2-6@1,l_pfc_a:6-7@0,l_pfc_b:8-9@0,l_pchain:6-10@0;patch/tiny2_bmm.tflite=b_chain:2-13@1,b_pchain:6-17@0;patch/tiny2_adj.tflite=a_chain:2-11@1,a_pchain:6-15@0",
+  "TPU_DROP_OUT": "cut/,tiny2/,tiny2b/,patch/tiny2_",
+  "TPU_FLAGS_BY": "{\"cut/\": {}}",
+  "TPU_NEEDS": "{\"w8/model_quantized.tflite\": \"tiny2/model_quantized.tflite\", \"patch/w8_bmm_x.tflite\": \"patch/tiny2_bmm_x.tflite\", \"patch/w8_bmm.tflite\": \"patch/tiny2_bmm.tflite\", \"patch/w8_adj_x.tflite\": \"patch/tiny2_adj_x.tflite\", \"patch/w8_adj.tflite\": \"patch/tiny2_adj.tflite\"}",
+  "TPU_UNLESS": "{\"patch/w8_bmm_x.tflite\": [\"w8/model_quantized.tflite\"], \"patch/w8_bmm.tflite\": [\"w8/model_quantized.tflite\", \"patch/w8_bmm_x.tflite\"], \"patch/w8_adj_x.tflite\": [\"w8/model_quantized.tflite\", \"patch/w8_bmm_x.tflite\", \"patch/w8_bmm.tflite\"], \"patch/w8_adj.tflite\": [\"w8/model_quantized.tflite\", \"patch/w8_bmm_x.tflite\", \"patch/w8_bmm.tflite\", \"patch/w8_adj_x.tflite\"]}",
+  "TPU_BISECT": "",
+  "TPU_MODELS": "cut/l_fc_a.tflite,cut/l_fc_b.tflite,cut/l_chain.tflite,cut/l_pfc_a.tflite,cut/l_pfc_b.tflite,cut/l_pchain.tflite,cut/b_chain.tflite,cut/b_pchain.tflite,cut/a_chain.tflite,cut/a_pchain.tflite,tiny2/model_quantized.tflite,tiny2b/model_quantized.tflite,patch/tiny2_same.tflite,patch/tiny2_same_x.tflite,patch/tiny2_bmm_x.tflite,patch/tiny2_bmm.tflite,patch/tiny2_adj_x.tflite,patch/tiny2_adj.tflite,w8/model_quantized.tflite,patch/w8_bmm_x.tflite,patch/w8_bmm.tflite,patch/w8_adj_x.tflite,patch/w8_adj.tflite"
  },
  "key": "MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAnDUQ8GXzIGmsYD5liITWZ5BT5fPZf70CRYWBXlooSppRC172J7uCzBc_wd1tc2Owds-gBrOO_l4YlEoJlTO7ReXqjXEgY7JRLadQHoqiAxUP-yuFutb6BoahpZ_QC0tb4ustgyW6WIL36eA9Yf0czhrIKVdgY95ypnC_3ZIi9RWyhQX7Sc0Zrmbr7nudUpjmILylqGCC_BK_KlQIG9WQ_-9woxZHFBfoJCaNApAS1C04b52gyIZ_nbbdi_eBLQ5At6a4CG41UVN5G6Tw5Y721-0sLbGgYvAKHzDzWsy2GHs1lv5OmVCdVyIn2rHzzLpdWRS1xBIt17PdEI8GqVEjPmiDASvs-Zi-gDD6Xs4d7eNXKFyI80DxkSATHJJul3BcIt6hsKPIaq3yPAqoXoOgqjheDojgOX2JpKxx7Wok-bhA-McWh2LQ6k54LQtwHi07Kh7rzyTRNiJ902y5aukshtEdyqWpmZoRqDf6sMqg3ncCLyzWRzqzDv0IZg4POqPOrT9OaBl60twPKJd2hQ9lqynyUsnDWFBdsUZIac0Cu8WWHoiEuptIyAaDIqkA32HGFkJcf8SqBKAbcKI0ugJm8890rRJiTtL3eaZWcCKPwHrrjRk-4FS2UlO8IBUrOoiDGReXpAsndt7lPdRIW9PAZCiLqtC3HVNTCkYPOjg_ziMCAwEAAQ",
- "note": "G5 コンパイル 20 回目: ベトナム語の聞き取り encoder（重みは乱数）。部品はすべて通り、丸ごとだけ落ちる。ファイルの形を変えた 5 通り（大きいモデル用の設定、定数をファイルの外に置く、共有している定数を分ける、重みを 16 ビットで持つ、その組み合わせ）を試し、どれも通らなければ、落ちる最小の範囲を自動で絞り込む"
+ "note": "G5 コンパイル 21 回目（19 回目の出し直し）: PLaMo（元のモデル）に LoRA を「実行時の入力」として渡す形。重みが実行時に来る全結合を単独で試し、同じ計算の batch matmul に書き換えた 2 通り（定数をファイルの中に置く形と外に置く形）と並べる。2 層版で通った形だけを 16 層版でもコンパイルする"
 }

@@ -55,8 +55,28 @@ def user() -> str:
 
 def fetch_models(dst: str) -> None:
     """非公開のデータセットから、分けて置いた model を元に戻して sha256 を確かめる。"""
-    sh('kaggle', 'datasets', 'download', f'{user()}/{SRC_SLUG}', '-p', dst, '--unzip', '-o', '-q', timeout=3600)
     import zipfile
+    try:
+        sh('kaggle', 'datasets', 'download', f'{user()}/{SRC_SLUG}', '-p', dst, '--unzip', '-o', '-q', timeout=3600)
+    except RuntimeError as e:   # a fresh big dataset answers 404 for the whole set for a long time; its files come one by one at once
+        log('まとめては取れない（', str(e)[-60:].replace('\n', ' '), '）。1 件ずつ取る')
+        listed = sh('kaggle', 'datasets', 'files', f'{user()}/{SRC_SLUG}', '--page-size', '200', '--csv', timeout=600)
+        one = f'{dst}/.one'
+        for name in [l.split(',')[0] for l in listed.splitlines()[1:] if l.strip()]:
+            shutil.rmtree(one, ignore_errors=True)   # each file through a place of its own: the tool keeps or drops the folder, and zips big files
+            os.makedirs(one)
+            sh('kaggle', 'datasets', 'download', f'{user()}/{SRC_SLUG}', '-f', name, '-p', one, '-o', '-q', timeout=3600)
+            got = [p for p in glob.glob(f'{one}/**/*', recursive=True) if os.path.isfile(p)]
+            if len(got) == 1 and got[0].endswith('.zip') and not name.endswith('.zip'):
+                with zipfile.ZipFile(got[0]) as zf:
+                    zf.extractall(one)
+                os.remove(got[0])
+                got = [p for p in glob.glob(f'{one}/**/*', recursive=True) if os.path.isfile(p)]
+            if len(got) != 1:
+                raise RuntimeError(f'{name}: {len(got)} files arrived')
+            os.makedirs(os.path.dirname(f'{dst}/{name}'), exist_ok=True)
+            shutil.move(got[0], f'{dst}/{name}')
+        shutil.rmtree(one, ignore_errors=True)
     for z in glob.glob(f'{dst}/*.zip'):   # --dir-mode zip: w8/ and tiny2/ arrive as w8.zip and tiny2.zip
         with zipfile.ZipFile(z) as zf:
             zf.extractall(z[:-4] if not any(n.startswith(os.path.basename(z[:-4]) + '/') for n in zf.namelist()) else dst)

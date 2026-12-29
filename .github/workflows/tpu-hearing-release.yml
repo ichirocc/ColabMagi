@@ -61,7 +61,7 @@ jobs:
               subprocess.run(['curl', '-fsSL', '-o', f"{R}/{f['name']}", JA + f['name']], check=True)
               assert meta(f"{R}/{f['name']}") == f, f['name']
           # Nepali: the compiled shape under a name of its own (the source file's name is a general one)
-          c = [p for p in glob.glob('/tmp/c/**/encoder_speedtest_random_Google_Tensor_G5.tflite', recursive=True)][0]
+          c = [p for p in glob.glob('/tmp/c/**/encoder_speedtest_random_Google_Tensor_G5.tflite', recursive=True) if os.path.isfile(p)][0]
           dst = f'{R}/encoder_ne_enc10_random_Google_Tensor_G5.tflite'; shutil.copy(c, dst)
           def signatures(orig):
               it = Interpreter(model_path=orig)
@@ -75,7 +75,7 @@ jobs:
           models = [ja, {'name': 'encoder_ne_enc10_random', 'tpu': meta(dst), 'signatures': signatures('/tmp/ne_orig.tflite')}]
           vi = os.environ.get('VI', '')
           if vi:   # Vietnamese: the compiled rewrite (same values as the public original, whose signature it keeps)
-              c = glob.glob(f'/tmp/c/**/{os.path.basename(vi)}_Google_Tensor_G5.tflite', recursive=True)[0]
+              c = [p for p in glob.glob(f'/tmp/c/**/{os.path.basename(vi)}_Google_Tensor_G5.tflite', recursive=True) if os.path.isfile(p)][0]
               dst = f'{R}/encoder_vi_enc10_random_Google_Tensor_G5.tflite'; shutil.copy(c, dst)
               models.append({'name': 'encoder_vi_enc10_random', 'tpu': meta(dst), 'signatures': signatures('/tmp/vi_orig.tflite')})
           for x in models[1:]: print(json.dumps(x))

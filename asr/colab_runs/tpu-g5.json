@@ -1,5 +1,5 @@
 {
- "n": 22,
+ "n": 23,
  "branch": "claude/project-thread-8bpmxw",
  "program": "tpu_compile.py",
  "machines": [
@@ -7,21 +7,22 @@
   ""
  ],
  "wait_min": 120,
- "max_hours": 1.5,
+ "max_hours": 1.0,
  "env": {
-  "TPU_SRC_SLUG": "magi-tpu-src-lorain",
-  "TPU_OUT_SLUG": "magi-tpu-compiled-lorain",
+  "TPU_SRC_SLUG": "",
+  "TPU_OUT_SLUG": "magi-tpu-compiled-vifilt",
   "TPU_EXTRA": "",
-  "TPU_URLS": "",
-  "TPU_PATCHES": "tiny2/model_quantized.tflite=tiny2_same:same,tiny2_same_x:same+ext,tiny2_bmm_x:fcrt_bmm+ext,tiny2_bmm:fcrt_bmm,tiny2_adj_x:fcrt_adj+ext,tiny2_adj:fcrt_adj;w8/model_quantized.tflite=w8_bmm_x:fcrt_bmm+ext,w8_bmm:fcrt_bmm,w8_adj_x:fcrt_adj+ext,w8_adj:fcrt_adj",
-  "TPU_CUTS": "tiny2/model_quantized.tflite=l_fc_a:2-3@1,l_fc_b:4-5@1,l_chain:2-6@1,l_pfc_a:6-7@0,l_pfc_b:8-9@0,l_pchain:6-10@0;patch/tiny2_bmm.tflite=b_chain:2-13@1,b_pchain:6-17@0;patch/tiny2_adj.tflite=a_chain:2-11@1,a_pchain:6-15@0",
-  "TPU_DROP_OUT": "cut/,tiny2/,tiny2b/,patch/tiny2_",
-  "TPU_FLAGS_BY": "{\"cut/\": {}}",
-  "TPU_NEEDS": "{\"w8/model_quantized.tflite\": \"tiny2/model_quantized.tflite\", \"patch/w8_bmm_x.tflite\": \"patch/tiny2_bmm_x.tflite\", \"patch/w8_bmm.tflite\": \"patch/tiny2_bmm.tflite\", \"patch/w8_adj_x.tflite\": \"patch/tiny2_adj_x.tflite\", \"patch/w8_adj.tflite\": \"patch/tiny2_adj.tflite\"}",
-  "TPU_UNLESS": "{\"patch/w8_bmm_x.tflite\": [\"w8/model_quantized.tflite\"], \"patch/w8_bmm.tflite\": [\"w8/model_quantized.tflite\", \"patch/w8_bmm_x.tflite\"], \"patch/w8_adj_x.tflite\": [\"w8/model_quantized.tflite\", \"patch/w8_bmm_x.tflite\", \"patch/w8_bmm.tflite\"], \"patch/w8_adj.tflite\": [\"w8/model_quantized.tflite\", \"patch/w8_bmm_x.tflite\", \"patch/w8_bmm.tflite\", \"patch/w8_adj_x.tflite\"]}",
+  "TPU_URLS": "https://github.com/ichirocc/ColabMagi/releases/download/gpu-encoder-speedtest-vi-1/encoder_vi_enc10_random.tflite",
+  "TPU_PATCHES": "url/encoder_vi_enc10_random.tflite=o_nopadc:same,o_catpad:same,o_nobyp:same,o_noup:same,f_noslice:repeat_fc,f_nobyp:repeat_fc,f_nopadc:repeat_fc,f_padsl:repeat_fc",
+  "TPU_CUTS": "url/encoder_vi_enc10_random.tflite=k_f:650-680",
+  "TPU_DROP_OUT": "cut/,patch/f_,patch/o_nobyp,patch/o_noup",
+  "TPU_FLAGS": "{}",
+  "TPU_FLAGS_BY": "{\"cut/k_f.tflite\": {\"google_tensor_op_filters_proto\": \"filter_behavior: MATCHES_NOT_RUN_ON_TPU filters { op_name_pattern: \\\"^.*Encoder_[1245]/zipformer[.]SimpleUpsample_upsample;1$\\\" } filters { op_name_pattern: \\\"^.*Encoder_3/zipformer[.]SimpleUpsample_upsample;2$\\\" }\"}, \"url/encoder_vi_enc10_random.tflite\": {\"google_tensor_op_filters_proto\": \"filter_behavior: MATCHES_NOT_RUN_ON_TPU filters { op_name_pattern: \\\"^.*Encoder_[1245]/zipformer[.]SimpleUpsample_upsample;1$\\\" } filters { op_name_pattern: \\\"^.*Encoder_3/zipformer[.]SimpleUpsample_upsample;2$\\\" }\"}, \"patch/o_nopadc.tflite\": {\"google_tensor_op_filters_proto\": \"filter_behavior: MATCHES_NOT_RUN_ON_TPU filters { op_name_pattern: \\\"^.*zipformer[.]Zipformer2_enc;[234]$\\\" }\"}, \"patch/o_catpad.tflite\": {\"google_tensor_op_filters_proto\": \"filter_behavior: MATCHES_NOT_RUN_ON_TPU filters { op_name_pattern: \\\"^.*Encoder_[1245]/zipformer[.]SimpleUpsample_upsample;1$\\\" } filters { op_name_pattern: \\\"^.*Encoder_3/zipformer[.]SimpleUpsample_upsample;2$\\\" } filters { op_name_pattern: \\\"^.*zipformer[.]Zipformer2_enc;[234]$\\\" }\"}, \"patch/o_nobyp.tflite\": {\"google_tensor_op_filters_proto\": \"filter_behavior: MATCHES_NOT_RUN_ON_TPU filters { op_name_pattern: \\\"^.*zipformer[.]BypassModule_out_combiner.*$\\\" }\"}, \"patch/o_noup.tflite\": {\"google_tensor_op_filters_proto\": \"filter_behavior: MATCHES_NOT_RUN_ON_TPU filters { op_name_pattern: \\\"^.*SimpleUpsample_upsample.*$\\\" }\"}, \"patch/f_noslice.tflite\": {\"google_tensor_op_filters_proto\": \"filter_behavior: MATCHES_NOT_RUN_ON_TPU filters { op_name_pattern: \\\"^.*zipformer[.]Zipformer2_enc;[56]$\\\" }\"}, \"patch/f_nobyp.tflite\": {\"google_tensor_op_filters_proto\": \"filter_behavior: MATCHES_NOT_RUN_ON_TPU filters { op_name_pattern: \\\"^.*zipformer[.]BypassModule_out_combiner.*$\\\" }\"}, \"patch/f_nopadc.tflite\": {\"google_tensor_op_filters_proto\": \"filter_behavior: MATCHES_NOT_RUN_ON_TPU filters { op_name_pattern: \\\"^.*zipformer[.]Zipformer2_enc;[234]$\\\" }\"}, \"patch/f_padsl.tflite\": {\"google_tensor_op_filters_proto\": \"filter_behavior: MATCHES_NOT_RUN_ON_TPU filters { op_name_pattern: \\\"^.*zipformer[.]Zipformer2_enc;[234]$\\\" } filters { op_name_pattern: \\\"^.*zipformer[.]Zipformer2_enc;[56]$\\\" }\"}}",
+  "TPU_NEEDS": "{}",
+  "TPU_UNLESS": "{}",
   "TPU_BISECT": "",
-  "TPU_MODELS": "cut/l_fc_a.tflite,cut/l_fc_b.tflite,cut/l_chain.tflite,cut/l_pfc_a.tflite,cut/l_pfc_b.tflite,cut/l_pchain.tflite,cut/b_chain.tflite,cut/b_pchain.tflite,cut/a_chain.tflite,cut/a_pchain.tflite,tiny2/model_quantized.tflite,tiny2b/model_quantized.tflite,patch/tiny2_same.tflite,patch/tiny2_same_x.tflite,patch/tiny2_bmm_x.tflite,patch/tiny2_bmm.tflite,patch/tiny2_adj_x.tflite,patch/tiny2_adj.tflite,w8/model_quantized.tflite,patch/w8_bmm_x.tflite,patch/w8_bmm.tflite,patch/w8_adj_x.tflite,patch/w8_adj.tflite"
+  "TPU_MODELS": "cut/k_f.tflite,url/encoder_vi_enc10_random.tflite,patch/o_nopadc.tflite,patch/o_catpad.tflite,patch/o_nobyp.tflite,patch/o_noup.tflite,patch/f_noslice.tflite,patch/f_nobyp.tflite,patch/f_nopadc.tflite,patch/f_padsl.tflite"
  },
  "key": "MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAnDUQ8GXzIGmsYD5liITWZ5BT5fPZf70CRYWBXlooSppRC172J7uCzBc_wd1tc2Owds-gBrOO_l4YlEoJlTO7ReXqjXEgY7JRLadQHoqiAxUP-yuFutb6BoahpZ_QC0tb4ustgyW6WIL36eA9Yf0czhrIKVdgY95ypnC_3ZIi9RWyhQX7Sc0Zrmbr7nudUpjmILylqGCC_BK_KlQIG9WQ_-9woxZHFBfoJCaNApAS1C04b52gyIZ_nbbdi_eBLQ5At6a4CG41UVN5G6Tw5Y721-0sLbGgYvAKHzDzWsy2GHs1lv5OmVCdVyIn2rHzzLpdWRS1xBIt17PdEI8GqVEjPmiDASvs-Zi-gDD6Xs4d7eNXKFyI80DxkSATHJJul3BcIt6hsKPIaq3yPAqoXoOgqjheDojgOX2JpKxx7Wok-bhA-McWh2LQ6k54LQtwHi07Kh7rzyTRNiJ902y5aukshtEdyqWpmZoRqDf6sMqg3ncCLyzWRzqzDv0IZg4POqPOrT9OaBl60twPKJd2hQ9lqynyUsnDWFBdsUZIac0Cu8WWHoiEuptIyAaDIqkA32HGFkJcf8SqBKAbcKI0ugJm8890rRJiTtL3eaZWcCKPwHrrjRk-4FS2UlO8IBUrOoiDGReXpAsndt7lPdRIW9PAZCiLqtC3HVNTCkYPOjg_ziMCAwEAAQ",
- "note": "G5 コンパイル 22 回目（19 回目の出し直し）: PLaMo（元のモデル）に LoRA を「実行時の入力」として渡す形。重みが実行時に来る全結合を単独で試し、同じ計算の batch matmul に書き換えた 2 通り（定数をファイルの中に置く形と外に置く形）と並べる。2 層版で通った形だけを 16 層版でもコンパイルする"
+ "note": "G5 コンパイル（tpu-g5 の 23 回目、tpu-g5b と並行）: ベトナム語の聞き取り encoder（重みは乱数）を、コンパイラの「指定した演算を TPU から外す」指定で試す。元のファイルで、くり返しの連結 5 個だけ外す / チャンネルを広げる連結 3 個だけ外す / 両方 / 合流の 15 個 / くり返しの 15 個。くり返しを書き換えたファイルで、狭める切り出し 2 個 / 合流 15 個 / 広げる連結 3 個 / 連結と切り出し。どの演算を外すと通るかで原因の場所が分かり、通った形はそのまま「数個だけ CPU に残す」代わりの形として使える。先頭の小片は指定の書き方の確認用"
 }

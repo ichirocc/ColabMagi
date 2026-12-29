@@ -1,8 +1,8 @@
 {
- "n": 14,
+ "n": 15,
  "action": "run",
  "only": [
-  "engine-target"
+  "engine-pack"
  ],
  "jobs": [
   {
@@ -138,6 +138,14 @@
    "cmd": "python -c \"import subprocess,sys,time,os,json,shutil; t=time.time(); r=subprocess.run([sys.executable,'-m','pip','install','-q','--target','/tmp/a/site','vllm','numba','huggingface_hub'],capture_output=True,text=True); t1=time.time()-t; os.rename('/tmp/a','/tmp/b'); n=sum(len(f) for _,_,f in os.walk('/tmp/b')); t=time.time(); v=subprocess.run([sys.executable,'-c','import vllm,torch,sys;print(vllm.__version__,torch.__version__,torch.__file__)'],capture_output=True,text=True,env=dict(os.environ,PYTHONPATH='/tmp/b/site')); open(os.environ['OUT']+'/check.txt','w').write(json.dumps([r.returncode,r.stderr[-500:],int(t1),n,round(time.time()-t,1),v.stdout[-300:],v.stderr[-500:]]))\"",
    "key": "bigtr.pub.pem",
    "max_min": 45
+  },
+  {
+   "name": "engine-pack",
+   "kind": "cmd",
+   "sha": "ff1a27da416d5436f8f807221bc75716a0b60a48",
+   "cmd": "cd bigtr && python kaggle_measure.py",
+   "key": "bigtr.pub.pem",
+   "max_min": 50
   }
  ]
 }

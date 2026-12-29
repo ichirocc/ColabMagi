@@ -16,7 +16,7 @@ permissions:
 
 concurrency:
   group: asr-same-sound
-  cancel-in-progress: true
+  cancel-in-progress: false      # 走っている途中の評価の雑音づくりを捨てない
 
 jobs:
   # 評価の雑音（asr-ja-terms.yml と同じ手順）。非商用の条件つきなので、次のジョブへ渡すだけで配らない

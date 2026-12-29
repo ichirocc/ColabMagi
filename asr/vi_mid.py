@@ -4,7 +4,7 @@
   python -m asr.vi_mid --model v3=DIR --model v4=DIR --work W
 
 声: FLEURS vi dev（CC BY 4.0）を 3 本ずつ、0.2 秒の間でつないだもの（音の大きさをそろえ、前後の静かな所を切る）。
-w = 全体を一度に聞く、a = CAP 秒ごとに切る、c = 途中で聞き、すき間（GAP 秒以上）で切って先に聞いた文字をそのまま使う、b = c の切れ目で聞き直す。
+w = 全体を一度に聞く（encoder が受けない長さのものは除く）、a = CAP 秒ごとに切る、c = 途中で聞き、すき間（GAP 秒以上）で切って先に聞いた文字をそのまま使う、b = c の切れ目で聞き直す。
 誤りは語の誤り率（vi_text.errors）。待ち = 区切りの最初の言葉が聞き取りに回るまでの秒数（mid.py の waitN と同じ数え方）。
 """
 from __future__ import annotations
@@ -48,11 +48,14 @@ def run(h: vi_short.Hear, data: list, gap: float) -> dict:
 
     txt = lambda toks: ''.join(k for k, _ in toks)  # noqa: E731
     tot = {k: [0, 0] for k in 'wabc'}
-    wait_a, wait_n, cuts, caps = [], [], 0, 0
+    wait_a, wait_n, cuts, caps, too_long = [], [], 0, 0, 0
     add = lambda k, hyp, ref: [tot[k].__setitem__(i, tot[k][i] + v) for i, v in enumerate(err(ref, hyp))]  # noqa: E731
     for x, ref in data:
         d = len(x) / SR
-        add('w', txt(hear(x)), ref)
+        try:                                   # 長すぎると書き出した encoder が受けない（約 50 秒で落ちた）。そのときは w に数えない
+            add('w', txt(hear(x)), ref)
+        except RuntimeError:
+            too_long += 1
         out, s = [], 0.0
         while s < d:
             t = min(d, s + CAP)
@@ -83,7 +86,7 @@ def run(h: vi_short.Hear, data: list, gap: float) -> dict:
                 t += STEP
         add('b', ' '.join(ob), ref)
         add('c', ' '.join(oc), ref)
-    return {'gap': gap, 'wer': {k: round(100 * v[0] / max(1, v[1]), 2) for k, v in tot.items()}, 'words': tot['w'][1], 'gap_cuts': cuts, 'cap_cuts': caps,
+    return {'gap': gap, 'wer': {k: round(100 * v[0] / max(1, v[1]), 2) for k, v in tot.items()}, 'words': tot['w'][1], 'w_too_long': too_long, 'gap_cuts': cuts, 'cap_cuts': caps,
             'wait_first_word_A': round(st.median(wait_a), 1), 'wait_first_word_N': round(st.median(wait_n), 1), 'p90N': round(sorted(wait_n)[int(len(wait_n) * .9)], 1)}
 
 

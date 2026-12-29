@@ -1,9 +1,9 @@
 {
  "key": "MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAvpW56lqIiaf7SorFvZzMTKCGIPvySD2DCz2Emo2gPEN2NLPNP0NE0_JTsHZUrnZDyCl3A-Nf2utTogcp_i-8zVT49RMI2qkbFO9H1cuXtIbaByB_UI8lq-mhRXya3fjAmnEpDYJOuqKNu4KQSvSiey-0MLnYf89gc1uKORCPh_vzPIYpviOeW_KouwIOrlMaN0Wcp1Bmy-lvlREDbMtGRfXVCzW8j52i1MNjcUI6y0SwODiF025_w78AC-IlHskNDf_oEC8yOyxzhet7VrC0SusgRmdOiuYCTyxQvl7UzNLirKpLnoWRR69hPxfyZz7Xnq32PRB95UurBJWZnku_DKVh_cqCwNZxn0nzqN5qSBD2PIeOHsM_k8LDwR5LOZX5vt6t5FZGGAGtG7aprJxkaf1zojGVZDDYDi3orvn00aH0X-OQCRiUkMM1oVoAFlb5ORkO8T-dJ1A30rDSS3QjrgXx33CjYXkGZnfTFxGPtq5okZHCvvpbx35ID4-Hi_Z5AgMBAAE",
- "app": "f943f57923dc8d7c06cf5b8cd17bd38cdf228fb1",
+ "app": "952d24ccf9ed85dfe3867366a1f0a4c0e277ed65",
  "conds": [
   "q4km-lora-appform",
-  "q4km-try_nw_1-appform"
+  "q4km-try_ng_1-appform"
  ],
  "jobs": 4,
  "par": 4,
@@ -11,7 +11,7 @@
  "ids": "tools/choose_A_ids.txt",
  "sha": {
   "lora": "54f860317277059b",
-  "try_nw_1": "c1f0cb6740016b7e"
+  "try_ng_1": "77fc7d83e2aa49c1"
  },
  "sizes": {
   "flores": 0,
@@ -29,5 +29,5 @@
   "ask": 0,
   "newq": 100000
  },
- "run": "nw-1-appform-chooseA-1"
+ "run": "ng-1-appform-chooseA-1"
 }

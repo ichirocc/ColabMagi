@@ -27,4 +27,8 @@ jobs:
           pip install -q numpy soundfile onnxruntime pytest
           python -m pytest -q tests/test_asr_ja_other_lang.py
           python -m asr.ja_other_lang --langs vi_vn ne_np ja_jp --count 200 > out.log 2>&1 || { tail -5 out.log; exit 1; }
-          grep RESULT out.log
+          grep RESULT out.log | tee result.txt
+      - uses: ./.github/actions/keep
+        with:
+          name: result
+          path: result.txt

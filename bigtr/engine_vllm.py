@@ -75,6 +75,8 @@ def flag(key, value) -> list:
 
 
 STAMP = re.compile(r'\b\d\d-\d\d (\d\d):(\d\d):(\d\d)\b')   # vLLM の記録の時刻（月-日 時:分:秒）
+TOOK = re.compile(r'\b(took|takes|finished in|Using .* backend|cudagraph|CUDA graph|Compiling|from the cache)\b', re.I)   # 時間と、選ばれた形が分かる行
+ENV_WORDS = ('ModuleNotFoundError: ', 'ImportError: ')   # 道具の置き場の部品が食い違って起きなかったときの印
 
 
 def make_env(work: str, spec='vllm==0.36.0', budget_s=900, run=subprocess.run, which=None) -> dict:
@@ -165,6 +167,7 @@ class VllmEngine:
                '--host', '127.0.0.1', '--port', str(self.port), '--max-model-len', '1024',
                '--max-num-seqs', '8', '--seed', '0']   # GPU の割合は指定しない（0.36 の既定に任せる）。8 = 仲立ちが 1 度に送る数
         #    # 要求の中身は既定で記録されない（0.36 で確認。--enable-log-requests を付けない）
+        extra.update(getattr(self, 'opts', None) or {})   # 係に付けた起動の設定（下ごしらえの軽い形など）。モデルごとの設定より後に効く
         if getattr(self, 'gpus', 1) > 1 and 'tensor_parallel_size' not in extra:
             extra['tensor_parallel_size'] = self.gpus   # GPU が 2 枚以上なら、またがって載せる
         if extra.pop('trust_remote_code', False):
@@ -173,7 +176,8 @@ class VllmEngine:
             cmd += flag(k, v)
         log = open(f'{self.work}/vllm.log', 'ab')   # 起動の記録だけ（要求の中身は出さない設定）
         return subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT,
-                                env=dict(os.environ, VLLM_NO_USAGE_STATS='1', DO_NOT_TRACK='1'))   # 使い方の統計を外へ送らない
+                                env=dict(os.environ, VLLM_NO_USAGE_STATS='1', DO_NOT_TRACK='1',   # 使い方の統計を外へ送らない
+                                         **(getattr(self, 'env', None) or {})))
 
     def unload(self) -> None:
         if self.proc is not None:
@@ -250,6 +254,26 @@ class VllmEngine:
             out.append(rows[-1])
         return out[:keep]
 
+    def took(self, keep=30) -> list:
+        """この回の起動の記録から、vLLM が自分で書く「何秒かかった」の行だけを [起動を頼んでからの秒, 行の先頭] で返す
+        （重みの読み込み、compile、グラフの取り込み、初期化の合計など。起動の記録に会話の文は出ない）。"""
+        try:
+            with open(f'{self.work}/vllm.log', 'rb') as f:
+                f.seek(getattr(self, 'log_from', 0))
+                lines = f.read().decode('utf-8', 'replace').splitlines()
+        except OSError:
+            return []
+        lt = time.localtime(getattr(self, 'load_at', 0))
+        base = lt.tm_hour * 3600 + lt.tm_min * 60 + lt.tm_sec
+        out = []
+        for ln in lines:
+            m = STAMP.search(ln)
+            if m and TOOK.search(ln) and ln.isascii():
+                at = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+                text = re.sub(r'^\s*\[[^\]]*\]\s*', '', ln[m.end():].strip())
+                out.append([(at - base) % 86400, text[:140]])
+        return out[:keep]
+
     def diag(self, n=1500) -> dict:
         """思わぬ失敗の手がかり: 起動と取り込みの記録の末尾（要求の中身は記録されない設定）と、置き場の空き。"""
         out = {}
@@ -295,5 +319,81 @@ class VllmEngine:
             body['chat_template_kwargs'] = {'enable_thinking': False}
         return clean(tgt, self._post('/v1/chat/completions', body)['choices'][0]['message']['content'] or '')
 
+    overlap = True          # 仲立ちへの知らせ: 別プロセスのサーバーなので、文を重ねて頼める（前の文の訳が終わるのを待たせなくてよい）
+
     def translate_batch(self, items: list) -> list:
         return list(self.pool.map(self._one, items))   # 同時に送る: vLLM が中でまとめて計算する
+
+
+class ColabEngine(VllmEngine):
+    """Colab のノートブックで使う係: 訳す道具（vLLM）を自分で入れる。
+    fast = False（いまの標準）: 準備を頼まれてから、機械の Python へ pip で入れ、そのあとモデルを落とす。
+    fast = True: warm() で、別の置き場（work/venv）へ裏で入れ始める（▶ の直後、モデルが決まる前から呼べる。モデルは落とさない）。
+        download() は、入れている間にモデルを落とす。別の置き場へ入れられなかったら、機械の Python へ入れる（元の入れ方）。
+        load() は、別の置き場の道具が部品の食い違いで起きなかったときだけ、機械の Python へ入れ直して 1 回やり直す。
+    how = 道具がどこから動いたか（venv / system / given。記録用）。"""
+
+    def __init__(self, specs: dict, work='/content/bigtr', spec=None, fast=None, env=None, pip=None, has=None, **kw):
+        super().__init__(specs, work=work, **kw)
+        self.spec = spec or os.environ.get('MAGI_VLLM', 'vllm==0.36.0')
+        self.fast = (os.environ.get('MAGI_FAST') == '1') if fast is None else fast
+        self._make_env, self._pip, self._has = env or make_env, pip or self._pip_system, has or self._has_vllm
+        self._box, self._env_t, self.how = {}, None, None
+
+    def _has_vllm(self) -> bool:
+        import importlib.util                       # 読み込まずに確かめる（読み込むと数十秒かかり、受け口のプロセスが重くなる）
+        return importlib.util.find_spec('vllm') is not None
+
+    def _pip_system(self) -> None:
+        with open(f'{self.work}/pip.log', 'ab') as log:
+            subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', self.spec, 'numba', 'huggingface_hub'], check=True,
+                           stdout=log, stderr=subprocess.STDOUT)
+
+    def _given(self) -> bool:
+        if getattr(self, 'py', None):
+            return True
+        if self._has():
+            self.how = self.how or 'given'
+            return True
+        return False
+
+    def warm(self):
+        """道具を、別の置き場へ裏で入れ始める（1 つの係で 1 回だけ）。返り = その仕事（始めないときは None）。"""
+        if not self.fast or self._given():
+            return None
+        if self._env_t is None:
+            import threading
+            box = self._box
+            self._env_t = threading.Thread(target=lambda: box.update(self._make_env(self.work, self.spec)), daemon=True)
+            self._env_t.start()
+        return self._env_t
+
+    def download(self, model: str, progress) -> None:
+        if self._given():
+            return super().download(model, progress)
+        t = self.warm()
+        if t is not None and (t.is_alive() or self._box.get('ok')):
+            super().download(model, progress)       # 道具を入れている間に、モデルを落とす
+            while t.is_alive():                     # モデルが先に落ち終わった: 残りは道具を待つ
+                progress('install', 0)
+                t.join(2)
+            if self._box.get('ok'):
+                self.py, self.how = self._box['py'], 'venv'
+                return
+        progress('install', 0)                      # 元の入れ方: 機械の Python へ（数分）。段の名前を知らせる（古い版のアプリは無視する）
+        self._pip()
+        self.how = 'system'
+        super().download(model, progress)
+
+    def load(self, model: str, progress, wait_s=900, alive=None) -> None:
+        try:
+            return super().load(model, progress, wait_s, alive)
+        except MemoryError:
+            raise
+        except RuntimeError:
+            if self.how != 'venv' or not any(w in ln for ln in (self.diag().get('why') or []) for w in ENV_WORDS):
+                raise
+        progress('install', 0)                      # 別の置き場の道具が、部品の食い違いで起きなかった: 元の入れ方で入れ直して 1 回だけやり直す
+        self._pip()
+        self.py, self.how = None, 'system'
+        return super().load(model, progress, wait_s, alive)

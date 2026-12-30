@@ -123,6 +123,7 @@ class Hub:
         self.free_chars = 60          # これ以下の短い文は、window が 0 でも受ける
         self.queue = 0
         self.error = None
+        self.error_why = []           # 失敗の手がかりの行（health の error_why。例外の名前の行だけ）
         self.sticky = {}
         self.push = push              # Colab → アプリの押し出し（全二重の下り）。無ければアプリが取りに来る
         self.carriers = list(carriers)  # 使える運び方（bridge / comm / http / file）
@@ -241,13 +242,14 @@ class Hub:
             return int(LOAD_NOMINAL_S - t)
         return None
 
-    def advance_job(self, ok=True, error=None):
-        """試験や実物が、落とす・読み込むの 1 段を終えたときに呼ぶ。"""
+    def advance_job(self, ok=True, error=None, why=None):
+        """試験や実物が、落とす・読み込むの 1 段を終えたときに呼ぶ。why = 失敗の手がかりの行（任意。health の error_why）。"""
         j = self.job
         if not j:
             return
         if not ok:
             self.phase, self.error, self.job = 'error', error, None
+            self.error_why = [str(w)[:200] for w in (why or [])][:6]
             return
         if j['phase'] == 'download':
             self.downloaded.add(j['model'])
@@ -394,6 +396,8 @@ class Hub:
                 out['eta_s'] = eta               # 準備の残りの目安（秒）。分からないときは省く
         if self.error:
             out['error_kind'] = self.error   # 'error' は失敗の返りだけに使う（様子の返りは成功）
+            if getattr(self, 'error_why', None):
+                out['error_why'] = list(self.error_why)   # 失敗の手がかり（例外の名前の行だけ。文は入らない）。無ければ省く
         if self.stop_at() - now <= 300 or self.idle_stop_at() - now <= 300:
             out['warn'] = 'stop_soon'
         return out
@@ -661,6 +665,7 @@ class Hub:
             self.phase = first
             self.model = None
             self.error = None
+            self.error_why = []
         self.last_use = now
         return self._ok(state='accepted', job=self.job['id'], phase=self.phase)
 

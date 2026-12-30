@@ -156,4 +156,77 @@ r = m.handle('/translate', {'v': 1, 'id': 't1', 'src': 'ja', 'tgt': 'ne', 'text'
 assert r.get('text') == '12 ok', (r, m.hub.phase, m.hub.error)
 m.close()
 assert clean('ja', '“a”') == 'a'
-print('engine: 7 場面 OK')
+
+# 8) Colab の係（ColabEngine）: 道具の入れ方。標準はこれまでどおり（準備を頼まれてから、機械の Python へ入れ、そのあと落とす）
+import engine_vllm
+from engine_vllm import ColabEngine
+def ce(fast, env=None, has=False, start=None, fetch_s=0.1):
+    w = tempfile.mkdtemp(); pips, envs = [], []
+    def st(model, path):
+        p = Proc(); procs.append((model, p)); return p
+    def env_(work, spec):
+        envs.append(spec); return env(work, spec)
+    e = ColabEngine({'m': {'repo': 'r', 'size_gb': 0}, 'm2': {'repo': 'r2', 'size_gb': 0}}, work=w, fast=fast, env=env_, pip=lambda: pips.append(1),
+                    has=lambda: has, start=start or st, post=post, fetch=lambda r, pr: (time.sleep(fetch_s), '/m/' + r)[1])
+    return e, pips, envs
+e, pips, envs = ce(False, env=lambda w, s: 1 / 0); steps = []
+assert e.warm() is None                                           # 合図が無ければ、先には入れない
+e.download('m', lambda step, pct: steps.append(step))
+assert pips == [1] and not envs and e.how == 'system' and getattr(e, 'py', None) is None and e.path['m'] == '/m/r' and steps[0] == 'install'
+# 9) 速い道: ▶ の直後に入れ始め（1 回だけ）、入れている間にモデルを落とす。落とし終わったあとの残りだけ install と知らせる
+e, pips, envs = ce(True, env=lambda w, s: (time.sleep(2.6), {'ok': True, 'py': '/v/bin/python'})[1]); steps = []
+t0 = time.time(); t1 = e.warm(); assert e.warm() is t1 and time.time() - t0 < 0.2   # warm はすぐ返る。2 度呼んでも 1 つ
+e.download('m', lambda step, pct: steps.append(step)); took = time.time() - t0
+assert e.py == '/v/bin/python' and e.how == 'venv' and e.path['m'] == '/m/r' and not pips and len(envs) == 1, (e.how, pips, envs)
+assert 'install' in steps and took < 3.6, (took, steps)           # 並べて進む（落とす側の見張りが止まるまでの 2 秒 + 2.6 秒ではない）
+e.download('m2', lambda step, pct: steps.append(step)); assert len(envs) == 1 and not pips and e.path['m2'] == '/m/r2'   # 2 つ目のモデルでは入れ直さない
+# 10) 別の置き場へ入れられなかった: これまでの入れ方へ。入れ直しは何度も試さない
+e, pips, envs = ce(True, env=lambda w, s: {'ok': False, 'rc': 1})
+e.warm(); time.sleep(0.2); e.download('m', lambda *a: None)
+assert pips == [1] and len(envs) == 1 and e.how == 'system' and getattr(e, 'py', None) is None and e.path['m'] == '/m/r'
+# 11) 機械に初めから vLLM がある: 何も入れない
+e, pips, envs = ce(True, env=lambda w, s: 1 / 0, has=True)
+assert e.warm() is None; e.download('m', lambda *a: None); assert not pips and not envs and e.how == 'given'
+# 12) 別の置き場の道具が部品の食い違いで起きなかった: 機械の Python へ入れ直して 1 回だけやり直す。ほかの失敗ではやり直さない
+def broken(text):
+    seen = []
+    def start(m, path):
+        seen.append(getattr(e, 'py', None))
+        if len(seen) == 1:
+            open(e.work + '/vllm.log', 'ab').write(text); return Proc(code=1)
+        return Proc()
+    return start, seen
+st, seen = broken(b"Traceback\nImportError: libcudart.so.13: cannot open shared object file\n")
+e, pips, envs = ce(True, env=lambda w, s: {'ok': True, 'py': '/v/bin/python'}, start=st)
+e.warm(); e.download('m', lambda *a: None); steps = []
+e.load('m', lambda step, pct: steps.append(step), alive=lambda: len(seen) == 2)
+assert seen == ['/v/bin/python', None] and pips == [1] and e.how == 'system' and e.model == 'm' and steps[0] == 'install', (seen, pips, steps)
+st, seen = broken(b"RuntimeError: Engine core initialization failed\n")
+e, pips, envs = ce(True, env=lambda w, s: {'ok': True, 'py': '/v/bin/python'}, start=st)
+e.warm(); e.download('m', lambda *a: None)
+try:
+    e.load('m', lambda *a: None, alive=lambda: False); raise SystemExit('エラーにならない')
+except RuntimeError:
+    assert not pips and seen == ['/v/bin/python'] and e.how == 'venv'
+# 13) 係に付けた起動の設定（下ごしらえの軽い形）と環境変数は、vLLM の起動の引数と環境に入る。「何秒かかった」の行を拾う
+calls = []
+real_popen = engine_vllm.subprocess.Popen
+engine_vllm.subprocess.Popen = lambda cmd, **kw: calls.append((cmd, kw)) or Proc()
+try:
+    e = VllmEngine(SPECS, work=tempfile.mkdtemp(), post=post, fetch=lambda repo, pr: '/models/' + repo)
+    e.opts = {'enforce_eager': True, 'compilation_config': {'mode': 0, 'cudagraph_mode': 'FULL_DECODE_ONLY'}}; e.env = {'VLLM_ENABLE_STARTUP_PLAN': '1'}
+    e.download('plamo31', lambda *a: None); e.load('plamo31', lambda *a: None, alive=lambda: True)
+finally:
+    engine_vllm.subprocess.Popen = real_popen
+cmd, kw = calls[0]
+assert '--enforce-eager' in cmd and cmd[cmd.index('--compilation-config') + 1] == '{"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY"}', cmd
+assert '--trust-remote-code' in cmd and cmd[cmd.index('--dtype') + 1] == 'bfloat16'      # モデルごとの設定も残る
+assert kw['env']['VLLM_ENABLE_STARTUP_PLAN'] == '1' and kw['env']['VLLM_NO_USAGE_STATS'] == '1'
+lt = time.localtime(e.load_at); hh = '%02d:%02d:' % (lt.tm_hour, lt.tm_min)
+def line(sec, text): return ('(EngineCore pid=7) INFO 12-30 %s%02d [core.py:441] %s\n' % (hh, (lt.tm_sec + sec) % 60, text)).encode()
+open(e.work + '/vllm.log', 'ab').write(line(1, 'Loading weights took 41.20 seconds') + line(2, 'こんにちは took 3 s') + line(3, 'plain line')
+                                       + line(5, 'init engine (profile, create kv cache, warmup model) took 110.23 s') + b'no stamp took 1 s\n')
+tk = e.took()
+assert [x[1] for x in tk] == ['Loading weights took 41.20 seconds', 'init engine (profile, create kv cache, warmup model) took 110.23 s'], tk
+assert tk[1][0] - tk[0][0] == 4 or lt.tm_sec + 5 >= 60, tk          # 起動を頼んでからの秒（分をまたぐ見本は差を見ない）
+print('engine: 13 場面 OK')

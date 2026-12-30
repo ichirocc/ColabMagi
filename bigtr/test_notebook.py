@@ -1,5 +1,5 @@
 """本番のノートブック（notebooks/bigtr.ipynb）のセルを、偽の google.colab と偽の係で動かす机上検証。python3 bigtr/test_notebook.py
-確かめるのは Python の側だけ（▶ がすぐ返る、受け口、準備から訳まで、止めると Colab を返す）。ページの中の JavaScript と本物の Colab は試していない。"""
+確かめるのは Python の側だけ（▶ がすぐ返る、受け口、準備から訳まで、止めると Colab を返す頼みを出して応答を控える）。ページの中の JavaScript と本物の Colab は試していない。"""
 import json, os, sys, time, types, tempfile
 TOP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 cell = ''.join(json.load(open(TOP + '/notebooks/bigtr.ipynb', encoding='utf-8'))['cells'][0]['source'])
@@ -16,6 +16,8 @@ sys.modules['IPython'] = types.ModuleType('IPython'); sys.modules['IPython.displ
 
 class Fake:
     unloaded = False
+    warmed = 0
+    def warm(self): Fake.warmed += 1
     def download(self, m, progress): time.sleep(0.3)
     def load(self, m, progress): time.sleep(0.1)
     def translate_batch(self, items): return ['[%s>%s]%s' % (s, t, x) for s, t, x, e in items]
@@ -23,7 +25,7 @@ class Fake:
 
 
 os.environ.update(MAGI_LOCAL=TOP, MAGI_WORK=tempfile.mkdtemp(), MAGI_VRAM_GB='24')
-g = {'MAGI_ENGINE': Fake(), '__name__': 'cell'}
+g = {'MAGI_ENGINE': Fake(), '__name__': 'cell', 'MAGI_RELEASE': lambda: gone.append(time.time()) or 200}   # 偽の「返す頼み」（本物は機械の中の管理係へ POST）
 t0 = time.time(); exec(compile(cell, 'cell', 'exec'), g); dt = time.time() - t0
 assert dt < 1.0, dt                                            # ▶ はすぐ終わる
 call = lambda path, body=None, **kw: reg['magi'](json.dumps(dict({'path': path, 'body': dict(body or {}, v=1)}, **kw)))
@@ -41,33 +43,34 @@ assert r['text'] == '[ja>ne]はい' and r['model'] == 'plamo31', r
 assert call('/translate', {'id': 't2', 'text': 'いいえ'}, client='b')['error'] == 'bad_request'   # 別の端末は言語を引き継がない
 boot = call('/health')['boot']; n = len(shown); exec(compile(cell, 'cell', 'exec'), g)      # セルの実行し直し = つなぎ直し
 h = call('/health'); assert h['boot'] == boot and h['ready'] and len(shown) == n + 1, h
+class SlowDown(Fake):                                           # GPU を降ろすのに時間がかかる係（大きなモデル）
+    def unload(self): time.sleep(1.5); Fake.unloaded = True
+g['engine'].__class__ = SlowDown
+assert 'release' not in call('/health')                         # 止める前の返りには、返す頼みのようすは付かない
 r = call('/cmd', {'req': 's', 'cmd': 'stop', 'args': {}, 'by': 'user'})
 assert r['bye'] is True
 t0 = time.time()
 while not gone and time.time() - t0 < 5: time.sleep(0.05)
-assert gone and Fake.unloaded                                   # GPU を降ろして Colab を返した
+assert gone and not Fake.unloaded                               # 返す頼みは、GPU を降ろし終えるのを待たずに出る
+h = call('/health')                                             # 受け口は固まらずに答え、返す頼みのようすが付く（アプリが記録に残せる）
+assert h['phase'] == 'stopped' and h['release']['n'] >= 1 and h['release']['last'] == 200 and h['release']['ok'] >= 1, h
+while not Fake.unloaded and time.time() - t0 < 6: time.sleep(0.05)
+assert Fake.unloaded                                            # 機械が返らなかったときのために、GPU も降ろしてある
+time.sleep(3.2); assert len(gone) >= 2                          # 機械が消えるまで、間をあけて繰り返す（3 秒後に 2 回目）
+assert 'runtime.unassign' not in cell                           # 受け口の中から、時間切れの無い公式の関数は呼ばない
+old_rel = g['STOPPED']['rel']; exec(compile(cell, 'cell', 'exec'), g)       # 返らないまま ▶ を押し直した: 新しい回が始まり、前の繰り返しはやむ
+h = call('/health'); assert old_rel.off and h['phase'] == 'idle' and h['boot'] != boot and 'release' not in h, h
+n_gone = len(gone); time.sleep(5.5); assert len(gone) <= n_gone + 1, (n_gone, len(gone))   # やんだあとは、もう送らない
+g['mid'].close(); os.environ['MAGI_KEEP'] = '1'; g['mid'].hub._stop(); time.sleep(1.3); del os.environ['MAGI_KEEP']
 
-# 速い道（MAGI_FAST=1。本物の機械で確かめるまでは合図があるときだけ）: 道具を別の置き場へ入れながらモデルを落とす。入らなければ、これまでの道（機械の側へ pip）
-import importlib.util
-if importlib.util.find_spec('vllm') is None:                    # 机上の機械に vLLM が入っていないときだけ見られる
-    E, ev, sp = g['Engine'], g['engine_vllm'], g['subprocess']
-    real_env, real_run, pips = ev.make_env, sp.run, []
-    sp.run = lambda c, **kw: pips.append(c)
-    def mk():
-        return E({'m': {'repo': 'r', 'size_gb': 0}}, work=tempfile.mkdtemp(), fetch=lambda r, p: (time.sleep(0.1), '/m')[1])
-    os.environ['MAGI_FAST'] = '1'
-    ev.make_env = lambda work, spec: (time.sleep(2.6), {'ok': True, 'py': '/v/bin/python'})[1]   # 落とす側は、進みの見張りが止まるまで 2 秒かかる
-    e, steps = mk(), []
-    t0 = time.time(); e.download('m', lambda step, pct: steps.append(step)); took = time.time() - t0
-    assert e.py == '/v/bin/python' and e.path['m'] == '/m' and not pips and steps == ['install'] and took < 3.6, (took, steps)   # 並べて進む（2 + 2.6 ではなく 2.6 ほど）。落とし終わったあとの残りは「道具を入れている」
-    ev.make_env = lambda work, spec: {'ok': False, 'rc': 1}
-    e = mk(); e.download('m', lambda step, pct: None)
-    assert getattr(e, 'py', None) is None and e.path['m'] == '/m' and pips and pips[0][1:4] == ['-m', 'pip', 'install'], pips   # 入らなかった: これまでの道
-    del os.environ['MAGI_FAST'], pips[:]
-    ev.make_env = lambda work, spec: 1 / 0                     # 合図が無ければ、別の置き場は使わない
-    e = mk(); e.download('m', lambda step, pct: None)
-    assert pips and getattr(e, 'py', None) is None and e.path['m'] == '/m'
-    ev.make_env, sp.run = real_env, real_run
+# ▶ の直後に、係の warm()（訳す道具を先に入れ始める）を 1 回だけ呼ぶ。つなぎ直しの実行し直しでは呼ばない。GPU が無ければ呼ばない。
+# 道具の入れ方そのもの（速い道、入らなかったときの戻り道）は bigtr/test_engine.py の 8〜12
+assert Fake.warmed == 2, Fake.warmed                            # 最初の ▶ と、止めたあとの押し直し（新しい回）の 2 回
+os.environ['MAGI_VRAM_GB'] = '0'
+g0 = {'MAGI_ENGINE': Fake(), '__name__': 'cell'}; exec(compile(cell, 'cell', 'exec'), g0)
+assert Fake.warmed == 2 and g0['mid'].handle('/health', {'v': 1})['gpu_gb'] == 0
+g0['mid'].close(); os.environ['MAGI_KEEP'] = '1'; g0['mid'].hub._stop(); time.sleep(1.3); del os.environ['MAGI_KEEP']
+assert 'class Engine' not in cell and 'engine_vllm.ColabEngine(SPECS, work=WORK)' in cell   # 道具の入れ方は係（engine_vllm.ColabEngine）が持つ
 
 # 機械の種類ごとのノートブック（bigtr.ipynb = T4、bigtr_l4.ipynb = L4）は、頼む機械のほかは同じ中身
 sys.path.insert(0, TOP + '/bigtr')

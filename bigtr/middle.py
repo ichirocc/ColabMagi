@@ -76,7 +76,7 @@ class Middle:
             def progress(phase, pct):
                 with self.lock:
                     if self.hub.job and self.hub.job['id'] == job['id']:
-                        self.hub.job['progress'] = pct
+                        self.hub.note_progress(phase, pct, self.clock())
             ok, err = True, None
             try:
                 if job['phase'] == 'download':
@@ -88,6 +88,7 @@ class Middle:
             except Exception:
                 ok, err = False, 'download' if job['phase'] == 'download' else 'load'
             if ok and job['phase'] == 'load':     # 自己試験の訳も鍵の外で（受け口をふさがない）
+                progress('selftest', 99)
                 try:
                     own = [(s, t, x, {}) for s, t, x in self.hub.own]
                     for (s, t, x, _), out in zip(own, self.engine.translate_batch(own) if own else []):

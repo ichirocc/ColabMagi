@@ -21,6 +21,7 @@ LANGS = ('ja', 'ne', 'vi')
 ID_OK = re.compile(r'[A-Za-z0-9._-]{1,64}\Z')
 DONE_KEEP = 600               # 同じ id の返りを持つ秒数（送り直し用）
 REQ_KEEP = 60                 # 同じ req の返りを持つ秒数（通信の送り直し用）。長く持つと、開き直したアプリの別の合図に前の答えを返してしまう
+LOAD_NOMINAL_S = 240          # 読み込む段の目安の長さ（engine_vllm.py の進みの目安と同じ）。実測が取れたら直す
 FRESH = ('stop', 'status', 'ping', 'pending', 'help', 'models', 'stats', 'clients')   # 何度でもその場で実行する合図（控えの答えを返さない）
 
 
@@ -218,6 +219,27 @@ class Hub:
         self.queue = 0
         self.seen_req = {}
 
+    def note_progress(self, step, pct, now):
+        """訳す係が、準備の進みを知らせる。step = 今の段の名前、pct = その段の 0〜100。"""
+        j = self.job
+        if not j:
+            return
+        if j.get('step') != step:        # 段が替わった: 残りの目安は、その段の始まりから数え直す
+            j['step'], j['step_at'], j['p0'] = step, now, pct
+        j['progress'] = pct
+
+    def eta_s(self, now):
+        """準備の残りの目安（秒）。落とす段は実際の速さから、読み込む段は目安の長さ（LOAD_NOMINAL_S）から。分からなければ None。"""
+        j = self.job
+        if not j or 'step_at' not in j:
+            return None
+        t, p, p0 = now - j['step_at'], j.get('progress', 0), j.get('p0', 0)
+        if j['step'] == 'download' and t >= 5 and p - p0 >= 2:
+            return int(t * (100 - p) / (p - p0))
+        if j['step'] == 'load' and t < LOAD_NOMINAL_S:
+            return int(LOAD_NOMINAL_S - t)
+        return None
+
     def advance_job(self, ok=True, error=None):
         """試験や実物が、落とす・読み込むの 1 段を終えたときに呼ぶ。"""
         j = self.job
@@ -360,9 +382,15 @@ class Hub:
                        engines=sorted(set(self.engines) - self.down), clients=len(self.clients))
         if self.model:
             out['model'] = {'id': self.model}    # 無い項目は省く（null を書かない）
+        out['gpu_gb'] = round(self.vram, 1)   # GPU の記憶の大きさ。0 = GPU が付いていない（どのモデルも too_big になる理由を画面で言える）
         if self.job:
             out['job'] = self.job['id']
             out['progress'] = self.job.get('progress', 0)
+            if self.job.get('step'):
+                out['step'] = self.job['step']   # phase より細かい今の段（install / download / load / selftest）。無ければ省く
+            eta = self.eta_s(now)
+            if eta is not None:
+                out['eta_s'] = eta               # 準備の残りの目安（秒）。分からないときは省く
         if self.error:
             out['error_kind'] = self.error   # 'error' は失敗の返りだけに使う（様子の返りは成功）
         if self.stop_at() - now <= 300 or self.idle_stop_at() - now <= 300:
@@ -615,7 +643,7 @@ class Hub:
         if not m:
             return self._err('bad_request', missing='model')
         if m['size_gb'] > self.vram * 0.92:      # 重みだけで枠を超える（GPU が無いときも）
-            return self._err('too_big')
+            return self._err('too_big', gpu_gb=round(self.vram, 1))
         if self.job:
             return self._err('busy', job=self.job['id'])
         self.jobs += 1

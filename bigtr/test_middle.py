@@ -57,6 +57,27 @@ def 受け口はすぐ返り_準備は裏で進む():
     m.close()
 
 @t
+def 準備の段の名前と進みが様子に出る():
+    class Slow(Fake):
+        def download(self, m, progress):
+            progress('install', 0); time.sleep(0.15)
+            progress('download', 30); time.sleep(0.15)
+        def load(self, m, progress):
+            progress('load', 10); time.sleep(0.15); self.model = m
+    m = Middle(MODELS, Slow(), 'b1', own=[('ja', 'ne', 'a')]); cmd(m, 'prepare', {'model': 'm1'})
+    seen = []
+    def look():
+        h = m.handle('/health', {'v': 1})
+        if h.get('step') and h['step'] not in seen:
+            seen.append(h['step'])
+        return h['ready']
+    assert wait(look)
+    assert seen[:3] == ['install', 'download', 'load'], seen       # 自己試験の段は一瞬なので、見えないことがある
+    h = m.handle('/health', {'v': 1})
+    assert 'step' not in h and 'eta_s' not in h and h['gpu_gb'] == 24
+    m.close()
+
+@t
 def 短い文が長い文を追い越す():
     got = []
     m = Middle(MODELS, Fake(), 'b1', push=lambda x: got.append(x['result']['id']) or True, max_batch=1)

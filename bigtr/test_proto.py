@@ -95,6 +95,44 @@ def 載らないモデル():
     assert m['hymt3']['fits'] is False and m['plamo31']['fits'] is True
 
 @t
+def GPU_の大きさと準備の残りの目安():
+    h = hub(vram_gb=24.153)                                                        # L4: 23034 MiB = 24.153 GB（10 進）
+    assert h.handle('/health', {'v': 1}, 0)['gpu_gb'] == 24.2
+    assert cmd(h, 'prepare', {'model': 'hymt3'}, by='user')['gpu_gb'] == 24.2      # 載らない断りにも、今の GPU の大きさ
+    none = hub(vram_gb=0)                                                          # GPU が付いていない: 0 と分かる
+    assert none.handle('/health', {'v': 1}, 0)['gpu_gb'] == 0
+    r = cmd(none, 'prepare', {'model': 'tg27'}, by='user')
+    assert r['error'] == 'too_big' and r['gpu_gb'] == 0
+    assert cmd(h, 'prepare', {'model': 'plamo31'}, by='user', now=10)['state'] == 'accepted'
+    r = h.handle('/health', {'v': 1}, 11)
+    assert 'eta_s' not in r and 'step' not in r                                    # 訳す係がまだ何も知らせていない: 省く
+    h.note_progress('install', 0, 12)
+    r = h.handle('/health', {'v': 1}, 60)
+    assert r['step'] == 'install' and 'eta_s' not in r and r['phase'] == 'download'   # 入れる段の長さは分からない: 段の名前だけ
+    h.note_progress('download', 0, 100)
+    h.note_progress('download', 1, 103)
+    assert 'eta_s' not in h.handle('/health', {'v': 1}, 103)                       # 進みが少ないうちは言わない
+    h.note_progress('download', 25, 130)
+    r = h.handle('/health', {'v': 1}, 130)
+    assert r['step'] == 'download' and r['progress'] == 25 and r['eta_s'] == 90, r  # 30 秒で 25% → 残り 75% は 90 秒
+    h.advance_job()
+    h.note_progress('load', 5, 140)
+    r = h.handle('/health', {'v': 1}, 200)
+    assert r['step'] == 'load' and r['eta_s'] == 180, r                            # 目安 240 秒のうち 60 秒たった
+    assert 'eta_s' not in h.handle('/health', {'v': 1}, 140 + 241)                 # 目安を過ぎたら、分からないので省く
+    h.advance_job()
+    r = h.handle('/health', {'v': 1}, 400)
+    assert r['ready'] and 'eta_s' not in r and 'step' not in r and 'job' not in r
+    h2 = hub()
+    h2.downloaded.add('plamo31')                                                   # 落としてある物の続き: 途中からの進みは、始めの値を引いて見積もる
+    cmd(h2, 'fetch', {'model': 'tg27'}, by='user', now=0)
+    h2.note_progress('download', 40, 0); h2.note_progress('download', 50, 20)
+    assert h2.handle('/health', {'v': 1}, 20)['eta_s'] == 100
+    h2.note_progress('download', 50, 20); h2.job = None
+    h2.note_progress('download', 60, 30)                                           # 仕事が無いときの知らせは何もしない
+    assert h2.eta_s(30) is None
+
+@t
 def 自己点検に落ちたら準備完了にしない():
     h = hub(translate=lambda s, t_, x, e: '')
     cmd(h, 'prepare', {'model': 'plamo31'}, by='user')

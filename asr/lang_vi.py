@@ -31,7 +31,7 @@ import numpy as np
 from asr import lang_app, vi_compare, vi_text, whisper_app
 
 SR = 16000
-VI_SETS = {'read': '読み上げ', 'care': '医療の話し言葉', 'dialect': '方言', 'frag': '1〜4 秒の切れ端', 'loud': '読み上げと医療 + 人の声や生活音 5 dB'}
+VI_SETS = {'read': '読み上げ', 'care': '医療の話し言葉', 'dialect': '方言', 'frag': '1〜4 秒の切れ端', 'short': '1〜3 語の返事（読み上げを語の切れ目で切った）', 'loud': '読み上げと医療 + 人の声や生活音 5 dB'}
 JA_SETS = {'ja_conv': '会話', 'ja_short': '2 秒以下の短い返事', 'ja_read': '読み上げ', 'ja_quiet': '小さい声の会話', 'ja_home0': '会話 + 大きな生活音', 'ja_cafe0': '会話 + 大きな人の声'}
 NO_SETS = {'silence': '無音・作った雑音', 'ja_noise': '本物の環境音・人の声のざわめき・音楽'}
 SHARE = {'conv': 2, 'read': 2, 'quiet': 2, 'home0': 2, 'cafe0': 2}      # 日本語の音は、短い返事と雑音のほかは半分だけ使う
@@ -43,7 +43,21 @@ ROW_FROM = -1.0                                                          # VietA
 WRONG = ('wrong', 'marks', 'tone', 'missing', 'extra')
 
 
-def prep(shard: str, out: str, ev: str):
+def short_piece(cut, x: np.ndarray, ref: str, made: int, g: random.Random):
+    """公開モデルが正しく書けた読み上げを、語の始まりの時刻で 1〜3 語に切る（文の初めと終わりは避ける）。"""
+    words = vi_text.norm(ref).split()
+    r = cut.result(x, again=False)
+    if vi_text.norm(r.text).split() != words or len(words) < 4:
+        return None
+    starts = [t for tok, t in zip(r.tokens, r.timestamps) if tok.startswith((' ', '▁'))]
+    if len(starts) != len(words):
+        return None
+    n = 1 + made % 3
+    i = g.randrange(1, len(words) - n)
+    return x[int((starts[i] - .05) * SR):int((starts[i + n] - .02) * SR)], ' '.join(words[i:i + n])
+
+
+def prep(shard: str, out: str, ev: str, pub: str | None = None):
     import soundfile as sf
     from asr.ja_compare import fit, mix
     from asr.ne_input import room
@@ -60,8 +74,16 @@ def prep(shard: str, out: str, ev: str):
         x.astype('<f4').tofile(f)
         rows.append({'file': f, 'id': name, 'set': kind, 'ref': ref, 'dur': round(len(x) / SR, 2)})
 
+    cut = None
+    if pub:                                                              # 12-30: 1〜3 語の返事。切れ目は元の公開モデルの時刻（asr/vi_short.py と同じ切り方。測る v4 ではない）
+        from asr.vi_short import Hear
+        cut = Hear(pub)
     for r in json.load(open(out + '/list.json', encoding='utf-8')):
         x = np.fromfile(r['file'], '<f4')
+        for c in ('a', 'b') if cut and r['set'] == 'read' else ():          # 1 文から 2 本（読み上げは 1 台に 20 文ほどしかない）
+            piece = short_piece(cut, x, r['ref'], sum(e['set'] == 'short' for e in rows), random.Random(r['id'] + c))
+            if piece:
+                add('short', r['id'] + c, *piece)
         if len(x) > 27 * SR:                                             # 静かな間を付けても 29 秒に収まるものだけ
             continue
         add(r['set'], r['id'], x, r['ref'] or None)
@@ -127,9 +149,16 @@ def score(data: str, raw: str, tokenizer: str, app: str, out: str):
                 e.update({name: sum(c[w] for w in WRONG), 'n': c['n']})
         res.append({'set': r['set'], 'id': r['id'], 'dur': r['dur'], 'voiced': lang_app.voiced(np.fromfile(r['file'], '<f4')),
                     'ja_sure': bool(t) and s >= SURE and rules.japanese(t) and not rules.noise(t, s), 'ja_chars': len(t), 'ja_score': s,
-                    'vi_words': len(words), 'vi_kinds': len(set(words)), 'vi_score': float(x[5]), 'dropped': int(bool(x[7])),
+                    'loud': loud_seconds(np.fromfile(r['file'], '<f4')), 'vi_words': len(words), 'vi_kinds': len(set(words)), 'vi_score': float(x[5]), 'dropped': int(bool(x[7])),
                     'whisper': rules.language(*rows), 'scores': [round(a[1], 3) for a in rows], 'errors': e, 'sounds': float(x[19]), 'ms': [int(x[3]), int(x[6]), int(x[8])]})
     json.dump(res, open(out, 'w'))
+
+
+def loud_seconds(x: np.ndarray) -> float:
+    """TwoLanguageRule.loudSeconds: 20 ms ごとの強さが、いちばん強い所の 1/10 以上（かつ 0.002 以上）の秒数"""
+    n = len(x) // 320
+    level = np.sqrt((x[:n * 320].astype(np.float64).reshape(n, 320) ** 2).mean(axis=1)) if n else np.zeros(0)
+    return round(0.02 * int((level > max(0.1 * (level.max() if n else 0), 0.002)).sum()), 2)
 
 
 def decide(r: dict, ask: float | None = None, take: float = 0.0, words: int = 1) -> tuple[str, str, int]:
@@ -218,13 +247,14 @@ def main():
     p = sub.add_parser('prep')
     for x in ('--shard', '--out', '--ev'):
         p.add_argument(x, required=True)
+    p.add_argument('--pub', help='元の公開の VietASR（1〜3 語の返事を切るため）')
     p = sub.add_parser('score')
     for x in ('--data', '--raw', '--tokenizer', '--app', '--out'):
         p.add_argument(x, required=True)
     p = sub.add_parser('report'); p.add_argument('files', nargs='+'); p.add_argument('--out', required=True)
     a = ap.parse_args()
     if a.cmd == 'prep':
-        prep(a.shard, a.out, a.ev)
+        prep(a.shard, a.out, a.ev, a.pub)
     elif a.cmd == 'score':
         score(a.data, a.raw, a.tokenizer, a.app, a.out)
     else:

@@ -48,7 +48,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [6, 7, 8, 9, 10, 11]      # 3 回目（12-27）: 決め方を選ぶのに使っていない音で確かめる（0〜5 は、選ぶのに使った）
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]      # 4 回目（12-30）: 1〜3 語の返事を足した。0〜5 で決め方を選び、6〜11 で確かめる
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -65,7 +65,7 @@ jobs:
           KAGGLE_API_TOKEN: ${{ inputs.vi_model && secrets.KAGGLE_API_TOKEN || '' }}
           KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
         run: |
-          pip install -q numpy scipy soundfile pyarrow
+          pip install -q numpy scipy soundfile pyarrow sherpa-onnx
           git clone -q --depth 1 https://github.com/ichirocc/MagiTranslator app && git -C app log --oneline -1
           cp asr/app_vi/lang_vi_clips.rs app/rtranslator-native/examples/
           (cd app/rtranslator-native && cargo build -q --release --example lang_vi_clips 2>&1 | grep -E "^error" -A9 || true) &
@@ -82,7 +82,10 @@ jobs:
             get vi/tokens.txt $Z/data/Vietnam_bpe_2000_new/tokens.txt &
           fi
           (get ja.zip https://github.com/ichirocc/ColabMagi/releases/download/parakeet-ja-v5/Parakeet_ja_v5.zip; unzip -q ja.zip -d ja; rm ja.zip) &
-          (python3 -m asr.lang_vi prep --shard ${{ matrix.shard }}/36 --out d --ev ev || touch failed) &
+          mkdir pub      # 1〜3 語の返事の切れ目を決める、元の公開モデル（測るモデルとは別）
+          for f in encoder decoder joiner; do get pub/$f.int8.onnx $Z/exp/$f-epoch-12-avg-8.int8.onnx; done
+          get pub/tokens.txt $Z/data/Vietnam_bpe_2000_new/tokens.txt
+          (python3 -m asr.lang_vi prep --shard ${{ matrix.shard }}/36 --out d --ev ev --pub pub || touch failed) &
           wait
           [ ! -f failed ] && [ -s d/list.txt ] && [ -s vi/encoder.int8.onnx ]
       - name: 動かす

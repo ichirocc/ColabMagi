@@ -160,11 +160,11 @@ def main():
     a.sheet = a.sheet and os.path.abspath(a.sheet)
     os.chdir(a.work)
     from asr import ja_compare as jc
-    from asr.sound_repair import SoundTerms
+    from asr.sound_repair import SoundTerms, one_reading
     fs = [(m, Reazon() if m == 'reazon' else jc.MODELS[m][0]()) for m in models if new or m == 'parakeet']
 
     app = dict(fs).get('parakeet')
-    sound = app and SoundTerms(app.vocab)
+    sound = app and SoundTerms(app.vocab, one_reading())
     nepali = jc.Parakeet('app_model_ne', jc.NE_MODEL)
 
     def save(done):

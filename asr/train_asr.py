@@ -71,29 +71,46 @@ def build_entries(data: str, silence_frac: float, tts_frac: float, seed: int, li
 
 
 def build_entries_rl(data: str, rl_data: str, seed: int, replay_frac: float = 0.5, neg_frac: float = 0.15,
-                     silence_frac: float = 0.05, limit: int | None = None, extra: str = '', fleurs_rep: int = 1, count: str = ''):
+                     silence_frac: float = 0.05, limit: int | None = None, extra: str = '', fleurs_rep: int = 1, count: str = '',
+                     talk: str = '', count_max: int = 0, care_max: int = 0):
     """Stage 3（仕上げ）の混ぜ方。新しい文（rl_pos: 介護の文と用語の合成音声）だけで学習すると、実音声の精度が落ちる
     （分野への寄りすぎ）。そこで Stage 1 の実音声を replay_frac ぶん混ぜ続ける（合成は実音声の 1 倍以下 ＝ 上限 4 倍の内側）。
       rl_pos  全部
       rl_neg  「何も書かないのが正しい」音（日本語・雑音）。全体の neg_frac まで
       real    Stage 1 の実音声（全体の replay_frac）。自然な声の文（FLEURS）は全部を fleurs_rep 回、残りの枠を短い読み上げから無作為に
       silence その場で作る環境音（全体の silence_frac）
-    count: 数を言う声（num_data.py の出力）。あれば、その全部と同じ本数の介護の文を rl_pos の代わりにし、短い読み上げからは数字のある録音を先に全部入れる"""
+    count: 数を言う声（num_data.py の出力）。あれば、その全部と同じ本数の介護の声を rl_pos の代わりにし、短い読み上げからは数字のある録音を先に全部入れる
+    count_max: 数を言う声の本数の上限。あれば、介護の声は、1 語だけの声を全部と、文をその本数にする（数・1 語・文が 3 等分に近い形）。
+           数ばかりを増やすと、1 語だけの声が書けなくなる（12-23 の小さな試し学習で、正答が 59% → 54〜55%）
+    care_max: count_max と一緒に使う、介護の文の本数（0 = 数を言う声と同じ本数）
+    talk: 本物のふだんの話し声（talk_data.py の出力）。あれば、その全部を real の枠に入れる（短い読み上げがその分減る）。
+          台本の声（script_data.py の train_script.jsonl）が添えてあれば、その全部を介護の文の枠に入れる（ほかの介護の文がその分減る）。測る文と同じ文は入れない"""
     rng = np.random.default_rng(seed)
     root = f'{rl_data}/shards'
     pos = am.read_manifest(f'{rl_data}/manifests/rl_pos.jsonl', root=root)
     neg = am.read_manifest(f'{rl_data}/manifests/rl_neg.jsonl', root=root)
     real = real_entries(data, extra)
     natural = [e for e in real if e.get('src') == 'fleurs_train'] * fleurs_rep
+    script = []
+    if talk:
+        natural += am.read_manifest(f'{talk}/manifests/train_talk.jsonl', root=f'{talk}/shards')
+        asked = {e['text'] for k in ('eval_care2', 'eval_short') for e in am.read_manifest(f'{rl_data}/manifests/{k}.jsonl')}
+        script = [e for e in am.read_manifest(f'{talk}/manifests/train_script.jsonl', root=f'{talk}/shards') if e['text'] not in asked]
     short = [e for e in real if e.get('src') != 'fleurs_train']
     if not pos:
         raise SystemExit(f'Stage 3 のデータがありません: {rl_data}/manifests/rl_pos.jsonl')
     num = []
     if count:
         said = am.read_manifest(f'{count}/manifests/train_count.jsonl', root=f'{count}/shards')
-        pos = said + [pos[i] for i in rng.permutation(len(pos))[:len(said)]]
+        words = []
+        if count_max:
+            said = [said[i] for i in rng.permutation(len(said))[:count_max]]
+            words, pos = [e for e in pos if e.get('short')], [e for e in pos if not e.get('short')]
+        pos = said + words + script + [pos[i] for i in rng.permutation(len(pos))[:max(0, (care_max or len(said)) - len(script))]]
         num = [e for e in short if re.search('[०-९]', e['text'])]
         short = [e for e in short if not re.search('[०-९]', e['text'])]
+    else:
+        pos = pos + script
     if limit and limit < len(pos):  # 試し用: 自然な声の文も同じ割合で減らす（混ざり方を変えない）
         natural = [natural[i] for i in rng.permutation(len(natural))[:len(natural) * limit // len(pos)]]
         num = num[:len(num) * limit // len(pos)]
@@ -103,13 +120,17 @@ def build_entries_rl(data: str, rl_data: str, seed: int, replay_frac: float = 0.
     n_neg, n_real, n_sil = int(total * neg_frac), int(total * replay_frac), int(total * silence_frac)
     if len(neg) > n_neg:
         neg = [neg[i] for i in rng.permutation(len(neg))[:n_neg]]
-    natural = [natural[i] for i in rng.permutation(len(natural))[:n_real]]
-    real = (natural + num)[:n_real]
+    num = num[:n_real]  # 話し声が多くて枠からあふれるときも、本物の声の数は残す
+    natural = [natural[i] for i in rng.permutation(len(natural))[:n_real - len(num)]]
+    real = natural + num
     real += [short[i] for i in rng.permutation(len(short))[:n_real - len(real)]]
     sil = [{'silence': int(s), 'dur': float(d), 'text': '', 'src': 'silence'}
            for s, d in zip(rng.integers(0, 2**31 - 1, n_sil), rng.uniform(0.6, 8.0, n_sil))]
-    return pos + neg + real + sil, {'rl_pos': len(pos), 'rl_neg': len(neg), 'real_replay': len(real), 'fleurs': len(natural), 'silence': n_sil,
-                                    **({'count_voice': sum(e.get('src') == 'tts_count' for e in pos), 'count_real': len(num)} if count else {})}
+    return pos + neg + real + sil, {'rl_pos': len(pos), 'rl_neg': len(neg), 'real_replay': len(real), 'fleurs': sum(e['src'] == 'fleurs_train' for e in natural),
+                                    'silence': n_sil, **({'talk': sum(e['src'] == 'talk' for e in natural)} if talk else {}),
+                                    **({'script': sum(e.get('src') == 'tts_script' for e in pos)} if script else {}),
+                                    **({'count_voice': sum(e.get('src') == 'tts_count' for e in pos), 'count_real': len(num),
+                                        'single_words': sum(bool(e.get('short')) for e in pos)} if count else {})}
 
 
 def probe_batch_sec(model, enc_top, head, tok_vocab: int, candidates, vram_frac: float, reserve: int = 0) -> float:
@@ -183,6 +204,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--data', required=True, help='prep_data.py の出力（shards/ manifests/ tokenizer/）')
     ap.add_argument('--base', required=True, help='parakeet-tdt_ctc-0.6b-ja.nemo')
+    ap.add_argument('--keep-vocab', action='store_true', help='元のモデルの語彙のまま学ぶ（日本語のモデルの写し。--data は asr/ja_data.py の出力）')
     ap.add_argument('--ckpt-dir', required=True)
     ap.add_argument('--deadline', type=float, default=0, help='この UNIX 時刻を過ぎたら保存して止める')
     ap.add_argument('--epochs', type=int, default=6)
@@ -195,7 +217,7 @@ def main():
     ap.add_argument('--ema-every', type=int, default=10, help='平均を進める間隔（更新の回数）')
     ap.add_argument('--accum', type=int, default=1)
     ap.add_argument('--batch-sec', type=float, default=0, help='0 なら VRAM を測って決める')
-    ap.add_argument('--max-batch-sec', type=float, default=0, help='測って決めるときの上限（大きすぎると、1 周の更新の回数が減って学びが浅くなる）。0 = なし')
+    ap.add_argument('--max-batch-sec', type=float, default=0, help='測って決めるときの上限。GPU 全部を合わせた秒数（大きすぎると、1 周の更新の回数が減って学びが浅くなる）。0 = なし')
     ap.add_argument('--vram-frac', type=float, default=0.80, help='測定ピークの上限（実学習は音声長のばらつきで少し増える）')
     ap.add_argument('--devices', type=int, default=1)
     ap.add_argument('--silence-frac', type=float, default=0.10)
@@ -205,8 +227,15 @@ def main():
     ap.add_argument('--fleurs-rep', type=int, default=1, help='FLEURS（自然な声の文）を 1 周に何回聞かせるか')
     ap.add_argument('--rl-data', default='', help='Stage 3: rl_data.py の出力。指定すると混ぜ方が Stage 3 用になる')
     ap.add_argument('--count-data', default='', help='数を言う声（num_data.py の出力）。--rl-data と一緒に使う')
+    ap.add_argument('--count-max', type=int, default=0, help='数を言う声の本数の上限（0 = 全部）。指定すると、介護の声は、1 語だけの声を全部と、文を同じ本数にする')
+    ap.add_argument('--care-max', type=int, default=0, help='--count-max と一緒に使う、介護の文の本数（0 = 数を言う声と同じ本数）')
+    ap.add_argument('--talk-data', default='', help='本物のふだんの話し声（talk_data.py の出力）。--rl-data と一緒に使う')
     ap.add_argument('--rl-replay-frac', type=float, default=0.5, help='Stage 3: 実音声（Stage 1 のデータ）を混ぜ続ける割合')
     ap.add_argument('--rl-neg-frac', type=float, default=0.15, help='Stage 3: 何も書かないのが正しい音の割合')
+    ap.add_argument('--p-behind', type=float, default=0.0, help='文のある声に、うしろで話している人の声や本物の環境音を重ねる割合（asr_model.ShardAudio.behind）')
+    ap.add_argument('--hard', default='', help='聞き取りにくい声の種類（augment.HARD。soft = 小さな声、far = 離れた声。例 soft,far）')
+    ap.add_argument('--p-hard', type=float, default=0.4, help='文のある声を --hard のどれかにする割合')
+    ap.add_argument('--behind-db', default='', help='うしろの声や音より、話す人の声が何 dB 大きいか（例 0,15）。空 = augment.BEHIND_DB')
     ap.add_argument('--grpo', action='store_true', help='Stage 3b: 報酬つきの学習（仕様書 §4.3。asr/grpo.py）。--rl-data と一緒に使う')
     ap.add_argument('--grpo-anchor', type=float, default=1.0, help='正解の手本（SFT アンカー）の重み')
     ap.add_argument('--init-from', default='', help='学習の出発点にする保存（Stage 3 は Stage 1 の採用モデル）。続きがあれば使わない')
@@ -232,7 +261,7 @@ def main():
             os.remove(f)
     cuda = torch.cuda.is_available()
     pl.seed_everything(a.seed, workers=True)
-    model = am.build_model(a.base, f'{a.data}/tokenizer')
+    model = am.build_model(a.base, f'{a.data}/tokenizer', keep_vocab=a.keep_vocab)
     enc_top, head, prefixes = am.apply_freeze(model, a.train_layers)
     # 学習する層の数を変えた（12-21 ユーザー選択: 上 6 層 -> 上 12 層）: 最適化器の状態は層の数が合わず引き継げないので、
     # 重みだけを出発点にして新しい区切りとして学び直す（学習率の予定は最初から。最良の記録は引き継ぎ、それを超えたときだけ更新）
@@ -334,7 +363,7 @@ def main():
             # （損失の計算中の OOM は、まれに CUDA ごと落ちて捕まえられないことがある）
             tot_gib = torch.cuda.get_device_properties(0).total_memory / 2**30
             cands = [c for c in [1920, 1440, 1200, 960, 720, 600, 480, 360, 240, 180, 120, 60]
-                     if c <= min(tot_gib * a.vram_frac / 0.035, a.max_batch_sec or 1e9)]
+                     if c <= min(tot_gib * a.vram_frac / 0.035, (a.max_batch_sec or 1e9) / a.devices)]
             batch_sec = probe_batch_sec(model, enc_top, head, model.tokenizer.vocab_size,
                                         cands or [60], a.vram_frac, reserve=ema_bytes if ema_gpu else 0)
             model.cpu()
@@ -360,7 +389,7 @@ def main():
 
     if a.rl_data:
         entries, mix = build_entries_rl(a.data, a.rl_data, a.seed, a.rl_replay_frac, a.rl_neg_frac, limit=a.limit or None,
-                                        extra=a.extra_data, fleurs_rep=a.fleurs_rep, count=a.count_data)
+                                        extra=a.extra_data, fleurs_rep=a.fleurs_rep, count=a.count_data, talk=a.talk_data, count_max=a.count_max, care_max=a.care_max)
     else:
         entries, mix = build_entries(a.data, a.silence_frac, a.tts_frac, a.seed, a.limit or None,
                                      drop_voices=set(a.drop_voice.split(',')) - {''}, extra=a.extra_data, fleurs_rep=a.fleurs_rep)
@@ -374,6 +403,8 @@ def main():
     if a.count_data:  # 数の学習では、数の文（探索側）も一緒に測って、いちばん良い所を選ぶ
         val += [e for e in am.read_manifest(f'{a.count_data}/manifests/eval_count.jsonl', root=f'{a.count_data}/shards')
                 if e['side'] == 'explore'][:a.val_limit or None]
+    if a.talk_data:  # 話し声を忘れていないかも測る（正解の代わりは、学習する前のモデルが書いた文）
+        val += am.read_manifest(f'{a.talk_data}/manifests/eval_talk.jsonl', root=f'{a.talk_data}/shards')[:a.val_limit or None]
     shard_root = f'{a.data}/shards'
 
     world = a.devices if cuda else 1
@@ -394,7 +425,8 @@ def main():
     class DM(pl.LightningDataModule):
         def train_dataloader(self):
             rank = self.trainer.global_rank if self.trainer else 0
-            ds = am.ShardAudio(entries, shard_root, tok, train=True, seed=a.seed)
+            ds = am.ShardAudio(entries, shard_root, tok, train=True, seed=a.seed, p_behind=a.p_behind,
+                                 hard=tuple(filter(None, a.hard.split(','))), p_hard=a.p_hard, **({'behind_db': tuple(map(float, a.behind_db.split(',')))} if a.behind_db else {}))
             self.sampler = am.DurationBatchSampler([e['dur'] for e in entries], batch_sec, seed=a.seed, rank=rank, world=world)
             self.sampler.epoch_fn = lambda: self.trainer.current_epoch if self.trainer else 0
             self.ds = ds

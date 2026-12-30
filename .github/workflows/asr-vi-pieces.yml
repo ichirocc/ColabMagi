@@ -1,0 +1,63 @@
+# ベトナム語の 1〜3 語の切れ端を、学習の材料（magi-asr-vi-yodas の学ぶ動画）から作り、Kaggle の非公開データセット magi-asr-vi-short に置く（asr/web_vi.py の pieces の決まり）。
+# 音と文は外に出さない: ジョブの間は鍵をかけて渡し、記録には数字だけ。学習は始めない。
+name: ベトナム語の短い返事の材料を作る
+on:
+  push:
+    branches: ['claude/project-thread-1ko3rt']
+    paths: ['.github/workflows/asr-vi-pieces.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: asr-vi-pieces
+  cancel-in-progress: true
+jobs:
+  cut:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -q numpy scipy soundfile sherpa-onnx kaggle six
+      - name: 材料を取る
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+        run: kaggle datasets download "$KAGGLE_USERNAME/magi-asr-vi-yodas" -p src --unzip -q && ls src | head
+      - run: set -o pipefail; python -u -m asr.web_vi pieces --shard ${{ matrix.shard }}/4 --out p --new src | grep -E "^切れ端|Error|Traceback"
+      - name: 鍵をかける
+        env:
+          K: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: tar cf - -C p . | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:K -out p${{ matrix.shard }}.bin && ls -la p${{ matrix.shard }}.bin
+      - uses: ./.github/actions/keep
+        with:
+          name: p${{ matrix.shard }}
+          path: p${{ matrix.shard }}.bin
+          days: '2'
+  store:
+    needs: cut
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: p*
+          merge-multiple: true
+      - name: 鍵を外して、非公開のデータセットへ
+        env:
+          K: ${{ secrets.KAGGLE_API_TOKEN }}
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+        run: |
+          pip install -q kaggle six
+          mkdir set
+          for f in p*.bin; do k=${f%.bin}; k=${k#p}; mkdir t; openssl enc -d -aes-256-cbc -pbkdf2 -pass env:K -in $f | tar xf - -C t; mv t/audio.npy set/audio_$k.npy; mv t/rows.json set/rows_$k.json; rm -r t; done
+          ls -la set; du -sh set
+          echo "{\"title\": \"magi-asr-vi-short\", \"id\": \"$KAGGLE_USERNAME/magi-asr-vi-short\", \"licenses\": [{\"name\": \"other\"}]}" > set/dataset-metadata.json
+          if kaggle datasets status "$KAGGLE_USERNAME/magi-asr-vi-short" > /dev/null 2>&1; then kaggle datasets version -p set -m "$GITHUB_SHA" -q -d; else kaggle datasets create -p set -q; fi
+          for i in $(seq 60); do sleep 20; S=$(kaggle datasets status "$KAGGLE_USERNAME/magi-asr-vi-short" 2>&1 || true); echo "$S" | grep -q ready && break; done; echo "$S"

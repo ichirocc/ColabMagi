@@ -1,0 +1,112 @@
+From b77536a44360d73b6635683202ba049b8aff6a70 Mon Sep 17 00:00:00 2001
+From: ColabMagi <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 22:15:51 +0000
+Subject: [PATCH 2/2] Settings: a switch that needs two others is grey while
+ either is off
+
+vietAsrFirstDual works only while VietASR is on (vietAsr) and the Japanese model hears first (parakeetFirstDual); its row
+followed the second only and looked usable with vietAsr off. The same for parakeetNeFirstDual and parakeetNe. A line of
+DEPENDENCIES may name more than one parent now, and the settings test compares the list with the android:dependency rows.
+---
+ .../settings/SettingsFragment.java            | 23 +++++++++++--------
+ app/src/main/res/xml/preferences_advanced.xml |  4 ++--
+ .../settings/SettingsScreensTest.java         | 17 ++++++++++++++
+ 3 files changed, 33 insertions(+), 11 deletions(-)
+
+diff --git a/app/src/main/java/nie/translator/rtranslator/settings/SettingsFragment.java b/app/src/main/java/nie/translator/rtranslator/settings/SettingsFragment.java
+index d747b589..2504ad75 100644
+--- a/app/src/main/java/nie/translator/rtranslator/settings/SettingsFragment.java
++++ b/app/src/main/java/nie/translator/rtranslator/settings/SettingsFragment.java
+@@ -503,18 +503,23 @@ public class SettingsFragment extends PreferenceFragmentCompat {
+ 
+     //magi.416 review: android:dependency is never registered here (this fragment shows its own list and does not
+     //call the base onViewCreated, the only place androidx binds the screen), so the greying is applied by hand.
+-    //{dependent, parent}, parents first; both rows of a pair are in the same file
++    //{dependent, parent, another parent}, parents first; all rows of a line are in the same file
+     static final String[][] DEPENDENCIES = {{"speculateAsr", "parakeetFirstDual"}, {"speculateStabilityLog", "speculateAsr"}, {"instantRowText", "instantRow"},
+-            {"parakeetNeFirstDual", "parakeetFirstDual"}, {"vietAsrFirstDual", "parakeetFirstDual"}};
++            {"parakeetNeFirstDual", "parakeetNe", "parakeetFirstDual"}, {"vietAsrFirstDual", "vietAsr", "parakeetFirstDual"}};
+ 
+-    /** a dependent row is usable only while its parent switch is on and usable (as androidx's dependency does) */
++    /** a dependent row is usable only while its parent switches are on and usable (as androidx's dependency does for one) */
+     private void applyDependencies() {
+-        for (String[] pair : DEPENDENCIES) {
+-            Preference dependent = rowOf(pair[0]);
+-            Preference parent = rowOf(pair[1]);
+-            if (dependent != null && parent instanceof androidx.preference.TwoStatePreference) {
+-                dependent.setEnabled(parent.isEnabled() && ((androidx.preference.TwoStatePreference) parent).isChecked());
++        for (String[] line : DEPENDENCIES) {
++            Preference dependent = rowOf(line[0]);
++            if (dependent == null) continue;
++            boolean usable = true;
++            for (int i = 1; i < line.length; i++) {
++                Preference parent = rowOf(line[i]);
++                if (parent instanceof androidx.preference.TwoStatePreference) {
++                    usable &= parent.isEnabled() && ((androidx.preference.TwoStatePreference) parent).isChecked();
++                }
+             }
++            dependent.setEnabled(usable);
+         }
+     }
+ 
+@@ -527,7 +532,7 @@ public class SettingsFragment extends PreferenceFragmentCompat {
+     //a field for the same reason as languageListener; listens to the settings' own store, so the rows' own
+     //change listeners are left alone
+     private final android.content.SharedPreferences.OnSharedPreferenceChangeListener dependencyListener = (sp, key) -> {
+-        for (String[] pair : DEPENDENCIES) if (pair[1].equals(key)) { applyDependencies(); return; }
++        for (String[] line : DEPENDENCIES) for (int i = 1; i < line.length; i++) if (line[i].equals(key)) { applyDependencies(); return; }
+     };
+ 
+     /** whether the user's own language or one of the conversation or text-translation languages is Vietnamese (codes as Global stores them) */
+diff --git a/app/src/main/res/xml/preferences_advanced.xml b/app/src/main/res/xml/preferences_advanced.xml
+index dc8dcff3..5b9e109e 100644
+--- a/app/src/main/res/xml/preferences_advanced.xml
++++ b/app/src/main/res/xml/preferences_advanced.xml
+@@ -47,14 +47,14 @@
+         <androidx.preference.SwitchPreference
+             android:key="parakeetNeFirstDual"
+             android:defaultValue="true"
+-            android:dependency="parakeetFirstDual"
++            android:dependency="parakeetNe"
+             android:title="@string/preference_title_parakeet_ne_first_dual"
+             android:summary="@string/preference_description_parakeet_ne_first_dual"
+             app:iconSpaceReserved="false" />
+         <androidx.preference.SwitchPreference
+             android:key="vietAsrFirstDual"
+             android:defaultValue="true"
+-            android:dependency="parakeetFirstDual"
++            android:dependency="vietAsr"
+             android:title="@string/preference_title_viet_asr_first_dual"
+             android:summary="@string/preference_description_viet_asr_first_dual"
+             app:iconSpaceReserved="false" />
+diff --git a/app/src/test/java/nie/translator/rtranslator/settings/SettingsScreensTest.java b/app/src/test/java/nie/translator/rtranslator/settings/SettingsScreensTest.java
+index 4779a02b..f9c8b3ac 100644
+--- a/app/src/test/java/nie/translator/rtranslator/settings/SettingsScreensTest.java
++++ b/app/src/test/java/nie/translator/rtranslator/settings/SettingsScreensTest.java
+@@ -145,6 +145,23 @@ public class SettingsScreensTest {
+         check(fd.contains("writeDefaults(context);") && !fd.contains("setDefaultValues(context, R.xml.preferences,"), "reset() applies the defaults of all the files");
+         check(sf.contains("addPreferencesFromResource(xmlOf(screen()))") && !sf.contains("addPreferencesFromResource(R.xml."), "the fragment loads the file of its screen");
+ 
++        // SettingsFragment.DEPENDENCIES greys the rows by hand: it has every android:dependency, and a line names rows of one file
++        Map<String, List<String>> parents = new LinkedHashMap<>();
++        int from = sf.indexOf("DEPENDENCIES = {{");
++        for (String line : sf.substring(from, sf.indexOf("}};", from)).split("\\}")) {
++            List<String> keys = new ArrayList<>();
++            Matcher k = Pattern.compile("\"(\\w+)\"").matcher(line);
++            while (k.find()) keys.add(k.group(1));
++            parents.put(keys.get(0), keys.subList(1, keys.size()));
++        }
++        List<String> off = new ArrayList<>();
++        for (Map<String, String> f : files.values())
++            for (String k : f.keySet()) {
++                List<String> of = parents.getOrDefault(k, new ArrayList<>());
++                if (dep(files, k) != null && !of.contains(dep(files, k)) || !f.keySet().containsAll(of)) off.add(k + " -> " + of);
++            }
++        check(off.isEmpty() && parents.size() == deps, "SettingsFragment.DEPENDENCIES has the " + deps + " dependencies" + (off.isEmpty() ? "" : ": not the same " + off));
++
+         // findPreference results are used behind a null check
+         List<String> bare = new ArrayList<>();
+         for (String name : new String[]{"SettingsFragment", "AdoptedFlags", "SupportLanguagesQuality", "SupportTtsQualityPreference", "ShowOriginalTranscriptionMsgPreference", "LanguagePreference", "SeekBarPreference", "ThemePreference"}) {
+-- 
+2.43.0
+

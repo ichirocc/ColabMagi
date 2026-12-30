@@ -16,11 +16,53 @@ jobs:
     steps:
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
       - uses: actions/checkout@v4
-      - run: pip install -q -U kaggle six
+      - uses: actions/checkout@v4
+        with:
+          ref: 40d67293906bfe774e1ce3ef90dbf64ac767b268   # 許可を取り出す道具（翻訳の側。asr-colab-remote.yml と同じ版）
+          path: tr
+      - run: pip install -q -U kaggle six google-colab-cli==0.8.1 cryptography
       - name: Colab の札とログの要点
         run: python asr/colab_asr.py lock-show || true
+      - name: Colab で使ったユニット（学習の途中で、取り決めた上限に近づいていないかを見る。残りの数は出さず、暗号化して渡す）
+        run: |
+          mkdir u && python tr/runner/colab_permit.py restore /tmp/adc.json > /dev/null || exit 0
+          for c in usage sessions; do GOOGLE_APPLICATION_CREDENTIALS=/tmp/adc.json colab --auth=adc --config /tmp/look.json $c > u/$c.txt 2>&1 || true; done
+          rm -f /tmp/adc.json
+          python - <<'PY'
+          import io, json, sys, tarfile
+          sys.path.insert(0, 'tr/tools')
+          from drop_decrypt import encrypt
+          from fetch_drop import key_to_pem
+          b = io.BytesIO()
+          with tarfile.open(fileobj=b, mode='w') as t:
+              t.add('u', '.')
+          open('units.bin', 'wb').write(encrypt(b.getvalue(), key_to_pem(json.load(open('asr/COLAB_RUN.json'))['key'])))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: units
+          path: units.bin
+          if-no-files-found: ignore
+          retention-days: 1
+      - name: ベトナム語の学習（記録の終わりのほう。asr/vi_train.py は文を書き出さない）
+        run: |
+          K="$KAGGLE_USERNAME/magi-asr-vi-gpu"; kaggle kernels status "$K" 2>&1 || true
+          timeout 60 kaggle kernels logs -f "$K" > /tmp/vi.txt 2>&1 || true
+          wc -l /tmp/vi.txt; tail -n 25 /tmp/vi.txt | cut -c1-200
+      - name: 話し声のデータ作りと、正解文の多数決（動いていれば進み具合、失敗していたらエラーの所。文は出さない）
+        run: |
+          for N in talk vote; do
+            K="$KAGGLE_USERNAME/magi-asr-ne-$N"; S=$(kaggle kernels status "$K" 2>&1 || true); echo "== $S"
+            if echo "$S" | grep -qi running; then
+              timeout 60 kaggle kernels logs -f "$K" > /tmp/$N.txt 2>&1 || true
+              grep -aoE '[0-9]+/[0-9]+ [^ 0-9]+ [0-9]+ ' /tmp/$N.txt | grep -aoE '[0-9]+/[0-9]+|[0-9]+ $' | tail -2 | paste -sd' ' || true      # 「何本/全部の本数 秒」だけ（日本語は化けて届くことがあるので、数字だけ）
+              continue
+            fi
+            kaggle kernels output "$K" -p /tmp/x$N -o --file-pattern '(\.log|result\.json)$' > /dev/null 2>&1 || true
+            [ ! -s /tmp/x$N/result.json ] || { cat /tmp/x$N/result.json; echo; grep -q '"ok": true' /tmp/x$N/result.json || python asr/kaggle_asr.py failure /tmp/x$N/*.log; }
+          done
       - run: |
           for K in magi-asr-ne-rl magi-asr-ne-gpu; do echo "== $K"; kaggle kernels status "$KAGGLE_USERNAME/$K" 2>&1 | tee /tmp/st.txt || true; done
           for S in magi-asr-store magi-asr-store-indic; do echo "== $S"; kaggle datasets files "$KAGGLE_USERNAME/$S" 2>&1 | tail -4 || true; done

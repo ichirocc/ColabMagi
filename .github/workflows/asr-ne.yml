@@ -97,7 +97,7 @@ jobs:
               python runner/gpu_ledger.py seed --once --owner "$AO" --used "$AH" --note "adjust:${AN}" | tee -a "$GITHUB_STEP_SUMMARY"
             done
             set +e
-            python runner/gpu_ledger.py reserve --owner asr --hours 11.3 --min-hours 1.5 --run "${{ github.run_id }}" \
+            python runner/gpu_ledger.py reserve --owner asr --hours 2.5 --min-hours 1.5 --run "${{ github.run_id }}" \
               --kernel "$K" | tee /tmp/ledger.txt
             RC=${PIPESTATUS[0]}; set -e
             cat /tmp/ledger.txt >> "$GITHUB_STEP_SUMMARY"
@@ -109,6 +109,8 @@ jobs:
             WR=""; if kaggle kernels status "$KAGGLE_USERNAME/magi-asr-ne-rl" 2>&1 | grep -qi complete; then WR="--with-rl"; fi
             # 12 秒を超えて使っていなかった録音を切り分けた学習データ（magi-asr-ne-extra の出力）も同じ
             if kaggle kernels status "$KAGGLE_USERNAME/magi-asr-ne-extra" 2>&1 | grep -qi complete; then WR="$WR --with-extra"; fi
+            # 本物のふだんの話し声（人の書き起こしを足したもの。magi-asr-ne-learn の出力）も同じ
+            if kaggle kernels status "$KAGGLE_USERNAME/magi-asr-ne-learn" 2>&1 | grep -qi complete; then WR="$WR --with-talk"; fi
             python asr/kaggle_asr.py gpu-kernel /tmp/k --sha "${{ github.sha }}" $WS $WR --budget-h "$B"
           fi
           kaggle kernels push -p /tmp/k

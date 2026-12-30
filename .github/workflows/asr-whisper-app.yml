@@ -21,6 +21,7 @@ jobs:
     timeout-minutes: 40
     strategy:
       fail-fast: false
+      max-parallel: 5
       matrix:
         shard: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
@@ -33,7 +34,7 @@ jobs:
           KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
           KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
         run: |
-          pip install -q numpy scipy soundfile kaggle six
+          pip install -q numpy scipy soundfile kaggle six cryptography
           (ls /usr/lib/llvm-*/lib/clang/*/lib/linux/libclang_rt.scudo_standalone-aarch64.so || (sudo apt-get update -q; sudo apt-get install -y -q libclang-rt-18-dev)) > scudo.log 2>&1 &
           git clone -q --depth 1 https://github.com/ichirocc/MagiTranslator app && git -C app log --oneline -1
           cp asr/app_whisper/whisper_ne_clips.rs app/rtranslator-native/examples/
@@ -56,10 +57,19 @@ jobs:
               LD_PRELOAD=$S app/rtranslator-native/target/release/examples/whisper_ne_clips model/Whisper_ne init.onnx 50313 one.txt one.tsv; done
           fi
           python3 -m asr.whisper_app score --data d --raw d/raw.tsv --tokenizer tokenizer.json --out s${{ matrix.shard }}.json
-      - uses: actions/upload-artifact@v4
+          # 書いた文も、Claude だけが開ける形で 1 日だけ残す（数の決まりが変わったとき、測り直さずに数え直せるように）
+          mkdir texts && for f in raw.tsv list.json; do cp d/$f texts/${{ matrix.shard }}_$f; done
+          python3 asr/handoff.py pack texts texts${{ matrix.shard }}.bin --pub asr/HANDOFF_PUB.pem
+      - uses: ./.github/actions/keep
         with:
           name: s${{ matrix.shard }}
           path: s${{ matrix.shard }}.json
+          days: '90'      # 新しいモデルを測るたびに、これと比べる（asr/app_parakeet/WHISPER_RUN）
+      - uses: ./.github/actions/keep
+        with:
+          name: texts${{ matrix.shard }}
+          path: texts${{ matrix.shard }}.bin
+          days: '1'
 
   report:
     needs: run
@@ -68,6 +78,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
+          pattern: s*
           merge-multiple: true
           path: parts
       - run: pip install -q numpy scipy soundfile && python3 -m asr.whisper_app report parts/s*.json --out whisper_ne_app.json

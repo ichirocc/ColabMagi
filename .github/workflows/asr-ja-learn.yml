@@ -1,0 +1,48 @@
+# 音をかなで読む小さな部品（asr/sentence_learn.py の reader）を、asr-ja-kana.yml が作った材料から、条件を変えて同時に学ばせる。
+# 部品はモデルにあたるので、暗号化した塊だけを置く（開けるのは Claude の手元の鍵だけ）。ログに出るのは、読みまちがいの割合だけ。
+name: 音をかなで読む部品を学ばせる
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']
+    paths: ['.github/workflows/asr-ja-learn.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  MATERIAL: 51476651133      # 材料を作った実行（asr-ja-kana.yml）の番号。材料は 2 日で消える
+
+jobs:
+  reader:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: people, from: 'm/learn-*', seconds: 1200, hidden: 192}                      # 人の読み上げだけ
+          - {name: both, from: 'm/learn-* m/open-*/talk', seconds: 1200, hidden: 192}          # 学習に使ってよい機械の声も足す
+          - {name: both-long, from: 'm/learn-* m/open-*/talk', seconds: 2700, hidden: 192}
+          - {name: both-wide, from: 'm/learn-* m/open-*/talk', seconds: 2700, hidden: 320}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -q numpy cryptography && pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+      - uses: actions/download-artifact@v4
+        with:
+          path: m
+          run-id: ${{ env.MATERIAL }}
+          github-token: ${{ github.token }}
+      - name: 学ばせる
+        run: |
+          python -m asr.sentence_learn reader --out r.npz --seconds ${{ matrix.seconds }} --hidden ${{ matrix.hidden }} ${{ matrix.from }}
+          mkdir x && mv r.npz x/ && python asr/handoff.py pack x reader-${{ matrix.name }}.bin --pub asr/HANDOFF_PUB.pem
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reader-${{ matrix.name }}
+          path: reader-${{ matrix.name }}.bin
+          retention-days: 3

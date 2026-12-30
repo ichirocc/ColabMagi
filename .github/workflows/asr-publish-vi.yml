@@ -1,0 +1,55 @@
+# 利用者が公開を承認したベトナム語のモデル（VietASR_v2.zip など）を、このリポジトリの Releases に置く。アプリはここから取る。
+# 中身は、非公開の保管場所（v2 = magi-asr-vi-phone、v3 から magi-asr-vi-phone-<版>）の 4 つのファイルと、使用許諾の文だけ（学習の音声や文は入らない）。
+# 起動: 利用者の承認の後に、asr/PUBLISH_VI を書いて push。
+#   1 行目 = 版（v2）   2 行目から = 測ったファイルの SHA-256 と、アプリでの名前（asr-vi-next.yml の記録に出ている）
+# SHA-256 が 1 文字でも違えば、何も公開しない。公開した版は、あとから中身を替えない。
+name: ベトナム語の音声のモデルを公開する（利用者の承認の後だけ）
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74', 'claude/project-thread-1ko3rt']
+    paths: ['asr/PUBLISH_VI']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: asr-publish-vi
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: 取り出して、測ったファイルと同じかを確かめ、1 つにまとめる
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+        run: |
+          VER=$(sed -n 1p asr/PUBLISH_VI); sed 1d asr/PUBLISH_VI > want
+          [[ "$VER" =~ ^v[0-9]+$ && $(grep -cE '^[0-9a-f]{64}  VietASR_[a-z0-9.]+$' want) == 4 && $(wc -l < want) == 4 ]] || { echo 'asr/PUBLISH_VI の書き方が違います'; exit 1; }
+          pip install -q kaggle
+          D=magi-asr-vi-phone; [ "$VER" = v2 ] || D="$D-$VER"          # v3 からは版ごとの保管場所（v2 の場所は替えない）
+          kaggle datasets download "$KAGGLE_USERNAME/$D" -p got --unzip -q
+          mkdir VietASR
+          while read -r _ name; do mv "got/${name#VietASR_}" "VietASR/$name"; done < want
+          (cd VietASR && sha256sum -c ../want)
+          cp asr/vi_release/Apache-2.0.txt VietASR/LICENSE.txt; cp asr/vi_release/NOTICE.txt VietASR/NOTICE.txt
+          find VietASR -exec touch -d '2026-12-27T00:00:00Z' {} +
+          TZ=UTC zip -X -9 -q -r "VietASR_$VER.zip" VietASR && unzip -l "VietASR_$VER.zip"
+          { echo "TAG=vietasr-$VER"; echo "FILE=VietASR_$VER.zip"; echo "VER=$VER"; } >> "$GITHUB_ENV"
+      - name: 公開して、取り直して確かめる
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # 目印（tag）は main に付ける（asr-publish.yml と同じ）
+          URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$FILE"
+          if curl -sSfL -o back.zip "$URL" 2> /dev/null; then echo 'もう公開されています'; else
+            gh release create "$TAG" "$FILE" -R "$GITHUB_REPOSITORY" --latest=false --title "VietASR $VER (Vietnamese speech recognition for MagiTranslator)" --notes-file asr/vi_release/NOTICE.txt
+            curl -sSfL --retry 30 --retry-delay 10 --retry-all-errors -o back.zip "$URL" 2> curl.log || { tail -1 curl.log; exit 1; }
+          fi
+          mkdir back && unzip -q back.zip -d back && (cd back/VietASR && sha256sum -c ../../want)
+          echo "RESULT $URL $(sha256sum < back.zip | cut -c1-64) $(stat -c %s back.zip) バイト"

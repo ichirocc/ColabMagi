@@ -14,6 +14,7 @@ from scipy.signal import fftconvolve, resample_poly, butter, sosfilt
 SR = 16000
 MAX_SPEED = 1.25  # 安全圏の上限（§3.1）。これより速い値はエラーにする
 MIN_SPEED = 0.75
+BEHIND_DB = (5.0, 20.0)  # うしろで話している人の声が、話し手の声より何 dB 小さいか（asr_model.ShardAudio.behind）
 
 
 @dataclass
@@ -154,6 +155,32 @@ def simulate(x: np.ndarray, rng: np.random.Generator, cfg: AugConfig | None = No
     if m > 0.99:
         y = y * (0.99 / m)
     return y.astype(np.float32)
+
+
+def room_noise(n: int, rng: np.random.Generator) -> np.ndarray:
+    """静かな部屋の音（低い音ほど大きい雑音）。"""
+    f = np.fft.rfft(rng.standard_normal(n + SR))
+    f /= np.sqrt(np.maximum(np.arange(len(f)), 60 * len(f) / (SR / 2)))
+    return np.fft.irfft(f)[:n].astype(np.float32)
+
+
+def soft(x: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    """小さな声: 声と部屋の音の差が小さい。音量そのものは、モデルが聞く前にそろえるので関係しない。"""
+    return mix_at_snr(x, room_noise(len(x), rng), float(rng.uniform(3, 20)))
+
+
+def far(x: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    """マイクから離れた声: 口から直接届く音より、部屋の響きの割合が大きい（直接の音が、響きより DRR dB 大きい）。声が下がるぶん、部屋の音も近づく。"""
+    rt60, drr, n = rng.uniform(0.3, 0.7), rng.uniform(-8, 6), int(SR * 0.7)
+    tail = rng.standard_normal(n) * np.exp(-6.9078 * np.arange(n) / SR / rt60)
+    tail[: int(SR * rng.uniform(0.002, 0.012))] = 0      # 最初の反射が届くまでの間
+    tail *= 10 ** (-drr / 20) / np.sqrt(np.sum(tail ** 2))
+    tail[0] = 1
+    y = fftconvolve(x, tail)[:len(x)].astype(np.float32)
+    return mix_at_snr(y, room_noise(len(x), rng), float(rng.uniform(12, 30)))
+
+
+HARD = {'soft': soft, 'far': far}      # 聞き取りにくい声の作り方（asr_model.ShardAudio の hard）
 
 
 def change_volume(x: np.ndarray, rng: np.random.Generator, db: tuple = (-35.0, 5.0)) -> np.ndarray:

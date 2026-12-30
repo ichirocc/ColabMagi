@@ -1,0 +1,42 @@
+# 利用者が公開を承認した日本語のモデル（Parakeet_ja_v5.zip など）を、このリポジトリの Releases に置く。アプリはここから取る。
+# 持ち主の声で学ばせたモデルは、録音を外に出さないため、作業用の機械でしか作れない。そこで、できたファイルを 90 MB ずつに分けて、
+# 使い捨てのコミット（asr/_parts/）で渡す。公開が済んだら、そのコミットは枝から外す。
+# 起動: 利用者の承認の後に、asr/_parts/part.* と asr/PUBLISH_JA を 1 つのコミットで push。
+#   1 行目 = 承認されたファイルの SHA-256   2 行目 = 版（v5）
+# SHA-256 が 1 文字でも違えば、何も公開しない。公開した版は、あとから中身を替えない。
+name: 日本語の音声のモデルを公開する（利用者の承認の後だけ）
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']
+    paths: ['asr/PUBLISH_JA']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: asr-publish-ja
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: つないで、承認されたファイルと同じかを確かめ、公開して、取り直す
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          WANT=$(sed -n 1p asr/PUBLISH_JA); VER=$(sed -n 2p asr/PUBLISH_JA)
+          [[ "$WANT" =~ ^[0-9a-f]{64}$ && "$VER" =~ ^v[0-9]+$ ]] || { echo 'asr/PUBLISH_JA の書き方が違います'; exit 1; }
+          FILE="Parakeet_ja_$VER.zip"; TAG="parakeet-ja-$VER"
+          cat asr/_parts/part.* > "$FILE"
+          echo "$WANT  $FILE" | sha256sum -c -
+          unzip -p "$FILE" Parakeet_ja/LICENSE.txt > notes.txt; [ -s notes.txt ]
+          # 目印（tag）は main に付ける（asr-publish.yml と同じ）
+          URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$FILE"
+          if curl -sSfL -o back.zip "$URL" 2> /dev/null; then echo 'もう公開されています'; else
+            gh release create "$TAG" "$FILE" -R "$GITHUB_REPOSITORY" --latest=false --title "Parakeet_ja $VER (Japanese speech recognition for MagiTranslator)" --notes-file notes.txt
+            curl -sSfL --retry 30 --retry-delay 10 --retry-all-errors -o back.zip "$URL" 2> curl.log || { tail -1 curl.log; exit 1; }
+          fi
+          echo "$WANT  back.zip" | sha256sum -c -
+          echo "RESULT $URL $WANT $(stat -c %s back.zip) バイト"

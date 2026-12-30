@@ -1,0 +1,57 @@
+# 日本語の音声モデルの「写し」に、介護の用語を足して学ばせる（Kaggle の GPU、6 時間まで。中身は asr/ja_train.py）。アプリのモデルには触れない。
+# 先に asr-ja-data.yml で材料を作っておく。ネパール語の学習（asr-ne.yml）が動いているあいだは始めない。使った時間は共有の台帳に付ける。
+# 起動: asr/JA_RUN（1 行目 = 時間の上限、2 行目 = 理由）を書き換えて push
+name: 日本語の写しを学習する（Kaggle GPU）
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']      # main に入れたときに、勝手に始まらないように
+    paths: ['asr/JA_RUN']
+concurrency: magi-asr-ja-gpu
+permissions:
+  contents: write  # GPU 枠の共有台帳（ブランチ kaggle-ledger）を書くため。コードのブランチには書かない
+env:
+  KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+  KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+  GH_TOKEN: ${{ github.token }}
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -q -U kaggle six
+      - name: 確かめて、枠を予約して、起動する
+        run: |
+          for n in ne-gpu ja-gpu; do
+            S=$(kaggle kernels status "$KAGGLE_USERNAME/magi-asr-$n" 2>&1 || true); echo "$n: $S"
+            if echo "$S" | grep -qiE 'running|queued'; then echo "🛑 音声の学習が動いているので、始めません"; exit 1; fi
+          done
+          kaggle kernels status "$KAGGLE_USERNAME/magi-asr-ja-data" 2>&1 | grep -qi complete || { echo '🛑 材料がまだできていません'; exit 1; }
+          H=$(head -1 asr/JA_RUN | tr -d '[:space:]')
+          set +e
+          python runner/gpu_ledger.py reserve --owner asr --hours "$H" --min-hours 2 --run "$GITHUB_RUN_ID" --kernel "$KAGGLE_USERNAME/magi-asr-ja-gpu" | tee /tmp/ledger.txt
+          RC=${PIPESTATUS[0]}; set -e
+          if [ "$RC" != 0 ]; then echo '⏸️ GPU 枠が無いので起動しません'; exit 1; fi
+          G=$(grep -oP '^GRANTED=\K[0-9.]+' /tmp/ledger.txt | tail -1)
+          if ! { python -m asr.ja_train gpu-kernel /tmp/k --sha "$GITHUB_SHA" --hours "$(python -c "print(round(min(5.4, $G - 0.2), 2))")" && kaggle kernels push -p /tmp/k; }; then
+            python runner/gpu_ledger.py release --owner asr --used 0; exit 1
+          fi
+      - name: 終わるのを待つ
+        run: |
+          for i in $(seq 1 170); do
+            sleep 120
+            S=$(kaggle kernels status "$KAGGLE_USERNAME/magi-asr-ja-gpu" 2>&1 || true)
+            [ $((i % 5)) = 0 ] && echo "$(date -u +%H:%M) $S"
+            if echo "$S" | grep -qiE 'complete|error|cancel'; then echo "$S"; exit 0; fi
+          done
+          echo '🛑 まだ動いています。台帳は予約のままです'; exit 1
+      - name: 結果と、使った時間
+        run: |
+          kaggle kernels output "$KAGGLE_USERNAME/magi-asr-ja-gpu" -p /tmp/x -o --file-pattern '(\.log|result\.json)$' > /dev/null || true
+          U=$(python -c "import json; print(round(json.load(open('/tmp/x/result.json'))['elapsed_h'] + 0.15, 2))" 2>/dev/null || true)
+          python runner/gpu_ledger.py release --owner asr ${U:+--used $U} | tee -a "$GITHUB_STEP_SUMMARY"
+          cat /tmp/x/result.json | tee -a "$GITHUB_STEP_SUMMARY"
+          python -c "import json; raise SystemExit(0 if json.load(open('/tmp/x/result.json')).get('ok') else 1)" || { echo; python asr/kaggle_asr.py failure /tmp/x/*.log; exit 1; }

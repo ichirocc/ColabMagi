@@ -1,0 +1,36 @@
+# 測った結果を、実行の置き場（artifact）に残す。GitHub の置き場は、1 分ほど応えないことがある（12-24 に、25 分かけた測定の 1 台分を失った）。
+# そのときは、5 分待ってもう一度置く。
+name: 測った結果を残す
+description: upload-artifact と同じ。置き場が応えないときは、待ってもう一度置く
+inputs:
+  name:
+    description: 置き場での名前
+    required: true
+  path:
+    description: 残すファイル
+    required: true
+  days:
+    description: 残す日数
+    default: '7'
+runs:
+  using: composite
+  steps:
+    - id: first
+      continue-on-error: true
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ inputs.name }}
+        path: ${{ inputs.path }}
+        retention-days: ${{ inputs.days }}
+        if-no-files-found: ignore
+    - if: steps.first.outcome == 'failure'
+      shell: bash
+      run: echo '置き場が応えないので、5 分待ってもう一度置きます' && sleep 300
+    - if: steps.first.outcome == 'failure'
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ inputs.name }}
+        path: ${{ inputs.path }}
+        retention-days: ${{ inputs.days }}
+        if-no-files-found: ignore
+        overwrite: true

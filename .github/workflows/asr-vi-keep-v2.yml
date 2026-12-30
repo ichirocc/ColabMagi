@@ -1,0 +1,25 @@
+# v2（公開中のベトナム語のモデル）の学んだ重みを、次の学習で比べるために非公開のデータセット magi-asr-vi-v2 に写す。
+# Kaggle のノートブック magi-asr-vi-gpu の出力は、次の学習で上書きされるため。1 回だけ使う。
+name: ベトナム語 v2 の重みを残す
+on:
+  push:
+    branches: ['claude/project-thread-1ko3rt']
+    paths: ['.github/workflows/asr-vi-keep-v2.yml']
+permissions:
+  contents: read
+jobs:
+  keep:
+    runs-on: ubuntu-latest
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+      KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+    steps:
+      - run: |
+          pip install -q kaggle six
+          if kaggle datasets status "$KAGGLE_USERNAME/magi-asr-vi-v2" > /dev/null 2>&1; then echo 'もうあります'; exit 0; fi
+          kaggle kernels output "$KAGGLE_USERNAME/magi-asr-vi-gpu" -p v2 -o --file-pattern '(new\.pt|result\.json)$' > /dev/null
+          ls -la v2
+          python -c "import json; r = json.load(open('v2/result.json')); print({k: r[k] for k in ('share', 'care', 'read', 'dialect', 'silence', 'spelt', 'bad', 'short')})"
+          echo "{\"title\": \"magi-asr-vi-v2\", \"id\": \"$KAGGLE_USERNAME/magi-asr-vi-v2\", \"licenses\": [{\"name\": \"other\"}]}" > v2/dataset-metadata.json
+          kaggle datasets create -p v2 -q
+          for i in $(seq 30); do sleep 10; S=$(kaggle datasets status "$KAGGLE_USERNAME/magi-asr-vi-v2" 2>&1 || true); echo "$S" | grep -q ready && break; done; echo "$S"

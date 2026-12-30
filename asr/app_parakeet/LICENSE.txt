@@ -7,6 +7,8 @@ The further training used:
 - OpenSLR 54 and OpenSLR 43 (Google), CC BY-SA 4.0
 - the noise part of MUSAN (OpenSLR 17), CC BY 4.0
 - synthetic speech made with the Piper voices ne_NP google (CC BY-SA 4.0), ne_NP chitwan (CC0) and Japanese kokoro (CC0)
+- the Nepali part of VoxLingua107 (Tallinn University of Technology), CC BY 4.0; the copyright of the recordings remains
+  with the owners of the videos, and the words for them were written by the untrained model
 
 The license of IndicConformer follows.
 

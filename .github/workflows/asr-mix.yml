@@ -1,6 +1,8 @@
 # 学習前の重みと学習した重みを混ぜたモデルを、無料の CPU の機械で、割合ごとに同時に測る（asr/mix_eval.py の説明）。学習はしない。
-# 重みとデータは Kaggle の非公開の場所から読むだけ。記録と成果物に出すのは、1 本ごとの誤りの数だけ（文も重みも出さない）。
-# 起動: asr/MIX（1 行目 = 混ぜる 2 つの名前、2 行目 = 割合を 6 個まで）を書き換えて push
+# 重みとデータは Kaggle の非公開の場所から読むだけ。記録と成果物に出すのは、1 本ごとの誤りの数だけ（重みは出さない。聞き取った文は、Claude だけが開ける暗号にして 2 日だけ置く）。
+# 本物の声（読み上げ・会話・数）は、公開の録音（.github/actions/ne-voices）。
+# 起動: asr/MIX を書き換えて push。1 行が 1 台分（混ぜる 2 つの名前、割合、何も書かない点数から引く数をいくつか）で、8 行まで。
+# 1 行目 = いまアプリに入っているモデル、2 行目 = 比べる相手（選ぶものがどれも良くないときに残すもの。1 行目と同じでもよい）、3 行目から = 選ぶもの。
 name: 音声の重みを混ぜて測る（CPU）
 on:
   push:
@@ -16,35 +18,50 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  voices:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/ne-voices
+
   run:
+    needs: voices
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3, 4, 5, 6]
+        n: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - uses: ./.github/actions/ne-voices
       - name: 測る
         env:
           KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
           KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
         run: |
-          read -r A B < asr/MIX; X=$(sed -n 2p asr/MIX | cut -d' ' -f${{ matrix.n }})
-          [ -n "$X" ] || { echo '割合が無いので終わります'; exit 0; }
-          echo "$A → $B の割合 $X"; df -h / | cat
-          pip install -q kaggle six --extra-index-url https://download.pytorch.org/whl/cpu torch==2.9.1+cpu torchaudio==2.9.1+cpu "nemo_toolkit[asr]==3.0.0" soundfile scipy
-          python3 -m asr.mix_eval data /tmp/in/data /tmp/in/rl
-          python3 -m asr.mix_eval run --a "$A" --b "$B" --x "$X" --data /tmp/in/data --rl /tmp/in/rl --out "x${{ matrix.n }}.json" > log.txt 2>&1 || { tail -c 3000 log.txt | tr -cd ' -~\n'; exit 1; }
+          read -r A B X L < <(sed -n '${{ matrix.n }}p' asr/MIX)
+          [ -n "$X" ] || { echo '行が無いので終わります'; exit 0; }
+          echo "$A → $B の割合 $X、引く数 $L"; df -h / | cat
+          pip install -q kaggle six cryptography --extra-index-url https://download.pytorch.org/whl/cpu torch==2.9.1+cpu torchaudio==2.9.1+cpu "nemo_toolkit[asr]==3.0.0" soundfile scipy pyarrow
+          python3 -m asr.mix_eval data /tmp/in/data /tmp/in/rl /tmp/in/extra
+          mkdir texts
+          python3 -m asr.mix_eval run --a "$A" --b "$B" --x "$X" --less "$L" --data /tmp/in/data --rl /tmp/in/rl --say /tmp/in/extra/count --real ev --out "x${{ matrix.n }}.json" --texts texts/texts.json > log.txt 2>&1 || { tail -c 3000 log.txt | tr -cd ' -~\n'; exit 1; }
           grep ' 本 ' log.txt; df -h / | cat
-      - uses: actions/upload-artifact@v4
+          python3 asr/handoff.py pack texts "t${{ matrix.n }}.bin" --pub asr/HANDOFF_PUB.pem
+      - uses: ./.github/actions/keep
         with:
           name: x${{ matrix.n }}
           path: x${{ matrix.n }}.json
-          if-no-files-found: ignore
+      - uses: ./.github/actions/keep
+        with:
+          name: texts${{ matrix.n }}
+          path: t${{ matrix.n }}.bin
+          days: '2'
 
   report:
     needs: run

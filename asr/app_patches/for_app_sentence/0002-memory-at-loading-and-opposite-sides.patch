@@ -1,0 +1,235 @@
+From 56da6a90308cf7a423cb7faa3386e50fbce68f88 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 03:06:49 +0000
+Subject: [PATCH] Care terms by the sentence: memory at loading, no repeated
+ reading, the healthy and the affected side
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- The file of 12.7 MB no longer outgrows its buffer while it is read (tested), and the free memory asked for is
+  what the reading takes: the file and its tables, 27 MB.
+- A file that cannot be read is tried once, not every minute; too little memory is looked at again after a minute.
+- Second readings are for the repair by the sentence only: with the setting off, terms are put right as before.
+- 健側 and 患側 mean the opposite of one another: one is written only when it is clearly surer than the other.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01RWR1fsRXEzEM3KutrkroTV
+---
+ .../neural_networks/voice/ParakeetJa.java     | 17 +++++---
+ docs/CONSULT.md                               |  7 +--
+ rtranslator-native/src/jni_parakeet.rs        |  6 +--
+ rtranslator-native/src/sentence_repair.rs     | 43 ++++++++++++++++---
+ rtranslator-native/src/sound_repair.rs        |  9 +++-
+ 5 files changed, 62 insertions(+), 20 deletions(-)
+
+diff --git a/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/ParakeetJa.java b/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/ParakeetJa.java
+index 96ebf224..63580ec0 100644
+--- a/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/ParakeetJa.java
++++ b/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/ParakeetJa.java
+@@ -255,10 +255,13 @@ final class ParakeetJa {
+      * read or too little free memory: the repair by sound as before. Measured in ColabMagi (asr/app_context).
+      */
+     static final String KEY_SENTENCE_TERMS = "parakeetSentenceTerms";
+-    private static final long SENTENCE_TERMS_BYTES = 14L << 20, SENTENCE_TERMS_RETRY_MS = 60_000;
++    /** while it is read: the file (13 MB) and the tables made from it (14 MB), which stay */
++    private static final long SENTENCE_TERMS_BYTES = 27L << 20, SENTENCE_TERMS_RETRY_MS = 60_000;
+     private static native int nativeSentenceTerms(long handle, byte[] piece, int n);
+     private boolean sentenceTerms;
+-    private long sentenceTermsFailedAt = -SENTENCE_TERMS_RETRY_MS;
++    private long sentenceTermsNoRoomAt = -SENTENCE_TERMS_RETRY_MS;
++    /** the file or the native library of this version is of no use: not read again until the app is started anew */
++    private static volatile boolean sentenceTermsBroken;
+ 
+     static boolean sentenceTerms(Context c) {
+         return soundTerms(c) && androidx.preference.PreferenceManager.getDefaultSharedPreferences(c).getBoolean(KEY_SENTENCE_TERMS, true);
+@@ -268,15 +271,17 @@ final class ParakeetJa {
+     void setSentenceTerms(Context c) {
+         long h = nativeHandle, t0 = android.os.SystemClock.elapsedRealtime();
+         boolean on = sentenceTerms(c);
+-        if (h == 0 || on == sentenceTerms || on && t0 - sentenceTermsFailedAt < SENTENCE_TERMS_RETRY_MS) return;
++        if (h == 0 || on == sentenceTerms || on && (sentenceTermsBroken || t0 - sentenceTermsNoRoomAt < SENTENCE_TERMS_RETRY_MS)) return;
++        boolean room = on && nie.translator.rtranslator.tools.MemoryGuard.hasRoomFor(c, SENTENCE_TERMS_BYTES);
+         try {
+-            sentenceTerms = on && nie.translator.rtranslator.tools.MemoryGuard.hasRoomFor(c, SENTENCE_TERMS_BYTES) && readSentenceTerms(h);
++            sentenceTerms = room && readSentenceTerms(h);
+             if (!sentenceTerms) nativeSentenceTerms(h, null, 0);
+         } catch (IOException | UnsatisfiedLinkError e) {   //the file cut short, or a native library of before
+             sentenceTerms = false;
+         }
+-        if (on && !sentenceTerms) sentenceTermsFailedAt = t0;
+-        Log.i(TAG, "terms chosen by the sentence: " + (sentenceTerms ? "ready in " + (android.os.SystemClock.elapsedRealtime() - t0) + " ms" : on ? "not now (memory or file)" : "off"));
++        if (on && !room) sentenceTermsNoRoomAt = t0;
++        if (room && !sentenceTerms) sentenceTermsBroken = true;
++        Log.i(TAG, "terms chosen by the sentence: " + (sentenceTerms ? "ready in " + (android.os.SystemClock.elapsedRealtime() - t0) + " ms" : room ? "file not readable" : on ? "not now (memory)" : "off"));
+     }
+ 
+     /** hands the file over in pieces: it is never whole in the Java memory */
+diff --git a/docs/CONSULT.md b/docs/CONSULT.md
+index 91d3e66e..7847464c 100644
+--- a/docs/CONSULT.md
++++ b/docs/CONSULT.md
+@@ -42,7 +42,7 @@
+ | 上と同じ 274 文（2 度目） | 65.5 → 84.9% | 53.2 → 75.0% | 21 → 19 |
+ 
+ - 用語が出てこない実際の会話と読み上げ 1,691 本では、余計な書きかえが 9 か所から 3 か所。雑談を機械の声にした 1,930 本では、1 か所から 3 か所。
+-- ARM の CPU で、10 秒の声あたり 15.7 ミリ秒（いちばん重い 1 本で 24.1）。使うメモリは 13.7 MB。初めて読み込むあいだだけ、24 MB まで増える。
++- ARM の CPU で、10 秒の声あたり 15.7 ミリ秒（いちばん重い 1 本で 24.1）。使うメモリは 13.7 MB。初めて読み込むあいだだけ、ファイルと表を合わせて 27 MB になるので、空きはこの大きさで確かめる。
+ - ほとんど直らない用語：更衣、独歩、座位、臥位。疥癬（回線と同じ音）と嚥下は半分ほど。
+ - 音を読む部品は、学習に使うことを規約で断っている声を外して、作り直した。
+ 
+@@ -72,7 +72,8 @@
+ ### 決まったこと
+ - 入れる。設定 `parakeetSentenceTerms` は最初からオン、親は `parakeetSoundTerms`（利用者、2026-12-24）。
+ - データは 1 つのファイル `resources/jane/asr_sentence_terms.bin`（12.7 MB）。初めて使うときに、聞き取りと同じ裏のスレッドで読む。
+-- メモリが少ないとき、またはファイルが読めないときは、音だけで直す。かかった時間はログに出し、文字は PrivacyLog の決まりに従う。
++- メモリが少ないとき、またはファイルが読めないときは、音だけで直す。メモリは 1 分後に見直す。ファイルが読めないときは、アプリを開き直すまで読み直さない。かかった時間はログに出し、文字は PrivacyLog の決まりに従う。
+ - 数えた統計は CC BY-SA 4.0 で配る（材料の RealPersonaChat の決まり）。NOTICE.txt に書いた。
+-- 用語の表に 2 つ目の読みを 7 つ足した（喘鳴、頓服、発赤、健側、患側、片麻痺、食札）。訳の側に渡る文字の形は変わらない。
++- 用語の表に 2 つ目の読みを 7 つ足した（喘鳴、頓服、発赤、健側、患側、片麻痺、食札）。訳の側に渡る文字の形は変わらない。2 つ目の読みは新しい仕組みだけが使うので、設定がオフなら、直し方はこれまでと同じ。
++- 健側と患側は意味が反対なので、もう一方よりはっきり点が高いときだけ書く（差 1.5）。どちらとも取れる文を機械の声で 388 本読ませた試験で、逆の側を書いたのは 1 本から 0 本、正しく書けたのは 326 本から 319 本。
+ - 写真の読み間違いの候補には使わない。
+diff --git a/rtranslator-native/src/jni_parakeet.rs b/rtranslator-native/src/jni_parakeet.rs
+index defbc1d4..aaf26c24 100644
+--- a/rtranslator-native/src/jni_parakeet.rs
++++ b/rtranslator-native/src/jni_parakeet.rs
+@@ -17,10 +17,6 @@ pub struct Native {
+     pieces: Mutex<Vec<u8>>,
+ }
+ 
+-/// room for that whole file at once, a little more than it takes: growing step by step would need twice as much
+-const SENTENCE_TERMS_ROOM: usize = 12 << 20;
+-
+-
+ #[no_mangle]
+ pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural_1networks_voice_ParakeetJa_nativeLoad(mut env: JNIEnv, _: JClass, dir: JString) -> jlong {
+     let Ok(d) = env.get_string(&dir) else { return 0 };
+@@ -84,7 +80,7 @@ pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural
+     let Ok(p) = crate::handles::get_shared::<Native>(handle) else { return 0 };
+     let mut pieces = p.pieces.lock().unwrap_or_else(|e| e.into_inner());
+     if !piece.is_null() && n > 0 {
+-        if pieces.is_empty() { pieces.reserve_exact(SENTENCE_TERMS_ROOM); }
++        if pieces.is_empty() { pieces.reserve_exact(crate::sentence_repair::FILE_ROOM); }
+         let mut next = vec![0i8; n as usize];
+         if env.get_byte_array_region(&piece, 0, &mut next).is_ok() { pieces.extend(next.into_iter().map(|b| b as u8)); }
+         return 0;
+diff --git a/rtranslator-native/src/sentence_repair.rs b/rtranslator-native/src/sentence_repair.rs
+index 17c3604d..1be0991f 100644
+--- a/rtranslator-native/src/sentence_repair.rs
++++ b/rtranslator-native/src/sentence_repair.rs
+@@ -88,6 +88,15 @@ impl Beside {
+     }
+ }
+ 
++/// room for the whole file at once, a little more than it takes: growing step by step would need three times as much
++pub const FILE_ROOM: usize = 13 << 20;
++
++/// how much surer a term must be than its opposite: writing the wrong side is worse than leaving the place as it was
++const LEAD: f32 = 1.5;
++
++/// the term that sounds nearly the same and means the opposite: the healthy side, the affected side
++fn opposite(word: &str) -> Option<&'static str> { match word { "健側" => Some("患側"), "患側" => Some("健側"), _ => None } }
++
+ pub struct SentenceTerms { usual: CharModel, reader: SoundReader, beside: Beside, line: f32, base: f32, weights: Vec<f32> }
+ 
+ /// a part of speech: what was written, with the frame of each character, and what the small network heard
+@@ -122,11 +131,16 @@ impl SentenceTerms {
+     pub fn repair<'a>(&self, terms: &'a SoundTerms, lp: &[f32], nv: usize, enc: &[f32], d: usize, len: usize, written: &[(usize, usize)], vocab: &[String], keep: impl Iterator<Item = &'a str>) -> (String, Vec<Fix>) {
+         let text = SoundTerms::characters(written, vocab);
+         let part = Part { text: &text, frames: len, heard: self.reader.hear(enc, d, len), sentence: self.usual.sentence(&chars(&text)) };
+-        let mut found = vec![];
+-        for (c, near, by_ear) in self.places(terms, lp, nv, &part) {
++        let judged: Vec<(Candidate, f32, bool)> = self.places(terms, lp, nv, &part).into_iter().map(|(c, near, by_ear)| {
+             let sure = self.base + self.witnesses(terms, &part, &c, near, by_ear).iter().zip(&self.weights).map(|(x, w)| x * w).sum::<f32>();
+-            if sure >= self.line { found.push(terms.found(&text, sure, &c, by_ear)); }
+-        }
++            (c, sure, by_ear)
++        }).collect();
++        let word = |c: &Candidate| terms.terms[c.term].word.as_str();
++        // the other side is nearly as likely there
++        let doubted = |c: &Candidate, sure: f32| opposite(word(c)).is_some_and(|other| {
++            judged.iter().any(|(d, rival, _)| word(d) == other && d.from < c.to && c.from < d.to && *rival > sure - LEAD)
++        });
++        let found = judged.iter().filter(|(c, sure, _)| *sure >= self.line && !doubted(c, *sure)).map(|(c, sure, by_ear)| terms.found(&text, *sure, c, *by_ear)).collect();
+         terms.settle(&text, found, keep)
+     }
+ 
+@@ -252,6 +266,23 @@ mod tests {
+         assert_eq!(repair(NANBEN, 8.0, &r, &[]).0, "顔面が");
+     }
+ 
++    /// 健側 or 患側 for 縁側: written only when it is clearly surer than the other
++    #[test]
++    fn the_opposite_side_needs_a_lead() {
++        const SAID: [&str; 6] = ["_", "ケ", "カ", "ン", "ガ", "ワ"];
++        let vocab: Vec<String> = ["縁", "側", "健", "患"].iter().map(|s| s.to_string()).collect();
++        let nv = vocab.len() + 1;
++        let sides = |healthy: f32, affected: f32| {
++            let row = |some: &[(usize, f32)]| { let mut r = vec![-60f32; nv]; for &(i, x) in some { r[i] = -0.1 - x; } r };
++            let lp = [row(&[(0, 0.0), (2, healthy), (3, affected)]), row(&[(4, 0.0)]), row(&[(1, 0.0)]), row(&[(4, 0.0)])].concat();
++            let terms = SoundTerms::new("健側\tケンガワ\t\t0\n患側\tカンガワ\t\t0\n", "", "", &vocab);
++            let s = SentenceTerms::new(crate::char_model::tests::singles(&[]), crate::sound_reader::tests::plain(&SAID), &beside(&[], &[]), &rule(-8.0, &[("gap", 1.0)])).unwrap();
++            s.repair(&terms, &lp, nv, &[0.0; 28], SAID.len() + 1, 4, &[(0, 0), (1, 2)], &vocab, std::iter::empty()).0
++        };
++        assert_eq!((sides(2.0, 4.0).as_str(), sides(4.0, 2.0).as_str()), ("健側", "患側"));
++        assert_eq!((sides(2.0, 3.0).as_str(), sides(3.0, 2.0).as_str()), ("縁側", "縁側"));
++    }
++
+     /// two characters ten times as usual each: the sentence is ln 100 = 4.6 more usual, the word alone as well
+     #[test]
+     fn the_sentence_decides() {
+@@ -286,7 +317,9 @@ mod tests {
+     /// the file in the app can be read: weights, network and statistics
+     #[test]
+     fn the_file_in_the_app() {
+-        let s = SentenceTerms::read(&std::fs::read("../app/src/main/resources/jane/asr_sentence_terms.bin").unwrap()).unwrap();
++        let file = std::fs::read("../app/src/main/resources/jane/asr_sentence_terms.bin").unwrap();
++        assert!(file.len() <= FILE_ROOM);
++        let s = SentenceTerms::read(&file).unwrap();
+         assert!(s.reader.sounds() > 90 && s.line > 0.0);
+         // how much better the first word suits the rest of the sentence than the second one does
+         let suits = |sentence: &str, words: [&str; 2]| {
+diff --git a/rtranslator-native/src/sound_repair.rs b/rtranslator-native/src/sound_repair.rs
+index 949df424..63774f1e 100644
+--- a/rtranslator-native/src/sound_repair.rs
++++ b/rtranslator-native/src/sound_repair.rs
+@@ -37,6 +37,8 @@ pub(crate) struct Term {
+     pub kana: String,
+     pub sound: Vec<u8>,
+     pub allowance: f32,
++    /// a further reading of a term above it: only the repair by the sentence looks for it
++    pub again: bool,
+     /// spellings to align (a term with a character outside the vocabulary: with kana in its place) and their pieces
+     forms: Vec<(String, Vec<usize>)>,
+ }
+@@ -201,7 +203,8 @@ impl SoundTerms {
+             let forms: Vec<(String, Vec<usize>)> = f.get(2).filter(|s| !s.is_empty()).unwrap_or(&f[0]).split('|').filter(|s| !s.is_empty())
+                 .filter_map(|s| crate::parakeet::cut(s, &ids, longest).map(|q| (s.to_string(), q))).collect();
+             if sound.len() < 4 || forms.is_empty() { continue; }
+-            out.terms.push(Term { word: f[0].to_string(), kana: f[1].to_string(), sound, allowance: f.get(3).and_then(|x| x.parse().ok()).unwrap_or(0.0), forms });
++            let again = out.terms.iter().any(|t| t.word == f[0]);
++            out.terms.push(Term { again, word: f[0].to_string(), kana: f[1].to_string(), sound, allowance: f.get(3).and_then(|x| x.parse().ok()).unwrap_or(0.0), forms });
+         }
+         out
+     }
+@@ -309,6 +312,7 @@ impl SoundTerms {
+         let mut found = vec![];
+         for c in self.candidates(lp, nv, len, &text, |allowance| THETA - CUE - SAME - allowance, None) {
+             let term = &self.terms[c.term];
++            if term.again { continue; }
+             let score = c.gap - LAMBDA * c.distance;
+             let (cued, everyday) = (self.cued(&text, c.from, c.to, term), self.everyday(&text, c.from, c.to));
+             let total = score + term.allowance + if cued { CUE } else { 0.0 } + if c.distance <= VERY_NEAR && !everyday { SAME } else { 0.0 };
+@@ -395,6 +399,9 @@ mod tests {
+         assert_eq!(r.repair(&lp, nv, 4, &written, &vocab, std::iter::empty()).0, "体交を");
+         // nor is a piece of an everyday word: 鼓を reaches over the end of 太鼓
+         assert_eq!(SoundTerms::new("体交\tタイコウ\t\t0\n", "鼓を\n", "", &vocab).repair(&lp, nv, 4, &written, &vocab, std::iter::empty()).0, "太鼓を");
++        // a further reading of a term is not for this repair: only the first line of 体交 sounds like 太鼓 in turn
++        let two = |first: &str, again: &str| SoundTerms::new(&format!("体交\t{first}\t\t0\n体交\t{again}\t\t0\n"), "", "", &vocab).repair(&lp, nv, 4, &written, &vocab, std::iter::empty()).0;
++        assert_eq!((two("タイコウ", "カラダマゼ").as_str(), two("カラダマゼ", "タイコウ").as_str()), ("体交を", "太鼓を"));
+         // what follows lifts the guard
+         let c = |after: &str| SoundTerms::new("体交\tタイコウ\t\t0\n", "太鼓\n", &format!("太鼓\t体交\t{after}\n"), &vocab).repair(&lp, nv, 4, &written, &vocab, std::iter::empty()).0;
+         assert_eq!((c("し|を").as_str(), c("し|を叩").as_str()), ("体交を", "太鼓を"));
+-- 
+2.43.0
+

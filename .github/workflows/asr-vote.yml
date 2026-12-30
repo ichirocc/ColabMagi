@@ -1,0 +1,38 @@
+# 本物の話し声の正解文を、3 つのモデルの多数決で選び直す（Kaggle の CPU。GPU 枠は使わない。中身は asr/vote_data.py）。
+# asr-talk.yml の出力（非公開のノートブック）と保管場所の重みを読み、選び直した学習データを、別の非公開のノートブックの出力に置く。記録に出すのは本数と時間だけ。
+# 起動: asr/VOTE（1 行目 = vote_data.py に渡す設定、2 行目 = 理由）を書き換えて push、または workflow_dispatch
+name: 話し声の正解文を多数決で選び直す（Kaggle CPU）
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']      # main に入れたときに、勝手に始まらないように
+    paths: ['asr/VOTE']
+  workflow_dispatch:
+concurrency: magi-asr-vote
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+      KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install -q -U kaggle six
+      - name: 起動して、終わるのを待つ（最長 5 時間 40 分。ノートブックは最長 11 時間動くので、終わらなければ asr/STATUS で見る）
+        run: |
+          K="$KAGGLE_USERNAME/magi-asr-ne-vote"
+          python asr/kaggle_asr.py vote-kernel /tmp/k --sha "$GITHUB_SHA" --args="$(head -1 asr/VOTE)"
+          kaggle kernels push -p /tmp/k
+          for i in $(seq 1 340); do
+            sleep 60
+            S=$(kaggle kernels status "$K" 2>&1 || true)
+            [ $((i % 5)) = 0 ] && echo "$(date -u +%H:%M) $S"
+            if echo "$S" | grep -qiE 'complete|error|cancel'; then echo "$S"; break; fi
+          done
+      - name: できたもの
+        run: |
+          kaggle kernels output "$KAGGLE_USERNAME/magi-asr-ne-vote" -p /tmp/x -o --file-pattern '(\.log|result\.json|talk_report\.json)$' > /dev/null
+          cat /tmp/x/result.json | tee -a "$GITHUB_STEP_SUMMARY"
+          python -c "import json; raise SystemExit(0 if json.load(open('/tmp/x/result.json')).get('ok') else 1)" || { echo; python asr/kaggle_asr.py failure /tmp/x/*.log; exit 1; }

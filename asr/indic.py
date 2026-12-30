@@ -1,6 +1,6 @@
 """公開のネパール語モデル IndicConformer（AI4Bharat、MIT、1.2 億）を、今の NeMo がそのまま読める 1 言語のモデルに直す。
 
-  python asr/indic.py --out indic_ne.nemo [--src 配布ファイル]
+  python asr/indic.py --out indic_ne.nemo [--src 配布ファイル] [--big]
 
 配布ファイル（作者の GitHub の表にある 1 言語用の .nemo）は、作者が改造した NeMo 1.23 で作られていて、
   ・22 言語ぶんの出力（256 個ずつ）が 1 つの表に並んでいる（CTC ヘッド）か、言語ごとに分かれている（結合ネットワーク）
@@ -19,6 +19,8 @@ import tempfile
 
 URL = 'https://objectstore.e2enetworks.net/indicconformer/models/indicconformer_stt_ne_hybrid_rnnt_large.nemo'  # github.com/AI4Bharat/IndicConformerASR の表
 SHA256 = '8c75fee5d82e61d31ddc4e891875617f730b4dfef0f4b226ff1e576bf4143039'  # 12-23 に中身を確かめて測った版（別物に替わっていたら使わない）
+BIG_URL = 'https://objectstore.e2enetworks.net/indicconformer/models/indicconformer_stt_multi_hybrid_rnnt_600m.nemo'  # 同じ表の、6 億の多言語モデル（MIT）
+BIG_SHA256 = '5d33cd4c21b5ec60c51e292b9d8af065b67ad1e80135266a0546ec5c60148426'  # 12-24 に確かめて測った版
 LANG = 'ne'
 
 
@@ -68,13 +70,15 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--out', required=True)
     ap.add_argument('--src', default='', help='配布ファイル。無ければ作者の置き場所から取る（約 520MB）')
+    ap.add_argument('--big', action='store_true', help='6 億の多言語モデル（約 2.5GB）から、ネパール語の分を取り出す。正解文の多数決に使う（asr/vote_data.py）')
     a = ap.parse_args()
+    url, sha = (BIG_URL, BIG_SHA256) if a.big else (URL, SHA256)
     src = a.src or a.out + '.download'
     if not a.src:
-        subprocess.check_call(['curl', '-sSL', '--fail', '--retry', '5', '--retry-all-errors', '-C', '-', '-o', src, URL])
+        subprocess.check_call(['curl', '-sSL', '--fail', '--retry', '5', '--retry-all-errors', '-C', '-', '-o', src, url])
         with open(src, 'rb') as f:
             got = hashlib.file_digest(f, 'sha256').hexdigest()
-        if got != SHA256:
+        if got != sha:
             os.remove(src)
             raise SystemExit(f'配布ファイルが、確かめた版と違います: {got}')
     convert(src, a.out)

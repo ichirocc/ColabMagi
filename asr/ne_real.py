@@ -9,6 +9,7 @@
   python -m asr.ne_real prep --out ev
   python -m asr.ne_real shard --ev ev --shard 0/4 --out d                   その機械の分を、アプリの実行部が読む形にする
   python -m asr.ne_real hear --data d --raw d/raw.tsv --tokenizer tokenizer.json --base 学習前のモデルの場所 --out n0.json
+  python -m asr.ne_real hear --data d --new 候補のモデルの場所 --out n0.json      まだ公開していない候補を、いまアプリに入っているモデルと比べる（asr-parakeet-app.yml）
   python -m asr.ne_real report --ev ev n*.json
 
 記録に出すのは数字だけ。音は、次のジョブへ渡すだけで配らない。
@@ -28,14 +29,20 @@ from asr import ne_numbers, textnorm
 
 SR = 16000
 HF = 'https://huggingface.co/datasets/'
-MINE = {'whisper': 'アプリの前のモデル（Whisper_ne_v3）', 'ne': 'いまアプリに入っているモデル', 'base': '学習する前の IndicConformer'}
+MINE = {'whisper': 'アプリの前のモデル（Whisper_ne_v3）', 'ne': 'いまアプリに入っているモデル', 'base': '学習する前の IndicConformer', 'new': '候補'}
 OTHERS = {'sravaani_zeroshot': 'SraVaani-1.0（4.5 億）', 'sravaani_finetuned_12ep': 'SraVaani 英語まじり版', 'whisper_zeroshot': 'Whisper large-v3-turbo（8.1 億）',
           'whisper_finetuned': 'Whisper turbo 英語まじり版', 'indicconformer_zeroshot': 'IndicConformer（AI Lab の計測）', 'indicconformer_finetuned': 'IndicConformer 英語まじり版'}
+SHORT = (0, 1), (1, 1.5), (1.5, 2)         # 短い返事を分ける長さ（秒）
 ENGLISH = re.compile(r'([\u0900-\u097f]+)\s*\(\s*([A-Za-z][A-Za-z \'-]*)\)')
 
 
 def clean(s: str) -> str:
-    """DiarBench の文から、英語のつづりと、笑い声などの印を外す。"""
+    """DiarBench の文から、英語のつづりと、笑い声などの印を外す。英語から来た言葉の語尾は、2 とおりに書いてある。
+      अर्थ(Earth)-मा       語尾はかっこのうしろだけ → 付ける（अर्थमा。12-24 まで 2 語に割れていた）
+      पार्टीहरू(parties)-हरू   語尾はもう付いていて、かっこのうしろは繰り返し → 1 回にする（12-27 まで「पार्टीहरू हरू」になり、正しく書いた所を 173 か所
+                          誤りに数えていた。どのモデルの会話の誤りも、1 点あまり多く出ていた）"""
+    s = re.sub(r'([\u0900-\u097f]+)\s*\([^)]*\)\s*-\s*([\u0900-\u097f]+)', lambda m: m[1] if m[1].endswith(m[2]) else m[1] + m[2], s)
+    s = re.sub(r'\([^)]*\)\s*-\s*(?=[\u0900-\u097f])', '', s)
     return ' '.join(re.sub(r'<[^>]*>', ' ', re.sub(r'\([^)]*\)', ' ', s)).split())
 
 
@@ -81,6 +88,12 @@ def prep(out: str):
         m = re.fullmatch(r'data/(\d+)_(\d+)\.mp3', r['file_name'])
         if m and int(m[1]) <= 10:
             add('number', sound(r['audio']['bytes']), r['transcript'], who=int(m[1]))
+    # 本物の電話の会話（NepTel 0.2、8 kHz、Ampixa Labs と InfoBayAI、CC BY 4.0。測るだけで、学習には使わない決まりのもの）
+    refs = json.load(open(download('https://raw.githubusercontent.com/Ampixa/rani-asr/HEAD/benchmark/references.json', f'{out}/neptel.json'), encoding='utf-8'))
+    for r in refs['segments']:
+        with open(download(f"{HF}ampixa/neptel/resolve/main/v0.2/audio/{r['seg']}", f'{out}/x.wav'), 'rb') as f:
+            add('phone', sound(f.read()), r['reference'], call=r['stratum'])
+        os.remove(f'{out}/x.wav')
     json.dump(rows, open(out + '/list.json', 'w', encoding='utf-8'), ensure_ascii=False)
     for k, v in collections.Counter(r['kind'] for r in rows).items():
         print(k, v, '本 %.1f 分' % (sum(r['dur'] for r in rows if r['kind'] == k) / 60))
@@ -102,15 +115,15 @@ def shard(ev: str, part: str, out: str):
     print(len(mine), '本')
 
 
-def hear(data: str, raw: str, tokenizer: str, base: str, out: str):
+def hear(data: str, out: str, raw: str = '', tokenizer: str = '', base: str = '', new: str = ''):
     from asr.ja_compare import NE_MODEL, Parakeet
     from asr.whisper_app import Detokenizer, final_text
-    tok, got = Detokenizer(tokenizer), {x[0]: x for x in (line.rstrip('\n').split('\t') for line in open(raw, encoding='utf-8'))}
-    m = {'ne': Parakeet('ne_model', NE_MODEL), 'base': Parakeet(base)}
+    tok, got = Detokenizer(tokenizer) if raw else None, {x[0]: x for x in (line.rstrip('\n').split('\t') for line in open(raw, encoding='utf-8'))} if raw else {}
+    m = {'ne': Parakeet('ne_model', NE_MODEL), **{k: Parakeet(d) for k, d in (('base', base), ('new', new)) if d}}
     res = []
     for r in json.load(open(data + '/list.json')):
         x = np.concatenate([np.fromfile(r['file'], '<f4'), np.zeros(SR // 2, np.float32)])      # アプリと同じく、後ろに 0.5 秒足す
-        h = {'whisper': final_text(tok, got[r['file']])}
+        h = {'whisper': final_text(tok, got[r['file']])} if raw else {}
         for k, v in m.items():
             h[k] = v.text(i for i, _ in v.decode(v.encode(v.mel(x))))
         res.append({'i': r['i'], **h})
@@ -122,6 +135,13 @@ def hear(data: str, raw: str, tokenizer: str, base: str, out: str):
 def form(s: str) -> str:
     """比べる形: 数はアラビア数字（アプリが翻訳に渡す形）、句読点なし。"""
     return ne_numbers.comparable(textnorm.normalize(s))
+
+
+def said(s: str) -> str:
+    """数を 1 つだけ言った録音の比べる形。100 は सय だけ、0 は सुन्ने と言う人が多い。"""
+    same = {'सय': '100', 'एकसय': '100', **dict.fromkeys(('शून्य', 'शुन्य', 'सुन्य', 'सुन्ने', 'सून्य', 'जिरो', '0'), '0')}
+    s = form(s).replace(' ', '')
+    return same.get(s, s)
 
 
 def distance(a, b) -> int:
@@ -138,8 +158,9 @@ def report(ev: str, files: list[str]):
     rows = json.load(open(ev + '/list.json', encoding='utf-8'))
     for f in files:
         for r in json.load(open(f, encoding='utf-8')):
-            rows[r['i']].update({k: r[k] for k in MINE})
+            rows[r['i']].update({k: r[k] for k in MINE if k in r})
     rows = [r for r in rows if 'ne' in r]
+    mine = {k: n for k, n in MINE.items() if rows and all(k in r for r in rows)}
     rng = np.random.default_rng(0)
 
     def rate(rs, pick):
@@ -161,30 +182,40 @@ def report(ev: str, files: list[str]):
     for kind, name in (('read', '読み上げ（数字の無い FLEURS）'), ('talk', '本物の会話（DiarBench）')):
         rs = [r for r in rows if r['kind'] == kind]
         print(f'== {name} {len(rs)} 本、{sum(r["dur"] for r in rs) / 60:.0f} 分')
-        for k, n in MINE.items():
+        for k, n in mine.items():
             print(f'{n}: {rate(rs, lambda r: r[k])}')
+        if 'new' in mine:
+            v = []
+            for r in rs:
+                a = form(r['ref']).split()
+                v.append((distance(a, form(r['new']).split()) - distance(a, form(r['ne']).split()), len(a)))
+            v = np.array(v, float)
+            q = v[rng.integers(0, len(v), (4000, len(v)))].sum(1)
+            q = np.percentile(100 * q[:, 0] / q[:, 1], [2.5, 97.5])
+            print(f'候補といまのモデルの差: {100 * v[:, 0].sum() / v[:, 1].sum():+.1f} 点（95% の幅 {q[0]:+.1f}〜{q[1]:+.1f}）')
         for k, n in OTHERS.items() if kind == 'read' else ():
             print(f'  {n}: {rate(rs, lambda r: r["others"][k])}')
     talk = [r for r in rows if r['kind'] == 'talk']
     for name, pick in (('英語から来た言葉がある', lambda r: r['english']), ('英語から来た言葉が無い', lambda r: not r['english']),
                        ('3 秒より短い', lambda r: r['dur'] < 3), ('3〜8 秒', lambda r: 3 <= r['dur'] < 8), ('8 秒以上', lambda r: r['dur'] >= 8)):
         rs = [r for r in talk if pick(r)]
-        print(f'会話のうち、{name} {len(rs)} 本: ' + ' / '.join(f"{k} {rate(rs, lambda r: r[k])}" for k in MINE))
+        print(f'会話のうち、{name} {len(rs)} 本: ' + ' / '.join(f"{k} {rate(rs, lambda r: r[k])}" for k in mine))
+    for lo, hi in SHORT:                                          # हो、हजुर などの短い返事。何も書かないことが多い
+        rs = [r for r in talk if lo <= r['dur'] < hi]
+        print(f'短い会話 {lo:g}〜{hi:g} 秒 {len(rs)} 本: ' + ' / '.join(f"{k} 何か書けた {sum(bool(form(r[k])) for r in rs)}、正しい {sum(form(r[k]) == form(r['ref']) for r in rs)}" for k in mine))
     eng = [(w, r) for r in talk for w in map(textnorm.normalize, r['english'])]
     words = sum(len(form(r['ref']).split()) for r in talk)
     print(f'会話の {words} 語のうち、英語から来た言葉は {len(eng)}（{100 * len(eng) / max(1, words):.1f}%）')
-    for k, n in MINE.items():
+    for k, n in mine.items():
         near = lambda w, r: min((distance(w, x[:len(w) + 2]) for x in textnorm.normalize(r[k]).split()), default=99)  # noqa: E731
         print(f'  {n}: そのまま書けた {100 * sum(w in textnorm.normalize(r[k]) for w, r in eng) / max(1, len(eng)):.1f}%、'
               f'3 字に 1 字までの違いを許すと {100 * sum(near(w, r) <= max(1, len(w) // 3) for w, r in eng) / max(1, len(eng)):.1f}%')
     num = [r for r in rows if r['kind'] == 'number']
-    said = {'सय': '100', 'एकसय': '100', **dict.fromkeys(('शून्य', 'शुन्य', 'सुन्य', 'सुन्ने', 'सून्य', 'जिरो', '0'), '0')}      # 100 は सय だけ、0 は सुन्ने と言う人が多い
-    val = lambda s: said.get(form(s).replace(' ', ''), form(s).replace(' ', ''))  # noqa: E731
     print(f'== 本物の声の数（0〜100、{len(num)} 本）')
-    for k, n in MINE.items():
+    for k, n in mine.items():
         by = collections.defaultdict(list)
         for r in num:
-            by[r['who']].append(val(r[k]) == val(r['ref']))
+            by[r['who']].append(said(r[k]) == said(r['ref']))
         print(f"{n}: 正しい {100 * np.mean([x for v in by.values() for x in v]):.1f}%  人ごと {' '.join(f'{100 * np.mean(v):.0f}' for _, v in sorted(by.items()))}  空 {sum(not r[k].strip() for r in num)}")
 
 
@@ -196,8 +227,10 @@ def main():
     for x in ('--ev', '--shard', '--out'):
         p.add_argument(x, required=True)
     p = sub.add_parser('hear')
-    for x in ('--data', '--raw', '--tokenizer', '--base', '--out'):
+    for x in ('--data', '--out'):
         p.add_argument(x, required=True)
+    for x in ('--raw', '--tokenizer', '--base', '--new'):
+        p.add_argument(x, default='')
     p = sub.add_parser('report'); p.add_argument('--ev', required=True); p.add_argument('files', nargs='+')
     a = ap.parse_args()
     if a.cmd == 'prep':
@@ -205,7 +238,7 @@ def main():
     elif a.cmd == 'shard':
         shard(a.ev, a.shard, a.out)
     elif a.cmd == 'hear':
-        hear(a.data, a.raw, a.tokenizer, a.base, a.out)
+        hear(a.data, a.out, a.raw, a.tokenizer, a.base, a.new)
     else:
         report(a.ev, a.files)
 

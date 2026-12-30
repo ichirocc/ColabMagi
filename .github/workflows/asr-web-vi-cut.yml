@@ -1,0 +1,59 @@
+# ベトナム語の次の学習の材料を、YODAS2 vi000（CC BY の YouTube 動画と人の字幕）から切り出し、Kaggle の非公開データセット magi-asr-vi-yodas に置く（asr/web_vi.py の cut の決まり）。
+# 音と文は外に出さない: ジョブの間は鍵をかけて渡し、記録には数字だけ。
+name: ベトナム語の学習の材料を切り出す
+on:
+  push:
+    branches: ['claude/project-thread-1ko3rt']
+    paths: ['.github/workflows/asr-web-vi-cut.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: asr-web-vi-cut
+  cancel-in-progress: true
+jobs:
+  cut:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -q numpy scipy soundfile sherpa-onnx
+      - run: python -m asr.web_vi cut --shard ${{ matrix.shard }}/8 --out y
+      - name: 鍵をかける
+        env:
+          K: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: tar cf - -C y . | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:K -out y${{ matrix.shard }}.bin && ls -la y y${{ matrix.shard }}.bin
+      - uses: ./.github/actions/keep
+        with:
+          name: y${{ matrix.shard }}
+          path: y${{ matrix.shard }}.bin
+          days: '2'
+  store:
+    needs: cut
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: y*
+          merge-multiple: true
+      - name: 鍵を外して、非公開のデータセットへ
+        env:
+          K: ${{ secrets.KAGGLE_API_TOKEN }}
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+        run: |
+          pip install -q kaggle six
+          mkdir set
+          for f in y*.bin; do k=${f%.bin}; k=${k#y}; mkdir t; openssl enc -d -aes-256-cbc -pbkdf2 -pass env:K -in $f | tar xf - -C t; mv t/audio.npy set/audio_$k.npy; mv t/rows.json set/rows_$k.json; rm -r t; done
+          ls -la set; du -sh set
+          echo "{\"title\": \"magi-asr-vi-yodas\", \"id\": \"$KAGGLE_USERNAME/magi-asr-vi-yodas\", \"licenses\": [{\"name\": \"other\"}]}" > set/dataset-metadata.json
+          if kaggle datasets status "$KAGGLE_USERNAME/magi-asr-vi-yodas" > /dev/null 2>&1; then kaggle datasets version -p set -m "$GITHUB_SHA" -q -d; else kaggle datasets create -p set -q; fi
+          for i in $(seq 60); do sleep 20; S=$(kaggle datasets status "$KAGGLE_USERNAME/magi-asr-vi-yodas" 2>&1 || true); echo "$S" | grep -q ready && break; done; echo "$S"

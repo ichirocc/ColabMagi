@@ -1,0 +1,41 @@
+# 日本語のモデルの写しの学習（asr/ja_train.py）が最後まで通るかの小さな試し（無料の CPU だけ。GPU の枠は使わない）。モデルは残さない。
+# 記録に出る文は、FLEURS（CC BY 4.0）と、このリポジトリの自作の文だけ。
+name: 日本語の学習の小さな試し（CPU）
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']
+    paths: ['asr/ja_try.py', '.github/workflows/asr-ja-try.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: asr-ja-try
+  cancel-in-progress: true
+
+jobs:
+  try:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: 場所と部品
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL
+          sudo swapoff -a; sudo rm -f /mnt/swapfile /swapfile; sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
+          pip install -q --extra-index-url https://download.pytorch.org/whl/cpu torch==2.9.1+cpu torchaudio==2.9.1+cpu "nemo_toolkit[asr]==3.0.0" soundfile scipy onnx onnxruntime pyopenjtalk-plus
+      - name: 材料を少しだけ作る
+        run: |
+          python -m asr.ja_data --out /tmp/d --limit 40 &
+          python - <<'PY'
+          from asr.ja_compare import get
+          from asr.kaggle_asr import BASES
+          get(BASES['dena'], '/tmp/base.nemo')
+          PY
+          wait %1
+      - name: 学習して、アプリの形に書き出す
+        run: python -m asr.ja_try --data /tmp/d --base /tmp/base.nemo --work /tmp/w 2>&1 | grep -v Warning | cut -c1-400

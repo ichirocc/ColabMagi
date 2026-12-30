@@ -1,0 +1,26 @@
+# 聞き取りの前に雑音を減らすモデル（asr/denoise.py）の速さを、スマホと同じ種類の CPU（ARM）で測る。記録に出すのは数字だけ。
+name: 雑音を減らす前処理の速さ（ARM の CPU）
+on:
+  push:
+    branches: ['claude/project-thread-eqbu74']
+    paths: ['asr/denoise.py', '.github/workflows/asr-denoise.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  speed:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -q numpy onnxruntime
+      - run: |
+          for m in dpdfnet4 dpdfnet2 dpdfnet_baseline; do
+            curl -sSfLO https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/$m.onnx
+            echo "$m"; python -m asr.denoise $m.onnx 20
+          done

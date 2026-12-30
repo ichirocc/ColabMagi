@@ -1,0 +1,45 @@
+# web のベトナム語の動画と人の字幕（YODAS2 の vi000。CC BY の YouTube 動画）が、次の学習の正解文に使えるかを測る（asr/web_vi.py の説明）。文は出さない
+name: web のベトナム語の字幕を測る
+on:
+  push:      # 押したときは hear（count は済み、12-28 実行 52146360495）
+    branches: ['claude/project-thread-1ko3rt']
+    paths: ['.github/workflows/asr-web-vi.yml']
+  workflow_dispatch:
+    inputs:
+      what:
+        description: count（字幕だけを数える、数分）か hear（モデルにも聞かせる、約 1 時間）
+        type: choice
+        options: [count, hear]
+        default: count
+permissions:
+  contents: read
+jobs:
+  part:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -q numpy scipy soundfile sherpa-onnx
+      - run: python -m asr.web_vi ${{ inputs.what || 'hear' }} --shard ${{ matrix.shard }}/4 --out web_vi_${{ matrix.shard }}.json
+      - uses: ./.github/actions/keep
+        with:
+          name: web_vi_${{ matrix.shard }}
+          path: web_vi_*.json
+          days: '3'
+  report:
+    needs: part
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - run: pip install -q numpy; python -m asr.web_vi report web_vi_*.json | tee -a "$GITHUB_STEP_SUMMARY"

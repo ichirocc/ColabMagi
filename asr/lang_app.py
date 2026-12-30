@@ -7,6 +7,7 @@
 
   python -m asr.lang_app prep --shard 0/12 --out d --rl 場所 --ev 場所      試験の音。--rl = Stage 3 用データ（非公開）、--ev = asr/ja_compare.py が作る日本語の音声。
          --ends = 声の前後に、アプリの切り出しと同じような静かな間を付ける（アプリは、声の前を 1.5 秒まで残し、声が 1.3 秒とぎれたら切る）
+         --real = asr/ne_real.py が作る公開の本物の声（ふだんの会話と、1 つだけ言った数も足す）。--only "talk number" = その組だけを測る
   python -m asr.lang_app pieces tokenizer.json pieces.bin                    Whisper の語彙の切れ端を、実行ファイルが読む形に直す
   （実行ファイル asr/app_lang/lang_clips.rs が、3 つのモデルの答えを d/raw.tsv に書く）
   python -m asr.lang_app score --data d --raw d/raw.tsv --tokenizer tokenizer.json --app アプリの場所 --out s0.json
@@ -31,14 +32,14 @@ import numpy as np
 from asr import ne_numbers, textnorm, whisper_app
 
 SR = 16000
-NE_SETS = {'fleurs': '読み上げ（本物の声）', 'nefrag': '読み上げの 1〜4 秒の切れ端（本物の声）', 'neloud': '読み上げ + 人の声や生活音 5 dB（本物の声）', 'care': '介護の文（合成の声）', 'short': '短い言葉（合成の声）'}
+NE_SETS = {'fleurs': '読み上げ（本物の声）', 'nefrag': '読み上げの 1〜4 秒の切れ端（本物の声）', 'neloud': '読み上げ + 人の声や生活音 5 dB（本物の声）', 'talk': 'ふだんの会話（本物の声）', 'number': '数を 1 つだけ（本物の声）', 'care': '介護の文（合成の声）', 'short': '短い言葉（合成の声）'}
 JA_SETS = {'ja_conv': '会話（本物の声）', 'ja_short': '2 秒以下の短い返事（本物の声）', 'ja_read': '読み上げ', 'foreign': '読み上げの切れ端と全文', 'ja_quiet': '小さい声の会話',
            'ja_home0': '会話 + 大きな生活音', 'ja_cafe0': '会話 + 大きな人の声'}
 NO_SETS = {'silence': '無音・作った雑音', 'noise': '本物の環境音', 'ja_noise': '本物の環境音・人の声のざわめき・音楽'}
-SHARE = {'short': 3, 'care': 2, 'foreign': 2, 'silence': 4}       # 多い組は、番号で選んで何分の 1 かにする
+SHARE = {'short': 3, 'care': 2, 'foreign': 2, 'silence': 4, 'number': 3}       # 多い組は、番号で選んで何分の 1 かにする
 
 
-def prep(shard: str, out: str, rl: str, ev: str, ends: bool = False):
+def prep(shard: str, out: str, rl: str, ev: str, ends: bool = False, real: str = '', only: str = ''):
     import random
     import soundfile as sf
     from asr.ja_compare import fit, mix
@@ -69,6 +70,12 @@ def prep(shard: str, out: str, rl: str, ev: str, ends: bool = False):
             x, f = sf.read(f"{ev}/{e['wav']}", dtype='float32')[0], f"{out}/ja_{e['set']}_{j}.f32"
             np.asarray(x, '<f4').tofile(f)
             rows.append({'files': [f], 'id': str(j), 'set': 'ja_' + e['set'], 'ref': None, 'dur': e['dur']})
+    for i, r in enumerate(json.load(open(real + '/list.json', encoding='utf-8')) if real else ()):
+        if i % n == k and r['kind'] in ('talk', 'number') and r['dur'] < 27 and not zlib.crc32(str(i).encode()) % SHARE.get(r['kind'], 1):
+            f = f"{out}/{r['kind']}_{i}.f32"
+            (np.fromfile(f"{real}/{r['file']}", '<i2').astype('<f4') / 32768).tofile(f)
+            rows.append({'files': [f], 'id': str(i), 'set': r['kind'], 'ref': textnorm.normalize(r['ref']), 'dur': r['dur']})
+    rows = [r for r in rows if not only or r['set'] in only.split()]
     for r in rows if ends else ():
         if r['set'] not in (*NO_SETS, 'neloud', 'ja_home0', 'ja_cafe0'):      # 大きな雑音を足した組は、静かな間があるはずがないので、そのまま
             y = room(np.fromfile(r['files'][0], '<f4'), zlib.crc32(r['id'].encode()))
@@ -194,7 +201,7 @@ def score(data: str, raw: str, tokenizer: str, app: str, out: str):
         rows = [('' if h == '1' else rules.clean(tok([int(t) for t in ids.split(',') if t])), float(s) / max(1, int(c)), float(q)) for ids, s, c, q, h in (x[8:13], x[13:18])]
         t, s = x[1].strip(), float(x[2])
         hyp = textnorm.normalize(x[4])
-        d, n = textnorm.cer_counts(ne_numbers.normalize(r['ref']), ne_numbers.normalize(hyp)) if r['ref'] else (0, 0)
+        d, n = textnorm.cer_counts(ne_numbers.shown(r['ref']), ne_numbers.shown(hyp)) if r['ref'] else (0, 0)
         res.append({'set': r['set'], 'id': r['id'], 'dur': r['dur'], 'voiced': voiced(np.fromfile(r['files'][0], '<f4')),
                     'ja_sure': bool(t) and s >= -0.3 and rules.japanese(t) and not rules.noise(t, s), 'ja_chars': len(t), 'ja_score': s,
                     'ne_chars': len(hyp), 'ne_score': float(x[5]), 'd': d, 'n': n, 'exact': int(bool(r['ref']) and hyp == r['ref']),
@@ -210,15 +217,21 @@ SURE = -0.3      # アプリの決まり（ParakeetJa.sure）: 日本語のモ�
 def decide(r: dict, rule: str) -> tuple[str, int]:
     """決め方 rule での (言葉, かかる時間 ms)。J(-0.16) = 日本語のモデルの点数が -0.16 に届かなければ、ネパール語のモデルにも聞く。
     N(-0.5) = ネパール語のモデルの点数が -0.5 に届かなければ、その場ではネパール語と決めない（Whisper もネパール語と言えば、その文を使う）。
+    S(-0.06,0.25) = 短い声（SHORT 秒まで）では、確かな日本語でも、-0.06 に届かなければネパール語のモデルにも聞き、その点数が日本語より 0.25 低い所までならネパール語とする。
     W? = 2 つのモデルがどちらも何も書かなければ、そこで終わる。"""
     ja, ne, w = r['ms']
-    first = [x for x in rule.split('+') if x[0] != 'W']               # Whisper より先に聞くモデルの順
+    first = [x for x in rule.split('+') if x[0] not in 'WS']          # Whisper より先に聞くモデルの順
+    short = re.search(r'S\(([-\d.]+),([-\d.]+)\)', rule)
     line = {x[0]: float(x[2:-1]) for x in first if '(' in x}
     asks = any(x[0] == 'N' for x in first)
     ms = 0
     for x in first:
         ms += ja if x[0] == 'J' else ne
         if x[0] == 'J' and r['ja_sure'] and r['ja_score'] >= line.get('J', SURE):
+            if short and r['voiced'] <= SHORT and r['ja_score'] < float(short[1]):
+                ms += ne
+                if r['ne_chars'] and r['ne_score'] >= r['ja_score'] - float(short[2]):
+                    return 'ne', ms
             return 'ja', ms
         if x[0] == 'N' and r['ne_chars'] and r['ne_score'] >= line.get('N', -99):
             return 'ne', ms
@@ -238,11 +251,13 @@ def decide(r: dict, rule: str) -> tuple[str, int]:
 
 
 LINE = -0.16     # half() = 0 の音声で選んだ線。1 の音声で確かめる
+SHORT, SURER, BEHIND = 1.2, -0.06, 0.25       # 短い返事や数。日本語のモデルは、短いネパール語の 6 本に 1 本を、日本語の短い言葉として、かなり確かに書く。これも half() = 0 で選んだ
 TAKE = -0.5      # これより低い点数の、ネパール語のモデルの文は、4〜6 割の字が違う。本物の録音（日本語の声）でも 1 本、-0.61 の文が出た
 RULES = {'W': '今のアプリ（初めの設定。Whisper が決める）', 'J+W': '今のアプリ（日本語を先に聞く設定）',
          'J+N+W': '日本語 → 確かでなければネパール語のモデル → Whisper', f'J({LINE})+N+W': f'同じ順で、日本語が {LINE} に届かなければネパール語のモデルにも聞く',
          f'J({LINE})+N+W?': 'さらに、どちらも何も書かなければ、そこで終わる',
-         f'J({LINE})+N({TAKE})+W?': f'さらに、ネパール語の文の点数が {TAKE} に届かなければ、その場では決めない（アプリに渡す変更）', f'J({LINE})+N': 'その順で、Whisper は使わない', 'N+J+W': 'ネパール語のモデル → 日本語 → Whisper', 'N+W': 'ネパール語のモデル → Whisper'}
+         f'J({LINE})+N({TAKE})+W?': f'さらに、ネパール語の文の点数が {TAKE} に届かなければ、その場では決めない（いまのアプリ、magi.439）',
+         f'J({LINE})+S({SURER},{BEHIND})+N({TAKE})+W?': f'さらに、声が {SHORT} 秒までなら、日本語が {SURER} に届かないときもネパール語のモデルに聞く（アプリに渡す変更）', f'J({LINE})+N': 'その順で、Whisper は使わない', 'N+J+W': 'ネパール語のモデル → 日本語 → Whisper', 'N+W': 'ネパール語のモデル → Whisper'}
 
 
 def half(r: dict) -> int:
@@ -271,12 +286,15 @@ def report(files: list[str], out: str):
                 print(line, ' ', what)
             both = sum(r['ja_sure'] and r['ne_chars'] > 0 for r in rs)
             print(f'  日本語のモデルが確かとした {pct(sum(r["ja_sure"] for r in rs), len(rs))}、ネパール語のモデルが書いた {pct(sum(r["ne_chars"] > 0 for r in rs), len(rs))}、両方 {both} 本')
-    print('\n######## 日本語のモデルを確かとする線を変えると（日本語 → 届かなければネパール語のモデル → Whisper）########')
-    for h, name in ((0, '線を選ぶ半分'), (1, '確かめる半分')):
-        print(name)
-        for line in (SURE, -0.25, -0.2, -0.18, LINE, -0.14, -0.12, -0.1, -0.05, 9.0):
-            c = {s: [decide(r, f'J({line})+N+W')[0] == 'ne' for r in by[s] if half(r) == h] for s in (*NE_SETS, *JA_SETS, *NO_SETS)}
-            print(f'  {line:5.2f}: ネパール語とされたのは、' + '、'.join(f'{s} {100 * sum(v) / max(1, len(v)):.1f}%' for s, v in c.items()))
+    for what, rule, lines in (('日本語のモデルを確かとする線を変えると（日本語 → 届かなければネパール語のモデル → Whisper）', 'J({})+N+W', (SURE, -0.25, -0.2, -0.18, LINE, -0.14, -0.12, -0.1, -0.05, 9.0)),
+                              ('短い声で、日本語を確かとする線を変えると', f'J({LINE})+S({{}},{BEHIND})+N({TAKE})+W?', (LINE, -0.1, -0.08, -0.07, SURER, -0.05, -0.04, -0.02, 0.0)),
+                              ('ネパール語のモデルの文を、その場で受け取る線を変えると（いまのアプリの順）', f'J({LINE})+N({{}})+W?', (-9.0, -0.6, TAKE, -0.45, -0.4, -0.35, -0.3, -0.25, -0.2))):
+        print(f'\n######## {what}########')
+        for h, name in ((0, '線を選ぶ半分'), (1, '確かめる半分')):
+            print(name)
+            for line in lines:
+                c = {s: [decide(r, rule.format(line))[0] == 'ne' for r in by[s] if half(r) == h] for s in (*NE_SETS, *JA_SETS, *NO_SETS)}
+                print(f'  {line:5.2f}: ネパール語とされたのは、' + '、'.join(f'{s} {100 * sum(v) / max(1, len(v)):.1f}%' for s, v in c.items()))
     json.dump(rows, open(out, 'w'))
 
 
@@ -287,6 +305,8 @@ def main():
     for x in ('--shard', '--out', '--rl', '--ev'):
         p.add_argument(x, required=True)
     p.add_argument('--ends', action='store_true')
+    p.add_argument('--real', default='')
+    p.add_argument('--only', default='')
     p = sub.add_parser('pieces'); p.add_argument('tokenizer'); p.add_argument('out')
     p = sub.add_parser('score')
     for x in ('--data', '--raw', '--tokenizer', '--app', '--out'):
@@ -294,7 +314,7 @@ def main():
     p = sub.add_parser('report'); p.add_argument('files', nargs='+'); p.add_argument('--out', required=True)
     a = ap.parse_args()
     if a.cmd == 'prep':
-        prep(a.shard, a.out, a.rl, a.ev, a.ends)
+        prep(a.shard, a.out, a.rl, a.ev, a.ends, a.real, a.only)
     elif a.cmd == 'pieces':
         pieces(a.tokenizer, a.out)
     elif a.cmd == 'score':

@@ -1,3 +1,9 @@
-before_s3a model
-0.0 0.4 0.6 0.8 1.0 1.2
-学習前（before_s3a）と、合格したモデル（model）の重みを混ぜる
+before_s3a trained_s3n 1.0 1
+before_s3a trained_s3n 1.0 1
+trained_s3n trained_s3t 1.0 0 1
+trained_s3n trained_s3t 0.75 0 1
+trained_s3n trained_s3t 0.5 0 1
+trained_s3n trained_s3t 0.25 0 1
+trained_s3y trained_s3t 0.5 0 1
+trained_s3t ailab 0.15 0 1
+10 回目の前の小さな試し（12-28）: 人が書き起こした声（講義・国会・IndicVoices）と台本の機械音声を少し足して学んだ s3t の向きを見る。割合と決まりは、測る前に決めた（asr/mix_eval.py の 10 回目）

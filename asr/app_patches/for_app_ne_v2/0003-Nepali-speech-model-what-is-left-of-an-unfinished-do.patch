@@ -1,0 +1,102 @@
+From 176eb26e122bb2f61cd28b04d497b568f60374f1 Mon Sep 17 00:00:00 2001
+From: ColabMagi <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 22:15:42 +0000
+Subject: [PATCH 1/2] Nepali speech model: what is left of an unfinished
+ download of the first version goes
+
+A phone that was still fetching Parakeet_ne_v1.zip when the app was updated kept its saved download state and the part in
+.staging/ (up to 153 MB): the model screen no longer has a row for that file. Both are deleted once, as for Tatoeba in
+magi.436 (the step that forgets a saved download is shared now). The unpacked first version stays in use until the second
+one is in place.
+---
+ .../nie/translator/rtranslator/Global.java    | 51 ++++++++++++-------
+ 1 file changed, 34 insertions(+), 17 deletions(-)
+
+diff --git a/app/src/main/java/nie/translator/rtranslator/Global.java b/app/src/main/java/nie/translator/rtranslator/Global.java
+index 3e48924a..c517f8c7 100644
+--- a/app/src/main/java/nie/translator/rtranslator/Global.java
++++ b/app/src/main/java/nie/translator/rtranslator/Global.java
+@@ -213,6 +213,7 @@ public class Global extends Application {
+         createNotificationChannel();
+         SharedPreferences sharedPreferences = getSharedPreferences("default", Context.MODE_PRIVATE);
+         removeTatoeba(sharedPreferences);   //magi.436: Tatoeba removed; its old files and download state go once
++        removeParakeetNeV1(sharedPreferences);   //its second version has another file name
+         //the word dictionaries (each language <-> English, no Nepali) and Mozilla's Bergamot models (English <->
+         //Japanese / Vietnamese) cannot translate into Nepali: not used (user decision 2026-12-02)
+         useTranslationDictionaries = false;
+@@ -237,39 +238,55 @@ public class Global extends Application {
+     private void removeTatoeba(SharedPreferences sp) {
+         if (sp.getBoolean("tatoebaRemoved", false)) return;
+         sp.edit().remove("useTatoeba").putBoolean("tatoebaRemoved", true).apply();
++        forgetDownload(sp, "Tatoeba.zip");
++        final java.io.File translation = new java.io.File(getFilesDir(), "Translation");
++        new Thread(() -> {
++            long[] n = new long[2];   //files, bytes
++            String zip = "Tatoeba.zip";
++            for (java.io.File f : new java.io.File[]{new java.io.File(translation, zip),
++                    new java.io.File(new java.io.File(translation, nie.translator.rtranslator.downloader.ModelStore.PREVIOUS_DIR), zip),
++                    new java.io.File(new java.io.File(translation, nie.translator.rtranslator.downloader.ModelStore.STAGING_DIR), zip),
++                    new java.io.File(new java.io.File(translation, nie.translator.rtranslator.downloader.ModelStore.STAGING_DIR), zip + ".temp"),
++                    new java.io.File(translation, "Tatoeba")}) {
++                deleteCounting(f, n);
++            }
++            android.util.Log.i("app", "tatoeba: removed " + n[0] + " files, freed " + (n[1] / (1024 * 1024)) + " MB");
++        }, "tatoeba-removal").start();
++    }
++
++    //The Nepali speech model's first version (Parakeet_ne_v1.zip, up to magi.447), once per install: its saved download state and
++    //what an unfinished download left are deleted, or the old file would still be fetched. The unpacked model
++    //(files/Parakeet_ne/) stays: it is used until the second version is unpacked over it.
++    private void removeParakeetNeV1(SharedPreferences sp) {
++        if (sp.getBoolean("parakeetNeV1Removed", false)) return;
++        sp.edit().putBoolean("parakeetNeV1Removed", true).apply();
++        final String zip = "Parakeet_ne_v1.zip";
++        forgetDownload(sp, zip);
++        new Thread(() -> android.util.Log.i("app", zip + ": freed " + (nie.translator.rtranslator.downloader.ModelStore.deleteAll(getFilesDir().getAbsolutePath(), zip) / (1024 * 1024)) + " MB"), "parakeet-ne-v1-removal").start();
++    }
++
++    /** the saved download state without the downloads that hold the file {@code name} */
++    private static void forgetDownload(SharedPreferences sp, String name) {
+         String json = sp.getString("downloadsStatus", "");
+         if (json != null && !json.isEmpty()) {
+             try {
+                 com.google.gson.JsonArray groups = com.google.gson.JsonParser.parseString(json).getAsJsonArray();
+                 com.google.gson.JsonArray kept = new com.google.gson.JsonArray();
+                 for (com.google.gson.JsonElement g : groups) {
+-                    boolean tatoeba = false;
++                    boolean gone = false;
+                     if (g.isJsonObject() && g.getAsJsonObject().has("downloadsInfo") && g.getAsJsonObject().get("downloadsInfo").isJsonArray()) {
+                         for (com.google.gson.JsonElement d : g.getAsJsonObject().getAsJsonArray("downloadsInfo")) {
+                             if (d.isJsonObject() && d.getAsJsonObject().has("name")
+-                                    && "Tatoeba.zip".equals(d.getAsJsonObject().get("name").getAsString())) tatoeba = true;
++                                    && name.equals(d.getAsJsonObject().get("name").getAsString())) gone = true;
+                         }
+                     }
+-                    if (!tatoeba) kept.add(g);
++                    if (!gone) kept.add(g);
+                 }
+                 if (kept.size() != groups.size()) sp.edit().putString("downloadsStatus", kept.toString()).apply();
+             } catch (RuntimeException e) {
+-                android.util.Log.w("app", "tatoeba: download status unreadable: " + e.getClass().getSimpleName());
++                android.util.Log.w("app", name + ": download status unreadable: " + e.getClass().getSimpleName());
+             }
+         }
+-        final java.io.File translation = new java.io.File(getFilesDir(), "Translation");
+-        new Thread(() -> {
+-            long[] n = new long[2];   //files, bytes
+-            String zip = "Tatoeba.zip";
+-            for (java.io.File f : new java.io.File[]{new java.io.File(translation, zip),
+-                    new java.io.File(new java.io.File(translation, nie.translator.rtranslator.downloader.ModelStore.PREVIOUS_DIR), zip),
+-                    new java.io.File(new java.io.File(translation, nie.translator.rtranslator.downloader.ModelStore.STAGING_DIR), zip),
+-                    new java.io.File(new java.io.File(translation, nie.translator.rtranslator.downloader.ModelStore.STAGING_DIR), zip + ".temp"),
+-                    new java.io.File(translation, "Tatoeba")}) {
+-                deleteCounting(f, n);
+-            }
+-            android.util.Log.i("app", "tatoeba: removed " + n[0] + " files, freed " + (n[1] / (1024 * 1024)) + " MB");
+-        }, "tatoeba-removal").start();
+     }
+ 
+     private static void deleteCounting(java.io.File f, long[] n) {
+-- 
+2.43.0
+

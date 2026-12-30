@@ -1,0 +1,14 @@
+VietASR v2: Vietnamese speech recognition model for MagiTranslator.
+
+It is VietASR (viet_iter3_pseudo_label, a Zipformer transducer) by its publisher zzasdf,
+https://huggingface.co/zzasdf/viet_iter3_pseudo_label, licensed under the Apache License 2.0 (LICENSE.txt).
+
+Changes to the publisher's model: the weights were trained further, mixed with the original weights, and converted to 8-bit
+ONNX files (VietASR_encoder.int8.onnx, VietASR_decoder.int8.onnx, VietASR_joiner.int8.onnx). VietASR_tokens.txt is unchanged.
+The further training used:
+- VietMed (the train and dev parts), https://huggingface.co/datasets/leduckhai/VietMed, MIT License
+- FLEURS (the train part of vi_vn, Google), https://huggingface.co/datasets/google/fleurs, CC BY 4.0
+- sounds without a voice, made by a program
+None of the recordings or texts are in this file.
+
+The programs are asr/vi_train.py and asr/vi_export.py of https://github.com/ichirocc/ColabMagi.

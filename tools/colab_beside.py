@@ -3,7 +3,8 @@
   python tools/colab_beside.py go     # 学習の機械を見つけ、文字起こしを裏で始め、終わるまで見守る
   python tools/colab_beside.py end    # test のとき、自分で開けた機械を返す
 
-条件は tools/colab_beside.json。action: test = 自分で安い CPU の機械を開けて試す / beside = 動いている TPU の機械に相乗りする。
+条件は tools/colab_beside.json。action: test = 自分で安い CPU の機械を開けて試す / beside = 動いている TPU の機械に相乗りする
+/ tend = 見張りの切れた学習の機械を見守って返す（colab_tend.py）。
 学習の機械は作り直さない・返さない・学習のカーネルに触らない。書き起こしの表と細かい記録は暗号にして渡し、公開の記録には進みだけを出す。
 使う道具は、翻訳の側の colab_permit.py（許可）と、Google 公式の google-colab-cli。"""
 from __future__ import annotations
@@ -119,6 +120,9 @@ def go() -> int:
     os.makedirs(DIR, exist_ok=True)
     if colab_permit.main(['restore', f'{DIR}/adc.json']):
         return 1
+    if c['action'] == 'tend':
+        import colab_tend
+        return colab_tend.tend(c)
     end = open_test() if c['action'] == 'test' else ''
     while not end:
         a = find()

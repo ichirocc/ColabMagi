@@ -1,0 +1,14 @@
+{
+ "note": "llama.cpp の道具（llama-server）の入手先。公式の release の配布物だけを使う（第三者が作った物は使わない）。落とした物は SHA-256 を確かめ、合わなければ使わない。版を替えるときは tag と各ファイルの bytes・sha256 を一緒に替える（GitHub の release の digest の値。2026-12-30 に読んだ）。cuda = GPU の機械（CUDA 12.8 の作り。ドライバー 525 以上で動く。実行に要る CUDA の部品は cudart の方に入っている）、cpu = GPU を使わない確かめ用。",
+ "tag": "b13584",
+ "base": "https://github.com/ggml-org/llama.cpp/releases/download",
+ "sets": {
+  "cuda": [
+   {"file": "llama-b13584-bin-ubuntu-cuda-12.8-x64.tar.gz", "bytes": 253981945, "sha256": "3e879f2d7807da9e56d68bbb511cb90b1a6be99b9f3b6dd12c73b088267f38ed"},
+   {"file": "cudart-llama-b13584-bin-ubuntu-cuda-12.8-x64.tar.gz", "bytes": 594379646, "sha256": "a2bad68ae0f580dc3d1889f295d3dad8504a00e4a83c9084d7cd5b4e13fd33ed"}
+  ],
+  "cpu": [
+   {"file": "llama-b13584-bin-ubuntu-x64.tar.gz", "bytes": 24801876, "sha256": "28f6ec11e4ff76b6e4ab9a75b87e80ae63fb87d6c851aafdea3a3e6a7d483e73"}
+  ]
+ }
+}

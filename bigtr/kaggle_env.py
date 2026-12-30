@@ -348,10 +348,39 @@ def found(pattern=None):
     return None
 
 
+def llama_model(req=None):
+    """用件（まとめ訳の 1 行目の prepare）のモデルが、llama.cpp で動かす物ならその id。違えば None（読めないときも None = これまでどおり vLLM）。"""
+    try:
+        import engine_offline
+        model = engine_offline.model_of(req or os.path.join(os.environ.get('MAGI_TMP') or '/tmp', 'requests.jsonl'))
+        here = os.path.dirname(os.path.abspath(__file__))
+        specs = {m['id']: m for m in json.load(open(os.path.join(here, 'models.json'), encoding='utf-8'))['models']}
+        return model if (specs.get(model) or {}).get('engine') == 'llama' else None
+    except Exception:
+        return None
+
+
+def install_llama(env, fetch=None, gpu=None):
+    """llama.cpp で動かすモデルのとき: vLLM はつながず、llama-server（公式の配布物。約 0.8 GB、版と中身は bigtr/llama_bin.json で固定）を置く。
+    置き場は出力の外（tmp の下）。場所は印のファイルに書き、まとめ訳のプロセスが読む。Python は機械に元からある物を使う。"""
+    import engine_llama
+    t0 = time.time()
+    kind = 'cuda' if (engine_llama.has_gpu() if gpu is None else gpu) else 'cpu'
+    r = (fetch or engine_llama.fetch_bin)(os.path.join(os.environ.get('MAGI_TMP') or '/tmp', 'magi_llama'), kind)
+    info = {k: r.get(k) for k in ('tag', 'kind', 'how', 'why', 'mb', 'file') if r.get(k) is not None}
+    if not r.get('ok'):
+        return {'ok': False, 'why': 'llama', 'llama': info, 'seconds': int(time.time() - t0)}
+    engine_llama.write_marker({'bin': r['bin'], 'libs': r.get('libs') or [], 'env': env, 'kind': kind, 'tag': r.get('tag')})
+    return {'ok': True, 'how': 'llama', 'py': sys.executable, 'seconds': int(time.time() - t0), 'unpack_s': None, 'big_how': None, 'llama': info}
+
+
 def install(env, pattern=None, run=None, online=True, big=None, warm_threads=None, lazy=None):
-    """env に入れて、その Python の場所と、どう入れたか（stored / online）を返す。
+    """env に入れて、その Python の場所と、どう入れたか（stored / online / llama）を返す。
     online=False のときは、しまった物が使えなければ入れ直さずに失敗を返す（GPU の時間を準備に使わない）。
-    big / warm_threads / lazy は unpack と同じ（言わなければ MAGI_BIG、MAGI_ENGINE_WARM、MAGI_BIG_LAZY、無ければ copy と 16 本と「なし」）。"""
+    big / warm_threads / lazy は unpack と同じ（言わなければ MAGI_BIG、MAGI_ENGINE_WARM、MAGI_BIG_LAZY、無ければ copy と 16 本と「なし」）。
+    用件のモデルが llama.cpp で動かす物なら、install_llama に任せる（本文のひな形は変えずに、モデルで道が分かれる）。"""
+    if run is None and llama_model():
+        return install_llama(env)
     py = os.path.join(env, 'bin', 'python')
     t0 = time.time()
     big = big or os.environ.get('MAGI_BIG') or 'copy'

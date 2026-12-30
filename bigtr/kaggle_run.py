@@ -17,6 +17,8 @@ steps（どれも GPU を動かさない。訳すのは作り物の例文だけ�
              本番と同じ本文で作り物の例文を訳し、同じ機械でもう 1 度立ち上げて、作り置きが残っているときの差も測る
              置く名前は確かめ専用の magi-bigtr-probe（利用者がアプリから使う magi-bigtr-batch とぶつからないように）
   dry-model-<id> … しまったモデルを GPU なしで確かめる（見つかるか、読む速さ、言葉の区切り、設定の受け付け。kaggle_look.py）
+  cpubatch-<id> … llama.cpp で動かすモデルを、GPU なしの機械で本当に訳させる（本番の本文のまま。作り物の例文だけ。CPU なので遅い）。
+                  道具の入手、モデルの写し、起動、指示文、訳の中身を、GPU の時間を使わずに確かめる。conf の cpu_n = 文の数、cpu_max_min = 上限の分
   conf の refs = {段の名前: 版} で、その段だけ別の版を使える（アプリが持つ版そのものを確かめるとき）
   delete-check … 試しに使った物を消す    delete-probe … GPU の確かめに使った物を消す（アプリが受け取ったあとに行う手順と同じ呼び方）
   delete-batch … まとめ訳の置き場を消す（利用者の物なので、本人が決めた回だけ）"""
@@ -305,6 +307,41 @@ def cpu_batch(api, user, ref, name='qwen32', n=8):
     return r, {'files': {k: v[:20000] for k, v in got.items()}, 'names': names, 'log_tail': str(raw.get('log') or '')[-2000:]}
 
 
+def cpubatch(api, user, ref, name, n=24, max_min=40):
+    """llama.cpp で動かすモデルを、GPU なしの機械で訳させる。公開の記録には段ごとの秒数と数だけ。訳（作り物の文の訳）は暗号化した結果にだけ入れる。"""
+    api.form = 'new'
+    job = 'u%d' % int(time.time())
+    lines = kaggle_job.probe_lines(name, edges=False)
+    lines = lines[:1] + lines[1:][:n]
+    body = kaggle_job.push_body(user, lines, stores=['%s/%s' % (user, kaggle_job.ENGINE), '%s/%s' % (user, kaggle_job.model_slug(name))], slug=SLUG, ref=ref,
+                                max_min=max_min, job=job, gpu=False, env={'MAGI_LLAMA_CPU': '1'})
+    r = kaggle_api.run(api, body, want=('job.json',), poll_s=10, max_s=(max_min + 15) * 60)
+    r.pop('files', None)
+    r['why'] = len(r.get('why') or '') or None
+    got, names, raw = ({}, [], {}) if (r.get('push') or {}).get('error') or 't_pushed' not in r else fetch_named(api, SLUG, GPU_WANT + ('replies.jsonl',))
+    jb, tm, eg, dg, d0 = (load(got, k) for k in ('job.json', 'times.json', 'engine.json', 'diag.json', 'diag0.json'))
+    mine = jb.get('job') == job
+    extra = [x for x in names if x.startswith('.') or 'magi_env' in x or x.endswith('.gguf')]      # 出力に残ってはいけない物
+    r.update(names=len(names), job_ok=mine, extra=len(extra), lines=len(lines) - 1, invalid_sources=len((r.get('push') or {}).get('invalidKernelSources') or []))
+    r['shape'] = reply_shape(got.get('replies.jsonl'), lines)
+    if mine:
+        r.update(stage=jb.get('stage'), at=jb.get('at'), failed=jb.get('why'), tidy_s=jb.get('tidy_s'))
+        r['engine'] = {k: eg.get(k) for k in ('ok', 'why', 'how', 'seconds', 'at', 'place') if k in eg}
+        r['engine']['llama'] = {k: v for k, v in (eg.get('llama') or {}).items() if k in ('tag', 'kind', 'how', 'seconds', 'mb', 'why')}
+        la = tm.get('llama') or {}                           # 公開の記録には数と決まった言葉だけ（起動の記録の行は、暗号化した結果の times.json にある）
+        r['batch'] = dict({k: tm.get(k) for k in ('bad', 'left', 'seconds', 'phase', 'error', 'times') if k in tm}, why_n=len(tm.get('why') or []),
+                          llama={'cpu': la.get('cpu'), 'slots': la.get('slots'), 'ctx': la.get('ctx'), 'lean': la.get('lean'),
+                                 'placed': {k: v for k, v in (la.get('placed') or {}).items() if k in ('how', 'gb', 'seconds', 'mb_s')},
+                                 'bin': {k: v for k, v in (la.get('bin') or {}).items() if k in ('tag', 'kind', 'how', 'seconds')}})
+        r['free'] = {k: d0.get(k) for k in ('tmp_free_gb', 'work_free_gb', 'ram_gb', 'cores') if k in d0}
+        try:
+            r['start_after_push_s'] = jb['t0'] - r['t_pushed']
+        except Exception:
+            pass
+    r['ok'] = bool(mine and jb.get('stage') == 'done' and tm.get('left') == 0 and not tm.get('bad') and r['shape']['taken'] == r['lines'] and not extra)
+    return r, {'files': {k: v[:70000] for k, v in got.items()}, 'names': names, 'log_tail': str(raw.get('log') or '')[-3000:], 'asked': lines}
+
+
 def model(api, user, ref, name):
     api.form = 'new'
     job = 'm%d' % int(time.time())
@@ -466,6 +503,8 @@ def main(conf, out):
                 r, priv = cpu_batch(api, user, ref)
             elif step.startswith('model-'):
                 r, priv = model(api, user, ref, step[6:])
+            elif step.startswith('cpubatch-'):
+                r, priv = cpubatch(api, user, ref, step[9:], n=int(c.get('cpu_n', 24)), max_min=int(c.get('cpu_max_min', 40)))
             elif step.startswith('gpu-'):
                 if step[4:] not in (c.get('gpu_ok') or []):                    # 二重の歯止め: steps と gpu_ok の両方に書いた回だけ GPU を使う
                     r, priv = {'ok': False, 'why': 'gpu not allowed'}, {}

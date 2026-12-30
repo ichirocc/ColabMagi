@@ -173,6 +173,28 @@ def caches(side, limit_mb=64, top=8):
     return out
 
 
+def read_bin():
+    import engine_llama
+    return engine_llama.read_marker()
+
+
+def llama_engine(specs, side, v):
+    """llama.cpp の係と、仲立ちに知らせる記憶の大きさ。モデルは、しまってある物を手元へ写して使う（置き場は、出力の置き場の下で
+    あとから消される所。入らなければ tmp）。GPU が無い機械では、確かめ用の合図（MAGI_LLAMA_CPU=1）があるときだけ CPU で動かす。"""
+    import engine_llama, kaggle_env
+    tmp = os.environ.get('MAGI_TMP') or '/tmp'
+    cpu = not engine_llama.has_gpu()
+    if cpu and os.environ.get('MAGI_LLAMA_CPU') == '1':
+        try:
+            mem = dict(x.split(':')[0:2] for x in open('/proc/meminfo').read().split('\n') if ':' in x)
+            v = int(mem['MemAvailable'].split()[0]) / 1e6 / 0.92          # 仲立ちの「載るか」の見方に、空いているメモリを当てる
+        except Exception:
+            v = 0.0
+    env = engine_llama.read_marker().get('env') or kaggle_env.pick_env(os.environ.get('MAGI_OUT') or '/kaggle/working', tmp)[0]
+    local = os.path.join(env, 'gguf') if os.path.dirname(env) != tmp.rstrip('/') else os.path.join(tmp, 'magi_gguf')
+    return engine_llama.LlamaEngine(specs, work=os.path.join(tmp, 'magi_llama_work'), offline=True, cpu=cpu, local=local), v
+
+
 def uptime():
     try:
         return int(float(open('/proc/uptime').read().split()[0]))
@@ -207,13 +229,16 @@ def main(src, dst, engine=None, vram=None, wait_s=None, batch=BATCH):
         json.dump(dict(diag(), echo=echo, vram_gb=round(v, 1), job=os.environ.get('MAGI_JOB') or None), open(os.path.join(side, 'diag.json'), 'w'))
     except Exception:
         pass
+    llama = not echo and engine is None and (specs.get(engine_offline.model_of(src)) or {}).get('engine') == 'llama'
+    if llama:                                                            # llama.cpp で動かすモデル（GGUF）: サーバーをこの機械の中だけで立てて訳す
+        engine, v = llama_engine(specs, side, v)
     engine = engine or (Echo() if echo else engine_offline.OfflineEngine(specs, gpus=n))
     if echo:
         specs, v = {'echo': {'name': '試し（訳さない）', 'size_gb': 0}}, 99.0
     clock(engine, marks)
     mid = middle.Middle([{'id': i, 'name': m.get('name', i), 'score': m.get('score'), 'size_gb': m.get('size_gb', 0), 'caps': list(m.get('caps') or [])} for i, m in specs.items()],
                         engine, boot='k%d' % int(time.time()), own=[('ja', 'ne', 'こんにちは')], carriers=('file',),
-                        max_batch=batch, vram_gb=v if vram is None else vram)
+                        max_batch=batch, vram_gb=v if vram is None else vram, overlap=False)   # まとめ訳は、どの係でも 1 回にまとめて渡す
     mid.hub.window = batch                                               # まとめ訳は、受け付ける数も 1 度に渡す数に合わせる
     mid.hub.max_min = max(mid.hub.max_min, int(wait_s / 60) + 10)        # 仲立ちの時間切れより先に、こちらの上限で終わらせる
     mid.hub.idle_min = max(mid.hub.idle_min, int(wait_s / 60) + 10)
@@ -230,6 +255,10 @@ def main(src, dst, engine=None, vram=None, wait_s=None, batch=BATCH):
     st['loader'] = getattr(engine, 'loader', None)
     st['phase'], st['error'] = mid.hub.phase, mid.hub.error
     st['warm'] = dict(getattr(engine, 'warm', None) or {})         # 保管場所から重みを読んだ大きさと秒数
+    if llama:                                                      # llama.cpp の係のようす（道具の版、モデルの置き方、口の数。会話の文は入らない）
+        st['llama'] = {'cpu': bool(engine.cpu), 'slots': engine.slots, 'ctx': engine.ctx, 'lean': engine.lean, 'placed': engine.placed,
+                       'bin': {k: v for k, v in (engine.bin or read_bin()).items() if k in ('tag', 'kind', 'how', 'why', 'seconds')}}
+    st['why'] = list(mid.hub.error_why or [])[:6]                  # 準備が失敗した手がかり（例外の名前と、起動の記録の ASCII の行だけ）
     st['libs_used'] = libs_used()                                  # 実際に読み込まれた大きな部品（次から、先に読む物を絞る材料）
     st['caches'] = {} if echo else caches(side)                    # エンジンが作った計算の部品の作り置き（次から持ち込めるかを見る材料）
     span = lambda k: round(marks[k][1] - marks[k][0], 1) if k in marks and marks[k][1] else None

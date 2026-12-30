@@ -250,7 +250,7 @@ def flaky(repo, dst):
     n[0] += 1
     if n[0] < 3: raise OSError('切れた')
     fake(repo, dst)
-assert kaggle_store.store_model('plamo8', tmp + '/models', fetch=flaky, nap=0)['ok'] and n[0] == 3                   # 2 回切れても 3 回目でしまう
+assert kaggle_store.store_model('qwen14', tmp + '/models', fetch=flaky, nap=0)['ok'] and n[0] == 3                   # 2 回切れても 3 回目でしまう
 r, out, j = run(kaggle_job.model_body('someone', 'nai-model')['text'], tempfile.mkdtemp())
 assert r.returncode != 0 and j('store.json')['why'] == 'unknown'
 # アプリの試験用の見本は、いまのひな形から作った物と同じ（ひな形だけ変えて見本を作り直し忘れたら、ここで落ちる）

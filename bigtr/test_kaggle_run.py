@@ -209,5 +209,27 @@ assert r['ok'] and r['dry']['install']['unpack_s'] == 30.1 and 5 <= r['start_aft
 bs = r['dry']['beside']                                  # 元からある置き場の中身の名前と設定の値は、公開の記録に出ない。暗号の中には残る
 assert 'naisho' not in json.dumps(r) and bs['env'] == ['HF_HOME'] and bs['dirs'] == {'/kaggle/nbdev': {'n': 2, 'same_dev': True}, '/kaggle/x': {'err': 'OSError'}} and bs['pick'], r
 assert priv['dry']['beside']['env']['HF_HOME'].endswith('naisho') and priv['dry']['beside']['dirs']['/kaggle/nbdev']['names'][0] == 'naisho.py'
+# llama.cpp のモデルを GPU なしで訳させる段: 本番の本文に、確かめ用の合図（環境変数）だけを足す。公開の記録に、訳や起動の記録の行は出ない
+seen = {}
+def fake_cpu(api, body, want=(), poll_s=5, max_s=0):
+    seen['body'] = body
+    seen['job'] = [ln for ln in body['text'].split('\n') if ln.startswith('ECHO, REF, MAX_MIN, JOB')][0].split('"')[3]
+    return {'ok': True, 'stage': 'done', 'push': {'_http': 200}, 't_pushed': int(time.time()), 'done_s': 9.0, 'files': {}}
+def fake_named(api, slug, names):
+    lines = kaggle_job.probe_lines('plamo8', edges=False)[1:4]
+    rep = '\n'.join(json.dumps({'id': json.loads(x)['body']['id'], 'text': 'नमस्ते ひみつの訳'}, ensure_ascii=False) for x in lines)
+    tm = {'bad': 0, 'left': 0, 'seconds': 80, 'phase': 'ready', 'error': None, 'times': {'load_s': 9.0, 'calls': 1}, 'why': ['E naisho /kaggle/input/x'],
+          'llama': {'cpu': True, 'slots': 2, 'ctx': 2048, 'lean': False, 'placed': {'how': 'copy', 'gb': 5.3, 'seconds': 12.0, 'mb_s': 440, 'to': '/naisho'}, 'bin': {'tag': 'b1', 'kind': 'cpu', 'bin': '/naisho'}}}
+    got = {'job.json': json.dumps({'job': seen['job'], 'stage': 'done', 'at': 99.0, 't0': int(time.time()) + 6}), 'times.json': json.dumps(tm),
+           'engine.json': json.dumps({'ok': True, 'how': 'llama', 'seconds': 3.0, 'llama': {'tag': 'b1', 'kind': 'cpu', 'bin': '/naisho'}}), 'replies.jsonl': rep}
+    return got, ['job.json', 'times.json', 'replies.jsonl'], {'log': 'x'}
+kaggle_run.kaggle_api.run, real_named, kaggle_run.fetch_named = fake_cpu, kaggle_run.fetch_named, fake_named
+r, priv = kaggle_run.cpubatch(api, 'someone', kaggle_job.REF, 'plamo8', n=3, max_min=20)
+b = seen['body']
+assert b['kernelDataSources'] == ['someone/magi-bigtr-engine', 'someone/magi-bigtr-model-plamo8'] and 'enableGpu' not in b and b['slug'].endswith('/' + kaggle_run.SLUG), b.keys()
+assert '\nos.environ.update({"MAGI_LLAMA_CPU": "1"})\n' in b['text'] and compile(b['text'], 'x', 'exec')
+assert r['ok'] and r['lines'] == 3 and r['shape']['taken'] == 3 and r['batch']['why_n'] == 1 and r['batch']['llama']['placed'] == {'how': 'copy', 'gb': 5.3, 'seconds': 12.0, 'mb_s': 440}, r
+assert 'naisho' not in json.dumps(r, ensure_ascii=False) and 'ひみつ' not in json.dumps(r, ensure_ascii=False) and 'ひみつ' in priv['files']['replies.jsonl']
+kaggle_run.fetch_named = real_named
 srv.shutdown()
-print('kaggle_run: 55 件 OK')
+print('kaggle_run: 59 件 OK')

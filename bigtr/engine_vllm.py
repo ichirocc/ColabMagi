@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -70,6 +71,26 @@ def chat_prompt(src: str, tgt: str, text: str, history=(), rules=()) -> str:
             f'Please translate the following {s} text into {t}:\n\n\n{text.strip()}')
 
 
+def hymt_prompt(tgt: str, text: str, history=(), rules=()) -> str:
+    """Hy-MT3 の指示文（配布元の説明にある形そのまま。訳す先の言語は英語の名前で書く。元の言語は書かない）。
+    前の文（参考）があれば「背景つき」の形、足す決まりだけなら「好みつき」の形、どちらも無ければ既定の形。"""
+    t, text = NAMES[tgt], text.strip()
+    tasks = [x for x in (rule_line(r, tgt).strip() for r in rules) if x]
+    rows = []
+    for h in history or ():
+        rows += [f'{NAMES[h["src"]]}: {one_line(h["text"])}', f'{NAMES[h["tgt"]]}: {one_line(h["out"])}']
+    if rows:
+        back = ('Earlier lines of this conversation and their translations (reference only; do not translate or repeat them):\n'
+                + '\n'.join(rows) + ''.join('\n' + x for x in tasks))
+        return (f'[Background Information]\n{back}\n\nPlease translate the following text into {t}, '
+                f'taking the provided background information into consideration.\n\n[Source Text]\n{text}')
+    if tasks:
+        return (f'[Source Text]\n{text}\n\n[Translation Tasks]\n' + ''.join(f'{i}. {x}\n' for i, x in enumerate(tasks, 1))
+                + f'{len(tasks) + 1}. Translate the [Source Text] into {t}.')
+    return (f'Translate the following text into {t}. Note that you should only output the translated result '
+            f'without any additional explanation:\n\n{text}')
+
+
 def rules_of(spec: dict, extra: dict) -> tuple:
     """この文の指示に足す決まりの名前。要求の options.rules（並び）があればそれ、無ければモデルの一覧の rules。知らない名前は捨てる。"""
     r = (extra.get('options') or {}).get('rules') if isinstance(extra.get('options'), dict) else None
@@ -103,8 +124,8 @@ def stored(model, pattern=None):
     pattern = pattern or os.environ.get('MAGI_STORE', '')
     for pat in [y for x in pattern.split(':') if x for y in deeper(x)]:
         for d in sorted(glob.glob(pat.replace('{id}', model))):
-            if os.path.exists(os.path.join(d, 'config.json')) and os.path.exists(os.path.join(d, 'STORED_OK')):
-                return d
+            if os.path.exists(os.path.join(d, 'STORED_OK')) and (os.path.exists(os.path.join(d, 'config.json')) or glob.glob(os.path.join(d, '*.gguf'))):
+                return d                            # 印があり、設定のファイル（vLLM の形）か GGUF（llama.cpp の形）がある
     return None
 
 
@@ -162,6 +183,14 @@ def make_env(work: str, spec='vllm==0.36.0', budget_s=900, run=subprocess.run, w
         out['kind'] = type(e).__name__
     out['seconds'] = round(time.time() - t0, 1)
     return out
+
+
+def _running(pid: int) -> bool:
+    try:
+        with open(f'/proc/{pid}/stat', 'rb') as f:
+            return f.read().rsplit(b')', 1)[-1].split()[0] != b'Z'
+    except (OSError, IndexError):
+        return False
 
 
 class VllmEngine:
@@ -243,10 +272,50 @@ class VllmEngine:
         except Exception:
             return False
 
+    server_words = ('vllm.entrypoints',)            # 自分が起こすサーバーの、起動の言葉にある目印
+
+    def strays(self) -> list:
+        """前の回に起こしたまま残ったサーバーの pid（同じ道具で、同じ受け口の番号のもの。受け口のプログラムだけが入れ替わったあとに残る）。
+        いまの係が持っているものと、自分自身は入れない。"""
+        mine = (os.getpid(), getattr(self.proc, 'pid', None))
+        out = []
+        try:
+            names = [x for x in os.listdir('/proc') if x.isdigit() and int(x) not in mine]
+        except OSError:
+            return out
+        for name in names:
+            try:
+                with open(f'/proc/{name}/cmdline', 'rb') as f:
+                    a = f.read().decode('utf-8', 'replace').split('\0')
+            except OSError:
+                continue
+            if '--port' in a[:-1] and a[a.index('--port') + 1] == str(self.port) and any(w in x for x in a for w in self.server_words):
+                out.append(int(name))
+        return out
+
+    def sweep(self, wait_s=15) -> int:
+        """残ったサーバーを止めて、GPU の記憶と受け口の番号を空ける。返り = 止めた数。"""
+        pids = self.strays()
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            for pid in pids:
+                try:
+                    os.kill(pid, sig)
+                except OSError:
+                    pass
+            t0 = time.time()
+            while time.time() - t0 < wait_s and any(os.path.exists(f'/proc/{pid}') and _running(pid) for pid in pids):
+                time.sleep(0.2)
+            if not any(os.path.exists(f'/proc/{pid}') and _running(pid) for pid in pids):
+                break
+        return len(pids)
+
     def load(self, model: str, progress, wait_s=900, alive=None) -> None:
         if self.model == model and self.proc is not None and self.proc.poll() is None:
             return
         self.unload()                               # GPU は 1 つ: 前のモデルを先に降ろす
+        self.swept = self.sweep()                   # 前の回の残りが同じ番号で答えると、それを新しいモデルと取り違える
+        if self._alive():                           # 止められない別のプログラムが、同じ番号で答えている
+            raise RuntimeError('port busy')
         try:
             self.log_from = os.path.getsize(f'{self.work}/vllm.log')   # 記録は足し書き。この回に増えた分だけを見るための目印
         except OSError:
@@ -265,6 +334,9 @@ class VllmEngine:
                 raise RuntimeError('vllm load timeout')
             progress('load', min(99, int(100 * (time.time() - t0) / 240)))
             time.sleep(1)
+        if self.proc.poll() is not None:            # 答えたのは別のプログラム（起こしたサーバーは、受け口の番号を取れずに終わった）
+            self.proc = None
+            raise RuntimeError('port busy')
         self.model = model
 
     def _oom(self) -> bool:
@@ -273,7 +345,7 @@ class VllmEngine:
             with open(f'{self.work}/vllm.log', 'rb') as f:
                 f.seek(max(getattr(self, 'log_from', 0), os.path.getsize(f.name) - 400000))
                 tail = f.read().lower()
-            return any(w in tail for w in MEMORY_WORDS)
+            return any(w in tail for w in getattr(self, 'memory_words', MEMORY_WORDS))
         except OSError:
             return False
 
@@ -345,12 +417,14 @@ class VllmEngine:
             out['free_gb'] = int(shutil.disk_usage(self.work).free / 1e9)
         except OSError:
             pass
+        if getattr(self, 'swept', 0):
+            out['swept'] = self.swept               # 起こす前に止めた、前の回の残りのサーバーの数
         return out
 
     # ---- 訳す ----
     def _http(self, path: str, body: dict) -> dict:
         req = urllib.request.Request(self.base + path, json.dumps(body).encode('utf-8'), {'Content-Type': 'application/json'})
-        with urllib.request.urlopen(req, timeout=120) as r:
+        with urllib.request.urlopen(req, timeout=getattr(self, 'http_timeout', 120)) as r:
             return json.loads(r.read().decode('utf-8'))
 
     def _ask(self, path: str, body: dict):
@@ -384,22 +458,23 @@ class VllmEngine:
                                                'max_tokens': self.max_tokens, 'stop': ['<|plamo:tag|>', '<|plamo:bos|>'],
                                                'add_special_tokens': True})   # 配布元の説明どおり: 先頭の印は vLLM に足させる
             return None if ch is None else clean(tgt, ch['text'])
-        if style != 'chat':
+        if style not in ('chat', 'hymt'):
             ch = self._ask('/v1/chat/completions', {'model': self.model, 'temperature': 0, 'max_tokens': self.max_tokens, 'messages': [
                 {'role': 'user', 'content': f'<<<source>>>{src}<<<target>>>{tgt}<<<text>>>{text}'}]})
             return None if ch is None else clean(tgt, ch['message']['content'] or '')
-        kwargs, rules = {'enable_thinking': False}, rules_of(spec, extra)
+        hymt = style == 'hymt'                      # Hy-MT3: 配布元の指示文。考える形は、モデルの持つ型の既定（考えない）のまま
+        kwargs, rules = ({} if hymt else {'enable_thinking': False}), rules_of(spec, extra)
         hist = [h for h in (extra.get('history') or []) if isinstance(h, dict)]
         need = need_tokens(src, text, self.max_tokens)
         while True:
-            msg = [{'role': 'user', 'content': chat_prompt(src, tgt, text, hist, rules)}]
+            msg = [{'role': 'user', 'content': hymt_prompt(tgt, text, hist, rules) if hymt else chat_prompt(src, tgt, text, hist, rules)}]
             if hist:                                # 前の文（参考）を付けても訳の分が残るか。残らなければ、古い方から外す（文そのものは断らない）
                 room = self._room(msg, kwargs)
                 if room is not None and room < need:
                     hist = hist[1:]
                     continue
-            ch = self._ask('/v1/chat/completions', {'model': self.model, 'messages': msg, 'temperature': 0, 'max_tokens': self.max_tokens,
-                                                    'chat_template_kwargs': kwargs})
+            ch = self._ask('/v1/chat/completions', dict({'model': self.model, 'messages': msg, 'temperature': 0, 'max_tokens': self.max_tokens},
+                                                        **(spec.get('sampling') or {}), **({'chat_template_kwargs': kwargs} if kwargs else {})))
             if ch is None and hist:                 # 見積もりより長い訳だった: 参考を外してもう 1 回だけ
                 hist = []
                 continue

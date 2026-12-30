@@ -37,13 +37,18 @@ def _ok(**kv):
         assert ID_OK.match(str(v)) or (k == 'ref' and re.match(r'^[A-Za-z0-9._/-]{1,100}$', str(v))), (k, v)
 
 
-def script(lines, echo=False, ref=REF, max_min=60, job='j0', online=False, again=False):
-    """まとめ訳の本文。lines = 用件の行（1 行目が prepare）。again は確かめ用（同じ機械で 2 度立ち上げて差を測る。アプリは使わない）。"""
+def script(lines, echo=False, ref=REF, max_min=60, job='j0', online=False, again=False, env=None):
+    """まとめ訳の本文。lines = 用件の行（1 行目が prepare）。again は確かめ用（同じ機械で 2 度立ち上げて差を測る。アプリは使わない）。
+    env も確かめ用（アプリは使わない）: 本文の頭で環境変数を足す（名前と値は英数字と記号 . _ - だけ）。"""
     _ok(ref=ref, job=job)
     text = fill('batch', REQ_B64=b64(list(lines)), ECHO=bool(echo), REF=ref, MAX_MIN=int(max_min), JOB=job, ONLINE=bool(online))
     if again:
         assert text.count('\nAGAIN = 0 ') == 1
         text = text.replace('\nAGAIN = 0 ', '\nAGAIN = 1 ')
+    if env:
+        _ok(**{k: v for k, v in env.items()}); _ok(**{'k%d' % i: k for i, k in enumerate(env)})
+        assert text.count('\nT0 = time.time()\n') == 1
+        text = text.replace('\nT0 = time.time()\n', '\nT0 = time.time()\nos.environ.update(%s)\n' % json.dumps({k: str(v) for k, v in sorted(env.items())}))
     return text
 
 
@@ -63,10 +68,10 @@ def _body(user, slug, text, minutes, gpu=False, stores=(), no_run=False):
     return b
 
 
-def push_body(user, lines, echo=False, stores=(), slug=SLUG, ref=REF, max_min=60, job='j0', online=False, no_run=False, again=False, gpu=None):
+def push_body(user, lines, echo=False, stores=(), slug=SLUG, ref=REF, max_min=60, job='j0', online=False, no_run=False, again=False, gpu=None, env=None):
     """まとめ訳を置いて動かす本文。stores = しまった物（モデル、エンジン）の名前 'user/slug' の並び。試し（echo）は GPU も stores も付けない。
     gpu=False は確かめ用: 本番の本文を GPU なしの機械で動かす（エンジンをつなぐ所までを、GPU の時間を使わずに見る）。"""
-    return _body(user, slug, script(lines, echo, ref, max_min, job, online, again), int(max_min) + 10, gpu=(not echo) if gpu is None else bool(gpu),
+    return _body(user, slug, script(lines, echo, ref, max_min, job, online, again, env), int(max_min) + 10, gpu=(not echo) if gpu is None else bool(gpu),
                  stores=() if echo else stores, no_run=no_run)
 
 

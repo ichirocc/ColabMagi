@@ -24,7 +24,7 @@ def test_no_model_means_nothing_runs():
 def test_whole_path_like_the_app():
     out = live(BIGTR_MODEL='qwen32')
     assert out['ok'] and out['first']['phase'] == 'idle' and out['first']['gpu_gb'] == 24
-    assert out['models']['hymt3'][0] is False and out['models']['qwen32'][0] is True
+    assert out['models']['plamo8'][0] is True and out['models']['hymt30'][0] is True and out['models']['qwen32'][0] is True
     t = out['tries']
     assert [x['how'] for x in t] == ['system', 'venv'] and t[0]['end']['phase'] == 'ready'
     assert t[0]['translate']['n'] == 24 and t[0]['translate']['errors'] == {} and t[0]['selftest']['ok']
@@ -47,15 +47,15 @@ def test_memory_shortage_is_not_retried():
 
 
 def test_too_big_is_refused_before_anything_starts():
-    out = live(BIGTR_MODEL='hymt3')
-    assert out['tries'][0]['reply']['error'] == 'too_big' and out['tries'][0]['reply']['gpu_gb'] == 24 and not out['ok']
+    out = live(BIGTR_MODEL='hymt30', MAGI_VRAM_GB='16.1')
+    assert out['tries'][0]['reply']['error'] == 'too_big' and out['tries'][0]['reply']['gpu_gb'] == 16.1 and not out['ok']
 
 
 def test_smaller_machine_takes_the_smaller_model_the_user_named():
     # L4 が取れず T4（16.1 GB）が来たとき: 選ばれたモデルは載らない。利用者が決めてある小さい方があれば、それで同じ道を通す
     out = live(BIGTR_MODEL='qwen32', BIGTR_MODEL_SMALL='qwen14', MAGI_VRAM_GB='16.1')
     assert out['asked'] == 'qwen32' and out['model'] == 'qwen14' and out['first']['gpu_gb'] == 16.1
-    assert out['models']['qwen32'][0] is False and out['models']['qwen14'][0] is True and out['models']['plamo8'][0] is False
+    assert out['models']['qwen32'][0] is False and out['models']['qwen14'][0] is True and out['models']['hymt30'][0] is False and out['models']['plamo8'][0] is True
     assert out['ok'] and out['tries'][0]['status']['model'] == 'qwen14' and out['tries'][0]['translate']['n'] == 24 and 'also' not in out
     # 小さい方を決めていなければ、替えない（載らないと断られて終わる）
     out = live(BIGTR_MODEL='qwen32', MAGI_VRAM_GB='16.1')

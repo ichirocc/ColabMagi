@@ -83,7 +83,7 @@ for env, want in ((None, 'true'), ('0', 'false')):             # ページの橋
     assert 'const OVERLAP = %s,' % want in shown[-1] and g1['mid'].overlap and g1['mid'].hub.window == 8, shown[-1][:300]
     g1['mid'].close(); g1['mid'].hub._stop(); time.sleep(1.3)
 os.environ.pop('MAGI_OVERLAP', None); del os.environ['MAGI_KEEP']
-assert 'class Engine' not in cell and 'engine_vllm.ColabEngine(SPECS, work=WORK)' in cell   # 道具の入れ方は係（engine_vllm.ColabEngine）が持つ
+assert 'class Engine' not in cell and 'engine_llama.Router(SPECS, work=WORK)' in cell   # 道具の入れ方は係が持つ（モデルごとに vLLM / llama.cpp を選ぶ engine_llama.Router）
 
 # 機械の種類ごとのノートブック（bigtr.ipynb = T4、bigtr_l4.ipynb = L4）は、頼む機械のほかは同じ中身
 sys.path.insert(0, TOP + '/bigtr')

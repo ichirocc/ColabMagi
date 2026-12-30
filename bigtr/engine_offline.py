@@ -12,7 +12,7 @@
 MAGI_LOADER で選ぶ。選んだ読み方が使えなければ plain に戻す（記憶不足は別扱いで、段を下げて載せ直す）。"""
 import os, sys, time
 import engine_vllm
-from engine_vllm import plamo_prompt, chat_prompt, clean, rules_of, need_tokens
+from engine_vllm import plamo_prompt, chat_prompt, hymt_prompt, clean, rules_of, need_tokens
 
 # disable_custom_all_reduce: 2 枚の GPU の間のやり取りを、vLLM 独自の速い道でなく、標準の道（NCCL）にする。
 #   vLLM 0.36.0 は、独自の道が使えるかを自分では確かめず、ドライバーの申告を信じる（VLLM_SKIP_P2P_CHECK の既定が 1）。
@@ -167,7 +167,8 @@ class OfflineEngine:
         style = spec.get('prompt', 'chat')
         if style == 'plamo':
             return plamo_prompt(tgt, text)
-        content = (chat_prompt(src, tgt, text, hist, rules_of(spec, extra if isinstance(extra, dict) else {})) if style == 'chat'
+        rules = rules_of(spec, extra if isinstance(extra, dict) else {})
+        content = (chat_prompt(src, tgt, text, hist, rules) if style == 'chat' else hymt_prompt(tgt, text, hist, rules) if style == 'hymt'
                    else f'<<<source>>>{src}<<<target>>>{tgt}<<<text>>>{text}')
         tok, msg = self.llm.get_tokenizer(), [{'role': 'user', 'content': content}]
         try:
@@ -188,7 +189,7 @@ class OfflineEngine:
         """指示と、訳に残る長さ。前の文（参考。会話の形のモデルだけ）は、訳の分が残るだけ新しい方から付ける（文そのものは断らない）。"""
         src, _, text, extra = item
         hist = []
-        if self.specs[self.model].get('prompt', 'chat') == 'chat' and isinstance(extra, dict):
+        if self.specs[self.model].get('prompt', 'chat') in ('chat', 'hymt') and isinstance(extra, dict):
             hist = [h for h in (extra.get('history') or []) if isinstance(h, dict)]
         need = need_tokens(src, text, self.max_tokens)
         while True:

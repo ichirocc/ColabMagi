@@ -1,6 +1,6 @@
 {
  "updated": "2026-12-30",
- "note": "Colab で訳すモードの候補。score は本番（アプリの規則つき）と同じ文で比べた数で、null は未測定。訳文は載せない。 prompt = plamo（PFML3）/ tgemma（<<<source>>> の形）/ chat（モデル自身のチャットの形に、TranslateGemma と同じ指示文）。新しいモデルはこの一覧に 1 行足せば測れる（vLLM が読めて、GPU に載る大きさのもの）。 min_cap = そのモデルが要る GPU の世代（CUDA の compute capability。T4 は 7.5、L4 は 8.9。書いていなければどの GPU でもよい）。 caps = そのモデルに渡せる添え物（history = 前の文を参考として渡せる。会話の形のモデルだけ。本物のモデルで前後を比べてから入れる。いまはどれも空）。rules = 指示に足す決まりの名前（engine_vllm.RULES。本物のモデルで前後を比べてから足す。いまはどれも空）。",
+ "note": "Colab と Kaggle で訳すモードの候補。score は本番（アプリの規則つき）と同じ文で比べた数で、null は未測定。訳文は載せない。 prompt = plamo（PFML3）/ tgemma（<<<source>>> の形）/ chat（モデル自身のチャットの形に、TranslateGemma と同じ指示文）/ hymt（Hy-MT3 の配布元の指示文）。 engine = 動かす道具（書いていなければ vLLM。llama = llama.cpp で、gguf に書いたファイル 1 本を使う。道具の版は bigtr/llama_bin.json）。 新しいモデルはこの一覧に 1 行足せば測れる（vLLM か llama.cpp が読めて、GPU に載る大きさのもの）。 min_cap = そのモデルが要る GPU の世代（CUDA の compute capability。T4 は 7.5、L4 は 8.9。書いていなければどの GPU でもよい）。 caps = そのモデルに渡せる添え物（history = 前の文を参考として渡せる。会話の形のモデルだけ。本物のモデルで前後を比べてから入れる。いまはどれも空）。rules = 指示に足す決まりの名前（engine_vllm.RULES。本物のモデルで前後を比べてから足す。いまはどれも空）。 sampling = 訳を頼むときに足す設定（配布元が勧める値のうち、決まった訳を返す形でも効くもの）。",
  "models": [
   {
    "id": "plamo31",
@@ -36,9 +36,9 @@
   {
    "id": "plamo8",
    "name": "PLaMo 3 Translate 8B",
-   "repo": "pfnet/plamo-3-translate-8b",
+   "repo": "pfnet/plamo-3-translate-8b-GGUF",
    "released": "2026-11",
-   "size_gb": 16,
+   "size_gb": 5.3,
    "license": "PLaMo Community License（個人・非営利は無料）",
    "langs": [
     "ja",
@@ -47,23 +47,25 @@
    ],
    "machines": [
     "T4",
-    "CPU"
+    "L4",
+    "Kaggle（T4 2 枚）"
    ],
    "score": null,
    "measured": null,
    "selected": false,
-   "note": "31B の小さい版（4 ビットにしていない重み 約 16 GB、未確認）。CPU 用の GGUF は 5.3 GB",
+   "note": "PFN の翻訳専用（53 言語。ネパール語とベトナム語を含む）。小さいので T4 1 枚に載り、準備が短い。配布元の 4 ビット版（GGUF）を llama.cpp で動かす",
    "prompt": "plamo",
+   "engine": "llama",
    "gguf": {
     "repo": "pfnet/plamo-3-translate-8b-GGUF",
     "file": "plamo-3-translate-8b-Q4_K_M.gguf",
     "rev": "ac627e5679d01c716bddea731fa310a1b57f1d43",
+    "bytes": 5280445728,
+    "sha256": "94e5d3f91b421f7c8900ddaac27b11a19f7441426c954bbb25a2fd60a1640187",
     "size_gb": 5.3
    },
-   "vllm": {
-    "trust_remote_code": true,
-    "dtype": "bfloat16"
-   }
+   "caps": [],
+   "rules": []
   },
   {
    "id": "tg27",
@@ -120,11 +122,11 @@
    }
   },
   {
-   "id": "hymt3",
-   "name": "Hy-MT3 30B-A3B",
-   "repo": "tencent/Hy-MT3-30B-A3B",
+   "id": "hymt30",
+   "name": "Hy-MT3 30B",
+   "repo": "tencent/Hy-MT3-30B-A3B-GGUF",
    "released": "2026-11",
-   "size_gb": 60.1,
+   "size_gb": 19.5,
    "license": "Apache 2.0",
    "langs": [
     "ja",
@@ -132,14 +134,61 @@
     "vi"
    ],
    "machines": [
-    "L4（4 ビット版で）"
+    "L4",
+    "Kaggle（T4 2 枚）"
    ],
    "score": null,
    "measured": null,
    "selected": false,
-   "note": "Tencent の翻訳専用、102 言語。まだ 4 ビット版の置き場を決めていない（60 GB のままでは L4 に載らない）",
-   "prompt": "chat",
-   "vllm": {}
+   "note": "Tencent の翻訳専用、102 言語（ネパール語を含む）。配布元の 4 ビット版（GGUF）を llama.cpp で動かす。T4 1 枚には載らない（そこでは hymt7）",
+   "prompt": "hymt",
+   "engine": "llama",
+   "gguf": {
+    "repo": "tencent/Hy-MT3-30B-A3B-GGUF",
+    "file": "Hy-MT3-30B-A3B-Q4_K_M.gguf",
+    "rev": "f42e8581c94e4d1b2259d6171fa199a7fae56edd",
+    "bytes": 19502694048,
+    "sha256": "6e301af0e6d374ff16953dd61665c53e2993ef0b439e2d5ee28f1b6f6570bfea",
+    "size_gb": 19.5
+   },
+   "caps": [],
+   "rules": []
+  },
+  {
+   "id": "hymt7",
+   "name": "Hy-MT3 7B",
+   "repo": "tencent/Hy-MT3-7B-GGUF",
+   "released": "2026-11",
+   "size_gb": 8.7,
+   "license": "Apache 2.0",
+   "langs": [
+    "ja",
+    "ne",
+    "vi"
+   ],
+   "machines": [
+    "T4",
+    "L4"
+   ],
+   "score": null,
+   "measured": null,
+   "selected": false,
+   "note": "Hy-MT3 の小さい版。T4 1 枚に載る。配布元の 8 ビット版（GGUF）を llama.cpp で動かす",
+   "prompt": "hymt",
+   "engine": "llama",
+   "gguf": {
+    "repo": "tencent/Hy-MT3-7B-GGUF",
+    "file": "Hy-MT3-7B-Q8_0.gguf",
+    "rev": "4447cb3fa166b0a9b7219fe942a7fa979ac46423",
+    "bytes": 8725748608,
+    "sha256": "f116ef733c802630375183ba5f6c8f92506f2d354ed708f5b2b9efb7cf621849",
+    "size_gb": 8.7
+   },
+   "sampling": {
+    "repeat_penalty": 1.05
+   },
+   "caps": [],
+   "rules": []
   },
   {
    "id": "qwen32",

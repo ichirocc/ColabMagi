@@ -1,6 +1,3 @@
-trained_s3n try_ne-s3k 1.0 0
-trained_s3n try_ne-s3k 1.0 1
-trained_s3n try_ne-s3k 0.5 1
-11 回目（12-30）: s3k と、v2 と半分ずつ混ぜたもの。合格の線は 252 か所のうち全部の桁が合う所 150 以上（Issue 190 の 8193054454）
-# 2 回目: ffmpeg を入れて測り直す
-# 3 回目: apt-get update を足す
+trained_s3n try_ne-s3m 1.0 0
+trained_s3n try_ne-s3m 1.0 1
+trained_s3n try_ne-s3m 0.5 1

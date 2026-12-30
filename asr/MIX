@@ -1,4 +1,3 @@
 before_s3a trained_s3n 1.0 1
-trained_s3n try_ne-s3k 1.0 0 1
-trained_s3n try_ne-s3k 0.5 0 1
-11 回目の判定（12-30）: 1 桁ずつ読む数を足して v2 から短く学んだ s3k を v2 と比べる。決まりは 10 回目と同じ（asr/mix_eval.py）。合格の線は Issue 190 の 8193054454（桁の並びは別に ne_digits.py で測る）
+trained_s3n try_ne-s3m 1.0 0 1
+trained_s3n try_ne-s3m 0.5 0 1

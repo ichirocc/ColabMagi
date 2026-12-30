@@ -137,7 +137,7 @@ try:
 finally:
     sys.stdout = real_out
 assert json.loads(buf.getvalue())['why'] == 'gpu not allowed' and len([c for c in SEEN['calls'] if c == 'SaveKernel']) == before
-json.dump({'gpu_ok': ['qwen32'], 'gpu_n': 9, 'steps': ['fail-out', 'model-nai', 'cpu-batch', 'gpu-qwen32', 'delete-probe']}, open(conf, 'w'))
+json.dump({'gpu_ok': ['qwen32'], 'gpu_n': 9, 'steps': ['fail-out', 'model-nai', 'cpu-batch', 'gpu-qwen32', 'watch-qwen32', 'delete-probe']}, open(conf, 'w'))
 buf = io.StringIO(); sys.stdout = buf
 try:
     kaggle_run.main(conf, out)
@@ -151,6 +151,9 @@ assert cb['ok'] and cb['job_ok'] and cb['stage'] == 'done' and cb['engine']['pla
 assert cb['names'] >= 5 and 'start_after_push_s' in cb and 'end_to_done_s' in cb and cb['batch']['left'] == 0 and cb['batch']['calls'] >= 1 and cb['invalid_sources'] == 0, cb
 assert 'machineShape' not in K['someone/' + kaggle_run.SLUG]['body'] and K['someone/' + kaggle_run.SLUG]['body']['kernelDataSources'] == ['someone/' + kaggle_job.ENGINE]   # GPU もモデルも付けていない
 g = pub['gpu-qwen32']
+w = pub['watch-qwen32']                                                         # 前の回の続き: 置き直さずに、同じ用件の結果を受け取る
+assert w['ok'] and w['stage'] == 'done' and w['job'] == g['job'] and w['push'] == {} and w['shape'] == g['shape'], w
+assert [c for c in SEEN['calls']].count('SaveKernel') == before + 4, SEEN['calls']                     # fail-out、model、cpu-batch、gpu の 4 回だけ置いた
 assert g['ok'] and g['stage'] == 'done' and g['again'] == 'done' and g['job_ok'] and g['invalid_sources'] == 0, g
 assert g['engine'].get('place') == 'out', g['engine']
 assert g['engine']['big_how'] == 'copy' and g['engine']['copied'] == [1, 0.01] and g['engine']['libs'] == 1 and g['weights']['found'] is True and g['machine']['gpus'] == 0, g
@@ -197,7 +200,7 @@ assert r['ok'] and r['file_mid'] is None and r['names'] == [] and 'end_to_done_s
 api = Real('someone', token='t', new=BASE + '/v1/kernels.KernelsApiService/')
 assert api.get('nai').get('error') and api.delete('nai').get('error')
 p = api.push(kaggle_job.push_body('someone', kaggle_job.sample_lines(), echo=True, slug='x-1', no_run=True)); assert p['versionNumber'] == 1
-assert api.get('x-1')['currentVersionNumber'] == 1 and api.status('x-1')[0] == '' and not api.delete('x-1').get('error') and api.get('x-1').get('error')
+assert api.get('x-1')['currentVersionNumber'] == 1 and api.status('x-1')[0] == 'queued' and not api.delete('x-1').get('error') and api.get('x-1').get('error')
 # エンジンをしまう・下見の段は、受け取った数字を公開用に絞る（中身は偽の答えで確かめる）
 def fake_run(api, body, want=(), poll_s=5, max_s=0):
     job = [ln for ln in body['text'].split('\n') if 'JOB = ' in ln][0].split('"')[-2]
@@ -238,4 +241,4 @@ assert r['ok'] and r['lines'] == 3 and r['shape']['taken'] == 3 and r['batch']['
 assert 'naisho' not in json.dumps(r, ensure_ascii=False) and 'ひみつ' not in json.dumps(r, ensure_ascii=False) and 'ひみつ' in priv['files']['replies.jsonl']
 kaggle_run.fetch_named = real_named
 srv.shutdown()
-print('kaggle_run: 60 件 OK')
+print('kaggle_run: 62 件 OK')

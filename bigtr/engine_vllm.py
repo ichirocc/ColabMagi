@@ -24,9 +24,60 @@ NAMES = {'ja': 'Japanese', 'ne': 'Nepali', 'vi': 'Vietnamese'}
 PATTERNS = ['*.json', '*.safetensors', '*.jinja', '*.model', '*.txt', 'tokenizer*', '*.py']
 
 
-def plamo_prompt(tgt: str, text: str) -> str:
-    return (f'<|plamo:tag|>dataset<|plamo:msg|>translation<|plamo:tag|>input<|plamo:msg|>{text.strip()}'
-            f'<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>{tgt}<|plamo:msg|>')
+def pf(text) -> str:
+    """PFML3 の段の中へ入れる文。印（<|plamo:…|>）と同じ形の字が混じっていたら、印に見えない形へ崩す（文が指示の区切りを壊さない）。"""
+    return str(text).strip().replace('<|plamo:', '<| plamo:')
+
+
+def plamo_prompt(tgt: str, text: str, src: str = '', history=(), context: str = '', glossary=(), style: str = '') -> str:
+    """PLaMo 3 Translate の指示（PFML3）。書き方と並びは配布元の説明のとおり: 場面の説明 → 前の文と訳の組 → 用語 → 訳す文 → 訳先の言語。
+    添え物が無ければ、訳す文と訳先だけ。前の文があるときは、訳す文にも元の言語を書く。style（plain / polite）は日本語へ訳すときだけ効く。"""
+    lang = '<|plamo:key|>lang<|plamo:val|>'
+    out = '<|plamo:tag|>dataset<|plamo:msg|>translation'
+    if context:
+        out += f'<|plamo:tag|>context<|plamo:msg|>{pf(context)}'
+    for h in history or ():
+        out += f'<|plamo:tag|>input{lang}{h["src"]}<|plamo:msg|>{pf(h["text"])}<|plamo:tag|>output{lang}{h["tgt"]}<|plamo:msg|>{pf(h["out"])}'
+    if glossary:
+        out += '<|plamo:tag|>glossary' + ''.join(f'<|plamo:index|>{pf(a)}<|plamo:item|>{pf(b)}' for a, b in glossary)
+    out += f'<|plamo:tag|>input{lang + src if history and src else ""}<|plamo:msg|>{pf(text)}'
+    form = f'<|plamo:key|>form<|plamo:val|>{style}' if tgt == 'ja' and style in STYLES else ''
+    return out + f'<|plamo:tag|>output{lang}{tgt}{form}<|plamo:msg|>'
+
+
+STYLES = ('plain', 'polite')      # 取り決めの options.style の値。PLaMo の form と同じ言葉
+CONTEXT_CHARS = 200               # 場面の説明の上限（字）
+
+
+def same_way(history, src: str, tgt: str) -> list:
+    """前の文の組を、いま訳す向きにそろえる（PLaMo の決まり: 訳先を決めて頼むときは、前の組も同じ向き）。
+    逆向きの組は原文と訳を入れ替える。ほかの言語の組は外す。"""
+    out = []
+    for h in history or ():
+        if (h.get('src'), h.get('tgt')) == (src, tgt):
+            out.append(h)
+        elif (h.get('tgt'), h.get('src')) == (src, tgt):
+            out.append({'src': src, 'tgt': tgt, 'text': h['out'], 'out': h['text']})
+    return out
+
+
+def option(spec: dict, extra: dict, name: str, src: str = ''):
+    """要求の options にあればその値、無ければモデルの一覧の値。一覧の値は、元の言語ごとの表でもよい（{"ja": …}）。"""
+    o = extra.get('options')
+    if isinstance(o, dict) and isinstance(o.get(name), str):
+        return o[name]
+    v = spec.get(name) or ''
+    return (v.get(src) or '') if isinstance(v, dict) else str(v)
+
+
+def pairs(glossary) -> list:
+    """用語の並びを (元の語, 訳) の組にする。形の合わない物は捨てる。"""
+    out = []
+    for g in glossary or ():
+        a, b = (g.get('src'), g.get('tgt')) if isinstance(g, dict) else (g[0], g[1]) if isinstance(g, (list, tuple)) and len(g) > 1 else (None, None)
+        if isinstance(a, str) and isinstance(b, str) and a.strip() and b.strip():
+            out.append((a, b))
+    return out
 
 
 # 指示に足せる決まり（名前 -> 1 行）。既定はモデルの一覧（models.json の rules）。要求の options.rules（名前の並び）で、その文だけ替えられる
@@ -447,6 +498,14 @@ class VllmEngine:
         except Exception:
             return None
 
+    def _room_text(self, prompt: str):
+        """この指示（文字列）のあとに残る長さ（トークン）。数えられないときは None。"""
+        try:
+            o = self._post('/tokenize', {'model': self.model, 'prompt': prompt, 'add_special_tokens': True})
+            return int(o['max_model_len']) - int(o['count'])
+        except Exception:
+            return None
+
     def _one(self, item):
         """1 文を訳す。返り: 訳。None = 長すぎて入らない（仲立ちが too_long で断る）。"""
         src, tgt, text, extra = item
@@ -454,10 +513,23 @@ class VllmEngine:
         spec = self.specs[self.model]
         style = spec.get('prompt', 'chat')
         if style == 'plamo':
-            ch = self._ask('/v1/completions', {'model': self.model, 'prompt': plamo_prompt(tgt, text), 'temperature': 0,
-                                               'max_tokens': self.max_tokens, 'stop': ['<|plamo:tag|>', '<|plamo:bos|>'],
-                                               'add_special_tokens': True})   # 配布元の説明どおり: 先頭の印は vLLM に足させる
-            return None if ch is None else clean(tgt, ch['text'])
+            hist = same_way([h for h in (extra.get('history') or []) if isinstance(h, dict)], src, tgt)
+            context, form = option(spec, extra, 'context', src)[:CONTEXT_CHARS], option(spec, extra, 'style')
+            words, need = pairs(extra.get('glossary')), need_tokens(src, text, self.max_tokens)
+            while True:
+                prompt = plamo_prompt(tgt, text, src, hist, context, words, form)
+                if hist:                            # 前の文（参考）を付けても訳の分が残るか。残らなければ、古い方から外す（文そのものは断らない）
+                    room = self._room_text(prompt)
+                    if room is not None and room < need:
+                        hist = hist[1:]
+                        continue
+                ch = self._ask('/v1/completions', {'model': self.model, 'prompt': prompt, 'temperature': 0,
+                                                   'max_tokens': self.max_tokens, 'stop': ['<|plamo:tag|>', '<|plamo:bos|>'],
+                                                   'add_special_tokens': True})   # 配布元の説明どおり: 先頭の印は vLLM に足させる
+                if ch is None and (hist or context or words):      # 入らなかった: 添え物をすべて外して、もう 1 回だけ
+                    hist, context, words = [], '', []
+                    continue
+                return None if ch is None else clean(tgt, ch['text'])
         if style not in ('chat', 'hymt'):
             ch = self._ask('/v1/chat/completions', {'model': self.model, 'temperature': 0, 'max_tokens': self.max_tokens, 'messages': [
                 {'role': 'user', 'content': f'<<<source>>>{src}<<<target>>>{tgt}<<<text>>>{text}'}]})

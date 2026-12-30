@@ -429,6 +429,16 @@ class LlamaEngine(engine_vllm.VllmEngine):
         except Exception:
             return None
 
+    def _room_text(self, prompt):
+        try:
+            return self.ctx // self.slots - len(self._post('/tokenize', {'content': prompt, 'add_special': True})['tokens'])
+        except Exception:
+            return None
+
+    def _ask(self, path, body):
+        # 前に訳した文の計算を使い回させない: 使い回すと、同じ文でも、直前に何を訳したかで計算の端数が変わり、訳が変わることがある
+        return super()._ask(path, dict(body, cache_prompt=False))
+
     def translate_batch(self, items: list) -> list:
         if getattr(self, '_pool_n', 8) != self.slots:    # 口の数だけ同時に送る（それより多く送ると、サーバーの中で待つ間に時間切れになる）
             self.pool, self._pool_n = ThreadPoolExecutor(max(1, self.slots)), self.slots

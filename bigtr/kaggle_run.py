@@ -77,6 +77,7 @@ def watch(api, slug, seconds):
     seen, t0, last, poll_s = [], time.time(), None, WATCH['poll']
     while time.time() - t0 < seconds:
         s, why, raw = api.status(slug)
+        s = s if raw.get('status') else ''            # ここは「置いただけで動き出さないか」を見る所: 状態の項目が無い答え（待っている、または動く用件が無い）を、動き出したと数えない
         if s != last:
             seen.append([round(time.time() - t0, 1), s or 'http %s' % raw.get('_http')])
             last = s
@@ -421,27 +422,30 @@ def reply_shape(text, lines):
             'ms': sorted(int(r['ms']) for r in rows if isinstance(r, dict) and isinstance(r.get('ms'), (int, float)))[-3:]}
 
 
-def gpu(api, user, ref, name, n=100, max_min=8, again=True, edges=None, min_left_s=1200, kind=None):
+def gpu(api, user, ref, name, n=100, max_min=8, again=True, edges=None, min_left_s=1200, kind=None, put=True):
     """GPU を使う確かめ。訳すのは作り物の例文だけ。公開の記録には、段ごとの秒数と数だけを出す（記録の本文は暗号化した結果にだけ入れる）。
     edges を True / False にすると、作り物の文を長さと向きのばらけた物に替える（True = 思わぬ入力も混ぜる）。
-    始める前に GPU の残りを読み、足りなければ置かない（アプリと同じ決まり: 20 分、または上限 + 5 分）。"""
+    始める前に GPU の残りを読み、足りなければ置かない（アプリと同じ決まり: 20 分、または上限 + 5 分）。
+    put=False は、前に置いた確かめの続き: 置かずに、終わるのを待って受け取る（見張りだけが先に切れたとき。GPU を新しく使わない）。"""
     api.form = 'new'
     q0 = api.quota()
     left0 = route.kaggle_left_s(q0)
-    if left0 is None or left0 < max(min_left_s, route.kaggle_need_s(max_min)):
-        return {'ok': False, 'why': 'quota', 'left_read': left0 is not None}, {'quota_before': q0}
-    mine = api.status(kaggle_job.SLUG)                   # 利用者のアプリが置いたまとめ訳が動いている間は始めない（GPU の仕事は 1 度に 1 つ）
-    if 'running' in mine[0] or 'queued' in mine[0]:
-        return {'ok': False, 'why': 'busy'}, {'status': mine[2]}
+    if put:
+        if left0 is None or left0 < max(min_left_s, route.kaggle_need_s(max_min)):
+            return {'ok': False, 'why': 'quota', 'left_read': left0 is not None}, {'quota_before': q0}
+        other = api.status(kaggle_job.SLUG)              # 利用者のアプリが置いたまとめ訳が動いている間は始めない（GPU の仕事は 1 度に 1 つ）
+        if 'running' in other[0] or 'queued' in other[0]:
+            return {'ok': False, 'why': 'busy'}, {'status': other[2]}
     job = 'x%d' % int(time.time())
     if kind == 'ab':                                     # 前後を比べる用件（指示に足す決まりと、前の文つき。作り物の文だけ）
         lines = kaggle_job.ab_lines(name)
     else:
         lines = kaggle_job.sample_lines(name, n) if edges is None else kaggle_job.probe_lines(name, edges=bool(edges))
     body = kaggle_job.batch_body(user, lines, name, ref=ref, max_min=max_min, job=job, again=again, slug=PROBE)
-    r = kaggle_api.run(api, body, want=('job.json',), poll_s=5, max_s=(max_min + 12) * 60)
+    r = kaggle_api.run(api, body, want=('job.json',), poll_s=5, max_s=(max_min + 12) * 60, put=put)
     r.pop('files', None)
-    r['why'] = len(r.get('why') or '') or None           # Kaggle の失敗の文は公開しない（長さだけ）。本文は暗号化した結果に入れる
+    said = r.get('why') or ''
+    r['why'] = said if said in ('status', 'timeout') else len(said) or None      # Kaggle の失敗の文は公開しない（長さだけ）。自分の言葉はそのまま。本文は暗号化した結果に入れる
     got, names, raw = ({}, [], {}) if (r.get('push') or {}).get('error') or 't_pushed' not in r else fetch_named(api, PROBE, GPU_WANT + ('replies.jsonl',))
     q1 = api.quota()
     left1 = route.kaggle_left_s(q1)
@@ -449,7 +453,7 @@ def gpu(api, user, ref, name, n=100, max_min=8, again=True, edges=None, min_left
     r['lines'] = len(lines) - 1
     r['shape'] = reply_shape(got.get('replies.jsonl'), lines)
     jb, tm, eg, wm, dg, t2, d0 = (load(got, k) for k in ('job.json', 'times.json', 'engine.json', 'warm.json', 'diag.json', 'again/times.json', 'diag0.json'))
-    mine = jb.get('job') == job
+    mine = jb.get('job') == job if put else bool(jb.get('job'))      # 続きを見るときは、出力にある用件の番号をそのまま受け入れる（番号と時刻は記録に出す）
     r.update(names=len(names), job_ok=mine, invalid_sources=len((r.get('push') or {}).get('invalidKernelSources') or []))
     if mine:
         r.update(stage=jb.get('stage'), at=jb.get('at'), failed=jb.get('why'), again=jb.get('again'))
@@ -467,12 +471,13 @@ def gpu(api, user, ref, name, n=100, max_min=8, again=True, edges=None, min_left
                               caches={'roots': c.get('roots'), 'mb': c.get('mb'), 'saved': c.get('saved', False)}, log=log_marks(log))
                 if llama_facts(t):
                     r[key].update(llama=llama_facts(t), why_n=len(t.get('why') or []))
+        r['job'], r['t0'] = jb.get('job'), jb.get('t0')
         try:
-            r['start_after_push_s'] = jb['t0'] - r['t_pushed']
+            r['start_after_push_s'] = jb['t0'] - (r['t_pushed'] if put else int(str(jb['job'])[1:]))
         except Exception:
             pass
     r['ok'] = bool(mine and jb.get('stage') == 'done' and tm.get('left') == 0 and not tm.get('bad'))
-    return r, {'files': {k: v[:70000] for k, v in got.items()}, 'names': names, 'log_tail': str(raw.get('log') or '')[-3000:],
+    return r, {'why': said, 'files': {k: v[:70000] for k, v in got.items()}, 'names': names, 'log_tail': str(raw.get('log') or '')[-3000:],
                'quota_before': q0, 'quota_after': q1, 'left_s': [left0, left1], 'asked': lines}
 
 
@@ -516,6 +521,9 @@ def main(conf, out):
                 r, priv = model(api, user, ref, step[6:])
             elif step.startswith('cpubatch-'):
                 r, priv = cpubatch(api, user, ref, step[9:], n=int(c.get('cpu_n', 24)), max_min=int(c.get('cpu_max_min', 40)))
+            elif step.startswith('watch-'):              # 前の回に置いた GPU の確かめを、置き直さずに受け取る（gpu_edges と gpu_set は、置いた回と同じ値にする）
+                r, priv = gpu(api, user, ref, step[6:], n=int(c.get('gpu_n', 100)), max_min=int(c.get('gpu_max_min', 8)), again=False,
+                              edges=c.get('gpu_edges'), kind=c.get('gpu_set'), put=False)
             elif step.startswith('gpu-'):
                 if step[4:] not in (c.get('gpu_ok') or []):                    # 二重の歯止め: steps と gpu_ok の両方に書いた回だけ GPU を使う
                     r, priv = {'ok': False, 'why': 'gpu not allowed'}, {}

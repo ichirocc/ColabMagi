@@ -77,7 +77,10 @@ class Api:
             o = self._json(code, raw)
         else:
             o = self.call('GetKernelSessionStatus', {'userName': self.user, 'kernelSlug': slug})
-        return str(o.get('status') or '').lower(), o.get('failureMessage') or o.get('error') or '', o
+        s = str(o.get('status') or '').lower()
+        if not s and o.get('_http') == 200 and not o.get('error'):
+            s = 'queued'                             # 順番待ちの間は、答えに状態の項目が無い（一覧の最初の値は JSON に書かれない）。GPU が混むと、これが何分も続く
+        return s, o.get('failureMessage') or o.get('error') or '', o
 
     def outputs(self, slug):
         """出力の一覧 [(名前, 署名つきの URL)] と、生の答え。"""
@@ -129,12 +132,13 @@ def failed(status):
     return 'error' in status or 'cancel' in status
 
 
-def run(api, body, want=('replies.jsonl',), poll_s=5, max_s=1800, sleep=time.sleep, now=time.time):
-    """置く → 終わるまで状態を見る → 出力を受け取る。各段の秒数を返す（合計の時間をつかむための時計）。"""
+def run(api, body, want=('replies.jsonl',), poll_s=5, max_s=1800, sleep=time.sleep, now=time.time, put=True):
+    """置く → 終わるまで状態を見る → 出力を受け取る。各段の秒数を返す（合計の時間をつかむための時計）。
+    put=False は、前に置いた物の続きから見る（置き直さない）。"""
     slug = body['slug'].split('/', 1)[1]
     t0 = now()
     r = {'ok': False, 'stage': 'push', 'seen': [], 'files': {}}
-    p = api.push(body)
+    p = api.push(body) if put else {'_http': 0}
     r['push_s'] = round(now() - t0, 1)
     r['push'] = {k: p.get(k) for k in ('_http', 'error', 'versionNumber', 'invalidKernelSources', 'invalidDatasetSources') if p.get(k)}
     r['t_pushed'] = int(now())

@@ -67,6 +67,9 @@ assert r['files']['replies.jsonl'].decode().startswith('{"id":"s0"') and r['file
 assert set(S['auth']) == {'Bearer KGAT_x'} and set(S['signed_auth']) == {None}            # 署名つきの URL には鍵を送らない
 assert S['pushed'][-1]['isPrivate'] is True and S['pushed'][-1]['slug'] == 'someone/magi-bigtr-batch'
 
+S['seq'] = [None] * 12 + ['RUNNING', 'COMPLETE']                                           # GPU が混んで長く待つ: 状態の項目が無い答えが 12 回続いても、あきらめずに待つ
+r = go(kaggle_api.Api('someone', token='KGAT_x', **kw))
+assert r['ok'] and [s for _, s in r['seen']] == ['queued', 'running', 'complete'], r
 S['auth'].clear(); S['seq'] = ['complete']                                                # 古い形の鍵（Basic）、小文字の状態
 r = go(kaggle_api.Api('someone', key='k1', **kw)); assert r['ok'], r
 assert set(S['auth']) == {'Basic c29tZW9uZTprMQ=='}
@@ -84,4 +87,4 @@ code, data = old.fetch_old('magi-bigtr-batch', 'replies.jsonl'); assert code == 
 dead = kaggle_api.Api('someone', token='t', new='http://127.0.0.1:9/', old='http://127.0.0.1:9/')   # つながらない: 例外にせず、置く段の失敗として返す
 r = go(dead); assert not r['ok'] and r['stage'] == 'push' and r['push']['error'], r
 srv.shutdown()
-print('kaggle_api: 15 件 OK')
+print('kaggle_api: 16 件 OK')

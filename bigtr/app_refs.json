@@ -3,6 +3,15 @@
  "v": 1,
  "body": "本文と雛形は bigtr/kaggle_job.py の batch_body と bigtr/kaggle_scripts/batch.py.tmpl（見本は bigtr/kaggle_fixtures.json）。モデルで変わるのは ref、モデルの id、つなぐ保管物の名前だけ",
  "models": {
+  "plamo8": {
+   "ref": "3b8d5071d4f684462fce2ac79306bbf9bf1a813b",
+   "stores": [
+    "magi-bigtr-engine",
+    "magi-bigtr-model-plamo8"
+   ],
+   "checked": "2026-12-30 17:02 JST",
+   "note": "T4 2 枚。準備 約 2 分（道具 27 秒、写し 9 秒、読み込み 89 秒）、作り物の 42 文で 101 秒。GPU の残りから引かれたのは 235 秒"
+  },
   "qwen32": {
    "ref": "7f17cd37c2d3583f9250ab9e480725f9b64bf6cb",
    "stores": [

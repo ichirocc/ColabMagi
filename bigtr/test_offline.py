@@ -116,4 +116,19 @@ assert info['gb'] == round(400001 / 1e9, 2) and 'seconds' in info and engine_off
 import subprocess
 r = subprocess.run([sys.executable, os.path.dirname(os.path.abspath(__file__)) + '/engine_offline.py', 'warm', req], capture_output=True, text=True, timeout=30)
 assert r.returncode == 0, r.stderr                                                             # 別のプロセスでの先読みも動く
-print('offline: 35 件 OK')
+# 前の文（参考）と足す決まり（Colab の側と同じ形）: 訳の分が残るだけ新しい方から付ける。切れた訳は渡さない
+from engine_vllm import RULES
+class Cut(LLM):
+    def generate(self, prompts, sp, use_tqdm=False):
+        seen['prompts'] = list(prompts); seen['max'] = [x['max_tokens'] for x in sp]
+        return [types.SimpleNamespace(outputs=[types.SimpleNamespace(text='ठीक', finish_reason='length' if 'きれる' in p_ else 'stop')]) for p_ in prompts]
+e = engine_offline.OfflineEngine({'qwen32': {'rules': ['no_add']}}, make=lambda *a: Cut()); e.download('qwen32', None); e.load('qwen32', None)
+H = [{'src': 'ja', 'text': 'あ' * 150, 'tgt': 'ne', 'out': 'क' * 150}, {'src': 'ne', 'text': 'ख' * 20, 'tgt': 'ja', 'out': 'い' * 20}]
+e.max_len = 4096
+assert e.translate_batch([('ja', 'ne', 'はい', {'history': H}), ('ja', 'ne', 'きれる文', {}), ('ja', 'ne', 'いいえ', {'options': {'rules': []}})]) == ['ठीक', None, 'ठीक']
+p0, p1, p2 = seen['prompts']
+assert 'あ' * 150 in p0 and 'ख' * 20 in p0 and RULES['no_add'] in p0 and RULES['no_add'] in p1 and RULES['no_add'] not in p2 and 'Earlier lines' not in p1
+e.max_len = len(p0) - 300 + 8 + 64                         # 前の文を全部付けると訳の分が残らないが、古い方（300 字）を外せば残る長さ
+assert e.translate_batch([('ja', 'ne', 'はい', {'history': H})]) == ['ठीक']
+assert 'あ' * 150 not in seen['prompts'][0] and 'ख' * 20 in seen['prompts'][0] and seen['max'][0] >= 64   # 古い方だけ外れ、新しい方は残る
+print('offline: 38 件 OK')

@@ -13,7 +13,9 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from proto import Hub, strict_check  # noqa: F401
+from proto import Hub, TooLong, strict_check  # noqa: F401
+
+HOLD_MOST = 0.3               # pending の hold_ms で待つ上限（秒）。受け口は 1 つずつ進むので、長く待つと次の文の受け付けが遅れる
 
 
 class Middle:
@@ -33,15 +35,38 @@ class Middle:
         self.overlap = bool(getattr(engine, 'overlap', False) if overlap is None else overlap)
         self.busy = set()                         # 重ねて訳す形で、いま訳している文の鍵
         self.pool = ThreadPoolExecutor(max(1, max_batch)) if self.overlap else None
+        if self.overlap:
+            self.hub.window = max(self.hub.window, max_batch)   # 重ねて訳せる数までは預かる（それを超えた分だけ busy で断る）
+        self.fresh = threading.Condition(self.lock)   # 訳し終えた返りが増えたときの知らせ（pending の hold_ms が待つ）
         self.worker = threading.Thread(target=self._run, daemon=True)
         self.worker.start()
 
     # 受け口: すぐ返る
     def handle(self, path, body, client='a'):
         with self.lock:
+            self._hold(path, body, client)
             res = self.hub.handle(path, body, self.clock(), client)
         self.wake.set()
         return res
+
+    def _hold(self, path, body, client):
+        """pending の args.hold_ms: 渡す返りがまだ無ければ、できるまで少しだけ待ってから答える（最大 HOLD_MOST 秒。鍵は待つ間は放す）。
+        取りに来る側が、間をあけずに聞き続けなくて済む（ページのタイマーに頼らない）。待つ間、ほかの受け口は止めない。"""
+        try:
+            if path != '/cmd' or body.get('cmd') != 'pending':
+                return
+            a = body.get('args') or {}
+            left = min(HOLD_MOST, float(a.get('hold_ms') or 0) / 1000)
+            got = set(a.get('got') or [])
+        except (AttributeError, TypeError, ValueError):
+            return
+        end = time.monotonic() + left
+        while left > 0 and self.hub.phase == 'ready':
+            s = self.hub.sess.get(client)
+            if s is None or set(s.undelivered) - got or s.shared:
+                return
+            self.fresh.wait(left)
+            left = end - time.monotonic()
 
     def _cached(self, src, tgt, text, extra):
         k = (src, tgt, text)
@@ -49,8 +74,12 @@ class Middle:
             return self.cache.pop(k)
         try:
             out = self.engine.translate_batch([(src, tgt, text, extra)])[0]
+            if out is None:                      # 長すぎて入らない文: 係の失敗に数えない（その文だけ too_long で断る）
+                raise TooLong()
             if not isinstance(out, str):
                 raise ValueError('no output')
+        except TooLong:
+            raise
         except Exception:
             self.fails += 1
             if self.fails >= 3 and self.hub.phase == 'ready':   # モデルのサーバーが続けて失敗: 使えますのままにしない
@@ -138,7 +167,7 @@ class Middle:
                 self.busy.update(ids)
             else:
                 ids = hub.order(self.clock())[:self.max_batch]
-            reqs = [dict(hub.inflight[i], key=i) for i in ids]
+            reqs = [dict(hub.inflight[i], key=i, extra=hub.extra_for(hub.inflight[i])) for i in ids]   # 添え物（前の文など）は鍵の中で作る
         if not reqs:
             return
         if self.overlap:
@@ -146,7 +175,7 @@ class Middle:
                 self.pool.submit(self._one, q)
             return
         t0 = self.clock()
-        items = [(q['src'], q['tgt'], q['text'], {}) for q in reqs]
+        items = [(q['src'], q['tgt'], q['text'], q['extra']) for q in reqs]
         try:
             outs = list(self.engine.translate_batch(items))
             if len(outs) != len(items):
@@ -191,6 +220,7 @@ class Middle:
             self.cache.pop(k, None)
         else:                                     # None = 長すぎて入らない / False = 訳す係が失敗した
             hub.fail(q['key'], self.clock(), 'too_long' if out is None else 'internal')
+        self.fresh.notify_all()
         return True
 
     def _give_up(self):
@@ -199,13 +229,14 @@ class Middle:
             hub.phase, hub.error, hub.model = 'error', 'load', None
             for k in list(hub.inflight):
                 hub.fail(k, self.clock(), 'not_ready')
+            self.fresh.notify_all()
 
     def _one(self, q):
         """重ねて訳す形の 1 文（裏のスレッドで動く。訳は鍵の外、結果の書き込みは鍵の中）。失敗したら 1 度だけやり直す。"""
         t0, out = self.clock(), False
         for turn in range(2):
             try:
-                out = self.engine.translate_batch([(q['src'], q['tgt'], q['text'], {})])[0]
+                out = self.engine.translate_batch([(q['src'], q['tgt'], q['text'], q['extra'])])[0]
                 break
             except Exception:
                 out = False

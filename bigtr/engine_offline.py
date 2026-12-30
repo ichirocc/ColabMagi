@@ -12,7 +12,7 @@
 MAGI_LOADER で選ぶ。選んだ読み方が使えなければ plain に戻す（記憶不足は別扱いで、段を下げて載せ直す）。"""
 import os, sys, time
 import engine_vllm
-from engine_vllm import plamo_prompt, chat_prompt, clean
+from engine_vllm import plamo_prompt, chat_prompt, clean, rules_of, need_tokens
 
 # disable_custom_all_reduce: 2 枚の GPU の間のやり取りを、vLLM 独自の速い道でなく、標準の道（NCCL）にする。
 #   vLLM 0.36.0 は、独自の道が使えるかを自分では確かめず、ドライバーの申告を信じる（VLLM_SKIP_P2P_CHECK の既定が 1）。
@@ -161,12 +161,14 @@ class OfflineEngine:
             raise MemoryError()
         self.model = model
 
-    def _prompt(self, item):
-        src, tgt, text, _ = item
-        style = self.specs[self.model].get('prompt', 'chat')
+    def _prompt(self, item, hist=()):
+        src, tgt, text, extra = item
+        spec = self.specs[self.model]
+        style = spec.get('prompt', 'chat')
         if style == 'plamo':
             return plamo_prompt(tgt, text)
-        content = chat_prompt(src, tgt, text) if style == 'chat' else f'<<<source>>>{src}<<<target>>>{tgt}<<<text>>>{text}'
+        content = (chat_prompt(src, tgt, text, hist, rules_of(spec, extra if isinstance(extra, dict) else {})) if style == 'chat'
+                   else f'<<<source>>>{src}<<<target>>>{tgt}<<<text>>>{text}')
         tok, msg = self.llm.get_tokenizer(), [{'role': 'user', 'content': content}]
         try:
             return tok.apply_chat_template(msg, tokenize=False, add_generation_prompt=True, enable_thinking=False)
@@ -182,12 +184,27 @@ class OfflineEngine:
         room = self.max_len - n - 8
         return 0 if room < MIN_OUT else min(self.max_tokens, room)
 
+    def _fit(self, item):
+        """指示と、訳に残る長さ。前の文（参考。会話の形のモデルだけ）は、訳の分が残るだけ新しい方から付ける（文そのものは断らない）。"""
+        src, _, text, extra = item
+        hist = []
+        if self.specs[self.model].get('prompt', 'chat') == 'chat' and isinstance(extra, dict):
+            hist = [h for h in (extra.get('history') or []) if isinstance(h, dict)]
+        need = need_tokens(src, text, self.max_tokens)
+        while True:
+            prompt = self._prompt(item, hist)
+            room = self._room(prompt)
+            if hist and room < need:
+                hist = hist[1:]
+                continue
+            return prompt, room
+
     def translate_batch(self, items):
-        """訳の並びを返す。長すぎて入らない文の所は None（ほかの文はそのまま訳す）。"""
+        """訳の並びを返す。長すぎて入らない文の所は None（ほかの文はそのまま訳す）。枠の終わりで切れた訳も None（途中までの訳を渡さない）。"""
         import vllm
         plamo = self.specs[self.model].get('prompt') == 'plamo'
-        prompts = [self._prompt(i) for i in items]
-        rooms = [self._room(p) for p in prompts]
+        fits = [self._fit(i) for i in items]
+        prompts, rooms = [f[0] for f in fits], [f[1] for f in fits]
         keep = [k for k, r in enumerate(rooms) if r > 0]
         out = [None] * len(items)
         if keep:
@@ -195,7 +212,8 @@ class OfflineEngine:
                                        stop=['<|plamo:tag|>', '<|plamo:bos|>'] if plamo else None) for k in keep]
             outs = self.llm.generate([prompts[k] for k in keep], sps, use_tqdm=False)
             for k, o in zip(keep, outs):
-                out[k] = clean(items[k][1], o.outputs[0].text)
+                if getattr(o.outputs[0], 'finish_reason', None) != 'length':
+                    out[k] = clean(items[k][1], o.outputs[0].text)
         return out
 
     def unload(self):

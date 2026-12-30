@@ -47,6 +47,30 @@ def crc(text):
 
 
 SAME_KEYS = ('glossary', 'history', 'options', 'keep', 'alts', 'check', 'replaces')   # 訳を変え得る添え物（運ぶための項目は入れない）
+HIST_MOST, HIST_CHARS = 6, 600   # 前の文（参考）を受け取る上限: 件数（limits.max_history と同じ）と、原文と訳の字数の合計
+
+
+class TooLong(Exception):
+    """訳す係が「この文は長すぎて入らない」と答えた（係の失敗ではない。その文だけを too_long で断る）。"""
+
+
+def clean_history(rows, most=HIST_MOST, chars=HIST_CHARS):
+    """アプリが添えた前の文（参考）を、形の合う行だけにする。返り: 古い順の [{src, text, tgt, out}]。
+    新しい方から most 件、原文と訳を合わせて chars 字まで。形の合わない行は捨てる（参考のせいで、訳そのものを断らない）。
+    ここで作った並びは訳す係へ渡すだけで、仲立ちは持たない（記録にも出さない）。"""
+    out, used = [], 0
+    for r in reversed(rows if isinstance(rows, list) else []):
+        if not isinstance(r, dict):
+            continue
+        s, t, x, o = r.get('src'), r.get('tgt'), r.get('text'), r.get('out')
+        if s not in LANGS or t not in LANGS or s == t or not isinstance(x, str) or not isinstance(o, str) \
+                or not x.strip() or not o.strip():
+            continue
+        used += len(x) + len(o)
+        if used > chars or len(out) >= most:
+            break
+        out.insert(0, {'src': s, 'tgt': t, 'text': x, 'out': o})
+    return out
 
 
 def sentence_mark(b, model):
@@ -62,6 +86,7 @@ class Sess:
         self.history = []
         self.sticky = {}
         self.undelivered = {}
+        self.held_at = {}             # seq -> 控えた時刻（受け取りの知らせが来ない返りを、いつまでも持たないため）
         self.done = {}
         self.glossary = []
         self.shared = []              # 同じ部屋のほかの端末から配られた文と訳（受け取るまで）
@@ -203,6 +228,9 @@ class Hub:
         for s in self.sess.values():
             for i in [i for i, r in s.done.items() if now - r.get('_at', now) > DONE_KEEP]:
                 del s.done[i]
+            for q in [q for q, at in s.held_at.items() if now - at > DONE_KEEP]:
+                s.undelivered.pop(q, None)   # 取りに来ないままの返り（ページが作り直された、など）も、同じ長さで捨てる
+                del s.held_at[q]
         for k in [k for k, r in self.seen_req.items() if now - r[1] > REQ_KEEP]:
             del self.seen_req[k]
         if now >= self.stop_at() or now >= self.idle_stop_at():
@@ -305,6 +333,11 @@ class Hub:
                      len(q['text'])) <= mine)
         return int((ahead + len(b['text'])) / self.rate * 1000)
 
+    def _hold(self, seq, res, now):
+        """渡し終えていない返りを控える（受け取りの知らせまで。知らせが来なければ DONE_KEEP 秒で捨てる）。"""
+        self.undelivered[seq] = res
+        self.cur.held_at[seq] = now
+
     def note_speed(self, chars, seconds):
         """実物の訳す係が、訳し終えるたびに実測を知らせる（ならして持つ）。"""
         r = chars / max(seconds, 1e-3)
@@ -330,13 +363,13 @@ class Hub:
             self.queue = saved
             self.n['expired'] += 1
             res = self._err('expired', id=q['id'], seq=q['seq'])
-            self.undelivered[q['seq']] = res
+            self._hold(q['seq'], res, now)
         else:
             res = self._translate(q, now)
             self.queue = saved
             if 'error' in res and 'seq' in q:    # 預かったあとで断ることになった文（途中でモデルを替えた、など）も、取りに来る端末へ必ず届ける
                 res['seq'] = q['seq']
-                self.undelivered[q['seq']] = res
+                self._hold(q['seq'], res, now)
             res['qms'] = int((now - in_at) * 1000)
         if self.push:
             try:
@@ -358,7 +391,7 @@ class Hub:
         self.cur = self.sess.setdefault(self.client, Sess())
         self.cur.qn -= 1
         res = self._err(code, id=q['id'], seq=q['seq'])
-        self.undelivered[q['seq']] = res
+        self._hold(q['seq'], res, now)
         if self.push:
             try:
                 self.push({'type': 'result', 'client': self.client, 'result': res})
@@ -539,27 +572,15 @@ class Hub:
             if eta is not None:
                 res['eta_ms'] = eta      # いつ頃できるか。アプリはその頃に 1 回だけ取りに来る
             return res
-        caps = self._model(self.model)['caps']
-        used = []
-        gl = list(self.pre.get('glossary', [])) + list(self.glossary) + list(b.get('glossary', []))
-        if gl and 'glossary' in caps:
-            used.append('glossary')
-        hist = list(self.history)
         if b.get('replaces'):
-            hist = [h for h in hist if h['id'] != b['replaces']]
-            self.history = hist
-        if (b.get('history') or hist) and 'history' in caps:
-            used.append('history')
-        opts = dict(self.pre.get('defaults', {}), **b.get('options', {}))
-        if 'style' in opts and 'style' in caps:
-            used.append('style')
+            self.history = [h for h in self.history if h['id'] != b['replaces']]
+        used, extra = self._extra(b)
         alts = b.get('alts') or []
         picked = 0
-        out = self.translate(b['src'], b['tgt'], text,
-                             {'glossary': gl if 'glossary' in used else [],
-                              'history': hist if 'history' in used else [],
-                              'options': opts,
-                              'keep': list(self.pre.get('keep', [])) + list(b.get('keep', []))})
+        try:
+            out = self.translate(b['src'], b['tgt'], text, extra)
+        except TooLong:
+            return self._err('too_long', id=b['id'])
         res = self._ok(id=b['id'], text=out, used=used)
         if getattr(self, 'via', 'main') != 'main':
             res['via'] = self.via        # main 以外の係が訳したときだけ知らせる
@@ -571,7 +592,7 @@ class Hub:
                 self.said_model = self.model
         if 'seq' in b:
             res['seq'] = b['seq']
-            self.undelivered[b['seq']] = res
+            self._hold(b['seq'], res, now)
         if alts:
             res['picked'] = picked
         if 'gsum' in b and b['gsum'] != self.gsum():
@@ -602,6 +623,29 @@ class Hub:
         self.last_use = now
         return res
 
+    def _extra(self, b, sess=None):
+        """訳す係へ渡す添え物と、使った機能の名前。前の文（history）は、アプリがこの文に添えた行だけ（仲立ちは文を持たない）。
+        機能の無いモデルには渡さない（used にも入れない）。"""
+        s = sess or self.cur
+        m = self._model(self.model)
+        caps = m['caps'] if m else []
+        used = []
+        gl = list(self.pre.get('glossary', [])) + list(s.glossary) + list(b.get('glossary') or [])
+        if gl and 'glossary' in caps:
+            used.append('glossary')
+        hist = clean_history(b.get('history')) if 'history' in caps else []
+        if hist:
+            used.append('history')
+        opts = dict(self.pre.get('defaults', {}), **(b.get('options') if isinstance(b.get('options'), dict) else {}))
+        if 'style' in opts and 'style' in caps:
+            used.append('style')
+        return used, {'glossary': gl if 'glossary' in used else [], 'history': hist, 'options': opts,
+                      'keep': list(self.pre.get('keep', [])) + list(b.get('keep') or [])}
+
+    def extra_for(self, q):
+        """裏の訳す係が、預かった文（inflight の 1 件）を訳すときに渡す添え物。_translate が作る物と同じ。"""
+        return self._extra(q, self.sess.get(q.get('client')))[1]
+
     # ---- コマンド ----
     def _cmd(self, b, now):
         cmd, args, req = b.get('cmd'), b.get('args') or {}, b.get('req')
@@ -620,7 +664,8 @@ class Hub:
         res = getattr(self, 'c_' + cmd)(args, now)
         res['req'] = req
         res.setdefault('ok', 'error' not in res)
-        self.seen_req[(self.client, req)] = (what, now, res)
+        if cmd not in FRESH:             # 何度でも実行する合図の返りは控えない（pending の返りには訳が入る。使わない控えに訳を残さない）
+            self.seen_req[(self.client, req)] = (what, now, res)
         return res
 
     def _still_true(self, cmd, res):

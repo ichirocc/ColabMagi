@@ -211,7 +211,7 @@ def main(src, dst, engine=None, vram=None, wait_s=None, batch=BATCH):
     if echo:
         specs, v = {'echo': {'name': '試し（訳さない）', 'size_gb': 0}}, 99.0
     clock(engine, marks)
-    mid = middle.Middle([{'id': i, 'name': m.get('name', i), 'score': m.get('score'), 'size_gb': m.get('size_gb', 0), 'caps': []} for i, m in specs.items()],
+    mid = middle.Middle([{'id': i, 'name': m.get('name', i), 'score': m.get('score'), 'size_gb': m.get('size_gb', 0), 'caps': list(m.get('caps') or [])} for i, m in specs.items()],
                         engine, boot='k%d' % int(time.time()), own=[('ja', 'ne', 'こんにちは')], carriers=('file',),
                         max_batch=batch, vram_gb=v if vram is None else vram)
     mid.hub.window = batch                                               # まとめ訳は、受け付ける数も 1 度に渡す数に合わせる

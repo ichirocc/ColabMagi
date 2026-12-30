@@ -1,6 +1,6 @@
 {
  "updated": "2026-12-30",
- "note": "Colab で訳すモードの候補。score は本番（アプリの規則つき）と同じ文で比べた数で、null は未測定。訳文は載せない。 prompt = plamo（PFML3）/ tgemma（<<<source>>> の形）/ chat（モデル自身のチャットの形に、TranslateGemma と同じ指示文）。新しいモデルはこの一覧に 1 行足せば測れる（vLLM が読めて、GPU に載る大きさのもの）。 min_cap = そのモデルが要る GPU の世代（CUDA の compute capability。T4 は 7.5、L4 は 8.9。書いていなければどの GPU でもよい）。",
+ "note": "Colab で訳すモードの候補。score は本番（アプリの規則つき）と同じ文で比べた数で、null は未測定。訳文は載せない。 prompt = plamo（PFML3）/ tgemma（<<<source>>> の形）/ chat（モデル自身のチャットの形に、TranslateGemma と同じ指示文）。新しいモデルはこの一覧に 1 行足せば測れる（vLLM が読めて、GPU に載る大きさのもの）。 min_cap = そのモデルが要る GPU の世代（CUDA の compute capability。T4 は 7.5、L4 は 8.9。書いていなければどの GPU でもよい）。 caps = そのモデルに渡せる添え物（history = 前の文を参考として渡せる。会話の形のモデルだけ。本物のモデルで前後を比べてから入れる。いまはどれも空）。rules = 指示に足す決まりの名前（engine_vllm.RULES。本物のモデルで前後を比べてから足す。いまはどれも空）。",
  "models": [
   {
    "id": "plamo31",
@@ -166,7 +166,9 @@
     "repo": "Qwen/Qwen3-32B-GGUF",
     "file": "Qwen3-32B-Q4_K_M.gguf",
     "size_gb": 19.8
-   }
+   },
+   "caps": [],
+   "rules": []
   },
   {
    "id": "qwen14",
@@ -189,7 +191,9 @@
    "selected": false,
    "note": "汎用モデル。qwen32 と同じ系統で、T4 に載る大きさ。Colab の T4 で準備から訳すまで通った（2026-12-30）",
    "prompt": "chat",
-   "vllm": {}
+   "vllm": {},
+   "caps": [],
+   "rules": []
   }
  ]
 }

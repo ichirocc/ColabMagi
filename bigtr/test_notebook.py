@@ -32,6 +32,9 @@ call = lambda path, body=None, **kw: reg['magi'](json.dumps(dict({'path': path, 
 h = call('/health')
 assert h['phase'] == 'idle' and h['ready'] is False and 'plamo31' in [m['id'] for m in call('/cmd', {'req': 'm', 'cmd': 'models', 'args': {}, 'by': 'app'})['models']]
 assert 'magiCallJson' in shown[0] and 'id="magi-bridge"' in shown[0]
+assert 'const OVERLAP = false,' in shown[0] and '__OVERLAP__' not in shown[0]   # 重ねて訳せない係（まとめ訳の形）では、ページの橋はこれまでどおり返りを待つ
+caps = {m['id']: m['caps'] for m in g['mid'].hub.models}
+assert caps == {m['id']: list(m.get('caps') or []) for m in json.load(open(os.path.join(TOP, 'bigtr', 'models.json'), encoding='utf-8'))['models']}   # 渡せる添え物は一覧（models.json）から
 assert call('/translate', {'id': 't0', 'src': 'ja', 'tgt': 'ne', 'text': 'はい'})['error'] == 'not_ready'
 assert reg['magi']('こわれた')['error'] == 'internal'
 t0 = time.time(); r = call('/cmd', {'req': 'p', 'cmd': 'prepare', 'args': {'model': 'plamo31'}, 'by': 'user'})
@@ -69,7 +72,17 @@ assert Fake.warmed == 2, Fake.warmed                            # 最初の ▶ 
 os.environ['MAGI_VRAM_GB'] = '0'
 g0 = {'MAGI_ENGINE': Fake(), '__name__': 'cell'}; exec(compile(cell, 'cell', 'exec'), g0)
 assert Fake.warmed == 2 and g0['mid'].handle('/health', {'v': 1})['gpu_gb'] == 0
-g0['mid'].close(); os.environ['MAGI_KEEP'] = '1'; g0['mid'].hub._stop(); time.sleep(1.3); del os.environ['MAGI_KEEP']
+g0['mid'].close(); os.environ['MAGI_KEEP'] = '1'; g0['mid'].hub._stop(); time.sleep(1.3)
+class Over(Fake):
+    overlap = True                                             # 重ねて頼める係（本物の vLLM の係と同じ知らせ）
+for env, want in ((None, 'true'), ('0', 'false')):             # ページの橋は、重ねて頼める係のときだけ「預ける → 取りに行く」に包む。MAGI_OVERLAP=0 で切れる
+    os.environ.pop('MAGI_OVERLAP', None)
+    if env is not None:
+        os.environ['MAGI_OVERLAP'] = env
+    g1 = {'MAGI_ENGINE': Over(), '__name__': 'cell'}; exec(compile(cell, 'cell', 'exec'), g1)
+    assert 'const OVERLAP = %s,' % want in shown[-1] and g1['mid'].overlap and g1['mid'].hub.window == 8, shown[-1][:300]
+    g1['mid'].close(); g1['mid'].hub._stop(); time.sleep(1.3)
+os.environ.pop('MAGI_OVERLAP', None); del os.environ['MAGI_KEEP']
 assert 'class Engine' not in cell and 'engine_vllm.ColabEngine(SPECS, work=WORK)' in cell   # 道具の入れ方は係（engine_vllm.ColabEngine）が持つ
 
 # 機械の種類ごとのノートブック（bigtr.ipynb = T4、bigtr_l4.ipynb = L4）は、頼む機械のほかは同じ中身

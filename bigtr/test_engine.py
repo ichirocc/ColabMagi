@@ -229,4 +229,83 @@ open(e.work + '/vllm.log', 'ab').write(line(1, 'Loading weights took 41.20 secon
 tk = e.took()
 assert [x[1] for x in tk] == ['Loading weights took 41.20 seconds', 'init engine (profile, create kv cache, warmup model) took 110.23 s'], tk
 assert tk[1][0] - tk[0][0] == 4 or lt.tm_sec + 5 >= 60, tk          # 起動を頼んでからの秒（分をまたぐ見本は差を見ない）
-print('engine: 13 場面 OK')
+
+# 14) 前の文（参考）と足す決まり: どちらも無ければ指示文はこれまでと同じ。あれば、頼みの文（最後の文）の前に置く。長すぎれば古い方から外す
+import urllib.error
+from engine_vllm import chat_prompt, history_block, rules_of, need_tokens, RULES
+BASE = ('You are a professional Japanese (ja) to Nepali (ne) translator. Your goal is to accurately convey the meaning and '
+        'nuances of the original Japanese text while adhering to Nepali grammar, vocabulary, and cultural sensitivities.\n'
+        'Produce only the Nepali translation, without any additional explanations or commentary. '
+        'Please translate the following Japanese text into Nepali:\n\n\nはい')
+assert chat_prompt('ja', 'ne', ' はい ') == BASE and chat_prompt('ja', 'ne', 'はい', [], ()) == BASE
+H = [{'src': 'ja', 'text': 'お茶を\nどうぞ', 'tgt': 'ne', 'out': 'चिया लिनुहोस्'}, {'src': 'ne', 'text': 'धन्यवाद', 'tgt': 'ja', 'out': 'ありがとう'}]
+full = chat_prompt('ja', 'ne', 'はい', H, ('no_add', 'unknown'))
+assert full.endswith('Please translate the following Japanese text into Nepali:\n\n\nはい') and full.startswith(BASE.split('\n')[0] + '\n' + RULES['no_add'] + '\nEarlier lines')
+assert 'Japanese: お茶を どうぞ\nNepali: चिया लिनुहोस्\nNepali: धन्यवाद\nJapanese: ありがとう\nProduce only' in full   # 1 行ずつ、古い順、元の文と訳を続けて
+assert full.count('はい') == 1 and history_block([]) == '' and history_block(None) == ''
+assert rules_of({'rules': ['no_add']}, {}) == ('no_add',) and rules_of({}, {}) == () and rules_of({'rules': ['no_add']}, {'options': {'rules': []}}) == ()
+assert rules_of({}, {'options': {'rules': ['no_add', 'x']}}) == ('no_add',) and rules_of({'rules': ['x']}, {'options': 'bad'}) == ()
+assert RULES['no_you']['ja'] in chat_prompt('ne', 'ja', 'x', (), ('no_you',)) and chat_prompt('ja', 'ne', 'はい', (), ('no_you',)) == BASE   # 訳す言語が決まっている決まりは、その言語のときだけ足す
+assert need_tokens('ja', 'あ' * 10, 400) == 56 and need_tokens('ne', 'क' * 10, 400) == 36 and need_tokens('ja', 'あ' * 500, 400) == 400
+
+def server(counts, cut=(), bad=()):
+    """偽のサーバー: /tokenize は指示の長さ（前の文の行数で決まる）を答え、訳の頼みは cut 回目なら途中で切れ、bad 回目なら 400 を返す。"""
+    log = []
+    def post(path, body):
+        msg = body['messages'][0]['content']
+        n = msg.count('\nJapanese: ') + msg.count('\nNepali: ')
+        log.append((path, n))
+        if path == '/tokenize':
+            assert body.get('chat_template_kwargs') == {'enable_thinking': False}
+            return {'count': counts[n], 'max_model_len': 1024}
+        k = sum(1 for p_, _ in log if p_ != '/tokenize')
+        if k in bad:
+            raise urllib.error.HTTPError('http://x', 400, 'Bad Request', {}, None)
+        return {'choices': [{'message': {'content': 'ठीक'}, 'finish_reason': 'length' if k in cut else 'stop'}]}
+    return post, log
+
+def chat(post, spec=None):
+    e = VllmEngine({'qwen32': dict({'repo': 'x/z', 'size_gb': 0.001, 'prompt': 'chat'}, **(spec or {}))}, work=tempfile.mkdtemp(), post=post)
+    e.model = 'qwen32'
+    return e
+H3 = H + [{'src': 'ja', 'text': 'はい', 'tgt': 'ne', 'out': 'हो'}]
+post_, log = server({6: 300, 4: 200, 2: 100, 0: 50})
+assert chat(post_).translate_batch([('ja', 'ne', 'いいえ', {'history': H3})]) == ['ठीक'] and log == [('/tokenize', 6), ('/v1/chat/completions', 6)]   # 入るなら全部付ける
+post_, log = server({6: 1010, 4: 1000, 2: 900, 0: 50})                       # 残りが訳の分（4 字 × 3 + 16 = 28）に足りない間は、古い方から外す
+assert chat(post_).translate_batch([('ja', 'ne', 'いいえ', {'history': H3})]) == ['ठीक'] and [n for _, n in log] == [6, 4, 2, 2]
+post_, log = server({6: 1020, 4: 1020, 2: 1020, 0: 50})                      # 全部外しても、文そのものは訳す（数え直さない）
+assert chat(post_).translate_batch([('ja', 'ne', 'いいえ', {'history': H3})]) == ['ठीक'] and log[-1] == ('/v1/chat/completions', 0) and len(log) == 4
+post_, log = server({6: 300}, cut=(1,))                                      # 見積もりより長い訳で切れた: 参考を外してもう 1 回だけ
+assert chat(post_).translate_batch([('ja', 'ne', 'いいえ', {'history': H3})]) == ['ठीक'] and [n for p_, n in log if p_ != '/tokenize'] == [6, 0]
+post_, log = server({}, cut=(1,))                                            # 参考なしで切れた訳は渡さない = 長すぎる文（None）
+assert chat(post_).translate_batch([('ja', 'ne', 'いいえ', {})]) == [None] and log == [('/v1/chat/completions', 0)]
+post_, log = server({}, bad=(1,))                                            # 指示だけで枠を超えた（400）も同じ
+assert chat(post_).translate_batch([('ja', 'ne', 'いいえ', {}), ('ja', 'ne', 'はい', None)])[0] is None
+def down(path, body):
+    raise urllib.error.HTTPError('http://x', 500, 'Server Error', {}, None)
+try:
+    chat(down).translate_batch([('ja', 'ne', 'いいえ', {})]); raise SystemExit('サーバーの失敗が、長すぎる文と見分けられていない')
+except urllib.error.HTTPError:
+    pass
+def no_count(path, body):                                                    # 数えられないサーバーでも訳す（前の文は付けたまま頼む）
+    if path == '/tokenize':
+        raise OSError('no such path')
+    return {'choices': [{'message': {'content': 'ठीक'}, 'finish_reason': 'stop'}]}
+assert chat(no_count).translate_batch([('ja', 'ne', 'いいえ', {'history': H})]) == ['ठीक']
+seen = []
+def keep_body(path, body):
+    seen.append(body); return {'choices': [{'message': {'content': 'ठीक'}, 'finish_reason': 'stop'}]}
+chat(keep_body, {'rules': ['no_add']}).translate_batch([('ja', 'ne', 'いいえ', {}), ('ja', 'ne', 'いいえ', {'options': {'rules': []}})])
+got = sorted(RULES['no_add'] in b_['messages'][0]['content'] for b_ in seen)
+assert got == [False, True], got                                             # 一覧の決まりが既定、要求の options.rules でその文だけ外せる
+# 翻訳専用の形（PLaMo・TranslateGemma）には、前の文も決まりも足さない。切れた訳は渡さない
+def plain(path, body):
+    seen.append((path, body))
+    return {'choices': [{'text': ' ok', 'message': {'content': 'ok'}, 'finish_reason': 'length' if 'ながい' in str(body) else 'stop'}]}
+e = VllmEngine({'p': {'prompt': 'plamo'}, 't': {'prompt': 'tgemma'}}, work=tempfile.mkdtemp(), post=plain)
+for m_ in ('p', 't'):
+    e.model = m_; del seen[:]
+    assert e.translate_batch([('ja', 'vi', 'はい', {'history': H, 'options': {'rules': ['no_add']}}), ('ja', 'vi', 'ながい', {})]) == ['ok', None]
+    assert all('Earlier lines' not in str(b_) and RULES['no_add'] not in str(b_) and p_ != '/tokenize' for p_, b_ in seen)
+
+print('engine: 14 場面 OK')

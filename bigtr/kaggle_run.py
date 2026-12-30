@@ -378,7 +378,7 @@ def reply_shape(text, lines):
             'ms': sorted(int(r['ms']) for r in rows if isinstance(r, dict) and isinstance(r.get('ms'), (int, float)))[-3:]}
 
 
-def gpu(api, user, ref, name, n=100, max_min=8, again=True, edges=None, min_left_s=1200):
+def gpu(api, user, ref, name, n=100, max_min=8, again=True, edges=None, min_left_s=1200, kind=None):
     """GPU を使う確かめ。訳すのは作り物の例文だけ。公開の記録には、段ごとの秒数と数だけを出す（記録の本文は暗号化した結果にだけ入れる）。
     edges を True / False にすると、作り物の文を長さと向きのばらけた物に替える（True = 思わぬ入力も混ぜる）。
     始める前に GPU の残りを読み、足りなければ置かない（アプリと同じ決まり: 20 分、または上限 + 5 分）。"""
@@ -388,7 +388,10 @@ def gpu(api, user, ref, name, n=100, max_min=8, again=True, edges=None, min_left
     if left0 is None or left0 < max(min_left_s, route.kaggle_need_s(max_min)):
         return {'ok': False, 'why': 'quota', 'left_read': left0 is not None}, {'quota_before': q0}
     job = 'x%d' % int(time.time())
-    lines = kaggle_job.sample_lines(name, n) if edges is None else kaggle_job.probe_lines(name, edges=bool(edges))
+    if kind == 'ab':                                     # 前後を比べる用件（指示に足す決まりと、前の文つき。作り物の文だけ）
+        lines = kaggle_job.ab_lines(name)
+    else:
+        lines = kaggle_job.sample_lines(name, n) if edges is None else kaggle_job.probe_lines(name, edges=bool(edges))
     body = kaggle_job.batch_body(user, lines, name, ref=ref, max_min=max_min, job=job, again=again, slug=PROBE)
     r = kaggle_api.run(api, body, want=('job.json',), poll_s=5, max_s=(max_min + 12) * 60)
     r.pop('files', None)
@@ -468,7 +471,7 @@ def main(conf, out):
                     r, priv = {'ok': False, 'why': 'gpu not allowed'}, {}
                 else:
                     r, priv = gpu(api, user, ref, step[4:], n=int(c.get('gpu_n', 100)), max_min=int(c.get('gpu_max_min', 8)), again=bool(c.get('gpu_again', True)),
-                                  edges=c.get('gpu_edges'), min_left_s=int(c.get('gpu_min_left_s', 1200)))
+                                  edges=c.get('gpu_edges'), min_left_s=int(c.get('gpu_min_left_s', 1200)), kind=c.get('gpu_set'))
             elif step in DELETES:
                 d = api.delete(DELETES[step])
                 gone = api.get(DELETES[step])

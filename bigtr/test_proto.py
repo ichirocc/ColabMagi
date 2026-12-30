@@ -203,10 +203,55 @@ def 用語集と前の会話():
     r = tr(h, 'u1')
     assert 'glossary' in r['used'] and calls[-1][1]['glossary'] == [['インスリン', 'X']]
     r = tr(h, 'u2')
-    assert 'history' in r['used']
-    assert cmd(h, 'reset')['cleared'] == 3
+    assert 'history' not in r['used'] and calls[-1][1]['history'] == []   # 仲立ちは前の文を持たない: 添えられなければ渡さない
+    rows = [{'src': 'ja', 'text': 'お茶をどうぞ', 'tgt': 'ne', 'out': 'चिया लिनुहोस्'}, {'src': 'ne', 'text': 'धन्यवाद', 'tgt': 'ja', 'out': 'ありがとう'}]
+    r = tr(h, 'u2b', history=rows)
+    assert 'history' in r['used'] and calls[-1][1]['history'] == rows
+    assert 'お茶' not in repr(h.history) + repr(h.done) + repr(h.undelivered)   # 添えられた前の文は、訳す係へ渡すだけで持たない
+    assert cmd(h, 'reset')['cleared'] == 4
     r = tr(h, 'u3')
     assert r['used'] == []
+
+@t
+def 前の文は形の合う行だけを新しい方から渡す():
+    from proto import clean_history, HIST_CHARS
+    ok = {'src': 'ja', 'text': 'あ', 'tgt': 'ne', 'out': 'क'}
+    assert clean_history(None) == [] and clean_history('x') == [] and clean_history([1, 'a', None, {}]) == []
+    bad = [dict(ok, src='xx'), dict(ok, tgt='ja'), dict(ok, text=''), dict(ok, out='  '), dict(ok, text=5), {'src': 'ja', 'tgt': 'ne'}]
+    assert clean_history(bad + [ok]) == [ok]
+    assert clean_history([dict(ok, more=1)]) == [ok]                       # 知らない項目は写さない
+    rows = [dict(ok, text='文%d' % i) for i in range(9)]
+    assert [r['text'] for r in clean_history(rows)] == ['文%d' % i for i in range(3, 9)]   # 新しい方から 6 件、古い順のまま
+    long = [dict(ok, text='あ' * 260, out='क' * 260), dict(ok, text='い' * 50, out='ख' * 50)]
+    assert [r['text'][0] for r in clean_history(long)] == ['い']            # 合わせて 600 字を超える分は、古い方から捨てる
+    assert clean_history([dict(ok, text='あ' * (HIST_CHARS + 1))]) == []
+    # 形の合わない添え物でも、訳そのものは断らない。機能の無いモデルには渡さない
+    h = ready(hub())
+    r = tr(h, 'u1', history='ちがう形')
+    assert r['text'] == '[ja>ne]こんにちは' and r['used'] == [] and calls[-1][1]['history'] == []
+    r = tr(h, 'u2', history=[ok], options='ちがう形')
+    assert r['used'] == ['history'] and calls[-1][1]['options'] == {}
+    h = ready(hub(), 'tg27')
+    r = tr(h, 'u1', history=[ok])
+    assert r['used'] == [] and calls[-1][1]['history'] == []
+    # 裏で訳す形（預かった文）でも、同じ添え物が訳す係へ渡る
+    h = ready(hub())
+    atr(h, 'u5', 5, 'こんにちは', history=[ok], glossary=[['a', 'b']])
+    q = h.inflight[('a', 'u5')]
+    assert h.extra_for(q)['history'] == [ok] and h.extra_for(q)['glossary'] == [['a', 'b']]
+    assert h.finish('u5', 1)['used'] == ['glossary', 'history']
+
+@t
+def 長すぎて入らないと係が答えた文は_その文だけ断る():
+    from proto import TooLong
+    def long(src, tgt, text, extra):
+        if len(text) > 5:
+            raise TooLong()
+        return '[%s>%s]%s' % (src, tgt, text)
+    h = ready(hub(translate=long))
+    r = tr(h, 'u1', text='ながいながい文')
+    assert r['error'] == 'too_long' and r['id'] == 'u1' and h.phase == 'ready'
+    assert tr(h, 'u2', text='はい')['text'] == '[ja>ne]はい'
 
 @t
 def 機能の無いモデルは使ったと言わない():
@@ -548,12 +593,21 @@ def 開き直したあとに残る控えで_別の訳や古い答えを返さな
     # 2) 訳の控え（10 分）が消えたあとでも、届けていない前の訳を、同じ番号の新しい文の訳として渡さない
     h = ready(hub())
     atr(h, 'u-3', 3, '古い文'); h.finish('u-3', 1)                         # 訳し終えたが、アプリは取りに来なかった
-    cmd(h, 'ping', now=300); cmd(h, 'ping', now=650)                      # アプリは使われ続けている（端末は去っていない）
-    assert 'u-3' not in h.done and [x['id'] for x in h.undelivered.values()] == ['u-3']
-    assert atr(h, 'u-3', 1, '新しい文', now=651)['state'] == 'accepted'
-    assert cmd(h, 'pending', now=652)['results'] == [], '前の文の訳が、新しい文の番号で渡る'
-    h.finish('u-3', 653)
-    assert [x['text'] for x in cmd(h, 'pending', now=654)['results']] == ['[ja>ne]新しい文']
+    cmd(h, 'ping', now=300)                                               # アプリは使われ続けている（端末は去っていない）
+    h.done.pop('u-3')                                                     # 訳の控えだけが先に消えた形
+    assert [x['id'] for x in h.undelivered.values()] == ['u-3']
+    assert atr(h, 'u-3', 1, '新しい文', now=301)['state'] == 'accepted'
+    assert cmd(h, 'pending', now=302)['results'] == [], '前の文の訳が、新しい文の番号で渡る'
+    h.finish('u-3', 303)
+    assert [x['text'] for x in cmd(h, 'pending', now=304)['results']] == ['[ja>ne]新しい文']
+    # 2b) 取りに来ないままの返りは、訳の控えと同じ 10 分で捨てる（ページが作り直されたあとなどに、いつまでも持たない）
+    h = ready(hub())
+    atr(h, 'u-4', 4, '古い文'); h.finish('u-4', 1)
+    atr(h, 'u-5', 5, '別の文'); h.fail('u-5', 2)                            # 断りの返り（訳せなかった文）も同じ
+    cmd(h, 'ping', now=300)
+    assert sorted(x['id'] for x in h.undelivered.values()) == ['u-4', 'u-5']
+    cmd(h, 'ping', now=650)
+    assert 'u-4' not in h.done and not h.undelivered and not h.cur.held_at and cmd(h, 'pending', now=651)['results'] == []
     # 3) 受け付けたときに済ませた「受け取りました」（ack）を、訳し終えたときにもう一度当てない
     h = ready(hub())
     atr(h, 'u-9', 9, 'ながい文' * 30, ack=8)                                # 前の回の文が、まだ訳されずに待っている
@@ -640,7 +694,7 @@ def 運び方が替わっても同じ会話が続く():
     assert h.handle('/health', {'v': 1}, 0)['carriers'] == ['bridge', 'comm', 'http']
     tr(h, 'u1', seq=1)                                 # 橋で送る
     r = h.handle('/x', {'v': 1, 'frames': [{'path': '/translate', 'body': {'id': 'u2', 'text': 'b', 'seq': 2, 'ack': [1]}}]}, 1)
-    assert r['replies'][0]['text'] == '[ja>ne]b' and 'history' in r['replies'][0]['used']   # 別の道でも続き
+    assert r['replies'][0]['text'] == '[ja>ne]b' and [x['id'] for x in h.history] == ['u1', 'u2']   # 別の道でも続き
 
 def ctr(h, c, i, text='こんにちは', now=0, **more):
     b = {'v': 1, 'id': i, 'src': 'ja', 'tgt': 'ne', 'text': text}; b.update(more)

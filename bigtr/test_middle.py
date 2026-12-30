@@ -264,6 +264,70 @@ def 重ねて訳す形でも_止める_入れ替える_続けて失敗が効く(
     assert m.hub.done == {} and not m.alive                        # 止めたあとに訳し終えた文は、どこにも残らない
     m.close(); m2.close()
 
+@t
+def 前の文と設定は_どの形でも訳す係へ渡る():
+    row = {'src': 'ja', 'text': 'お茶をどうぞ', 'tgt': 'ne', 'out': 'चिया'}
+    class Keep(Fake):
+        def translate_batch(self, items):
+            self.items = getattr(self, 'items', []) + [i for i in items if i[2] != 'a']
+            return Fake.translate_batch(self, items)
+    for overlap in (False, True):
+        e = Keep(); m = Middle(MODELS, e, 'b1', own=[('ja', 'ne', 'a')], overlap=overlap); up(m)
+        send(m, 'u1', 1, 'はい', history=[row, 'ちがう形'], options={'rules': ['no_add']})
+        send(m, 'u2', 2, 'いいえ')
+        assert wait(lambda: len(cmd(m, 'pending')['results']) == 2)
+        got = {i[2]: i[3] for i in e.items}
+        assert got['はい']['history'] == [row] and got['はい']['options'] == {'rules': ['no_add']} and got['いいえ']['history'] == [], got
+        rs = {r['id']: r for r in cmd(m, 'pending')['results']}
+        assert rs['u1']['used'] == ['history'] and rs['u2']['used'] == []
+        r = m.handle('/translate', {'v': 1, 'id': 'u3', 'src': 'ja', 'tgt': 'ne', 'text': 'どうも', 'history': [row]})   # 返りを待つ形でも同じ
+        assert r['used'] == ['history'] and e.items[-1][3]['history'] == [row]
+        assert 'お茶' not in repr(m.hub.done) + repr(m.hub.undelivered) + repr(m.hub.history) + repr(m.hub.inflight)   # 前の文は、訳し終えたら残らない
+        m.close()
+    e = Keep(); m = Middle(MODELS, e, 'b1', own=[('ja', 'ne', 'a')], overlap=True); up(m, 'm2')   # 機能の無いモデルには渡さない
+    send(m, 'u1', 1, 'はい', history=[row])
+    assert wait(lambda: len(cmd(m, 'pending')['results']) == 1) and e.items[-1][3]['history'] == []
+    m.close()
+
+@t
+def 長すぎて入らない文は_その文だけ断り_係の失敗に数えない():
+    class Long(Fake):
+        def translate_batch(self, items):
+            return [None if len(i[2]) > 5 else '[%s>%s]%s' % (i[0], i[1], i[2]) for i in items]
+    for overlap in (False, True):
+        m = Middle(MODELS, Long(), 'b1', own=[('ja', 'ne', 'a')], overlap=overlap); up(m)
+        for k in range(4):                                         # 返りを待つ形: 何文続いても「使えます」のまま
+            r = m.handle('/translate', {'v': 1, 'id': 's%d' % k, 'src': 'ja', 'tgt': 'ne', 'text': 'ながいながい文'})
+            assert r['error'] == 'too_long' and r['id'] == 's%d' % k, r
+        for k in range(4):                                         # 預かる形でも同じ
+            send(m, 'u%d' % k, k + 1, 'ながいながい文')
+        assert wait(lambda: len(cmd(m, 'pending')['results']) == 4)
+        assert {r['error'] for r in cmd(m, 'pending')['results']} == {'too_long'} and m.hub.phase == 'ready' and m.fails == 0
+        assert m.handle('/translate', {'v': 1, 'id': 's9', 'src': 'ja', 'tgt': 'ne', 'text': 'はい'})['text'] == '[ja>ne]はい'
+        m.close()
+
+@t
+def できた訳を取りに来た側は_少しだけ待たせてもらえる():
+    m = Middle(MODELS, Fake(), 'b1', own=[('ja', 'ne', 'a')], overlap=True); up(m)
+    assert m.hub.window == 8                                       # 重ねて訳せる数までは預かる
+    t0 = time.time(); r = cmd(m, 'pending', {'hold_ms': 150}); dt = time.time() - t0
+    assert r['results'] == [] and 0.12 <= dt < 0.4, dt             # 何も無ければ、頼まれた時間だけ待って空で返る
+    send(m, 'u1', 1, 'あ' * 40)                                    # 80 ms かかる文
+    t0 = time.time(); r = cmd(m, 'pending', {'hold_ms': 5000}); dt = time.time() - t0
+    assert [x['id'] for x in r['results']] == ['u1'] and dt < 0.28, dt   # できたらすぐ返る（上限 0.3 秒より前）
+    t0 = time.time(); r = cmd(m, 'pending', {'hold_ms': 5000, 'got': [1]}); dt = time.time() - t0
+    assert r['results'] == [] and 0.25 <= dt < 0.6, dt             # 受け取り済みの分だけなら待つ。どれだけ長く頼まれても 0.3 秒まで
+    t0 = time.time(); cmd(m, 'pending', {'hold_ms': 'x'}); cmd(m, 'pending', {'hold_ms': -5}); cmd(m, 'pending', {'got': 'x'})
+    assert time.time() - t0 < 0.1                                  # 形の合わない頼みは待たない（断りもしない）
+    send(m, 'u2', 2, 'あ' * 100)                                   # 待っている間も、ほかの受け口は止まらない
+    box = []
+    th = threading.Thread(target=lambda: box.append(cmd(m, 'pending', {'hold_ms': 300}))); th.start()
+    time.sleep(0.05); t0 = time.time(); h = m.handle('/health', {'v': 1}); dt = time.time() - t0
+    assert h['ready'] and dt < 0.05, dt
+    th.join(2); assert [x['id'] for x in box[0]['results']] == ['u2']
+    cmd(m, 'stop'); t0 = time.time(); cmd(m, 'pending', {'hold_ms': 300}); assert time.time() - t0 < 0.1   # 止めたあとは待たない
+    m.close()
+
 bad = 0
 for f in T:
     try:

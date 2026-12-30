@@ -149,6 +149,52 @@ def probe_lines(model, edges=True):
            [json.dumps({'path': '/translate', 'body': {'id': i, 'src': s, 'tgt': t, 'text': x}}, ensure_ascii=False) for i, s, t, x in rows]
 
 
+# ---- 前後を比べる用件（作り物の文だけ）: 指示に足す決まり（no_add / no_you）と、前の文（参考）が訳をどう変えるか ----
+# S = 日本語への訳で「あなた」が足されやすい文（元の文に相手を指す語がある物と、動詞の形だけの物）
+AB_TO_JA = [('ne', 'तपाईंले खाना खानुभयो?'), ('ne', 'खाना खानुभयो?'), ('ne', 'आज तपाईंलाई कस्तो छ?'), ('ne', 'औषधि खानुभयो कि खानुभएन?'),
+            ('ne', 'भोलि बिहान फेरि आउनुहोस्।'), ('ne', 'तपाईंको टाउको अझै दुख्छ?'),
+            ('vi', 'Anh ăn cơm chưa?'), ('vi', 'Hôm nay chị thấy trong người thế nào?'), ('vi', 'Bác uống thuốc chưa ạ?'),
+            ('vi', 'Ngày mai em đến lúc mấy giờ?'), ('vi', 'Chị có đau ở đâu không?'), ('vi', 'Anh ngủ có ngon không?')]
+# A = 主語を言っていない日本語（ネパール語とベトナム語へ）
+AB_NO_SUBJECT = ['昨日は病院に行きました。', 'もう帰りました。', '来週また来ます。', '熱が下がりました。', 'よく眠れましたか。', '手伝いましょうか。']
+# H = 前の文があれば、だれの話かが決まる文（src, tgt, 文, 前の文の並び）。8 番は関係のない前の文、9 番は長い前の文（付けても訳が変わらないこと）
+AB_HISTORY = [
+    ('ja', 'ne', '今朝は何も食べていません。', [('ja', '母は昨日から熱があります。', 'ne', 'आमालाई हिजोदेखि ज्वरो आएको छ।')]),
+    ('ja', 'ne', 'もうすぐ来ます。', [('ja', '先生は今どこですか。', 'ne', 'डाक्टर अहिले कहाँ हुनुहुन्छ?')]),
+    ('ja', 'ne', '何時に帰りますか。', [('ne', 'मेरो छोरा स्कुल गएको छ।', 'ja', '息子は学校に行っています。')]),
+    ('ja', 'vi', '昨日から歩けません。', [('ja', '父は足が痛いと言っています。', 'vi', 'Bố tôi nói là bị đau chân.')]),
+    ('ja', 'vi', '薬は飲みましたか。', [('vi', 'Con gái tôi bị sốt từ tối qua.', 'ja', '娘は昨日の夜から熱があります。')]),
+    ('ne', 'ja', 'हिजोभन्दा राम्रो छ, तर अझै खाना खान सक्नुहुन्न।', [('ja', 'お父さんの具合はどうですか。', 'ne', 'बुवाको स्वास्थ्य कस्तो छ?')]),
+    ('vi', 'ja', 'Không, mai mới đến.', [('ja', 'お母さんは今日来ますか。', 'vi', 'Hôm nay mẹ chị có đến không?')]),
+    ('ja', 'ne', 'この薬は食後に飲んでください。', [('ja', '今日は良い天気ですね。', 'ne', 'आज मौसम राम्रो छ।')]),
+    ('ja', 'vi', '明日の午後にもう一度来てください。', [
+        ('ja', '昨日の夜はよく眠れましたか。途中で何回目が覚めましたか。', 'vi', 'Đêm qua bác ngủ có ngon không? Giữa chừng bác thức giấc mấy lần?'),
+        ('vi', 'Tôi thức giấc hai lần vì đau lưng.', 'ja', '腰が痛くて二回目が覚めました。'),
+        ('ja', 'それでは、今日は湿布を貼って、夕方にもう一度ようすを見ましょう。', 'vi', 'Vậy thì hôm nay mình dán cao dán, rồi chiều tối xem lại tình hình một lần nữa nhé.')])]
+
+
+def ab_lines(model):
+    """前後を比べる用件。番号の末尾が形: -b そのまま / -a 決まり no_add / -y 決まり no_you / -h 前の文つき / -ha 前の文と no_add。"""
+    rows = []
+    for i, (src, text) in enumerate(AB_TO_JA, 1):
+        rows += [('s%02d-b' % i, src, 'ja', text, None, None), ('s%02d-a' % i, src, 'ja', text, None, ['no_add']), ('s%02d-y' % i, src, 'ja', text, None, ['no_you'])]
+    for i, text in enumerate(AB_NO_SUBJECT, 1):
+        for tag, tgt in (('n', 'ne'), ('v', 'vi')):
+            rows += [('a%02d%s-b' % (i, tag), 'ja', tgt, text, None, None), ('a%02d%s-a' % (i, tag), 'ja', tgt, text, None, ['no_add'])]
+    for i, (src, tgt, text, hist) in enumerate(AB_HISTORY, 1):
+        h = [{'src': a, 'text': x, 'tgt': b, 'out': o} for a, x, b, o in hist]
+        rows += [('h%02d-b' % i, src, tgt, text, None, None), ('h%02d-h' % i, src, tgt, text, h, None), ('h%02d-ha' % i, src, tgt, text, h, ['no_add'])]
+    out = [json.dumps({'path': '/cmd', 'body': {'req': 'p', 'cmd': 'prepare', 'args': {'model': model}, 'by': 'user'}}, ensure_ascii=False)]
+    for i, src, tgt, text, hist, rules in rows:
+        body = {'id': i, 'src': src, 'tgt': tgt, 'text': text}
+        if hist:
+            body['history'] = hist
+        if rules is not None:
+            body['options'] = {'rules': rules}
+        out.append(json.dumps({'path': '/translate', 'body': body}, ensure_ascii=False))
+    return out
+
+
 if __name__ == '__main__':
     import sys
     if sys.argv[1:] == ['fixtures']:

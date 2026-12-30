@@ -260,4 +260,17 @@ by = {c['name']: c for c in fx['cases']}
 assert sorted(by) == ['batch', 'echo', 'engine', 'model'] and not [c for c in fx['cases'] if '@@' in c['body']['text']]
 assert by['batch']['body']['kernelDataSources'] == ['someone/magi-bigtr-engine', 'someone/magi-bigtr-model-demo-model-1'] and by['batch']['body']['enableGpu'] is True
 assert 'enableGpu' not in by['echo']['body'] and 'kernelDataSources' not in by['echo']['body'] and by['engine']['body']['sessionTimeoutSeconds'] == 2700
-print('kaggle_job: 104 件 OK')
+# 前後を比べる用件: 番号は重ならず、同じ文の「そのまま」と「決まり付き・前の文付き」がそろい、前の文は仲立ちが削らずに通す形と量
+import proto
+from engine_vllm import RULES as engine_vllm_rules
+ab = [json.loads(x) for x in kaggle_job.ab_lines('qwen32')]
+tr = [x['body'] for x in ab[1:]]
+ids = [b['id'] for b in tr]
+assert ab[0]['body']['cmd'] == 'prepare' and len(ids) == len(set(ids)) == 87 and all(x['path'] == '/translate' for x in ab[1:])
+for b in tr:
+    base = [x for x in tr if x['id'] == b['id'].split('-')[0] + '-b'][0]
+    assert (b['src'], b['tgt'], b['text']) == (base['src'], base['tgt'], base['text']) and 'history' not in base and 'options' not in base, b['id']
+    assert ('history' in b) == b['id'].endswith(('-h', '-ha')) and (b.get('options') or {}).get('rules', []) == {'a': ['no_add'], 'y': ['no_you'], 'ha': ['no_add']}.get(b['id'].split('-')[1], []), b['id']
+    assert proto.clean_history(b.get('history')) == (b.get('history') or []) and len(b['text']) <= 60, b['id']
+assert max(len(b.get('history') or []) for b in tr) == 3 and all(set(r) <= set(engine_vllm_rules) for b in tr for r in [(b.get('options') or {}).get('rules', [])])
+print('kaggle_job: 108 件 OK')

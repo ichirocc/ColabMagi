@@ -28,12 +28,60 @@ def plamo_prompt(tgt: str, text: str) -> str:
             f'<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>{tgt}<|plamo:msg|>')
 
 
-def chat_prompt(src: str, tgt: str, text: str) -> str:
+# 指示に足せる決まり（名前 -> 1 行）。既定はモデルの一覧（models.json の rules）。要求の options.rules（名前の並び）で、その文だけ替えられる
+# 訳す言語ごとに決まりの文が違うものは、表（言語 -> 文）で持つ。その言語でなければ足さない
+RULES = {
+    'no_add': 'Do not add a subject, a person or any information that is not in the source text. '
+              'If the subject is ambiguous in the source text, keep it ambiguous in the translation.',
+    'no_you': {'ja': 'In the Japanese translation, leave out the second-person pronoun (あなた) as natural Japanese does, '
+                     'unless the sentence cannot be understood without it.'},
+}
+
+
+def rule_line(name: str, tgt: str) -> str:
+    r = RULES.get(name)
+    if isinstance(r, dict):
+        r = r.get(tgt)
+    return r + '\n' if r else ''
+
+
+def one_line(text: str) -> str:
+    return ' '.join(str(text).split())
+
+
+def history_block(history) -> str:
+    """前の文（参考）の段。訳すのは最後の文だけだと分かるように、頼みの文より前に置く。行は「言語の名前: 文」で、元の文とその訳を続けて並べる。"""
+    rows = []
+    for h in history or ():
+        rows += [f'{NAMES[h["src"]]}: {one_line(h["text"])}', f'{NAMES[h["tgt"]]}: {one_line(h["out"])}']
+    if not rows:
+        return ''
+    return ('Earlier lines of this conversation are given below only as reference for context. '
+            'Do not translate them and do not repeat them.\n' + '\n'.join(rows) + '\n')
+
+
+def chat_prompt(src: str, tgt: str, text: str, history=(), rules=()) -> str:
+    """指示の文。history（前の文）も rules（足す決まり）も無ければ、TranslateGemma と同じ指示文そのまま。"""
     s, t = NAMES[src], NAMES[tgt]
+    more = ''.join(rule_line(r, tgt) for r in rules) + history_block(history)
     return (f'You are a professional {s} ({src}) to {t} ({tgt}) translator. Your goal is to accurately convey the meaning and '
-            f'nuances of the original {s} text while adhering to {t} grammar, vocabulary, and cultural sensitivities.\n'
+            f'nuances of the original {s} text while adhering to {t} grammar, vocabulary, and cultural sensitivities.\n{more}'
             f'Produce only the {t} translation, without any additional explanations or commentary. '
             f'Please translate the following {s} text into {t}:\n\n\n{text.strip()}')
+
+
+def rules_of(spec: dict, extra: dict) -> tuple:
+    """この文の指示に足す決まりの名前。要求の options.rules（並び）があればそれ、無ければモデルの一覧の rules。知らない名前は捨てる。"""
+    r = (extra.get('options') or {}).get('rules') if isinstance(extra.get('options'), dict) else None
+    if not isinstance(r, list):
+        r = spec.get('rules') or []
+    return tuple(k for k in r if k in RULES)
+
+
+def need_tokens(src: str, text: str, most: int) -> int:
+    """訳に要りそうな長さの見積もり（トークン。多めに見る）。前の文（参考）を付けても訳の分が残るかを決めるのに使う。
+    日本語は 1 字が訳で数トークンになる（ネパール語・ベトナム語）。ほかの向きは、元の字数の 2 倍で足りる。"""
+    return min(most, (4 if src == 'ja' else 2) * len(text) + 16)
 
 
 def clean(tgt: str, text: str) -> str:
@@ -305,19 +353,57 @@ class VllmEngine:
         with urllib.request.urlopen(req, timeout=120) as r:
             return json.loads(r.read().decode('utf-8'))
 
-    def _one(self, item) -> str:
+    def _ask(self, path: str, body: dict):
+        """1 回頼む。返り: 訳の入った choices[0]。None = 長すぎて入らない（指示だけで枠を超えた = 400、または訳が枠の終わりで切れた）。
+        切れた訳は渡さない（途中までの訳を、訳し終えた文として見せない）。"""
+        import urllib.error
+        try:
+            ch = self._post(path, body)['choices'][0]
+        except urllib.error.HTTPError as e:
+            if e.code == 400:
+                return None
+            raise
+        return None if ch.get('finish_reason') == 'length' else ch
+
+    def _room(self, messages: list, kwargs: dict):
+        """この指示のあとに残る長さ（トークン）。数えられないときは None。"""
+        try:
+            o = self._post('/tokenize', dict({'model': self.model, 'messages': messages}, **({'chat_template_kwargs': kwargs} if kwargs else {})))
+            return int(o['max_model_len']) - int(o['count'])
+        except Exception:
+            return None
+
+    def _one(self, item):
+        """1 文を訳す。返り: 訳。None = 長すぎて入らない（仲立ちが too_long で断る）。"""
         src, tgt, text, extra = item
-        style = self.specs[self.model].get('prompt', 'chat')
+        extra = extra if isinstance(extra, dict) else {}
+        spec = self.specs[self.model]
+        style = spec.get('prompt', 'chat')
         if style == 'plamo':
-            o = self._post('/v1/completions', {'model': self.model, 'prompt': plamo_prompt(tgt, text), 'temperature': 0,
+            ch = self._ask('/v1/completions', {'model': self.model, 'prompt': plamo_prompt(tgt, text), 'temperature': 0,
                                                'max_tokens': self.max_tokens, 'stop': ['<|plamo:tag|>', '<|plamo:bos|>'],
                                                'add_special_tokens': True})   # 配布元の説明どおり: 先頭の印は vLLM に足させる
-            return clean(tgt, o['choices'][0]['text'])
-        content = chat_prompt(src, tgt, text) if style == 'chat' else f'<<<source>>>{src}<<<target>>>{tgt}<<<text>>>{text}'
-        body = {'model': self.model, 'messages': [{'role': 'user', 'content': content}], 'temperature': 0, 'max_tokens': self.max_tokens}
-        if style == 'chat':
-            body['chat_template_kwargs'] = {'enable_thinking': False}
-        return clean(tgt, self._post('/v1/chat/completions', body)['choices'][0]['message']['content'] or '')
+            return None if ch is None else clean(tgt, ch['text'])
+        if style != 'chat':
+            ch = self._ask('/v1/chat/completions', {'model': self.model, 'temperature': 0, 'max_tokens': self.max_tokens, 'messages': [
+                {'role': 'user', 'content': f'<<<source>>>{src}<<<target>>>{tgt}<<<text>>>{text}'}]})
+            return None if ch is None else clean(tgt, ch['message']['content'] or '')
+        kwargs, rules = {'enable_thinking': False}, rules_of(spec, extra)
+        hist = [h for h in (extra.get('history') or []) if isinstance(h, dict)]
+        need = need_tokens(src, text, self.max_tokens)
+        while True:
+            msg = [{'role': 'user', 'content': chat_prompt(src, tgt, text, hist, rules)}]
+            if hist:                                # 前の文（参考）を付けても訳の分が残るか。残らなければ、古い方から外す（文そのものは断らない）
+                room = self._room(msg, kwargs)
+                if room is not None and room < need:
+                    hist = hist[1:]
+                    continue
+            ch = self._ask('/v1/chat/completions', {'model': self.model, 'messages': msg, 'temperature': 0, 'max_tokens': self.max_tokens,
+                                                    'chat_template_kwargs': kwargs})
+            if ch is None and hist:                 # 見積もりより長い訳だった: 参考を外してもう 1 回だけ
+                hist = []
+                continue
+            return None if ch is None else clean(tgt, ch['message']['content'] or '')
 
     overlap = True          # 仲立ちへの知らせ: 別プロセスのサーバーなので、文を重ねて頼める（前の文の訳が終わるのを待たせなくてよい）
 

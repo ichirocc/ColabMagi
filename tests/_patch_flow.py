@@ -27,7 +27,9 @@ args = transformers.TrainingArguments(
     output_dir=out, num_train_epochs=2, per_device_train_batch_size=8, eval_strategy='steps', eval_steps=4,
     save_steps=4, save_strategy='steps', save_total_limit=2, load_best_model_at_end=True, metric_for_best_model='eval_loss',
     greater_is_better=False, report_to='none', disable_tqdm=True, use_cpu=True, learning_rate=1e-2)
-tr = transformers.Trainer(model=m, args=args, train_dataset=data, eval_dataset=data[:8])
+from transformers import Trainer  # noqa: E402  パイプラインと同じ取り込み方（transformers 5 の遅延読み込みでも差し替わること）
+
+tr = Trainer(model=m, args=args, train_dataset=data, eval_dataset=data[:8])
 try:
     tr.train()
     res = 'done'

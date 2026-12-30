@@ -2,7 +2,6 @@
 .github/workflows/asr-colab-remote.yml が、翻訳の側の道具（tools/colab_remote.py。Google 公式の google-colab-cli）で送る。
 学習はセルから切り離して裏で動かし、終わるまで見守る（ノートブック asr_colab_run.ipynb と同じ）。GitHub の実行記録は公開なので、
 「WATCH」で始まる行（どこまで進んだかと、たった時間）だけが出る。ほかの行は、暗号化した記録にだけ残る。"""
-import json
 import os
 import re
 import subprocess
@@ -10,7 +9,6 @@ import sys
 import time
 
 SHA = ''   # 動かすコミット。ワークフローが書き込む
-RUN, SLOT = 'asr/COLAB_RUN.json', ''   # 条件のファイルと、並べて動かすときの 1 本ごとの名前（asr-colab-slots.yml が書き込む）
 URL, BRANCH = 'https://github.com/ichirocc/ColabMagi.git', 'claude/project-thread-eqbu74'
 TOP = '/content'
 CODE, PID, LOG = f'{TOP}/asr_code/ColabMagi', f'{TOP}/asr_runner.pid', f'{TOP}/asr_runner.log'
@@ -18,20 +16,10 @@ SAVED = f'{TOP}/asr_saved'   # 結果を保管場所へ戻し終えた印（asr/
 TICK_S, SAY_EVERY = 15, 20   # 15 秒ごとに見て、5 分ごとに 1 行
 
 
-def conf() -> dict:
-    with open(f'{CODE}/{RUN}', encoding='utf-8') as f:
-        return json.load(f)
-
-
-def program() -> str:
-    """動かすもの（条件の program）。書いていなければ、ネパール語の学習。"""
-    return conf().get('program', 'colab_asr.py')
-
-
 def alive() -> bool:
     try:
         with open(PID) as f, open(f'/proc/{int(f.read())}/cmdline', 'rb') as g:
-            return program().encode() in g.read()
+            return b'colab_asr.py' in g.read()
     except (OSError, ValueError):
         return False
 
@@ -52,9 +40,8 @@ def where() -> str:
 def start(hours: float) -> None:
     with open(PID, 'w') as f:
         f.write(str(subprocess.Popen(
-            [sys.executable, '-u', f'{CODE}/asr/{program()}', 'run', '--max-hours', f'{hours:.2f}'], stdout=open(LOG, 'ab'), stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL, start_new_session=True, 
-            env={**{k: v for k, v in os.environ.items() if not k.startswith('MAGI_')}, **conf().get('env', {}), **({'ASR_SLOT': SLOT} if SLOT else {})}).pid))
+            [sys.executable, '-u', f'{CODE}/asr/colab_asr.py', 'run', '--max-hours', f'{hours:.2f}'], stdout=open(LOG, 'ab'), stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL, start_new_session=True, env={k: v for k, v in os.environ.items() if not k.startswith('MAGI_')}).pid))
     time.sleep(3)   # 起動した直後は、まだプロセスの名前が読めないことがある
 
 
@@ -88,9 +75,7 @@ def main() -> None:
         start(left)
     if not alive() and os.path.exists(LOG):   # 記録の終わりの部分。「WATCH」で始まらない行は公開の記録に出ず、暗号化した記録にだけ残る
         with open(LOG, encoding='utf-8', errors='replace') as f:
-            text = f.read().replace('WATCH ', '')
-        print('\n'.join(x[:300] for x in text[:-20000].splitlines() if any(w in x for w in ('コア', 'バッチ:', 'VRAM 測定', '📈', '🔎'))))   # 機械を使い切れたかを見る行は、始めから残す
-        print(text[-20000:])
+            print(f.read()[-20000:].replace('WATCH ', ''))
         print('WATCH', '結果は保管場所へ保存しました' if os.path.exists(SAVED) else '結果は保存できていません', flush=True)
     print('WATCH running' if alive() else 'WATCH finished', flush=True)
 

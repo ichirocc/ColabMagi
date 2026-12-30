@@ -27,16 +27,13 @@ SR = 16000
 
 # ------------------------------------------------------------------ モデル
 
-def build_model(base_nemo: str, tokenizer_dir: str, spec_aug_strength: float = 1.5, keep_vocab: bool = False):
-    """keep_vocab: 元のモデルの語彙のまま学ぶ（日本語のモデルの写しに、日本語を足して学ばせるとき。asr/ja_data.py）。"""
+def build_model(base_nemo: str, tokenizer_dir: str, spec_aug_strength: float = 1.5):
     import nemo.collections.asr as nemo_asr
     from omegaconf import open_dict
     model = nemo_asr.models.ASRModel.restore_from(base_nemo, map_location='cpu')
     with open_dict(model.cfg):
         model.cfg.use_cer = True  # 指標は文字誤り率（CER）
-        if keep_vocab:
-            model.cfg.asr_keep_vocab = True
-    if native(model):  # もとからその言語のモデル（asr/indic.py、日本語の写し）は、自分の語彙のまま使う
+    if native(model):  # もとからネパール語のモデル（asr/indic.py）は、自分の語彙のまま使う
         model.joint.set_fused_batch_size(64)  # 元の設定は 4 件ずつ。損失の計算は時間の 1 コマごとに回るので、小分けにするほど遅い
         model.ctc_loss.config_reduction = 'mean_volume'  # 損失のまとめ方は Parakeet と同じ（1 文字あたり）にそろえる（学習率の意味が変わらないように）
     else:
@@ -86,7 +83,7 @@ def build_model(base_nemo: str, tokenizer_dir: str, spec_aug_strength: float = 1
 
 
 def native(model) -> bool:
-    """自分の語彙のまま学ぶモデル（ネパール語の IndicConformer と、日本語の写し）か。asr/indic.py か build_model が付けた印を見る。"""
+    """もとからネパール語のモデル（IndicConformer）か。asr/indic.py が付けた印を見る。"""
     return bool(model.cfg.get('asr_keep_vocab', False))
 
 
@@ -124,10 +121,7 @@ def fix_tdt_loss(model) -> bool:
         return False
     assert not float(kw.get('fastemit_lambda') or 0) and float(kw.get('clamp', -1)) <= 0, f'未対応の設定: {dict(kw)}'
     n, durs, sigma = model.joint.num_classes_with_blank - 1 - extra, list(kw['durations']), float(kw.get('sigma', 0.0))
-    # まとめ方も元のモデルの設定どおりに。書かないと 1 文の合計（mean_batch）になり、CTC の損失（1 文字あたり）の約 10 倍の重みで効いてしまう
-    # （12-25、日本語の写しを GPU で短く試して見つけた。loss 6〜31）
-    model.loss = RNNTLoss(num_classes=n, reduction=model.cfg.get('rnnt_reduction', 'mean_batch'), loss_name='tdt_pytorch',
-                          loss_kwargs={'durations': durs, 'sigma': sigma})
+    model.loss = RNNTLoss(num_classes=n, loss_name='tdt_pytorch', loss_kwargs={'durations': durs, 'sigma': sigma})
     model.loss._loss = TDTLossTorch(n, durs, sigma, float(kw.get('omega', 0.0)))
     if model.joint.fuse_loss_wer:
         model.joint.set_loss(model.loss)
@@ -318,7 +312,7 @@ def read_manifest(path: str, root: str | None = None) -> list[dict]:
             if not x.strip():
                 continue
             e = json.loads(x)
-            if e.get('text') and e.get('lang') != 'ja':      # ネパール語の書き方にそろえる直しは、日本語の数字と句読点を変えてしまう
+            if e.get('text'):
                 t = textnorm.repair(e['text'])
                 if t != e['text']:  # 元の形も残す（探索 / 確認の振り分けは保存時の文で決めているので、直しても側が変わらないように）
                     e['text0'], e['text'] = e['text'], t
@@ -332,16 +326,10 @@ class ShardAudio(torch.utils.data.Dataset):
     """エントリ: {shard, off, len, dur, text, trim} または {silence: seed, dur}（その場で環境音を作る・正解は空）。"""
 
     def __init__(self, entries: list[dict], shard_root: str, tokenizer, train: bool, aug_cfg=None,
-                 p_aug_real: float = 0.5, p_aug_tts: float = 0.9, seed: int = 0, p_behind: float = 0.0,
-                 behind_db: tuple = augment.BEHIND_DB, hard: tuple = (), p_hard: float = 0.0):
-        """p_behind: 学習のとき、文のある声に、うしろの声と音（behind）を重ねる割合。behind_db: 話している人の声が、それより何 dB 大きいか（幅）。
-        p_hard: 学習のとき、文のある声を、hard（augment.HARD の名前）のどれか 1 つの、聞き取りにくい声にする割合。"""
+                 p_aug_real: float = 0.5, p_aug_tts: float = 0.9, seed: int = 0):
         self.e, self.root, self.tok, self.train = entries, shard_root, tokenizer, train
         self.cfg = aug_cfg or augment.AugConfig()
-        self.p_real, self.p_tts, self.p_behind, self.behind_db, self.seed = p_aug_real, p_aug_tts, p_behind, behind_db, seed
-        self.hard, self.p_hard = hard, p_hard if hard else 0.0
-        self.said = [i for i, e in enumerate(entries) if e.get('text')]
-        self.other = [i for i, e in enumerate(entries) if not e.get('text') and 'silence' not in e]      # 何も書かない側（日本語の声、本物の環境音）
+        self.p_real, self.p_tts, self.seed = p_aug_real, p_aug_tts, seed
         self.epoch = 0
         self._fh = {}
 
@@ -368,15 +356,6 @@ class ShardAudio(torch.utils.data.Dataset):
             x = augment.trim_silence(x)
         return x
 
-    def behind(self, n: int, rng: np.random.Generator) -> np.ndarray:
-        """うしろの声と音 n 点。ほかの学習データから 1〜4 本を、同じ大きさで重ねる。半分は、何も書かない側から選ぶ。"""
-        y = np.zeros(n, np.float32)
-        for _ in range(rng.integers(1, 5)):
-            pool = self.other if self.other and rng.random() < 0.5 else self.said
-            z = self.audio(pool[rng.integers(len(pool))])
-            y += np.resize(np.roll(z, rng.integers(len(z))), n) / (np.sqrt(np.mean(z ** 2)) + 1e-6)
-        return y
-
     def __getitem__(self, k: int):
         # サンプラーは「epoch × 件数 + 番号」を渡してくる（DataLoader のワーカーは epoch の変化を知らないため、
         # 番号に epoch を埋め込んで、epoch ごとに違う現場音・環境音にする。再開しても同じ乱数になる）
@@ -389,12 +368,6 @@ class ShardAudio(torch.utils.data.Dataset):
             p = self.p_tts if e.get('src', '').startswith('tts') else self.p_real
             if rng.random() < p:
                 x = augment.simulate(x, rng, self.cfg)
-            if self.p_behind and e.get('text') and rng.random() < self.p_behind:
-                x = augment.mix_at_snr(x, self.behind(len(x), rng), float(rng.uniform(*self.behind_db)))
-                x *= min(1, 0.99 / (float(np.max(np.abs(x))) + 1e-9))
-            if self.p_hard and e.get('text') and rng.random() < self.p_hard:
-                x = augment.HARD[self.hard[rng.integers(len(self.hard))]](x, rng)
-                x *= min(1, 0.99 / (float(np.max(np.abs(x))) + 1e-9))
             if rng.random() < 0.5:      # 学習のときだけ（評価用の音声は simulate で作るので、そちらは変えない）
                 x = augment.change_volume(x, rng)
         if self.train:  # 学習は上限 12 秒（§2）。評価・検証は切らない（切ると後半が脱落して誤り率が水増しされる）
@@ -469,29 +442,16 @@ class DurationBatchSampler(torch.utils.data.Sampler):
 
 # ------------------------------------------------------------------ 推論
 
-def lower_blank(model, less: float) -> None:
-    """何も書かない（blank）の点数を less だけ下げる。最後の層の定数を変えるだけなので、書き出したファイルにもそのまま残り、アプリの変更は要らない。
-    durations の無い RNN-T だけ（TDT は最後の出力が blank ではない）。"""
-    if getattr(model.joint, 'num_extra_outputs', 0):
-        raise ValueError('TDT のモデルには使えません')
-    with torch.no_grad():
-        model.joint.joint_net[-1].bias[-1] -= less
-
-
 @torch.no_grad()
 def transcribe(model, arrays: list[np.ndarray], batch_sec: float = 240.0, device: str | None = None,
-               with_ctc: bool = False, less: list[float] | None = None, times: bool = False):
+               with_ctc: bool = False):
     """TDT（RNNT 側）の貪欲デコード。長さ順に並べて batch_sec 分ずつ流す。
-    with_ctc=True なら (TDT の結果, CTC 側の結果) を返す（アプリは CTC 側も照合に使う。誤り分析用）。
-    times=True なら (TDT の結果, CTC 側の結果, CTC 側の [(音節片, 秒)])。声を文の途中で切るときに使う（long_clips.words_of）。
-    less=[0, 1, 2] なら、blank の点数をそれだけ下げて読んだ結果を、その数ごとに返す（重い encoder は 1 回だけ）。"""
+    with_ctc=True なら (TDT の結果, CTC 側の結果) を返す（アプリは CTC 側も照合に使う。誤り分析用）。"""
     device = device or ('cuda' if torch.cuda.is_available() else 'cpu')
     model.eval()
     order = sorted(range(len(arrays)), key=lambda i: len(arrays[i]))
     out = [''] * len(arrays)
     out_ctc = [''] * len(arrays)
-    out_times = [[] for _ in arrays]
-    outs = [[''] * len(arrays) for _ in less or ()]
 
     def texts(hyps):
         if isinstance(hyps, tuple):
@@ -513,29 +473,14 @@ def transcribe(model, arrays: list[np.ndarray], batch_sec: float = 240.0, device
             X[n, :len(x)] = x
         with torch.autocast(device_type='cuda', dtype=torch.float16, enabled=(device == 'cuda')):
             enc, enc_len = model.forward(input_signal=X.to(device), input_signal_length=xl.to(device))
-        def decode():
-            return texts(model.decoding.rnnt_decoder_predictions_tensor(encoder_output=enc.float(), encoded_lengths=enc_len, return_hypotheses=False))
-        for z, o in zip(less or (), outs):
-            lower_blank(model, z)
-            try:
-                for n, h in zip(ids, decode()):
-                    o[n] = h
-            finally:
-                lower_blank(model, -z)
-        if less:
-            i = j
-            continue
-        for n, h in zip(ids, decode()):
+        hyps = model.decoding.rnnt_decoder_predictions_tensor(encoder_output=enc.float(), encoded_lengths=enc_len,
+                                                               return_hypotheses=False)
+        for n, h in zip(ids, texts(hyps)):
             out[n] = h
-        if with_ctc or times:
+        if with_ctc:
             lp = model.ctc_decoder(encoder_output=enc.float())
             ch = model.ctc_decoding.ctc_decoder_predictions_tensor(lp, decoder_lengths=enc_len, return_hypotheses=False)
             for n, h in zip(ids, texts(ch)):
                 out_ctc[n] = h
-            if times:
-                for n, best, length in zip(ids, lp.argmax(-1).cpu().numpy(), enc_len.tolist()):
-                    at = [t for t in range(length) if best[t] != lp.shape[-1] - 1 and (t == 0 or best[t] != best[t - 1])]
-                    frame = len(arrays[n]) / SR / max(1, length)
-                    out_times[n] = [(model.tokenizer.ids_to_tokens([int(best[t])])[0], t * frame) for t in at]
         i = j
-    return outs if less else (out, out_ctc, out_times) if times else (out, out_ctc) if with_ctc else out
+    return (out, out_ctc) if with_ctc else out

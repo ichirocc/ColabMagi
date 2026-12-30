@@ -77,36 +77,6 @@ def test_finishing_mix_keeps_natural_speech(tmp_path):
     assert sum(e['src'] in ('fleurs_train', 'openslr54') for e in got) == 10
 
 
-def test_voices_behind_the_speaker(tmp_path):
-    import pytest
-    for x in ('torch', 'soundfile'):
-        pytest.importorskip(x)
-    from types import SimpleNamespace
-    import numpy as np
-    from asr import asr_model as am, augment, prep_data as pd
-    sw, t = pd.ShardWriter(str(tmp_path)), np.arange(32000) / 16000
-    es = [sw.add_array((0.1 * np.sin(2 * np.pi * f * t)).astype(np.float32)) | {'dur': 2.0, 'text': text, 'src': 'x'}
-          for f, text in ((200, 'हो'), (300, 'छ'), (700, ''), (900, ''))]
-    sw.close()
-
-    def clips(p):
-        ds = am.ShardAudio(es, f'{tmp_path}/shards', SimpleNamespace(text_to_ids=lambda s: [1]), train=True, p_aug_real=0, p_behind=p)
-        return [ds[i][0].numpy() for i in range(4 * 25)]
-    power = lambda x: {f: (np.abs(np.fft.rfft(x)) ** 2)[2 * f - 6:2 * f + 7].sum() for f in (200, 300, 700, 900)}   # noqa: E731
-    seen = []
-    for i, (plain, mixed) in enumerate(zip(clips(0), clips(1), strict=True)):
-        if i % 4 > 1:                                                      # 何も書かない側には重ねない
-            assert np.array_equal(plain, mixed)
-            continue
-        assert len(plain) == len(mixed) and np.abs(mixed).max() <= 1
-        p = power(mixed)
-        own = p.pop((200, 300)[i % 4])
-        seen.append((10 * np.log10(own / (sum(p.values()) + 1e-12)), p[700] + p[900] > .01 * own))
-    db = [d for d, _ in seen]
-    assert augment.BEHIND_DB[0] - .5 < min(db) < 8 and max(db) > 15        # 話し手の声のほうが、いつも大きい
-    assert .3 < np.mean([o for _, o in seen]) < .95                        # 日本語の声や環境音も、うしろに来る
-
-
 def test_grpo_reward():
     import pytest
     torch = pytest.importorskip('torch')
@@ -219,17 +189,6 @@ def test_count_round_mix_and_gate(tmp_path):
     n = collections.Counter(e['src'] for e in got)
     assert n == {'tts_count': 60, 'care': 60, 'ja': 60, 'fleurs_train': 20, 'openslr54': 180, 'silence': 20}
     assert sum(e['text'].startswith('कति') for e in got) == 50 and mix['count_voice'] == 60 and mix['count_real'] == 50
-    put('talk', 'train_talk.jsonl', [('talk', 'अनि त्यसपछि', 70)])                                             # 話し声は、短い読み上げの枠に入る
-    got, mix = ta.build_entries_rl(str(tmp_path / 'base'), str(tmp_path / 'rl'), 1, neg_frac=0.10, count=str(tmp_path / 'count'), talk=str(tmp_path / 'talk'))
-    n = collections.Counter(e['src'] for e in got)
-    assert n['talk'] == mix['talk'] == 70 and n['fleurs_train'] == mix['fleurs'] == 20 and n['ja'] == 34
-    assert n['talk'] + n['fleurs_train'] + n['openslr54'] == 171 and all(e['root'] == f'{tmp_path}/talk/shards' for e in got if e['src'] == 'talk')
-
-    with open(tmp_path / 'rl' / 'manifests' / 'rl_pos.jsonl', 'a') as f:                                       # 3 等分に近い混ぜ方: 1 語だけの声は全部
-        f.write('\n' + '\n'.join(json.dumps({'shard': 's', 'off': 0, 'len': 1, 'dur': 1.0, 'text': 'खुट्टा', 'src': 'word', 'short': True}) for _ in range(45)))
-    got, mix = ta.build_entries_rl(str(tmp_path / 'base'), str(tmp_path / 'rl'), 1, count=str(tmp_path / 'count'), count_max=50)
-    n = collections.Counter(e['src'] for e in got)
-    assert (n['tts_count'], n['word'], n['care']) == (50, 45, 50) and mix['single_words'] == 45 and mix['rl_pos'] == 145
 
     ents = [{'text': 'ज्वरो ३७ दशमलव ५ छ', 'side': 'confirm'}, {'text': 'पल्स १ सय १० छ', 'side': 'confirm'}] * 20
     real = [{'text': 'सन् १९ सय ९० मा', 'side': 'confirm'}] * 40

@@ -9,7 +9,6 @@ import sys
 import tarfile
 import textwrap
 import time
-import types
 
 import pytest
 
@@ -230,31 +229,8 @@ def test_finishing_stage_ends_when_the_best_can_no_longer_change():
     assert v([0.0732, 0.0766, 0.0805], 0.4, 0.0729) is None and v([0.12, 0.13, 0.14], 0.3, 0.0729) == 'DIVERGED'
 
 
-def test_blend_writes_a_start_for_training(tmp_path):
-    """混ぜた重みを、学習の出発点（--init-from）として読める形で書く。平均した重み（EMA）があれば、それを混ぜる。"""
-    torch = pytest.importorskip('torch')
-    from asr import asr_model as am, mix_eval as mx
-    a, b, out = (str(tmp_path / n) for n in ('a.ckpt', 'b.ckpt', 'start.ckpt'))
-    torch.save({'state_dict': {'w': torch.tensor([0.0, 10.0])}}, a)
-    torch.save({'state_dict': {'w': torch.tensor([9.0, 9.0])}, 'ema': {'avg': {'w': torch.tensor([10.0, 0.0])}}, 'asr_meta': {'train_layers': 17}, 'global_step': 700}, b)
-    mx.blend(a, b, 0.7, out)
-    got = torch.load(out, map_location='cpu', weights_only=False)
-    assert torch.allclose(am.ckpt_weights(got)['w'], torch.tensor([7.0, 3.0])) and got['asr_meta']['train_layers'] == 17 and got['global_step'] == 0
-
-
-def test_export_reads_the_weights_it_was_given(tmp_path, monkeypatch):
-    """スマホ用のファイルを書き出すとき、重みを渡されたら、トークナイザが無くても必ず読む（元のモデルのまま、黙って書き出さない）。"""
-    torch = pytest.importorskip('torch')
-    from asr import export_onnx as ex
-    m, read, f = torch.nn.Linear(1, 1), [], str(tmp_path / 'c.ckpt')
-    torch.save({'state_dict': {'w': 1}}, f)
-    monkeypatch.setitem(sys.modules, 'asr_model', types.SimpleNamespace(
-        build_model=lambda *a, **k: m, apply_freeze=lambda *a: None, ckpt_weights=lambda c: c['state_dict'], load_trainable=lambda model, w: read.append(w)))
-    assert ex.load_model('base.nemo', None, f, 17) is m and read == [{'w': 1}]
-
-
 def test_mix_weights_and_pick():
-    """学習前と学習後の重みを混ぜる計算と、学び直したモデルの選び方（探す側の数字だけで選び、確かめる側で、学習なしの候補と比べる）。"""
+    """学習前と学習後の重みを混ぜる計算と、割合の選び方（探す側の数字だけ。ほかの指標を落とす割合は選ばない）。"""
     torch = pytest.importorskip('torch')
     from asr import mix_eval as mx
     a = {'w': torch.tensor([0.0, 2.0]), 'h': torch.tensor([1.0], dtype=torch.float16), 'n': torch.tensor(3)}
@@ -265,71 +241,15 @@ def test_mix_weights_and_pick():
     with pytest.raises(ValueError):
         mx.mix(a, {**b, 'x': a['w']}, 0.5)
 
-    def rows(talk, say=50, dev=8, terms=90, short=50, noise=0, foreign=0, behind=30, sure=True):
-        zero = {'wrote': 1, 'exact': 0, 'terms': [0, 0]}
-        out = [{**zero, 'set': 'eval_explore', 'i': i, 'd': dev, 'n': 100} for i in range(60)]
-        out += [{**zero, 'set': 'eval_care2', 'i': i, 'd': 1, 'n': 20, 'terms': [int(i < terms), 1]} for i in range(100)]
-        out += [{**zero, 'set': 'eval_short', 'i': i, 'd': 1, 'n': 5, 'exact': int(i < short)} for i in range(100)]
-        for s, k in (('eval_silence', 0), ('eval_noise', noise), ('eval_foreign', foreign)):
-            out += [{**zero, 'set': s, 'i': i, 'd': 0, 'n': 0, 'wrote': int(i < k)} for i in range(100)]
-        side = lambda i: {'side': ('explore', 'confirm')[i % 2]}  # noqa: E731
-        out += [{**zero, **side(i), 'set': 'talk', 'i': i, 'd': talk + (i % 3 if i % 2 == 0 or sure else 40 * (i % 4 - 2)), 'n': 100} for i in range(60)]
-        out += [{**zero, **side(i), 'set': mx.BEHIND, 'i': i, 'd': behind, 'n': 100} for i in range(60)]
-        out += [{**zero, **side(i), 'set': mx.SAY, 'i': i, 'd': 0, 'n': 1, 'exact': int(i < 2 * say)} for i in range(200)]
-        return out + [{**zero, 'set': 'number', 'i': i, 'd': 0, 'n': 1, 'exact': 1, 'side': 'explore'} for i in range(10)]
-    now, spare = rows(40), rows(31)
-    assert mx.table(now)['talk'] == 41 and mx.table(now)['terms'] == 90 and mx.table(now)['say'] == 50 and mx.diff(rows(30), now, 'talk')[0] == -10
-    assert mx.diff(rows(40, say=70), now, mx.SAY, 'confirm')[0] == 20                       # 数の言い方は、正答の差
-    pick = lambda **res: mx.pick(now, spare, res)  # noqa: E731
-    assert pick(a=rows(30, say=70), b=rows(29, say=60)) == 'a'                              # 会話の誤りと数の誤りの合計で選ぶ
-    assert pick(a=rows(30, say=70, terms=80), b=rows(29, say=60)) == 'b'                    # 用語が 10 点落ちるものは選ばない
-    assert pick(a=rows(30, say=70, foreign=11), b=rows(29, say=60, foreign=10)) == 'b'      # 日本語の声に書いてよいのは 10% まで
-    assert pick(a=rows(30, say=70, noise=5), b=rows(29, say=60, dev=8.4)) is None           # 環境音に書く / 読み上げの誤りが増える → 学習なしの候補のまま
-    assert pick(a=rows(35, say=70)) is None and pick(a=rows(25, say=30)) is None            # 片方が確かに悪くなるものは使わない
-    assert pick(a=rows(31)) is None and pick(a=rows(31, sure=False)) is None                # 確かめる側で、どれも確かに良くはならない
-    assert pick(a=rows(31, behind=20)) == 'a' and pick(a=rows(25, behind=31)) is None       # うしろで人が話す所だけ良くなるのも良い。そこが悪くなるものは使わない
-    assert pick(a=rows(29, behind=26), b=rows(28, behind=30)) == 'a'                        # うしろで人が話す所の誤りは、合計に半分の重みで入る
-
-    def care(rs, explore, confirm):
-        """介護の文を、両方の側 100 本ずつに置きかえる。"""
-        zero = {'set': 'eval_care2', 'd': 1, 'n': 20, 'wrote': 1, 'exact': 0}
-        return [r for r in rs if r['set'] != 'eval_care2'] + [{**zero, 'i': i, 'side': s, 'terms': [int(i % 100 < k), 1]}
-                                                             for s, k, at in (('explore', explore, 0), ('confirm', confirm, 100)) for i in range(at, at + 100)]
-    base = care(now, 90, 90)
-    assert mx.table(care(now, 88, 92))['terms'] == 90 and mx.table(care(now, 88, 92), 'confirm')['terms'] == 92
-    pick2 = lambda a: mx.pick(base, care(spare, 90, 90), {'a': a})  # noqa: E731
-    assert pick2(care(rows(25), 88, 91)) == 'a' and pick2(care(rows(25), 87, 90)) is None   # 両方の側を足して、1 点まで
-    assert pick2(care(rows(25), 95, 88)) is None                                            # 確かめる側だけで見ても、1 点まで
-
-
-def test_people_behind_the_reader():
-    """読み上げのうしろに重ねる 4 人の声は、決めた差だけ小さく、同じ番号なら毎回同じ（モデルどうしを同じ音で比べるため）。"""
-    np = pytest.importorskip('numpy')
-    pytest.importorskip('scipy')
-    from asr import mix_eval as mx
-    rng = np.random.default_rng(0)
-    x, voices = .05 * rng.standard_normal(16000).astype(np.float32), [rng.standard_normal(n).astype(np.float32) for n in (9000, 20000, 5000, 7000, 12000)]
-    y = mx.people_behind(x, voices, 3)
-    assert len(y) == len(x) and np.abs(y).max() < 1 and np.array_equal(y, mx.people_behind(x, voices, 3))
-    assert abs(10 * np.log10(np.mean(x ** 2) / np.mean((y - x) ** 2)) - mx.BEHIND_DB) < .2
-
-
-def test_lower_score_for_writing_nothing():
-    """blank の点数だけを下げて、読み終えたら元に戻す。TDT のモデル（最後の出力が blank ではない）には使わない。"""
-    torch = pytest.importorskip('torch')
-    from types import SimpleNamespace
-    from asr import asr_model as am
-    last = torch.nn.Linear(2, 3)
-    with torch.no_grad():
-        last.weight.zero_(); last.bias.copy_(torch.tensor([1.0, 0.0, 2.5]))
-    grads = []
-    model = SimpleNamespace(eval=lambda: grads.append(torch.is_grad_enabled()),
-                            forward=lambda input_signal, input_signal_length: (torch.zeros(len(input_signal), 1, 2), input_signal_length),
-                            joint=SimpleNamespace(joint_net=[last], num_extra_outputs=0),
-                            decoding=SimpleNamespace(rnnt_decoder_predictions_tensor=lambda encoder_output, encoded_lengths, return_hypotheses:
-                                                     ['ab '[int(last(e).argmax())].strip() for e in encoder_output[:, 0]]))
-    assert am.transcribe(model, [[0.0] * 9, [0.0] * 5], device='cpu', less=[0, 1, 2]) == [['', ''], ['', ''], ['a', 'a']]
-    assert last.bias.tolist() == [1.0, 0.0, 2.5] and grads == [False]      # 読むだけなので、勾配の用意（メモリを使う）はしない
-    model.joint.num_extra_outputs = 5
-    with pytest.raises(ValueError):
-        am.lower_blank(model, 1.0)
+    def rows(dev, terms=90, short=50, noise=0):
+        out = [{'set': 'eval_explore', 'i': i, 'd': dev + i % 3, 'n': 100, 'wrote': 1, 'exact': 0, 'terms': [0, 0]} for i in range(60)]
+        out += [{'set': 'eval_care2', 'i': i, 'd': 1, 'n': 20, 'wrote': 1, 'exact': 0, 'terms': [int(i < terms), 1]} for i in range(100)]
+        out += [{'set': 'eval_short', 'i': i, 'd': 1, 'n': 5, 'wrote': 1, 'exact': int(i < short), 'terms': [0, 0]} for i in range(100)]
+        for s, k in (('eval_silence', 0), ('eval_noise', noise), ('eval_foreign', 0)):
+            out += [{'set': s, 'i': i, 'd': 0, 'n': 0, 'wrote': int(i < k), 'exact': 0, 'terms': [0, 0]} for i in range(100)]
+        return out
+    one = rows(8)
+    assert mx.table(one)['dev'] == 9 and mx.table(one)['terms'] == 90 and mx.diff(rows(7), one)[0] == -1
+    assert mx.pick({0.5: rows(6), 0.8: rows(7), 1.0: one}) == 0.5
+    assert mx.pick({0.5: rows(6, terms=80), 0.8: rows(7), 1.0: one}) == 0.8   # 用語が 10 点落ちる割合は選ばない
+    assert mx.pick({0.5: rows(6, noise=5), 0.8: rows(8), 1.0: one}) == 1.0    # 環境音に書く / 差が無い → 今のまま

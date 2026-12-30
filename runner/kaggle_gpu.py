@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import time
 import shutil
 import sys
 import tarfile
@@ -84,6 +85,15 @@ try:
     # GPU は1枚だけ使う。T4x2 だと Trainer が nn.DataParallel になり、毎ステップ 0.9B のモデルを複製して遅く、
     # 実効バッチも2倍になって Colab（1枚）で調整した設定と変わるため
     os.environ.setdefault('CUDA_VISIBLE_DEVICES', '0')
+    # T4x2: 大きな学習（Phase 1/2）だけは子プロセスで 2 枚とも使う（DDP。1 枚ずつモデルを持ち、勾配だけ交換するので速い）。
+    # 実効バッチは 1 枚のときと同じ。失敗したら magi_flags/NO_DDP の印を残して 1 枚に戻る
+    try:
+        _ngpu = len([ln for ln in subprocess.run(['nvidia-smi', '-L'], capture_output=True, text=True).stdout.splitlines() if ln.startswith('GPU ')])
+    except OSError:
+        _ngpu = 0
+    if _ngpu >= 2 and not os.path.exists(f'{W}/work/magi_flags/NO_DDP'):
+        os.environ['MAGI_DDP_DEVICES'] = ','.join(str(i) for i in range(_ngpu))
+    print('GPU:', _ngpu, '/ DDP:', os.environ.get('MAGI_DDP_DEVICES') or 'なし')
     # ベースモデル（とその remote code）の版を固定。Hugging Face 側の更新で突然動かなくなるのを防ぐ
     os.environ['MAGI_MODEL_REVISION'] = __MODEL_REV__
     print('fp16:', os.environ['MAGI_FP16'])
@@ -168,6 +178,29 @@ def read_result(outdir: str) -> dict:
     return json.load(open(p, encoding='utf-8'))
 
 
+def _save_full_log(outdir: str, work: str, res: dict) -> None:
+    """Kaggle の実行ログ全体を保管場所（非公開）の logs/ に残す。Actions のログには末尾しか出ないため、
+    あとから警告・異常を見直せるようにする（kaggle-status.yml の show_log で警告だけを抜き出して表示）。"""
+    import glob, json, re
+    logs = sorted(glob.glob(os.path.join(outdir, '*.log')))
+    if not logs:
+        return
+    os.makedirs(os.path.join(work, 'logs'), exist_ok=True)
+    stages = res.get('stages') or []
+    tag = '-'.join(stages.split(',') if isinstance(stages, str) else stages) or 'run'
+    dst = os.path.join(work, 'logs', f"{time.strftime('%Y%m%d_%H%M', time.gmtime())}_{tag}_{res.get('nonce', '')}.txt")
+    out = []
+    raw = open(logs[0], encoding='utf-8', errors='replace').read()
+    for m in re.finditer(r'"data":"((?:[^"\\]|\\.)*)"', raw):  # Kaggle のログは JSON 断片の並び → 本文だけにする
+        try:
+            out.append(json.loads('"' + m.group(1) + '"'))
+        except ValueError:
+            pass
+    with open(dst, 'w', encoding='utf-8') as f:
+        f.write(''.join(out) if out else raw)
+    print(f'📝 実行ログ全体を保存: logs/{os.path.basename(dst)}（{os.path.getsize(dst):,} B）')
+
+
 def collect(outdir: str, work: str, allow_promote: bool) -> int:
     """戻り値: 0=完了 / 3=一時停止（続きあり） / 5=異常終了・1回だけやり直す / 1=失敗 / 4=同じところで止まり続けている
 
@@ -206,6 +239,7 @@ def collect(outdir: str, work: str, allow_promote: bool) -> int:
     if nonce:
         with open(mark, 'w') as f:
             f.write(nonce)
+    _save_full_log(outdir, work, res)
     # 番犬の打ち切り（固まり・非常ブレーキ）が、新しく終わったステージなしで続いた回数。2回続いたら自動続行しない
     streak_p = os.path.join(flags, 'stall_streak')
     streak = int(open(streak_p).read() or 0) if os.path.isfile(streak_p) else 0
@@ -227,7 +261,8 @@ def collect(outdir: str, work: str, allow_promote: bool) -> int:
     msg = f"kaggle {','.join(done) or '-'}" + (f' / {paused} 一時停止({res.get("reason", "")})' if paused else '') + \
         (' / 失敗・途中経過を保存' if not paused and not rc_ok else '') + \
         f" @{str(res.get('sha', ''))[:7]}" + (' / gate合格' if promoted else '')
-    drop = ('resume/',) if 'train' in done else ()  # 学習が終わったら再開データは消す
+    drop = ('resume/', 'round_ckpt/') if ('train' in done or 'cpo' in done) else ()  # 学習が終わったら再開データ・途中保存は消す
+    drop += ('magi_flags/colab_chain.json',)  # Colab の「続き」の印は、Kaggle 側で実行が進んだら無効（古い続きから再開させない）
     store.push(work, msg, allow_promote=allow_promote, pending=promoted and not allow_promote, drop_prefixes=drop,
                replace_prefixes=('resume/',) if has_resume else ())
     if stopped and streak >= 2:
@@ -253,8 +288,10 @@ def next_stages(res: dict, rc: int) -> str:
     if rc == 5:  # 異常終了の1回だけのやり直し: まだ終わっていないステージから
         todo = [x for x in st if x not in (res.get('done') or [])]
         return ','.join(todo)
-    if rc != 0 or not st or st[-1] not in CHAIN:
+    if rc != 0 or not st or st[-1] not in CHAIN or res.get('round_stop'):
         return ''
+    if st[-1] == 'gate':  # 強化ラウンド: gate→採取で自己蒸留の CPO が十分増えたら、次のラウンドを1回の実行にまとめて始める
+        return 'cpo,loop,gate' if res.get('next_round') and 'gate' in (res.get('done') or []) else ''
     i = CHAIN.index(st[-1])
     return CHAIN[i + 1] if i + 1 < len(CHAIN) else ''
 

@@ -42,10 +42,6 @@ sys.path.insert(0, os.path.dirname(HERE))
 from asr import kaggle_asr as ka  # noqa: E402
 
 LOCK_SLUG = 'magi-asr-colab-lock'
-# 並べて動かすときの、1 本ごとの名前（asr/colab_runs/<名前>.json。asr-colab-slots.yml）。空なら、これまでどおり 1 本だけ動かす。
-# 名前があるときは、保管場所は読むだけにし、学んだ重みは、その 1 本だけのデータセット TRY_SLUG に置く。同じ所を書き換えるものが無いので、札は立てず、見もしない
-SLOT = os.environ.get('ASR_SLOT', '')
-TRY_SLUG = f'magi-asr-try-{SLOT}'
 TTL_S = 90 * 60      # 札の期限（動いている間は延ばし続ける）
 STALE_S = 35 * 60    # これだけ更新が無ければ、Colab は切れたとみなす
 BEAT_S = 10 * 60
@@ -199,8 +195,6 @@ def lock_exists(slug: str = LOCK_SLUG) -> bool:
 
 def read_lock(slug: str = LOCK_SLUG) -> tuple[dict | None, str]:
     """(札, ログの末尾)。札のデータセットが無ければ (None, '')。あるのに読めなければ例外（空きとは言えない）。"""
-    if SLOT:
-        return None, ''
     ds = f'{ka._user()}/{slug}'
     if not lock_exists(slug):
         return None, ''
@@ -229,8 +223,6 @@ _W = threading.Lock()
 
 def write_lock(held: bool, note: str = '', log_path: str = '', slug: str = LOCK_SLUG) -> bool:
     """札を書く。共通の札をほかの持ち主（翻訳・データの取り込み）が立てている間は書き換えず、False を返す。"""
-    if SLOT:
-        return True
     with _W:
         d = tempfile.mkdtemp(prefix='asrlockw_')
         now = time.time()
@@ -465,37 +457,6 @@ def check_recordings() -> subprocess.Popen | None:
     return p
 
 
-def send(folder: str, slug: str, note: str) -> None:
-    """folder の中身を、非公開のデータセット slug の新しい版として置く（無ければ作る。何も付けなければ非公開）。"""
-    json.dump({'title': slug, 'id': f'{ka._user()}/{slug}', 'licenses': [{'name': 'other'}]}, open(f'{folder}/dataset-metadata.json', 'w'))
-    how = ('version', '-p', folder, '-m', note) if lock_exists(slug) else ('create', '-p', folder)
-    rc, out = ka._kaggle('datasets', *how, '-q', timeout=1800)
-    if rc:
-        raise RuntimeError(f'{slug} へ送れません: {out[-300:]}')
-
-
-def save_try(store_out: str) -> bool:
-    """並べて動かした 1 本の結果（学んだ重みと、その判定）を、その 1 本だけの置き場へ。判定まで終わっていなければ False。"""
-    (name, _), = ka.S3_ARGS
-    done = f'{store_out}/state_{name}/GATED'
-    if not os.path.exists(done):
-        log(f'🛑 {name} の判定が終わっていないので、置き場へは送りません（途中経過はこの Colab に残っています）')
-        return False
-    ck = f'{store_out}/adopted/model_trained_{name}.ckpt'
-    if json.load(open(done))['adopt']:
-        ck = f'{store_out}/adopted/model.ckpt'
-    d = f'{ROOT}/try'
-    shutil.rmtree(d, ignore_errors=True)
-    os.makedirs(d)
-    os.link(ck, f'{d}/best.ckpt')
-    shutil.copyfile(f'{store_out}/eval_{name}.json', f'{d}/eval.json')
-    json.dump({'slot': SLOT, 'stage': name, 'decision': json.load(open(done))}, open(f'{d}/result.json', 'w'), ensure_ascii=False)
-    send(d, TRY_SLUG, name)
-    shutil.rmtree(d)
-    log(f'✅ 保管場所へ戻しました: {TRY_SLUG}（{name}）')
-    return True
-
-
 def run(max_hours: float, sha: str, use_drive: bool = True, after: str = '') -> int:
     global AFTER
     AFTER = after
@@ -510,7 +471,7 @@ def run(max_hours: float, sha: str, use_drive: bool = True, after: str = '') -> 
         return 1
     # 1) 同時に動かさない
     def ask():
-        r = False if SLOT else kaggle_asr_running()
+        r = kaggle_asr_running()
         if r is None:
             raise RuntimeError('Kaggle 側の状態を確かめられません')
         return r, read_lock(SHARED_SLUG)[0]
@@ -673,7 +634,6 @@ def run(max_hours: float, sha: str, use_drive: bool = True, after: str = '') -> 
         #    （prep_report.json は音声より先に届くので、それだけでは揃ったと言えない）
         for slug, what, must in ((ka.DATA_SLUG, '学習データ（約 10GB）', 'prep_report.json'),
                                  (ka.EXTRA_SLUG, '長い録音を切り分けたデータと、数を言う声（約 1GB）', 'extra_report.json'),
-                                 (ka.LEARN_SLUG, '本物の話し声', 'talk_report.json'),
                                  (ka.RL_SLUG, 'Stage 3 用データ（約 2GB）', 'rl_report.json')):
             d, tq = f'{KIN}/{slug}', time.time()
             if os.path.exists(f'{d}/{FETCHED}'):
@@ -695,8 +655,6 @@ def run(max_hours: float, sha: str, use_drive: bool = True, after: str = '') -> 
 
     def save(cur: dict) -> bool:
         """保管場所へ戻す。戻せたら True。戻してはいけない・戻す物が無いときは False。通信などの失敗は例外（もう一度呼べばやり直す）。"""
-        if SLOT:
-            return save_try(store_out)
         now_pack = fetch(STORE_NOW, int(cur['gen']))
         new = ka.pack_info(now_pack) if now_pack else None
         if not (new and new['gen'] == int(cur['gen']) + 1 and ka._prog_key(new['progress']) == ka._prog_key(ka.progress_all(store_out))):
@@ -731,7 +689,7 @@ def run(max_hours: float, sha: str, use_drive: bool = True, after: str = '') -> 
         cur, given = again('始める準備', prepare)
         hours -= (time.time() - t_leg) / 3600
         # 5) Kaggle と同じプログラムを動かす。ドライブに写せないときは短く区切り、そのたびに保管場所へ戻す（切れたときに失う時間を減らす）
-        if not drive_store and hours > LEG_H and not SLOT:
+        if not drive_store and hours > LEG_H:
             hours = LEG_H
             log(f'ℹ️ ドライブに写せないので、{LEG_H:g} 時間ごとに区切って保管場所へ戻します')
         ka.gpu_kernel(KERNEL, sha, with_store=True, budget_h=hours, root=ROOT)

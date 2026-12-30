@@ -11,9 +11,7 @@ sound_context.tsv は、すぐ後ろに続く言葉で用語のほうだと分�
 from __future__ import annotations
 
 import functools
-import math
 import os
-import re
 
 import numpy as np
 
@@ -21,7 +19,6 @@ HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'app_terms')
 THETA, LAMBDA, STRONG, CUE, FAR, ONE, SLACK = -16.0, 20.0, -6.0, 6.0, 0.3, 0.1, 4
 SAME, VERY_NEAR, LONGEST = 3.0, 0.08, 6
 SMALL = 'ゃゅょぁぃぅぇぉャュョァィゥェォー'
-KATAKANA = re.compile('[ァ-ヺー]+')
 MORA = {'シ': 'Si', 'ジ': 'Ji', 'ヂ': 'Ji', 'チ': 'Ci', 'ツ': 'cu', 'ヅ': 'zu', 'フ': 'fu', 'ヤ': 'ya', 'ユ': 'yu', 'ヨ': 'yo', 'ワ': 'wa', 'ヲ': 'o',
         'ン': 'N', 'ッ': 'Q', 'ー': 'H', 'ヴ': 'bu'}
 for _row, _c in (('カキクケコ', 'k'), ('ガギグゲゴ', 'g'), ('サシスセソ', 's'), ('ザジズゼゾ', 'z'), ('タチツテト', 't'), ('ダヂヅデド', 'd'), ('ナニヌネノ', 'n'),
@@ -36,11 +33,6 @@ def is_kana(c):
 
 
 @functools.lru_cache(None)
-def cuts_katakana(plain, a, z):
-    """a〜z の始まりか終わりが、片仮名の続きの途中にあるか（サツマイモ の マイ）。片仮名の言葉は、途中だけを用語に直さない。"""
-    return any(0 < b < len(plain) and KATAKANA.fullmatch(plain[b - 1:b + 1]) for b in (a, z))
-
-
 def phonemes(kana):
     o = []
     for c in kana:
@@ -81,15 +73,6 @@ def rows(name):
     return [r.split('\t') for r in open(os.path.join(HERE, name), encoding='utf-8').read().split('\n') if r and r[0] != '#']
 
 
-def one_reading() -> list[list[str]]:
-    """用語の表から、1 つ目の読みで、短くない用語だけ（音だけの直しが使う表）。比べるとき用"""
-    seen = set()
-    return [r for r in rows('sound_terms.tsv') if len(joined(phonemes(r[1]))) >= SHORT and not (r[0] in seen or seen.add(r[0]))]
-
-
-SHORT = 4       # 音がこれより少ない用語（座位、臥位）は、似た普通の言葉が多すぎるので、音だけの直しには使わない
-
-
 class SoundTerms:
     def __init__(self, vocab, terms=None, guard=None, cues=None):
         self.vocab = vocab
@@ -112,15 +95,13 @@ class SoundTerms:
         self.readings = {r[0]: [phonemes(x) for x in r[1].split(' ')] for r in rows('kanji_yomi.tsv')}
         self.guard = {r[0] for r in (guard or rows('sound_guard.txt'))}
         self.cues = {(x, r[1]): tuple(r[2].split('|')) for r in (cues or rows('sound_context.tsv')) for x in r[0].split('|')}
-        self.terms, self.forms, self.kana, self.later = [], [], [], []      # later = 文と音で選ぶ仕組みだけが使う行（2 つ目の読み、短い用語）
-        for word, kana, spell, allow in terms or rows('sound_terms.tsv'):           # 読みが 2 つある用語（喘鳴 = ゼンメイ、ゼイメイ）は、2 行ある
+        self.terms, self.forms = [], []
+        for word, kana, spell, allow in terms or rows('sound_terms.tsv'):
             seqs = [(s, q) for s, q in ((s, cut(s)) for s in (spell or word).split('|')) if q]
             snd = joined(phonemes(kana))
-            if seqs:
+            if len(snd) >= 4 and seqs:
                 self.forms += [(len(self.terms), q) for _, q in seqs]
-                self.later.append(len(snd) < SHORT or any(t[0] == word for t in self.terms))
                 self.terms.append((word, snd, len(kana), float(allow or 0), tuple(s for s, _ in seqs)))
-                self.kana.append(kana)
         self.n = np.array([2 * len(q) - 1 for _, q in self.forms])
         self.tok = np.full((len(self.forms), self.n.max()), len(vocab))        # 偶数番目 = 字、奇数番目 = 字の間の空き
         self.jump = np.zeros_like(self.tok, bool)                               # 空きを飛ばして次の字へ進めるか（同じ字が続くときは進めない）
@@ -206,34 +187,26 @@ class SoundTerms:
         """普段の言葉が、a〜z の始まりか終わりをまたいでいるか。"""
         return any(plain[i:j] in self.guard for b in (a, z) for i in range(max(0, b - LONGEST + 1), b) for j in range(b + 1, min(len(plain), i + LONGEST) + 1))
 
-    def candidates(self, lp, written, floor):
-        """用語になるかもしれない所: 書かれた文と、[(用語の番号, 確率の差, 音の違い, 始まり, 終わり)]。floor(用語) = 見る確率の差の下の限り。"""
-        text = [(' ' if c == '▁' else c, f) for p, f in written for c in self.vocab[p]]
-        plain, out = ''.join(c for c, _ in text), []
-        for (k, _), gap, s, e in zip(self.forms, *self.align(lp)) if text else ():
-            if gap >= floor(self.terms[k]) and self.terms[k][0] not in plain:
-                near = self.nearest(text, self.terms[k], s, e)
-                if near:
-                    out.append((k, float(gap), *near))
-        return plain, out
-
-    def total(self, k, gap, d, cued, everyday) -> float:
-        """音だけの直しでの点。THETA 以上なら直す。"""
-        score = gap - LAMBDA * d
-        if self.later[k] or score < STRONG and everyday and not cued:
-            return -math.inf
-        return score + self.terms[k][3] + CUE * cued + SAME * (d <= VERY_NEAR and not everyday)
-
     def repair(self, lp, written, keep=(), theta=THETA):
         """written = [(字の番号, フレーム)]。戻り値 = 直した文、直した所 [(前, 後, 確率の差, 音の違い)]"""
-        plain, near = self.candidates(lp, written, lambda t: theta - t[3] - CUE - SAME)
+        text = [(' ' if c == '▁' else c, f) for p, f in written for c in self.vocab[p]]
+        plain = ''.join(c for c, _ in text)
+        if not text:
+            return '', []
         found = []
-        for k, gap, d, a, z in near:
+        for (k, _), gap, s, e in zip(self.forms, *self.align(lp)):
             term = self.terms[k]
-            cued = plain[z:].startswith(self.cues.get((plain[a:z], term[0]), ('\0',)))
-            total = self.total(k, gap, d, cued, plain[a:z] in self.guard or self.fragment(plain, a, z))
-            if total >= theta and not cuts_katakana(plain, a, z):
-                found.append((total, k, a, z, (plain[a:z], term[0], gap, d)))
+            if gap + term[3] + CUE + SAME < theta or term[0] in plain:
+                continue
+            near = self.nearest(text, term, s, e)
+            if near:
+                d, a, z = near
+                score = gap - LAMBDA * d
+                cued = plain[z:].startswith(self.cues.get((plain[a:z], term[0]), ('\0',)))
+                everyday = plain[a:z] in self.guard or self.fragment(plain, a, z)
+                total = score + term[3] + CUE * cued + SAME * (d <= VERY_NEAR and not everyday)
+                if total >= theta and (score >= STRONG or cued or not everyday):
+                    found.append((total, k, a, z, (plain[a:z], term[0], float(gap), d)))
         kept = []
         for w in [*keep, *(t[0] for t in self.terms)]:
             i = plain.find(w) if len(w) > 1 else -1

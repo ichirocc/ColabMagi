@@ -15,6 +15,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  EV: ne-real-v1        # 試験の音の作り方を変えたら番号を上げる
   BASE: indic-onnx-v1
 
 jobs:
@@ -23,7 +24,13 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/ne-voices
+      - id: c
+        uses: actions/cache@v4
+        with:
+          path: ev
+          key: ${{ env.EV }}
+      - if: steps.c.outputs.cache-hit != 'true'
+        run: pip install -q numpy scipy soundfile pyarrow && python3 -u -m asr.ne_real prep --out ev && du -sh ev
 
   base:      # 学習する前の公開モデル（MIT）を、スマホ用のファイルに直す
     runs-on: ubuntu-24.04
@@ -59,7 +66,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - uses: ./.github/actions/ne-voices
+      - uses: actions/cache/restore@v4
+        with:
+          path: ev
+          key: ${{ env.EV }}
+          fail-on-cache-miss: true
       - uses: actions/cache/restore@v4
         with:
           path: base
@@ -81,10 +92,11 @@ jobs:
           export RTRANSLATOR_THREADS=4
           time python3 -m asr.whisper_app run --data d --bin app/rtranslator-native/target/release/examples/whisper_ne_clips --model model/Whisper_ne --init init.onnx --out d/raw.tsv
           time python3 -m asr.ne_real hear --data d --raw d/raw.tsv --tokenizer tokenizer.json --base base --out n${{ matrix.shard }}.json
-      - uses: ./.github/actions/keep
+      - uses: actions/upload-artifact@v4
         with:
           name: n${{ matrix.shard }}
           path: n${{ matrix.shard }}.json
+          retention-days: 7
 
   report:
     needs: run
@@ -92,7 +104,11 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/ne-voices
+      - uses: actions/cache/restore@v4
+        with:
+          path: ev
+          key: ${{ env.EV }}
+          fail-on-cache-miss: true
       - uses: actions/download-artifact@v4
         with:
           pattern: n*

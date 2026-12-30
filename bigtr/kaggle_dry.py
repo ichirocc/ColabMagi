@@ -10,6 +10,8 @@
                                     places（書ける置き場を全部ならべる。出力として保存されない速い置き場があるかを見る）
                                     beside（出力の置き場と同じ装置の上の別の置き場のようす。印を置いて、出力に入るかを見る）
                                     install-beside（その別の置き場へエンジンを置き、消さずに終わる。終わりが見えるまでの時間が延びないかを見る）
+                                    model-<モデル>（しまったモデルをつないで: 見つかるか、読む速さ、言葉の区切りとひな形、
+                                                   まとめ訳が渡す設定をエンジンが受け付けるか。訳はしない。中身は kaggle_look.py）
 結果は数字と設定だけ（会話の文も利用者名も入らない）。python3 bigtr/test_kaggle_job.py で机上検証。"""
 import glob, json, os, shutil, subprocess, sys, threading, time, urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -699,6 +701,48 @@ def import_once(py, names=False, big_min=kaggle_env.BIG_MIN):
 LAZY = r'cudnn_(engines|graph|ext|adv|cnn|ops|heuristic)|cutlass|tokenspeed|llvmlite|tilelang|cv2|opencv|z3'
 
 
+def look_model(model, py, store=None, threads=16, limit_s=420, side=None):
+    """しまったモデルを GPU なしで確かめる。見つかるか、保管場所から読む速さ（本番の先読みと同じ読み方）、
+    エンジンの python で kaggle_look.py（言葉の区切り、ひな形、設定の受け付け）。訳はしない。"""
+    import signal, tempfile
+    import engine_offline, engine_vllm
+    out = {'ok': False, 'found': False}
+    d = engine_vllm.stored(model, store or os.environ.get('MAGI_STORE') or '/kaggle/input/*/models/{id}')
+    if not d:
+        return out
+    names = sorted(os.listdir(d))
+    w = [n for n in names if n.endswith('.safetensors')]
+    out.update(found=True, files=len(names), weights=len(w), gb=round(sum(os.path.getsize(os.path.join(d, n)) for n in w) / 1e9, 2))
+    info = {}
+    for th in engine_offline.warm(d, threads=threads, info=info):
+        th.join()
+    out['read'] = dict(info, mb_s=round(info['gb'] * 1000 / max(info['seconds'], 0.1)) if 'seconds' in info else None)
+    side = side or os.path.join(tempfile.gettempdir(), 'magi_look.json')
+    try:
+        os.remove(side)
+    except OSError:
+        pass
+    t0 = time.time()
+    p = subprocess.Popen([py, os.path.join(HERE, 'kaggle_look.py'), d, model, side], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        out['look_rc'] = p.wait(timeout=limit_s)
+    except subprocess.TimeoutExpired:
+        out['look_rc'] = 'timeout'
+    try:
+        os.killpg(p.pid, signal.SIGKILL)                             # 立ち上げかけた部品が残っていれば止める
+    except Exception:
+        pass
+    out['look_s'] = round(time.time() - t0, 1)
+    try:
+        out['look'] = json.load(open(side))
+    except Exception:
+        out['look'] = {}
+    L = out['look']
+    out['ok'] = bool((L.get('parts') or {}).get('ok') and (L.get('tok') or {}).get('ok') and (L.get('args') or {}).get('ok')
+                     and 'llm' in L and not L['llm'].get('bad_args'))
+    return out
+
+
 def main(out, t0=None, mode='install', job=None, pattern='/kaggle/input/*/engine', env='/tmp/magi_env', run=None, opener=None, tune=None,
          work='/kaggle/working/.magi_env'):
     tune = tune or {}                                            # 机上の試験のときだけ: 書く量や取る量を小さくする
@@ -773,6 +817,18 @@ def main(out, t0=None, mode='install', job=None, pattern='/kaggle/input/*/engine
             t.join()
         R.update(res, cpu=busy(c0, cpu()))
         R['ok'] = bool(res.get('net', {}).get('ok'))
+        save()
+        return R
+    if mode.startswith('model-'):                                # model-<モデルの id>: しまったモデルを、GPU を使わずに確かめる
+        r = kaggle_env.install(env, pattern, run=run, online=False)
+        py = r.pop('py', None)
+        R['install'] = {k: r.get(k) for k in ('ok', 'why', 'how', 'seconds') if k in r}
+        R['at_installed'] = round(time.time() - R['t0'], 1)
+        save()
+        if r.get('ok'):
+            R['model'] = look_model(mode[6:], py, **tune)
+            R['ok'] = bool(R['model'].get('ok'))
+        R['mem_end'] = meminfo()
         save()
         return R
     if mode == 'cache':

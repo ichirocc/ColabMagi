@@ -16,6 +16,8 @@ steps（どれも GPU を動かさない。訳すのは作り物の例文だけ�
   gpu-<id> … GPU を使う確かめ（本人の合図があった回だけ = steps に書いた回だけ。conf の gpu_ok に同じ id が要る）:
              本番と同じ本文で作り物の例文を訳し、同じ機械でもう 1 度立ち上げて、作り置きが残っているときの差も測る
              置く名前は確かめ専用の magi-bigtr-probe（利用者がアプリから使う magi-bigtr-batch とぶつからないように）
+  dry-model-<id> … しまったモデルを GPU なしで確かめる（見つかるか、読む速さ、言葉の区切り、設定の受け付け。kaggle_look.py）
+  conf の refs = {段の名前: 版} で、その段だけ別の版を使える（アプリが持つ版そのものを確かめるとき）
   delete-check … 試しに使った物を消す    delete-probe … GPU の確かめに使った物を消す（アプリが受け取ったあとに行う手順と同じ呼び方）
   delete-batch … まとめ訳の置き場を消す（利用者の物なので、本人が決めた回だけ）"""
 import io, json, os, sys, tarfile, time
@@ -211,10 +213,17 @@ def engine(api, user, ref):
 def dry(api, user, ref, mode):
     api.form = 'new'
     job = 'd%d' % int(time.time())
-    r = kaggle_api.run(api, kaggle_job.dry_body(user, mode=mode, ref=ref, job=job, slug=SLUG), want=('dry.json',), poll_s=5, max_s=1700)
+    stores = ['%s/%s' % (user, kaggle_job.ENGINE), '%s/%s' % (user, kaggle_job.model_slug(mode[6:]))] if mode.startswith('model-') else None
+    r = kaggle_api.run(api, kaggle_job.dry_body(user, mode=mode, ref=ref, job=job, slug=SLUG, stores=stores), want=('dry.json',), poll_s=5, max_s=1700)
     files = texts(r)
     d = load(files, 'dry.json')
     r['dry'] = d
+    if isinstance(d.get('model'), dict):                     # 部品が出した文（msg）と設定の名前の並びは、公開の記録に出さない（種類の名前と数だけ）
+        look = {k: ({a: b for a, b in v.items() if a not in ('msg', 'keys')} if isinstance(v, dict) else v) for k, v in (d['model'].get('look') or {}).items()}
+        for v in look.values():
+            if isinstance(v, dict) and isinstance(v.get('steps'), dict):
+                v['steps'] = {a: {x: y for x, y in b.items() if x != 'msg'} for a, b in v['steps'].items()}
+        r['dry'] = dict(d, model=dict(d['model'], look=look))
     b = d.get('beside')
     if isinstance(b, dict):                                  # 元からある置き場の中身の名前と設定の値は、公開の記録に出さない（数と、設定の名前だけ）
         r['dry'] = dict(d, beside={'pick': b.get('pick'), 'marks': b.get('marks'), 'hidden': b.get('hidden'), 'env': sorted(b.get('env') or {}),
@@ -374,10 +383,12 @@ def main(conf, out):
         print('鍵か利用者名がありません'); return 1
     basic = c.get('auth') == 'basic'
     api = kaggle_api.Api(user, key=token) if basic else kaggle_api.Api(user, token=token)
-    ref = os.environ.get('GITHUB_SHA') or kaggle_job.REF
+    ref0 = os.environ.get('GITHUB_SHA') or kaggle_job.REF
+    refs = c.get('refs') or {}                           # 段ごとに、使う版を決められる（アプリが持つ版そのものを確かめるとき）
     public, private, bad = [], {}, 0
     for whole in c.get('steps', []):
         step = whole.split('#')[0]                       # 'dry-install#2' のように # のあとへ印を付ければ、同じ段をくり返せる（回による差を見る）
+        ref = refs.get(step) or refs.get(whole) or ref0
         t0 = time.time()
         try:
             if step.startswith('echo-'):

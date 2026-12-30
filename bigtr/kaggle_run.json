@@ -1,1 +1,1 @@
-{"n": 6, "steps": ["model-qwen32", "quota"]}
+{"n": 7, "steps": ["dry-model-qwen32", "cpu-batch", "quota"], "refs": {"cpu-batch": "7f17cd37c2d3583f9250ab9e480725f9b64bf6cb"}}

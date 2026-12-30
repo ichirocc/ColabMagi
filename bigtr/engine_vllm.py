@@ -59,6 +59,20 @@ def stored(model, pattern=None):
     return None
 
 
+def flag(key, value) -> list:
+    """models.json の設定 1 つを、vLLM の起動の引数にする。
+    表や並びは JSON で渡す（vLLM 0.36 は json.loads で読む。Python の書き方 {'image': 0} のままだと、起動の前に引数の誤りで止まる）。
+    真偽は --名前 / --no-名前（0.36 の BooleanOptionalAction）。None は付けない。"""
+    name = key.replace('_', '-')
+    if value is None:
+        return []
+    if isinstance(value, bool):
+        return ['--' + name if value else '--no-' + name]
+    if isinstance(value, (dict, list)):
+        return ['--' + name, json.dumps(value, ensure_ascii=False)]
+    return ['--' + name, str(value)]
+
+
 class VllmEngine:
     def __init__(self, specs: dict, work='/content/bigtr', port=8211, start=None, post=None, fetch=None, max_tokens=400):
         self.specs, self.work, self.port, self.max_tokens = specs, work, port, max_tokens
@@ -115,9 +129,10 @@ class VllmEngine:
         if extra.pop('trust_remote_code', False):
             cmd.append('--trust-remote-code')
         for k, v in extra.items():
-            cmd += ['--' + k.replace('_', '-'), str(v)]
+            cmd += flag(k, v)
         log = open(f'{self.work}/vllm.log', 'ab')   # 起動の記録だけ（要求の中身は出さない設定）
-        return subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
+        return subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT,
+                                env=dict(os.environ, VLLM_NO_USAGE_STATS='1', DO_NOT_TRACK='1'))   # 使い方の統計を外へ送らない
 
     def unload(self) -> None:
         if self.proc is not None:

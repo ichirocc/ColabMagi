@@ -84,9 +84,12 @@ def open_cell(work: str, fake) -> dict:
             sys.modules['google'] = types.ModuleType('google')
     disp = types.ModuleType('IPython.display')
     disp.JSON, disp.HTML, disp.display = (lambda d: d), (lambda s: s), (lambda *a: None)
-    sys.modules['IPython.display'] = disp
     if 'IPython' not in sys.modules:
-        sys.modules['IPython'] = types.ModuleType('IPython')
+        try:
+            import IPython  # noqa: F401         # 本物があれば本物（中身の無い代わりを置くと、ほかの道具が IPython を調べるときに困る）
+        except ImportError:
+            sys.modules['IPython'] = types.ModuleType('IPython')
+    sys.modules['IPython.display'] = disp        # 画面に出す所だけを替える
     with open(f'{TOP}/notebooks/bigtr.ipynb', encoding='utf-8') as f:
         cell = ''.join(json.load(f)['cells'][0]['source'])
     os.environ.update(MAGI_LOCAL=TOP, MAGI_KEEP='1', MAGI_WORK=work)
@@ -170,43 +173,101 @@ def translate(talk: Talk, rows: list, deadline: float) -> dict:
     return {'n': len(ms), 'errors': errs, 'first_ms': ms[0], 'median_ms': rest[len(rest) // 2], 'max_ms': max(rest)}
 
 
-def venv_engine(work: str, engine, budget_s: float) -> dict:
+def venv_engine(work: str, budget_s: float) -> dict:
     """訳す道具を、別の置き場（venv）に入れる。機械に元からある版と混ざらないので、版の食い違いで動かないときの逃げ道。
-    uv があれば uv で（速い）、無ければ venv + pip。入ったら、係がその置き場の python で vLLM を動かすようにする。"""
+    uv があれば uv で（速い）、無ければ venv + pip。返りの py = その置き場の python（係に渡すと、vLLM をそこから動かす）。"""
     env = f'{work}/venv'
     py = f'{env}/bin/python'
+    spec = os.environ.get('BIGTR_VLLM', 'vllm==0.36.0')
     t0 = time.time()
-    out = {'how': 'uv' if shutil.which('uv') else 'pip'}
+    out = {'how': 'uv' if shutil.which('uv') else 'pip', 'ok': False}
     log = open(f'{work}/venv.log', 'ab')
     try:
         if out['how'] == 'uv':
-            steps = [['uv', 'venv', '--python', sys.executable, env],
-                     ['uv', 'pip', 'install', '--python', py, os.environ.get('BIGTR_VLLM', 'vllm'), 'numba']]
+            steps = [['uv', 'venv', '--python', sys.executable, env], ['uv', 'pip', 'install', '--python', py, spec]]
         else:
-            steps = [[sys.executable, '-m', 'venv', env],
-                     [py, '-m', 'pip', 'install', '-q', os.environ.get('BIGTR_VLLM', 'vllm'), 'numba']]
+            steps = [[sys.executable, '-m', 'venv', env], [py, '-m', 'pip', 'install', '-q', spec]]
         for c in steps:
             rc = subprocess.run(c, stdout=log, stderr=subprocess.STDOUT, timeout=max(30, budget_s - (time.time() - t0))).returncode
             if rc:
-                out.update(ok=False, rc=rc, at=c[1] if c[0] == 'uv' else c[2])
+                out.update(rc=rc, at=' '.join(c[:3]))
                 break
         else:
             out['ok'] = True
     except Exception as e:  # noqa: BLE001
-        out.update(ok=False, kind=type(e).__name__)
+        out['kind'] = type(e).__name__
     out['seconds'] = round(time.time() - t0, 1)
     if out['ok']:
+        out['py'] = py
         out['versions'] = sh([py, '-c', 'import vllm, torch; print(vllm.__version__, torch.__version__, torch.cuda.is_available())'], 180)[-80:]
-        engine.py = py                           # engine_vllm.VllmEngine._spawn はこの python を使う
-        sys.modules.setdefault('vllm', types.ModuleType('vllm'))   # セルの「入っているか」の確かめを通す（この道では機械の側に入れ直さない）
+        out['gb'] = round(sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(env) for f in fs
+                              if not os.path.islink(os.path.join(d, f))) / 1e9, 1)
     else:
         out['log'] = tail(f'{work}/venv.log')
     return out
 
 
+def use_venv(engine, v: dict) -> None:
+    """係に、別の置き場の python で vLLM を動かさせる（engine_vllm.VllmEngine._spawn が engine.py を見る）。"""
+    engine.py = v.get('py')                      # セルの係は、py があれば機械の側に入れ直さない
+
+
+def one_pass(talk: Talk, engine, model: str, deadline: float, how: str, rows: list, real: bool) -> dict:
+    """準備してから訳すまでの 1 回分。how = system（出荷しているノートブックのまま）/ venv（別の置き場の道具で）。"""
+    say(f'準備（{how}）')
+    p = prepare(talk, model, deadline)
+    p['how'] = how
+    end = p.get('end') or {}
+    p['durations'] = durations(p['steps'], end.get('seconds', 0))
+    if end.get('phase') != 'ready':
+        d = engine.diag(TAIL) if hasattr(engine, 'diag') else {}
+        if how != 'system':
+            d.pop('pip.log', None)               # 機械の側に入れ直していない回は、同じ記録を 2 度持たない（記録の長さに限りがある）
+        p['diag'] = d                            # 記録の末尾は RESULT の中だけに置く
+        say(f'準備は失敗（{end.get("error_kind") or p["reply"].get("error") or end}）')
+        return p
+    if real:
+        p['gpu_ready'] = gpu_used()
+    p['translate'] = translate(talk, rows, deadline)
+    say('訳 ' + json.dumps(p['translate'], ensure_ascii=False))
+    st = talk.cmd('selftest')
+    p['selftest'] = {k: st.get(k) for k in ('ok', 'n', 'empty', 'bad_digits', 'error') if k in st}
+    s = talk.cmd('status')
+    p['status'] = {k: s.get(k) for k in ('phase', 'used_min', 'gpu_gb', 'window', 'queue') if k in s}
+    p['status']['stop_in_s'] = int(min(s.get('stop_at', 0), s.get('idle_stop_at', 0)) - time.time())
+    p['status']['model'] = (s.get('model') or {}).get('id')
+    p['ok'] = p['translate']['n'] > 0 and not p['translate']['errors'] and bool(p['selftest'].get('ok'))
+    return p
+
+
+def stop(talk: Talk, g: dict, engine, real: bool) -> dict:
+    """止める合図を送り、GPU が空くまでを見る（機械を返すのはワークフロー）。"""
+    t1 = time.time()
+    r = talk.cmd('stop', {'mode': 'now'}, by='user')
+    out = {k: r.get(k) for k in ('state', 'bye', 'used_min', 'error') if k in r}
+    while not g['STOPPED'].get('at') and time.time() - t1 < 40:   # 見張りが GPU を降ろし始めるまで
+        time.sleep(0.2)
+    while getattr(engine, 'proc', None) is not None and time.time() - t1 < 60:
+        time.sleep(0.2)
+    out['unload_s'] = round(time.time() - t1, 1)
+    out['engine_gone'] = getattr(engine, 'proc', None) is None
+    out['after'] = talk.call('/health').get('phase')
+    if real:
+        time.sleep(3)
+        out['gpu_after'] = gpu_used()
+    return out
+
+
+def retryable(p: dict) -> bool:
+    """別の置き場に入れ直せば変わり得る失敗か。載らない・時間切れ・記憶不足は、入れ直しても変わらない。"""
+    end = p.get('end') or {}
+    return not (p['reply'].get('error') or end.get('timeout') or end.get('error_kind') == 'oom')
+
+
 def run(hours: float, fake=None, work=None, venv=venv_engine) -> dict:
     t_start = time.time()
-    deadline = t_start + hours * 3600 - (0 if fake is not None else 360)   # 残りの 6 分は、止めて記録を書き、機械を返すための時間（上限を守るのはこのプログラム）
+    real = fake is None
+    deadline = t_start + hours * 3600 - (360 if real else 0)   # 残りの 6 分は、止めて記録を書き、機械を返すための時間（上限を守るのはこのプログラム）
     model = os.environ.get('BIGTR_MODEL', '')
     work = work or os.environ.get('MAGI_WORK') or '/content/bigtr'
     os.makedirs(work, exist_ok=True)
@@ -214,9 +275,11 @@ def run(hours: float, fake=None, work=None, venv=venv_engine) -> dict:
     if not model:
         out['why'] = 'no_model'                  # モデルは利用者が選ぶ。書いていなければ何もしない
         return out
-    if fake is None:
+    if real:
         out['machine'] = machine()
         say('機械 ' + json.dumps(out['machine'], ensure_ascii=False))
+    with open(f'{TOP}/bigtr/own.tsv', encoding='utf-8') as f:
+        rows = [tuple(ln.rstrip('\n').split('\t')[:4]) for ln in f if ln.strip()]
     g = open_cell(work, fake)
     talk, engine = Talk(g), g['engine']
     h = talk.call('/health')
@@ -227,69 +290,39 @@ def run(hours: float, fake=None, work=None, venv=venv_engine) -> dict:
     if model not in out['models']:
         out['why'] = 'unknown_model'
         return out
-    tries = []
-    for how in ('system', 'venv'):               # 1 回目 = 出荷しているノートブックのまま。だめなら別の置き場に入れ直して 1 回だけ
-        if how == 'venv':
-            left = deadline - time.time()
-            if left < 420:
-                say(f'残り {left:.0f} 秒なので、入れ直しはしません')
-                break
-            v = venv(work, engine, min(600, left - 300))
-            say('別の置き場 ' + json.dumps({k: v[k] for k in v if k != 'log'}, ensure_ascii=False))
-            out['venv'] = v
-            if not v['ok']:
-                break
-        say(f'準備（{how}）')
-        p = prepare(talk, model, deadline)
-        p['how'] = how
-        p['durations'] = durations(p['steps'], (p.get('end') or {}).get('seconds', 0))
-        end = p.get('end') or {}
-        if end.get('phase') != 'ready':
-            d = engine.diag(TAIL) if hasattr(engine, 'diag') else {}
-            if how != 'system':
-                d.pop('pip.log', None)           # 2 回目は機械の側に入れ直していない。同じ記録を 2 度持たない（記録の長さに限りがある）
-            p['diag'] = d                        # 記録の末尾は RESULT の中だけに置く
-            say(f'準備は失敗（{end.get("error_kind") or p["reply"].get("error") or end}）')
-        tries.append(p)
-        if end.get('phase') == 'ready' or p['reply'].get('error') or end.get('timeout') or end.get('error_kind') == 'oom':
-            break                                # 載らない・時間切れ・記憶不足は、入れ直しても変わらない
-    out['tries'] = tries
-    ready = bool(tries) and (tries[-1].get('end') or {}).get('phase') == 'ready'
-    if ready:
-        if fake is None:
-            out['gpu_ready'] = gpu_used()
-            out['hf_gb'] = round(sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(f'{work}/hf') for f in fs
-                                     if not os.path.islink(os.path.join(d, f))) / 1e9, 2)
-        with open(f'{TOP}/bigtr/own.tsv', encoding='utf-8') as f:
-            rows = [tuple(ln.rstrip('\n').split('\t')[:4]) for ln in f if ln.strip()]
-        out['translate'] = translate(talk, rows, deadline)
-        say('訳 ' + json.dumps(out['translate'], ensure_ascii=False))
-        st = talk.cmd('selftest')
-        out['selftest'] = {k: st.get(k) for k in ('ok', 'n', 'empty', 'bad_digits', 'error') if k in st}
-        s = talk.cmd('status')
-        out['status'] = {k: s.get(k) for k in ('phase', 'used_min', 'gpu_gb', 'window', 'queue') if k in s}
-        out['status']['stop_in_s'] = int(min(s.get('stop_at', 0), s.get('idle_stop_at', 0)) - time.time())
-        out['status']['model'] = (s.get('model') or {}).get('id')
-        out['rate'] = (s.get('st') or {}).get('rate')
-        out['ok'] = out['translate']['n'] > 0 and not out['translate']['errors'] and bool(out['selftest'].get('ok'))
-    t1 = time.time()
-    r = talk.cmd('stop', {'mode': 'now'}, by='user')
-    out['stop'] = {k: r.get(k) for k in ('state', 'bye', 'used_min', 'error') if k in r}
-    stopped = g['STOPPED']
-    while not stopped.get('at') and time.time() - t1 < 40:   # 見張りが GPU を降ろし始めるまで
-        time.sleep(0.5)
-    proc_gone = False
-    while time.time() - t1 < 60:
-        if getattr(engine, 'proc', None) is None:
-            proc_gone = True
-            break
-        time.sleep(0.5)
-    out['stop']['unload_s'] = round(time.time() - t1, 1)
-    out['stop']['engine_gone'] = proc_gone
-    out['stop']['after'] = talk.call('/health').get('phase')
-    if fake is None:
-        time.sleep(3)
-        out['gpu_after'] = gpu_used()
+
+    def install(left_min: float):
+        left = deadline - time.time()
+        if left < left_min:
+            say(f'残り {left:.0f} 秒なので、別の置き場には入れません')
+            return None
+        v = venv(work, min(600, left - 300))
+        say('別の置き場 ' + json.dumps({k: v[k] for k in v if k != 'log'}, ensure_ascii=False))
+        out['venv'] = v
+        return v if v.get('ok') else None
+
+    # 1 回目 = 出荷しているノートブックのまま（機械の側に道具を入れる）
+    p1 = one_pass(talk, engine, model, deadline, 'system', rows, real)
+    out['tries'] = [p1]
+    if p1.get('ok') is None and retryable(p1):   # 読み込めなかった: 別の置き場に入れ直して、同じ仲立ちで 1 回だけやり直す
+        v = install(420)
+        if v:
+            use_venv(engine, v)
+            out['tries'].append(one_pass(talk, engine, model, deadline, 'venv', rows, real))
+    if real and p1.get('ok') is not None:
+        out['hf_gb'] = round(sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(f'{work}/hf') for f in fs
+                                 if not os.path.islink(os.path.join(d, f))) / 1e9, 2)
+    out['stop'] = stop(talk, g, engine, real)
+    if p1.get('ok'):                             # 動いた: 別の置き場の道（入れる速さ、2 回目の読み込み、▶ の押し直し）も、時間があれば確かめる
+        v = install(480)
+        if v:
+            g = open_cell(work, fake)            # 止めたあとの ▶ の押し直しと同じ（新しい仲立ち。落とした物は機械に残っている）
+            talk, engine = Talk(g), g['engine']
+            use_venv(engine, v)
+            out['tries'].append(one_pass(talk, engine, model, deadline, 'venv', rows[:4], real))
+            out['stop2'] = stop(talk, g, engine, real)
+    out['ok'] = bool(out['tries'][0].get('ok'))
+    out['ok_any'] = any(t.get('ok') for t in out['tries'])
     out['total_s'] = round(time.time() - t_start)
     return out
 
@@ -336,7 +369,7 @@ def main() -> int:
             import tempfile
             os.environ.setdefault('MAGI_VRAM_GB', '24')
             out = run(a.max_hours, FakeEngine(os.environ.get('BIGTR_FAKE_FAIL', '')), tempfile.mkdtemp(),
-                      venv=lambda work, engine, budget: {'ok': True, 'how': 'fake', 'seconds': 0})
+                      venv=lambda work, budget: {'ok': True, 'how': 'fake', 'seconds': 0, 'py': '/x/python'})
         else:
             out = run(a.max_hours)
     except Exception as e:  # noqa: BLE001

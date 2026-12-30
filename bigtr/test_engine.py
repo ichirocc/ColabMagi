@@ -70,8 +70,9 @@ for text, exc in ((b'bad argument', RuntimeError), (b'which is larger than the a
 # 4) 起動のコマンド: 外から届かない 127.0.0.1、要求を記録しない、モデルごとの設定
 import engine_vllm, subprocess
 seen = []
+envs = []
 class P2:
-    def __init__(self, cmd, **kw): seen.append(cmd)
+    def __init__(self, cmd, **kw): seen.append(cmd); envs.append(kw.get('env') or {})
     def poll(self): return None
     def terminate(self): pass
     def wait(self, t): return 0
@@ -81,6 +82,29 @@ e.load('plamo31', lambda *a: None, alive=lambda: True); engine_vllm.subprocess.P
 c = seen[0]
 assert c[c.index('--host') + 1] == '127.0.0.1' and '--enable-log-requests' not in c and '--disable-log-requests' not in c and '--trust-remote-code' in c
 assert c[c.index('--dtype') + 1] == 'bfloat16', c
+assert envs[0].get('VLLM_NO_USAGE_STATS') == '1' and envs[0].get('PATH') == os.environ.get('PATH')   # 統計を外へ送らない。ほかの環境はそのまま
+
+# 4b) 一覧（models.json）のどのモデルの設定も、vLLM が読める引数になる: 表は JSON（Python の書き方のままだと、起動の前に引数の誤りで止まる）、真偽は --名前 / --no-名前
+import json
+from engine_vllm import flag
+assert flag('limit_mm_per_prompt', {'image': 0}) == ['--limit-mm-per-prompt', '{"image": 0}']
+assert flag('enforce_eager', True) == ['--enforce-eager'] and flag('enforce_eager', False) == ['--no-enforce-eager']
+assert flag('dtype', 'half') == ['--dtype', 'half'] and flag('gpu_memory_utilization', 0.9) == ['--gpu-memory-utilization', '0.9'] and flag('x', None) == []
+REAL = {m['id']: m for m in json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'models.json'), encoding='utf-8'))['models']}
+engine_vllm.subprocess.Popen = P2
+for mid_ in REAL:
+    del seen[:]
+    e = VllmEngine(REAL, work=tempfile.mkdtemp(), post=post, fetch=lambda r, p: '/m'); e.download(mid_, lambda *a: None)
+    e.load(mid_, lambda *a: None, alive=lambda: True)
+    c = seen[0]
+    for i, x in enumerate(c):
+        if x.startswith('{') or x.startswith('['):
+            json.loads(x)                                           # 表・並びは JSON として読める
+        assert "{'" not in x and x not in ('True', 'False'), (mid_, c)   # Python の書き方のまま渡していない
+    assert c[c.index('--served-model-name') + 1] == mid_
+    if REAL[mid_].get('vllm', {}).get('limit_mm_per_prompt') is not None:
+        assert c[c.index('--limit-mm-per-prompt') + 1] == '{"image": 0}', c
+engine_vllm.subprocess.Popen = real
 
 # 5) 仲立ちとつないで、準備から訳まで（受け口はすぐ返る）
 e = mk(); real_load = e.load
@@ -94,4 +118,4 @@ r = m.handle('/translate', {'v': 1, 'id': 't1', 'src': 'ja', 'tgt': 'ne', 'text'
 assert r.get('text') == '12 ok', (r, m.hub.phase, m.hub.error)
 m.close()
 assert clean('ja', '“a”') == 'a'
-print('engine: 6 場面 OK')
+print('engine: 7 場面 OK')

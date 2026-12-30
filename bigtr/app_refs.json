@@ -1,0 +1,16 @@
+{
+ "about": "アプリが Kaggle のまとめ訳で使う、サーバーの部品の版（ColabMagi のコミット 40 文字）と、つなぐ保管物。GPU で、作り物の文を最後まで訳せた版だけを書く。アプリに持つ控えは、この表を写す。版はモデルごとに違ってよい。",
+ "v": 1,
+ "body": "本文と雛形は bigtr/kaggle_job.py の batch_body と bigtr/kaggle_scripts/batch.py.tmpl（見本は bigtr/kaggle_fixtures.json）。モデルで変わるのは ref、モデルの id、つなぐ保管物の名前だけ",
+ "models": {
+  "qwen32": {
+   "ref": "7f17cd37c2d3583f9250ab9e480725f9b64bf6cb",
+   "stores": [
+    "magi-bigtr-engine",
+    "magi-bigtr-model-qwen32"
+   ],
+   "checked": "2026-12-30 13:28 JST",
+   "note": "T4 2 枚。準備 約 3 分、ふつうの長さの 36 文で 28 秒"
+  }
+ }
+}

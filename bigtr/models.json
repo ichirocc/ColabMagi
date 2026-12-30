@@ -1,10 +1,11 @@
 {
  "updated": "2026-12-30",
- "note": "Colab と Kaggle で訳すモードの候補。score は本番（アプリの規則つき）と同じ文で比べた数で、null は未測定。訳文は載せない。 prompt = plamo（PFML3）/ tgemma（<<<source>>> の形）/ chat（モデル自身のチャットの形に、TranslateGemma と同じ指示文）/ hymt（Hy-MT3 の配布元の指示文）。 engine = 動かす道具（書いていなければ vLLM。llama = llama.cpp で、gguf に書いたファイル 1 本を使う。道具の版は bigtr/llama_bin.json）。 新しいモデルはこの一覧に 1 行足せば測れる（vLLM か llama.cpp が読めて、GPU に載る大きさのもの）。 min_cap = そのモデルが要る GPU の世代（CUDA の compute capability。T4 は 7.5、L4 は 8.9。書いていなければどの GPU でもよい）。 caps = そのモデルに渡せる添え物（history = 前の文を参考として渡せる。会話の形のモデルだけ。本物のモデルで前後を比べてから入れる。いまはどれも空）。rules = 指示に足す決まりの名前（engine_vllm.RULES。本物のモデルで前後を比べてから足す。いまはどれも空）。 sampling = 訳を頼むときに足す設定（配布元が勧める値のうち、決まった訳を返す形でも効くもの）。",
+ "note": "Colab と Kaggle で訳すモードの候補。score は本番（アプリの規則つき）と同じ文で比べた数で、null は未測定。訳文は載せない。 prompt = plamo（PFML3）/ tgemma（<<<source>>> の形）/ chat（モデル自身のチャットの形に、TranslateGemma と同じ指示文）/ hymt（Hy-MT3 の配布元の指示文）。 engine = 動かす道具（書いていなければ vLLM。llama = llama.cpp で、gguf に書いたファイル 1 本を使う。道具の版は bigtr/llama_bin.json）。 say = 選ぶ人に見せる 1 行（アプリの控えの一覧に使う）。 新しいモデルはこの一覧に 1 行足せば測れる（vLLM か llama.cpp が読めて、GPU に載る大きさのもの）。 min_cap = そのモデルが要る GPU の世代（CUDA の compute capability。T4 は 7.5、L4 は 8.9。書いていなければどの GPU でもよい）。 caps = そのモデルに渡せる添え物（history = 前の文を参考として渡せる。会話の形のモデルだけ。本物のモデルで前後を比べてから入れる。いまはどれも空）。rules = 指示に足す決まりの名前（engine_vllm.RULES。本物のモデルで前後を比べてから足す。いまはどれも空）。 sampling = 訳を頼むときに足す設定（配布元が勧める値のうち、決まった訳を返す形でも効くもの）。",
  "models": [
   {
    "id": "plamo31",
    "name": "PLaMo 3 Translate 31B",
+   "say": "翻訳専用。PLaMo 8B の大きい版。まだ動かして確かめていない",
    "repo": "pfnet/plamo-3-translate-31b-W4A16",
    "released": "2026-11",
    "size_gb": 17.2,
@@ -36,6 +37,7 @@
   {
    "id": "plamo8",
    "name": "PLaMo 3 Translate 8B",
+   "say": "翻訳専用。ネパール語とベトナム語に対応。小さいので準備が速い",
    "repo": "pfnet/plamo-3-translate-8b-GGUF",
    "released": "2026-11",
    "size_gb": 5.3,
@@ -70,6 +72,7 @@
   {
    "id": "tg27",
    "name": "TranslateGemma 27B",
+   "say": "Google の翻訳専用。まだ動かして確かめていない",
    "repo": "upshift/infomaniak-translategemma-27b-it-W4A16",
    "released": "2026-01",
    "size_gb": 16.9,
@@ -97,6 +100,7 @@
   {
    "id": "tg12",
    "name": "TranslateGemma 12B",
+   "say": "Google の翻訳専用の小さい版。T4 では動かない",
    "repo": "upshift/infomaniak-translategemma-12b-it-W4A16",
    "released": "2026-01",
    "size_gb": 8.4,
@@ -124,6 +128,7 @@
   {
    "id": "hymt30",
    "name": "Hy-MT3 30B",
+   "say": "Tencent の翻訳専用。まだ動かして確かめていない",
    "repo": "tencent/Hy-MT3-30B-A3B-GGUF",
    "released": "2026-11",
    "size_gb": 19.5,
@@ -157,6 +162,7 @@
   {
    "id": "hymt7",
    "name": "Hy-MT3 7B",
+   "say": "Hy-MT3 の小さい版。まだ動かして確かめていない",
    "repo": "tencent/Hy-MT3-7B-GGUF",
    "released": "2026-11",
    "size_gb": 8.7,
@@ -193,6 +199,7 @@
   {
    "id": "qwen32",
    "name": "Qwen3 32B",
+   "say": "翻訳以外もできる汎用の型。動くことは確かめた。ネパール語の訳は弱い",
    "repo": "Qwen/Qwen3-32B-AWQ",
    "released": "2025",
    "size_gb": 19.3,
@@ -222,6 +229,7 @@
   {
    "id": "qwen14",
    "name": "Qwen3 14B",
+   "say": "Qwen3 32B の小さい版。T4 で動くことは確かめた",
    "repo": "Qwen/Qwen3-14B-AWQ",
    "released": "2025",
    "size_gb": 10.0,

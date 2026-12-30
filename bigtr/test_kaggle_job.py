@@ -1,6 +1,6 @@
 """アプリ → Kaggle の形（kaggle_job.py と kaggle_scripts/ のひな形）の机上検証。python3 bigtr/test_kaggle_job.py
 作った本文を、手元で実際に走らせる: 試し（訳さない）と、偽のエンジン・偽のモデルをしまった置き場を使う本番の道（GPU も本物の vLLM も使っていない）。"""
-import base64, json, os, shutil, subprocess, sys, tempfile, time
+import base64, json, os, re, shutil, subprocess, sys, tempfile, time
 TOP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, TOP + '/bigtr')
 import io
@@ -284,4 +284,12 @@ for b in tr:
     assert (b['src'], b['tgt'], b['text']) == (base['src'], base['tgt'], base['text']) and 'history' not in base, b['id']
     assert set(o) == {'context', 'style'} and bool(o['context']) == ('c' in form) and bool(o['style']) == ('p' in form) and ('history' in b) == ('h' in form), b['id']
     assert not o['style'] or b['tgt'] == 'ja'
-print('kaggle_job: 111 件 OK')
+# アプリが使ってよい版の表（app_refs.json）: 一覧にあるモデルだけ。版はコミットの 40 文字。つなぐ保管物は、本番の本文が付ける物と同じ
+refs = json.load(open(TOP + '/bigtr/app_refs.json', encoding='utf-8'))
+listed = {m['id'] for m in json.load(open(TOP + '/bigtr/models.json', encoding='utf-8'))['models']}
+assert refs['v'] == 1 and refs['models'] and set(refs['models']) <= listed, refs
+for i, x in refs['models'].items():
+    assert re.fullmatch(r'[0-9a-f]{40}', x['ref']) and x['checked'] and x['note'], i
+    b = kaggle_job.batch_body('someone', kaggle_job.sample_lines(), i, ref=x['ref'])
+    assert b['kernelDataSources'] == ['someone/' + s for s in x['stores']] and x['ref'] in b['text'], i
+print('kaggle_job: 112 件 OK')

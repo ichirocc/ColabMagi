@@ -444,7 +444,7 @@ def gpu(api, user, ref, name, n=100, max_min=8, again=True, edges=None, min_left
     else:
         lines = kaggle_job.sample_lines(name, n) if edges is None else kaggle_job.probe_lines(name, edges=bool(edges))
     body = kaggle_job.batch_body(user, lines, name, ref=ref, max_min=max_min, job=job, again=again, slug=PROBE)
-    r = kaggle_api.run(api, body, want=('job.json',), poll_s=5, max_s=(max_min + 12) * 60, put=put)
+    r = kaggle_api.run(api, body, want=('job.json',), poll_s=5, max_s=(max_min + 12) * 60, put=put, peek=getattr(api, 'queued_shape', None))
     r.pop('files', None)
     said = r.get('why') or ''
     r['why'] = said if said in ('status', 'timeout') else len(said) or None      # Kaggle の失敗の文は公開しない（長さだけ）。自分の言葉はそのまま。本文は暗号化した結果に入れる

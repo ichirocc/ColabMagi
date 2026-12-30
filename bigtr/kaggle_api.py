@@ -82,6 +82,16 @@ class Api:
             s = 'queued'                             # 順番待ちの間は、答えに状態の項目が無い（一覧の最初の値は JSON に書かれない）。GPU が混むと、これが何分も続く
         return s, o.get('failureMessage') or o.get('error') or '', o
 
+    def queued_shape(self, slug):
+        """順番待ちの間の答えを、新しい呼び方と以前の呼び方（アプリはこちらで聞く）で見比べる。項目の名前と、番号と、状態の値だけを返す。"""
+        was, r = self.form, {}
+        for form in ('new', 'old'):
+            self.form = form
+            o = self.status(slug)[2]
+            r[form] = {'http': o.get('_http'), 'keys': sorted(k for k in o if k != '_http'), 'status': o.get('status')}
+        self.form = was
+        return r
+
     def outputs(self, slug):
         """出力の一覧 [(名前, 署名つきの URL)] と、生の答え。"""
         if self.form == 'old':
@@ -132,9 +142,9 @@ def failed(status):
     return 'error' in status or 'cancel' in status
 
 
-def run(api, body, want=('replies.jsonl',), poll_s=5, max_s=1800, sleep=time.sleep, now=time.time, put=True):
+def run(api, body, want=('replies.jsonl',), poll_s=5, max_s=1800, sleep=time.sleep, now=time.time, put=True, peek=None):
     """置く → 終わるまで状態を見る → 出力を受け取る。各段の秒数を返す（合計の時間をつかむための時計）。
-    put=False は、前に置いた物の続きから見る（置き直さない）。"""
+    put=False は、前に置いた物の続きから見る（置き直さない）。peek は、順番待ちに入ったときに 1 度だけ呼ぶ。"""
     slug = body['slug'].split('/', 1)[1]
     t0 = now()
     r = {'ok': False, 'stage': 'push', 'seen': [], 'files': {}}
@@ -151,6 +161,8 @@ def run(api, body, want=('replies.jsonl',), poll_s=5, max_s=1800, sleep=time.sle
         if s != last:
             r['seen'].append([t, s or 'http %s' % raw.get('_http')])
             last = s
+        if peek and s == 'queued' and 'queued_shape' not in r:
+            r['queued_shape'] = peek(slug)
         if 'running' in s and 'running_s' not in r:
             r['running_s'] = t
         if done(s):

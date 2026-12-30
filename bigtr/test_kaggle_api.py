@@ -70,6 +70,11 @@ assert S['pushed'][-1]['isPrivate'] is True and S['pushed'][-1]['slug'] == 'some
 S['seq'] = [None] * 12 + ['RUNNING', 'COMPLETE']                                           # GPU が混んで長く待つ: 状態の項目が無い答えが 12 回続いても、あきらめずに待つ
 r = go(kaggle_api.Api('someone', token='KGAT_x', **kw))
 assert r['ok'] and [s for _, s in r['seen']] == ['queued', 'running', 'complete'], r
+S['seq'] = [None]; a = kaggle_api.Api('someone', token='KGAT_x', **kw); q = a.queued_shape('magi-bigtr-batch')   # 順番待ちの答えを、2 つの呼び方で見比べる（呼び方は元に戻る）
+assert a.form == 'new' and q == {f: {'http': 200, 'keys': ['failureMessage', 'status'], 'status': None} for f in ('new', 'old')}, q
+S['seq'] = [None] * 4 + ['RUNNING', 'COMPLETE']; n = []
+r = kaggle_api.run(a, body, sleep=lambda s: None, now=now, peek=lambda slug: n.append(slug) or 'shape')
+assert r['ok'] and r['queued_shape'] == 'shape' and n == ['magi-bigtr-batch'], r                    # 見比べるのは 1 度だけ
 S['auth'].clear(); S['seq'] = ['complete']                                                # 古い形の鍵（Basic）、小文字の状態
 r = go(kaggle_api.Api('someone', key='k1', **kw)); assert r['ok'], r
 assert set(S['auth']) == {'Basic c29tZW9uZTprMQ=='}
@@ -87,4 +92,4 @@ code, data = old.fetch_old('magi-bigtr-batch', 'replies.jsonl'); assert code == 
 dead = kaggle_api.Api('someone', token='t', new='http://127.0.0.1:9/', old='http://127.0.0.1:9/')   # つながらない: 例外にせず、置く段の失敗として返す
 r = go(dead); assert not r['ok'] and r['stage'] == 'push' and r['push']['error'], r
 srv.shutdown()
-print('kaggle_api: 16 件 OK')
+print('kaggle_api: 18 件 OK')

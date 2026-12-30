@@ -1,15 +1,14 @@
 {
- "n": 1,
+ "n": 2,
  "branch": "claude/project-thread-qxoyx9",
  "program": "colab_asr.py",
  "machines": [
-  "--gpu L4",
   "--gpu T4 --high-mem",
-  "--gpu A100",
+  "--gpu L4",
   "--gpu T4"
  ],
  "wait_min": 120,
- "max_hours": 3.0,
+ "max_hours": 1.75,
  "env": {
   "ASR_STAGE": "s3k"
  },

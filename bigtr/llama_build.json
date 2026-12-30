@@ -1,0 +1,7 @@
+{
+ "n": 1,
+ "note": "llama.cpp の llama-server を、T4 と L4 向けに組み立てる条件（.github/workflows/bigtr-llama-build.yml）。n を 1 つ増やして push すると始まり、release の bigtr-llama-<tag>-<n> に置く。tag と commit は公式の版（配布物の llama-server --version が言う commit と同じ）。cccl は、公式の release.yml が CUDA 12.8 で使う版。",
+ "tag": "b13584",
+ "commit": "30b3543c9",
+ "cccl": "v3.4.3"
+}

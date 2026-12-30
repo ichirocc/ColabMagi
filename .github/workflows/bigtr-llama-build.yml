@@ -1,0 +1,110 @@
+name: 高精度で訳すモードの道具（llama.cpp）を、使う GPU 向けに組み立てる
+# 公式の配布物は、T4 の世代（7.5）向けの計算の部品を中間の形（PTX）でしか持たず、機械が新しくなるたびに、読み込みのときその場で作り直す
+# （Kaggle の T4 で、読み込みに 89 秒）。同じ版の公式の原稿から、T4 と L4 向けの部品を先に作り、release に置く。原稿には手を加えない。
+# 組み立て方は公式の release と同じ（ggml-org/llama.cpp の release.yml の ubuntu-cuda）。違うのは、部品を作る GPU の世代と、llama-server だけにすること。
+# GPU は使わない。動かし方: bigtr/llama_build.json の n を 1 つ増やして push する。
+on:
+  push:
+    paths: ['bigtr/llama_build.json']
+permissions:
+  contents: read
+concurrency:
+  group: bigtr-llama-build
+  cancel-in-progress: false
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {gpu: t4, arch: 75}
+          - {gpu: l4, arch: 89}
+    name: ${{ matrix.gpu }}
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:12.8.2-devel-ubuntu22.04
+    timeout-minutes: 170
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: conf
+      - name: 組み立ての道具を入れる
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends git build-essential python3-pip binutils > /dev/null
+          pip install -q "cmake>=3.28,<4" ninja
+          cmake --version | head -1; gcc --version | head -1; nvcc --version | tail -2; nproc; df -h . | tail -1
+      - name: 公式の原稿を、版を決めて取る
+        run: |
+          python3 -I - <<'EOF' >> "$GITHUB_ENV"
+          import json
+          d = json.load(open('conf/bigtr/llama_build.json', encoding='utf-8'))
+          print('TAG=' + d['tag']); print('COMMIT=' + d['commit']); print('CCCL=' + d['cccl'])
+          EOF
+          source "$GITHUB_ENV"
+          git clone -q --depth 1 --branch "$TAG" https://github.com/ggml-org/llama.cpp src
+          got=$(git -C src rev-parse HEAD); echo "$TAG = $got"
+          case "$got" in "$COMMIT"*) ;; *) echo "決めた版と違います"; exit 1;; esac
+      - name: 組み立てる
+        run: |
+          cmake -S src -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DGGML_BACKEND_DL=ON -DGGML_NATIVE=OFF -DGGML_CPU_ALL_VARIANTS=ON \
+            -DGGML_CUDA=ON -DGGML_CUDA_NCCL=OFF -DGGML_CUDA_CCCL_VERSION=$CCCL \
+            -DCMAKE_CUDA_ARCHITECTURES=${{ matrix.arch }}-real \
+            -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_OPENSSL=OFF > conf.log 2>&1 || { tail -60 conf.log; exit 1; }
+          grep -i "cuda\|CPU backend\|Generating" conf.log || true
+          time cmake --build build -j "$(nproc)" --target llama-server > build.log 2>&1 || { grep -n -i -A5 "error" build.log | tail -80; tail -40 build.log; exit 1; }
+          tail -3 build.log; ls -la build/bin
+      - name: 詰めて、中身を確かめる
+        run: |
+          name="llama-$TAG-magi-cuda12.8-${{ matrix.gpu }}-x64"
+          mkdir -p "$name" out
+          cp -a build/bin/llama-server build/bin/*.so* "$name"/
+          cp src/LICENSE "$name"/
+          find "$name" -type f \( -name '*.so*' -o -name llama-server \) -exec strip --strip-unneeded {} +
+          "$name"/llama-server --version 2>&1 | tail -2
+          echo "要る部品:"; readelf -d "$name"/libggml-cuda.so | grep NEEDED
+          echo "要る glibc:"; for f in "$name"/llama-server "$name"/*.so; do objdump -T "$f" | grep -o 'GLIBC_[0-9.]*'; done | sort -uV | tail -1
+          echo "部品の世代:"; cuobjdump --list-elf "$name"/libggml-cuda.so | grep -o 'sm_[0-9a-z]*' | sort | uniq -c
+          echo "中間の形（PTX）の数:"; cuobjdump --list-ptx "$name"/libggml-cuda.so 2>/dev/null | grep -c ptx || true
+          test "$(cuobjdump --list-elf "$name"/libggml-cuda.so | grep -o 'sm_[0-9a-z]*' | sort -u | tr '\n' ' ')" = "sm_${{ matrix.arch }} "
+          python3 -I - "$name" <<'EOF'
+          import json, os, subprocess, sys
+          sh = lambda c: subprocess.run(c, shell=True, capture_output=True, text=True).stdout.strip()
+          json.dump({'from': 'https://github.com/ggml-org/llama.cpp', 'tag': os.environ['TAG'], 'commit': sh('git -C src rev-parse HEAD'), 'changed': 'nothing',
+                     'arch': '${{ matrix.arch }}-real', 'cuda': sh("nvcc --version | grep release"), 'gcc': sh('gcc --version | head -1'),
+                     'cmake': sh('cmake --version | head -1'), 'cccl': os.environ['CCCL'],
+                     'needs': 'libcudart.so.12, libcublas.so.12, libcublasLt.so.12 (not included)', 'run': os.environ.get('GITHUB_RUN_ID')},
+                    open(os.path.join(sys.argv[1], 'BUILDINFO.json'), 'w'), indent=1)
+          EOF
+          tar -czf "out/$name.tar.gz" "$name"
+          ls -la out; sha256sum out/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: llama-${{ matrix.gpu }}
+          path: out/*
+          retention-days: 7
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: release に置く（同じ名前があれば、上書きせずに止まる）
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG=$(python3 -I -c "import json; print(json.load(open('bigtr/llama_build.json', encoding='utf-8'))['tag'])")
+          N=$(python3 -I -c "import json; print(json.load(open('bigtr/llama_build.json', encoding='utf-8'))['n'])")
+          cd out && sha256sum * | tee SHA256SUMS
+          gh release create "bigtr-llama-$TAG-$N" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --title "llama.cpp $TAG（llama-server、T4 用と L4 用）" \
+            --notes "ggml-org/llama.cpp $TAG（MIT）の公式の原稿を、そのまま組み立てたもの。計算の部品は、T4（7.5）用と L4（8.9）用に分けてある。CUDA 12 の実行の部品（libcudart, libcublas, libcublasLt）は入っていない。高精度で訳すモードが使う。" ./*

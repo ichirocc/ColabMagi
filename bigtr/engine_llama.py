@@ -362,13 +362,31 @@ class LlamaEngine(engine_vllm.VllmEngine):
             return d
 
     def download(self, model, progress) -> None:
+        """道具とモデルを並べてそろえる（別々の置き場から来るので、待ち合わせるのは最後だけ）。進みは、長い方のモデルで知らせる。"""
         os.makedirs(self.work, exist_ok=True)
-        if not (self.bin_dir and os.path.exists(os.path.join(self.bin_dir, 'llama-server'))):
-            progress('install', 0)
-            self.bin = self._get_bin(os.path.join(self.work, 'llama_bin'), 'cpu' if self.is_cpu() else 'cuda', progress=progress)
-            if not self.bin.get('ok'):
-                raise RuntimeError('llama bin: %s' % self.bin.get('why'))
-            self._use_bin()
+        if self.bin_dir and os.path.exists(os.path.join(self.bin_dir, 'llama-server')):
+            return self._model(model, progress)
+        pct = [0]
+
+        def tool():
+            try:
+                self.bin = self._get_bin(os.path.join(self.work, 'llama_bin'), 'cpu' if self.is_cpu() else 'cuda', progress=lambda step, p: pct.__setitem__(0, p))
+            except Exception as e:
+                self.bin = {'ok': False, 'why': type(e).__name__}
+        t = threading.Thread(target=tool, daemon=True)
+        progress('install', 0)
+        t.start()
+        try:
+            self._model(model, progress)
+        finally:                                    # モデルで失敗しても、道具の片付けを待つ（やり直しと同じ置き場を、同時に触らない）
+            while t.is_alive():
+                progress('install', pct[0])
+                t.join(1)
+        if not self.bin.get('ok'):
+            raise RuntimeError('llama bin: %s' % self.bin.get('why'))
+        self._use_bin()
+
+    def _model(self, model, progress) -> None:
         if model in self.path:
             return
         kept = engine_vllm.stored(model)            # 先にしまってあれば（CPU の段で落とした物）、落とさずにそれを使う
@@ -398,6 +416,10 @@ class LlamaEngine(engine_vllm.VllmEngine):
         finally:
             stop[0] = True
             w.join()
+
+    def load_guess(self) -> int:
+        """読み込みの目安の長さ（秒）。T4 で公式の配布物を使うときだけ、計算の部品をその場で作り直すので長い（2026-12-30 の実測: 94 秒。組み立てた道具は 6 秒）。"""
+        return 20 if self.fit or self.is_cpu() or '7.5' not in gpu_caps() else 100
 
     def _use_bin(self) -> None:
         self.bin_dir, self.libs = self.bin['bin'], list(self.bin.get('libs') or [])

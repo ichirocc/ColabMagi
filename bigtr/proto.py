@@ -21,7 +21,6 @@ LANGS = ('ja', 'ne', 'vi')
 ID_OK = re.compile(r'[A-Za-z0-9._-]{1,64}\Z')
 DONE_KEEP = 600               # 同じ id の返りを持つ秒数（送り直し用）
 REQ_KEEP = 60                 # 同じ req の返りを持つ秒数（通信の送り直し用）。長く持つと、開き直したアプリの別の合図に前の答えを返してしまう
-LOAD_NOMINAL_S = 240          # 読み込む段の目安の長さ（engine_vllm.py の進みの目安と同じ）。実測が取れたら直す
 FRESH = ('stop', 'status', 'ping', 'pending', 'help', 'models', 'stats', 'clients')   # 何度でもその場で実行する合図（控えの答えを返さない）
 
 
@@ -259,15 +258,13 @@ class Hub:
         j['progress'] = pct
 
     def eta_s(self, now):
-        """準備の残りの目安（秒）。落とす段は実際の速さから、読み込む段は目安の長さ（LOAD_NOMINAL_S）から。分からなければ None。"""
+        """準備の残りの目安（秒）。落とす段は実際の速さから、読み込む段は訳す係が数える進み（係の目安の長さ load_guess に対する割合）から。分からなければ None。"""
         j = self.job
         if not j or 'step_at' not in j:
             return None
         t, p, p0 = now - j['step_at'], j.get('progress', 0), j.get('p0', 0)
-        if j['step'] == 'download' and t >= 5 and p - p0 >= 2:
+        if p - p0 >= 2 and (j['step'] == 'download' and t >= 5 or j['step'] == 'load' and p < 99):   # 読み込みの 99 = 目安を過ぎた
             return int(t * (100 - p) / (p - p0))
-        if j['step'] == 'load' and t < LOAD_NOMINAL_S:
-            return int(LOAD_NOMINAL_S - t)
         return None
 
     def advance_job(self, ok=True, error=None, why=None):

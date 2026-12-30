@@ -1,8 +1,16 @@
 {
- "note": "llama.cpp の道具（llama-server）の入手先。公式の release の配布物だけを使う（第三者が作った物は使わない）。落とした物は SHA-256 を確かめ、合わなければ使わない。版を替えるときは tag と各ファイルの bytes・sha256 を一緒に替える（GitHub の release の digest の値。2026-12-30 に読んだ）。cuda = GPU の機械（CUDA 12.8 の作り。ドライバー 525 以上で動く。実行に要る CUDA の部品は cudart の方に入っている）、cpu = GPU を使わない確かめ用。",
+ "note": "llama.cpp の道具（llama-server）の入手先。落とした物は SHA-256 を確かめ、合わなければ使わない（第三者が作った物は使わない）。版を替えるときは tag と各ファイルの bytes・sha256 を一緒に替える（GitHub の release の digest の値。2026-12-30 に読んだ）。fit = GPU の世代 → 先に試す包み。cuda_75（T4 用）は、公式の原稿をそのまま GitHub で組み立てた物（.github/workflows/bigtr-llama-build.yml、run 52709786366）で、Colab の T4 で確かめた（2026-12-30: 読み込みから試し訳までが、公式の配布物の 176 秒に対して 6 秒。訳は同じ）。L4 用も同じ release にあるが、まだ GPU で確かめていないので使わない。cuda = 組み立てた道具が要る CUDA の版（機械にある部品はこれ以上の版だけ使い、無ければ cudart = 公式の包みから足す）。sets の cuda = 公式の配布物（GPU の機械。ドライバー 525 以上で動く）、cpu = GPU を使わない確かめ用。",
  "tag": "b13584",
  "base": "https://github.com/ggml-org/llama.cpp/releases/download",
+ "cuda": [12, 8],
+ "fit": {"7.5": "cuda_75"},
  "sets": {
+  "cuda_75": [
+   {"file": "llama-b13584-magi-cuda12.8-t4-x64.tar.gz", "url": "https://github.com/ichirocc/ColabMagi/releases/download/bigtr-llama-b13584-1/llama-b13584-magi-cuda12.8-t4-x64.tar.gz", "bytes": 42876162, "sha256": "c3992aa17bf0dadfb3e4c282cfe6c1da2d941a542865b7835b1c6c87b738770c"}
+  ],
+  "cudart": [
+   {"file": "cudart-llama-b13584-bin-ubuntu-cuda-12.8-x64.tar.gz", "bytes": 594379646, "sha256": "a2bad68ae0f580dc3d1889f295d3dad8504a00e4a83c9084d7cd5b4e13fd33ed"}
+  ],
   "cuda": [
    {"file": "llama-b13584-bin-ubuntu-cuda-12.8-x64.tar.gz", "bytes": 253981945, "sha256": "3e879f2d7807da9e56d68bbb511cb90b1a6be99b9f3b6dd12c73b088267f38ed"},
    {"file": "cudart-llama-b13584-bin-ubuntu-cuda-12.8-x64.tar.gz", "bytes": 594379646, "sha256": "a2bad68ae0f580dc3d1889f295d3dad8504a00e4a83c9084d7cd5b4e13fd33ed"}

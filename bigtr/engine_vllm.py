@@ -360,6 +360,10 @@ class VllmEngine:
                 break
         return len(pids)
 
+    def load_guess(self) -> int:
+        """読み込みの目安の長さ（秒）。準備の進みと、残りの時間の目安に使う。"""
+        return 240
+
     def load(self, model: str, progress, wait_s=900, alive=None) -> None:
         if self.model == model and self.proc is not None and self.proc.poll() is None:
             return
@@ -374,7 +378,7 @@ class VllmEngine:
         self.load_at = time.time()
         self.proc = self._start(model, self.path[model])
         alive = alive or self._alive
-        t0 = time.time()
+        t0, guess = time.time(), self.load_guess()
         while not alive():
             code = self.proc.poll()
             if code is not None:                    # 起動に失敗。記憶が足りないかどうかは記録の言葉で見分ける
@@ -383,7 +387,7 @@ class VllmEngine:
             if time.time() - t0 > wait_s:
                 self.unload()
                 raise RuntimeError('vllm load timeout')
-            progress('load', min(99, int(100 * (time.time() - t0) / 240)))
+            progress('load', min(99, int(100 * (time.time() - t0) / guess)))
             time.sleep(1)
         if self.proc.poll() is not None:            # 答えたのは別のプログラム（起こしたサーバーは、受け口の番号を取れずに終わった）
             self.proc = None

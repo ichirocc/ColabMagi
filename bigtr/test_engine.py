@@ -308,4 +308,11 @@ for m_ in ('p', 't'):
     assert e.translate_batch([('ja', 'vi', 'はい', {'history': H, 'options': {'rules': ['no_add']}}), ('ja', 'vi', 'ながい', {})]) == ['ok', None]
     assert all('Earlier lines' not in str(b_) and RULES['no_add'] not in str(b_) and p_ != '/tokenize' for p_, b_ in seen)
 
-print('engine: 14 場面 OK')
+# 場面の説明は、元の言語ごとに決められる。要求にあれば、そちらが先（空の文字で外せる）
+e = VllmEngine({'p': {'prompt': 'plamo', 'context': {'ja': 'ここは台所です。'}}}, work=tempfile.mkdtemp(), post=plain)
+e.model = 'p'; del seen[:]
+e.translate_batch([('ja', 'vi', 'はい', {}), ('vi', 'ja', 'vâng', {}), ('ja', 'vi', 'いいえ', {'options': {'context': ''}})])
+got = {k: 'ここは台所です。' in b_['prompt'] for p_, b_ in seen for k in ('はい', 'vâng', 'いいえ') if k in b_['prompt']}
+assert got == {'はい': True, 'vâng': False, 'いいえ': False}, got
+
+print('engine: 15 場面 OK')

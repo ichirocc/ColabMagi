@@ -2,7 +2,7 @@
 python3 bigtr/test_llama.py
 見る物: 道具の入手（決めた中身と違う物は使わない）、起動の言葉、しまったモデルの写し、起動のやり直し（知らない言葉、記憶不足）、
 指示文と残りの長さ、係の選び分け（Router）、Kaggle のまとめ訳と「つなぐ段」「しまう段」が llama.cpp の道へ分かれること。"""
-import glob, hashlib, http.server, io, json, os, sys, tarfile, tempfile, threading, time
+import hashlib, http.server, io, json, os, sys, tarfile, tempfile, threading, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 TMP = tempfile.mkdtemp()
@@ -170,10 +170,10 @@ res = engine_llama._get(url + '.none', TMP + '/got3.bin', sha_a, tries=1)
 ok(res[0] is False and res[2].startswith('fetch') and not os.path.exists(TMP + '/got3.bin'), res)
 p = engine_llama.pin()                                                                    # 置いてある決まり: 版と、どの包みにも SHA-256
 ok(p['tag'] and all(len(f['sha256']) == 64 and p['tag'] in f['file'] for k in ('cuda', 'cpu') for f in p['sets'][k]) and len(p['sets']['cuda']) == 2)
-for q in [p] + [engine_llama.pin(x) for x in glob.glob(os.path.join(engine_llama.HERE, 'llama_bin_own.json'))]:   # 組み立てた道具（まだ試しの間は別のファイル）
-    ok(all(len(f['sha256']) == 64 and f['bytes'] > 0 and q['tag'] in f['file'] and f['url'].endswith('/' + f['file']) for k in (q.get('fit') or {}).values() for f in q['sets'][k]))
-    ok(q['sets']['cuda'] == p['sets']['cuda'] and all(engine_llama.plans('cuda', q, [c], lambda least: d)[0][1] == q['sets'][n] + ([] if d else q['sets']['cudart'])
-                                                      for c, n in (q.get('fit') or {}).items() for d in (['/x'], None)))
+ok(all(len(f['sha256']) == 64 and f['bytes'] > 0 and p['tag'] in f['file'] and f['url'].endswith('/' + f['file']) for k in p['fit'].values() for f in p['sets'][k]))   # 組み立てた道具
+ok(p['fit'].get('7.5') == 'cuda_75' and all(engine_llama.plans('cuda', p, [c], lambda least: d)[0][1] == p['sets'][n] + ([] if d else p['sets']['cudart'])
+                                            for c, n in p['fit'].items() for d in (['/x'], None)))
+ok([x[0] for x in engine_llama.plans('cuda', p, ['8.9'], lambda least: ['/x'])] == ['cuda'])       # L4 は、確かめるまで公式の配布物
 
 # ---- 2. 起動の言葉 ----
 d = tempfile.mkdtemp(); open(d + '/a.gguf', 'w').close(); open(d + '/z.gguf', 'w').close()
@@ -370,12 +370,50 @@ e6 = engine_llama.LlamaEngine(specs, work=TMP + '/w6', cpu=True, offline=True,
 e6.download('m', lambda *a: None)
 ok(e6.bin_dir.startswith(TMP + '/w6/llama_bin') and e6.placed == {'how': 'direct'} and e6.path['m'] == store)   # local を言わなければ、しまった場所のまま使う
 
-# しまっていないモデル（Colab）: 道具のあとに、決めたファイル 1 本を落とす
+# しまっていないモデル（Colab）: 決めたファイル 1 本を落とす
 got = []
 e7 = engine_llama.LlamaEngine(specs, work=TMP + '/w7', bin_dir=r['bin'], cpu=True, fetch=lambda model, progress: got.append(model) or d)
 del os.environ['MAGI_STORE']
 e7.download('m', lambda *a: None)
 ok(got == ['m'] and e7.path['m'] == d)
+# 道具とモデルは並べて落とす。どちらが遅くても、そろうまで待つ
+both, mine = threading.Barrier(2, timeout=10), len(calls)
+
+
+def side_by_side(work, tool_s, model_s, bad=None, tool=None):
+    def get_bin(dst, kind, progress=None):
+        both.wait(); time.sleep(tool_s); progress('install', 50); done.append('tool')
+        return tool() if tool else engine_llama.fetch_bin(dst, kind, PINNED, get=fake_get)
+
+    def fetch(model, progress):
+        both.wait(); time.sleep(model_s); done.append('model')
+        if bad:
+            raise bad
+        return d
+    return engine_llama.LlamaEngine(specs, work=TMP + work, cpu=True, get_bin=get_bin, fetch=fetch)
+
+
+for tool_s, model_s in ((0, 0.4), (0.4, 0)):
+    done, said = [], []
+    eb = side_by_side('/wb%d' % (tool_s > 0), tool_s, model_s)
+    eb.download('m', lambda step, pct: said.append(step))
+    ok(sorted(done) == ['model', 'tool'] and eb.path['m'] == d and os.path.exists(eb.bin_dir + '/llama-server') and said[0] == 'install' and 'download' in said, (done, said))
+done = []
+try:
+    side_by_side('/wb2', 0.3, 0, bad=OSError('x')).download('m', lambda *a: None); raise SystemExit('NG')
+except OSError:
+    ok(done == ['model', 'tool'])                                                         # モデルで失敗しても、道具の片付けを待ってから知らせる
+try:
+    side_by_side('/wb3', 0, 0, tool=lambda: 1 / 0).download('m', lambda *a: None); raise SystemExit('NG')
+except RuntimeError as x:
+    ok(str(x) == 'llama bin: ZeroDivisionError')
+# 読み込みの目安の長さ: T4 で公式の配布物を使うときだけ長い
+real_caps = engine_llama.gpu_caps
+engine_llama.gpu_caps = lambda: ['7.5']
+eb.cpu, eb.fit = False, None; slow = eb.load_guess(); eb.fit = 'cuda_75'; quick = eb.load_guess(); eb.fit = None
+engine_llama.gpu_caps = lambda: ['8.9']
+ok(slow > 60 > quick == eb.load_guess(), (slow, quick)); engine_llama.gpu_caps = real_caps
+del calls[mine:]
 
 # ---- 4. 係の選び分け ----
 class Fake:

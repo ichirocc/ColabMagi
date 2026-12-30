@@ -136,10 +136,13 @@ def GPU_の大きさと準備の残りの目安():
     r = h.handle('/health', {'v': 1}, 130)
     assert r['step'] == 'download' and r['progress'] == 25 and r['eta_s'] == 90, r  # 30 秒で 25% → 残り 75% は 90 秒
     h.advance_job()
-    h.note_progress('load', 5, 140)
+    h.note_progress('load', 0, 140)
+    assert 'eta_s' not in h.handle('/health', {'v': 1}, 140)
+    h.note_progress('load', 25, 200)
     r = h.handle('/health', {'v': 1}, 200)
-    assert r['step'] == 'load' and r['eta_s'] == 180, r                            # 目安 240 秒のうち 60 秒たった
-    assert 'eta_s' not in h.handle('/health', {'v': 1}, 140 + 241)                 # 目安を過ぎたら、分からないので省く
+    assert r['step'] == 'load' and r['eta_s'] == 180, r                            # 訳す係の目安 240 秒のうち 60 秒たった
+    h.note_progress('load', 99, 381)
+    assert 'eta_s' not in h.handle('/health', {'v': 1}, 381)                       # 目安を過ぎたら、分からないので省く
     h.advance_job()
     r = h.handle('/health', {'v': 1}, 400)
     assert r['ready'] and 'eta_s' not in r and 'step' not in r and 'job' not in r

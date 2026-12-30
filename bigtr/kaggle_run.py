@@ -330,7 +330,7 @@ def cpubatch(api, user, ref, name, n=24, max_min=40):
         r['engine']['llama'] = {k: v for k, v in (eg.get('llama') or {}).items() if k in ('tag', 'kind', 'how', 'seconds', 'mb', 'why')}
         la = tm.get('llama') or {}                           # 公開の記録には数と決まった言葉だけ（起動の記録の行は、暗号化した結果の times.json にある）
         r['batch'] = dict({k: tm.get(k) for k in ('bad', 'left', 'seconds', 'phase', 'error', 'times') if k in tm}, why_n=len(tm.get('why') or []),
-                          llama={'cpu': la.get('cpu'), 'slots': la.get('slots'), 'ctx': la.get('ctx'), 'lean': la.get('lean'),
+                          llama={'cpu': la.get('cpu'), 'slots': la.get('slots'), 'ctx': la.get('ctx'), 'lean': la.get('lean'), 'gpu_mb': la.get('gpu_mb'),
                                  'placed': {k: v for k, v in (la.get('placed') or {}).items() if k in ('how', 'gb', 'seconds', 'mb_s')},
                                  'bin': {k: v for k, v in (la.get('bin') or {}).items() if k in ('tag', 'kind', 'how', 'seconds')}})
         r['free'] = {k: d0.get(k) for k in ('tmp_free_gb', 'work_free_gb', 'ram_gb', 'cores') if k in d0}

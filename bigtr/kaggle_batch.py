@@ -257,6 +257,7 @@ def main(src, dst, engine=None, vram=None, wait_s=None, batch=BATCH):
     st['warm'] = dict(getattr(engine, 'warm', None) or {})         # 保管場所から重みを読んだ大きさと秒数
     if llama:                                                      # llama.cpp の係のようす（道具の版、モデルの置き方、口の数。会話の文は入らない）
         st['llama'] = {'cpu': bool(engine.cpu), 'slots': engine.slots, 'ctx': engine.ctx, 'lean': engine.lean, 'placed': engine.placed,
+                       'gpu_mb': getattr(engine, 'gpu_mb', None),
                        'bin': {k: v for k, v in (engine.bin or read_bin()).items() if k in ('tag', 'kind', 'how', 'why', 'seconds')}}
     st['why'] = list(mid.hub.error_why or [])[:6]                  # 準備が失敗した手がかり（例外の名前と、起動の記録の ASCII の行だけ）
     st['libs_used'] = libs_used()                                  # 実際に読み込まれた大きな部品（次から、先に読む物を絞る材料）

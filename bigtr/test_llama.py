@@ -195,6 +195,22 @@ try:
 except MemoryError:
     ok(not e3.lean)
 del os.environ['FAKE_OOM']
+# GPU で動かすはずなのに、GPU の記憶が使われていない（GPU 用の部品を読めず、黙って CPU で動いた）: 使わずに知らせる
+big_store = TMP + '/bigstore'; os.makedirs(big_store); open(big_store + '/z.gguf', 'wb').write(b'G' * 4000000)
+real_used = engine_llama.gpu_used_mb
+ea = engine_llama.LlamaEngine(specs, work=TMP + '/wa', bin_dir=r['bin'], cpu=False, offline=True, port=8776); os.makedirs(ea.work)
+ea.path['m'] = big_store
+engine_llama.gpu_used_mb = lambda: 1
+try:
+    ea.load('m', lambda *a: None, wait_s=20); raise SystemExit('NG')
+except RuntimeError as x:
+    ok(str(x) == 'no gpu offload' and ea.proc is None and ea.model is None)
+engine_llama.gpu_used_mb = lambda: 5000
+ea.load('m', lambda *a: None, wait_s=20)
+ok(ea.gpu_mb == 5000 and ea.diag()['gpu_mb'] == 5000 and ea._alive()); ea.unload()
+engine_llama.gpu_used_mb = lambda: None                                                    # 読めないときは、止めない
+ea.load('m', lambda *a: None, wait_s=20); ok(ea._alive() and 'gpu_mb' not in ea.diag()); ea.unload()
+engine_llama.gpu_used_mb = real_used
 e4 = engine_llama.LlamaEngine(specs, work=TMP + '/w4', bin_dir=r['bin'], cpu=True, offline=True, port=8768); os.makedirs(e4.work)
 e4.path['m'] = tempfile.mkdtemp(); open(e4.path['m'] + '/q.gguf', 'w').close(); os.remove(e4.path['m'] + '/q.gguf')
 try:

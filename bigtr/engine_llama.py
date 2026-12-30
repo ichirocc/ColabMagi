@@ -36,6 +36,15 @@ def has_gpu(run=subprocess.run) -> bool:
         return False
 
 
+def gpu_used_mb(run=subprocess.run):
+    """GPU の記憶の、いま使われている量の合計（MB）。読めなければ None。"""
+    try:
+        r = run(['nvidia-smi', '--query-gpu=memory.used', '--format=csv,noheader,nounits'], capture_output=True, text=True, timeout=10)
+        return sum(int(x) for x in r.stdout.split()) if r.returncode == 0 and r.stdout.split() else None
+    except Exception:
+        return None
+
+
 def marker_path() -> str:
     return os.path.join(os.environ.get('MAGI_TMP') or '/tmp', 'magi_llama.json')
 
@@ -364,15 +373,31 @@ class LlamaEngine(engine_vllm.VllmEngine):
 
     def load(self, model, progress, wait_s=900, alive=None) -> None:
         try:
-            return super().load(model, progress, wait_s, alive)
+            super().load(model, progress, wait_s, alive)
         except MemoryError:
             raise
         except RuntimeError:
             if self.lean or not any(w in self._log_part().lower() for w in ARG_WORDS):
                 raise
-        self.lean = True                            # 起動の言葉を知らないと言われた（版の違い）: 無くても動く物を外して、1 回だけやり直す
-        self.retried = (self.diag().get('why') or [])[-3:]   # やり直しの前に、断られた行を控える（次の起動で、記録の目印が先へ進む）
-        return super().load(model, progress, wait_s, alive)
+            self.lean = True                        # 起動の言葉を知らないと言われた（版の違い）: 無くても動く物を外して、1 回だけやり直す
+            self.retried = (self.diag().get('why') or [])[-3:]   # やり直しの前に、断られた行を控える（次の起動で、記録の目印が先へ進む）
+            super().load(model, progress, wait_s, alive)
+        self._on_gpu(model)
+
+    def _on_gpu(self, model) -> None:
+        """GPU で動かすはずのとき、モデルが本当に GPU に載ったかを、使われている記憶の量で確かめる。
+        GPU 用の部品を読めないと、llama.cpp は黙って CPU で動く（訳は出るが、桁違いに遅い）。その形では使わない。"""
+        self.gpu_mb = None
+        if self.is_cpu():
+            return
+        try:
+            need = os.path.getsize(self.gguf(model, self.path[model])) / 1e6 * 0.5
+        except (OSError, RuntimeError, KeyError):
+            return
+        self.gpu_mb = gpu_used_mb()
+        if self.gpu_mb is not None and self.gpu_mb < need:
+            self.unload()
+            raise RuntimeError('no gpu offload')
 
     def diag(self, n=1500) -> dict:
         out = super().diag(n)
@@ -383,6 +408,8 @@ class LlamaEngine(engine_vllm.VllmEngine):
             out['llama'] = {k: self.bin.get(k) for k in ('tag', 'kind', 'how', 'why', 'seconds') if k in self.bin}
         if getattr(self, 'retried', None):
             out['retried'] = self.retried
+        if getattr(self, 'gpu_mb', None) is not None:
+            out['gpu_mb'] = self.gpu_mb             # 読み込んだ直後に、GPU で使われていた記憶（MB）
         return out
 
     # ---- 訳す ----

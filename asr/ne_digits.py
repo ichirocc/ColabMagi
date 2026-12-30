@@ -1,6 +1,7 @@
 """数字を 1 桁ずつ読む所（電話番号など）で、桁を落とすのは元のモデルからか、こちらの学習からかを比べる。学習はしない。
 
   python -m asr.ne_digits --src '/kaggle/input/**/train-*.parquet' --base base --out "$OUT"
+  python -m asr.ne_digits --src 'voices/train-*.parquet' --model s3k=cand --out out   # 候補を v2 と比べる（.github/workflows/asr-ne-digits.yml）
 
 IndicVoices（利用者が受け取って非公開で置いたもの）の text の列から、数の語や数字が 4 つ以上続く所を持つ声だけを選び、
 元の IndicConformer（--base = asr/export_onnx.py で書き出した、アプリと同じ形のフォルダ）と、アプリの v2 で同じ手順で聞く
@@ -90,10 +91,12 @@ def main() -> None:
     from asr.ja_compare import Parakeet
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--src', required=True)
-    ap.add_argument('--base', required=True)
+    ap.add_argument('--base', help='元のモデル（無ければ測らない）')
+    ap.add_argument('--model', action='append', default=[], help='名前=アプリと同じ形のフォルダ（候補。何度でも）')
     ap.add_argument('--out', required=True)
     a = ap.parse_args()
-    models = {'base': Parakeet(a.base), 'v2': Parakeet('v2_model', V2)}
+    models = {**({'base': Parakeet(a.base)} if a.base else {}), 'v2': Parakeet('v2_model', V2),
+              **{k: Parakeet(v) for k, v in (m.split('=', 1) for m in a.model)}}
     total, too_long, rows = {k: collections.Counter() for k in models}, 0, []
     for name, cell, text, scene in clips(a.src):
         x = decode(cell)

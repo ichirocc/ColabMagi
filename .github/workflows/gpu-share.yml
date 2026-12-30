@@ -41,18 +41,24 @@ jobs:
       - name: 枠を予約して動かす
         run: |
           python runner/gpu_ledger.py reserve --owner asr --hours "$(python -c "print($HOURS + 0.4)")" --run "$GITHUB_RUN_ID" --kernel "$K"
-          kaggle kernels push -p /tmp/share || { python runner/gpu_ledger.py release --owner asr --run "$GITHUB_RUN_ID" --used 0; exit 1; }
-          sleep 20; kaggle kernels status "$K" || true
+          # 予約した時間で Kaggle 側にも止めさせる（固まっても枠を使い続けない）。正常な回は HOURS + 0.1 時間ほどで終わる
+          T=$(python -c "print(int(($HOURS + 0.4) * 3600))")
+          P=$(kaggle kernels push -p /tmp/share -t "$T" 2>&1) || { echo "$P"; python runner/gpu_ledger.py release --owner asr --run "$GITHUB_RUN_ID" --used 0; exit 1; }
+          echo "$P"
+          # この回の番号。あとの段はこの番号の状態と出力だけを見る（読めなければ、これまでどおり最新の回を印で確かめる）
+          V=$(python runner/kaggle_version.py <<< "$P")
+          echo "KV=$K${V:+/$V}" >> "$GITHUB_ENV"
+          sleep 20; kaggle kernels status "$K${V:+/$V}" || true
       - name: 終わるのを待つ
         run: |
           # 「終わった」は Kaggle の状態の行だけで決める。同じ名前の kernel を毎回使うので、出力の印（share_stamp.txt）が
           # この実行の物になるまで待つ（前の回の「完了」や通信の誤りで、前の回の時間を台帳に書かないため）
           for i in $(seq 340); do
-            S=$(kaggle kernels status "$K" 2>&1 || true)
+            S=$(kaggle kernels status "${KV:-$K}" 2>&1 || true)
             if echo "$S" | grep -qiE 'has status .*(complete|error|cancel)'; then
               [ "$(head -1 share/RUN | cut -d' ' -f1)" = read ] && { echo "$S"; exit 0; }
               rm -rf /tmp/st; mkdir -p /tmp/st
-              kaggle kernels output "$K" -p /tmp/st -o -q --file-pattern 'share_stamp\.txt$' > /dev/null 2>&1 || true
+              kaggle kernels output "${KV:-$K}" -p /tmp/st -o -q --file-pattern 'share_stamp\.txt$' > /dev/null 2>&1 || true
               if [ "$(cat /tmp/st/share_stamp.txt 2>/dev/null)" = "$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT" ]; then echo "$S"; exit 0; fi
               # 印が合わないまま 15 分たったら見切る（台帳は次の段で確定しない）
               N=$((${N:-0} + 1)); if [ "$N" -ge 15 ]; then echo "$S"; exit 0; fi
@@ -63,7 +69,7 @@ jobs:
       - name: 記録を読む・台帳を確定する
         if: always()
         run: |
-          mkdir -p out && kaggle kernels output "$K" -p out -o -q --file-pattern '(\.log|\.json|\.txt|\.onnx)$' > /dev/null 2>&1 || true
+          mkdir -p out && kaggle kernels output "${KV:-$K}" -p out -o -q --file-pattern '(\.log|\.json|\.txt|\.onnx)$' > /dev/null 2>&1 || true
           # 公開リポジトリなので、ログには終了コードと時間（share.json）だけを出す。記録と出力は案ごとに暗号化して渡す
           cat out/share.json 2>/dev/null || echo 'share.json がまだありません'
           MINE=0; [ "$(cat out/share_stamp.txt 2>/dev/null)" = "$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT" ] && MINE=1

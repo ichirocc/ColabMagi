@@ -81,24 +81,28 @@ jobs:
         run: |
           python cpu/kernel.py build "$NAME" "$RUNNER_TEMP/k" "$RUNNER_TEMP/in"
           # Kaggle が同時に動かせる CPU のノートブックは 5 本まで。満杯なら 3 分おきに 5 時間まで待つ
+          T=$(python cpu/kernel.py limit "$NAME")
           for i in $(seq 100); do
-            P=$(kaggle kernels push -p "$RUNNER_TEMP/k" 2>&1 || true); echo "$P"
+            P=$(kaggle kernels push -p "$RUNNER_TEMP/k" -t "$T" 2>&1 || true); echo "$P"
             if echo "$P" | grep -q 'successfully pushed'; then break; fi
             if echo "$P" | grep -qE 'Maximum batch CPU session|429|Too Many Requests'; then sleep 180; else exit 1; fi
           done
           echo "$P" | grep -q 'successfully pushed'
           rm -rf "$RUNNER_TEMP/k" "$RUNNER_TEMP/in"
-          sleep 20; kaggle kernels status "$KAGGLE_USERNAME/magi-cpu-$NAME"
+          # あとの段は、この回の番号の状態と出力だけを見る（読めなければ、これまでどおり最新の回を印で確かめる）
+          V=$(python runner/kaggle_version.py <<< "$P")
+          K="$KAGGLE_USERNAME/magi-cpu-$NAME${V:+/$V}"; echo "KV=$K" >> "$GITHUB_ENV"
+          sleep 20; kaggle kernels status "$K"
       - name: 終わるのを待つ
         run: |
           # 「終わった」は Kaggle の状態の行だけで決める（通信の誤りの文に error とあっても終わりにしない）。
           # run のときは、出力の印がこの実行の物になるまで待つ（push の直後は前の回の「完了」が見えることがある）
           for i in $(seq 325); do
-            S=$(kaggle kernels status "$KAGGLE_USERNAME/magi-cpu-$NAME" 2>&1 || true)
+            S=$(kaggle kernels status "${KV:-$KAGGLE_USERNAME/magi-cpu-$NAME}" 2>&1 || true)
             if echo "$S" | grep -qiE 'has status .*(complete|error|cancel)'; then
               [ "${{ steps.a.outputs.action }}" != run ] && { echo "$S"; exit 0; }
               rm -rf /tmp/o; mkdir -p /tmp/o
-              kaggle kernels output "$KAGGLE_USERNAME/magi-cpu-$NAME" -p /tmp/o > /dev/null 2>&1 || true
+              kaggle kernels output "${KV:-$KAGGLE_USERNAME/magi-cpu-$NAME}" -p /tmp/o > /dev/null 2>&1 || true
               G=$(python -c "import json; print(json.load(open('/tmp/o/status.json')).get('stamp', ''))" 2>/dev/null || true)
               if [ "$G" = "$CPU_STAMP" ]; then echo "$S"; exit 0; fi
               # 印が合わないまま 10 分たったら見切る（途中で落ちて出力が無い、など。次の段で止まる）
@@ -112,7 +116,7 @@ jobs:
           mkdir -p /tmp/up
           for i in 1 2 3; do
             rm -rf /tmp/o; mkdir -p /tmp/o
-            kaggle kernels output "$KAGGLE_USERNAME/magi-cpu-$NAME" -p /tmp/o > /dev/null 2>&1 || true
+            kaggle kernels output "${KV:-$KAGGLE_USERNAME/magi-cpu-$NAME}" -p /tmp/o > /dev/null 2>&1 || true
             [ -f /tmp/o/status.json ] && [ -f /tmp/o/out.bin ] && break
             sleep 30
           done

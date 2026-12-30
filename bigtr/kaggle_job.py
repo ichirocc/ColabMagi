@@ -256,6 +256,19 @@ def hint_lines(path=os.path.join(HERE, 'hint_lines.tsv')):
     return out
 
 
+def lang_lines(path=os.path.join(HERE, 'lang_lines.tsv')):
+    """短いふだんの文。元の言語を書かないと、ネパール語をヒンディー語として読んでいた文を含む。手がかりは、アプリが送るときと同じに添える。"""
+    out = []
+    for row in open(path, encoding='utf-8'):
+        if row.startswith('#'):
+            continue
+        i, src, tgt, text, words = row.rstrip('\n').split('\t')
+        body = {'id': i, 'src': src, 'tgt': tgt, 'text': text}
+        if words:
+            body['glossary'] = [w.split('=', 1) for w in words.split(';')]
+        out.append(json.dumps({'path': '/translate', 'body': body}, ensure_ascii=False))
+    return out
+
 if __name__ == '__main__':
     import sys
     if sys.argv[1:] == ['fixtures']:

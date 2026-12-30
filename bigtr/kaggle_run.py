@@ -16,7 +16,8 @@ steps（どれも GPU を動かさない。訳すのは作り物の例文だけ�
   gpu-<id> … GPU を使う確かめ（本人の合図があった回だけ = steps に書いた回だけ。conf の gpu_ok に同じ id が要る）:
              本番と同じ本文で作り物の例文を訳し、同じ機械でもう 1 度立ち上げて、作り置きが残っているときの差も測る
              置く名前は確かめ専用の magi-bigtr-probe（利用者がアプリから使う magi-bigtr-batch とぶつからないように）
-             conf の gpu_set: "hint" = ふつうの確かめ（思わぬ入力も）と言葉の手がかりの前後、"opt" = 場面の説明・前の文・丁寧さの前後、"ab" = 指示の決まりの前後
+             conf の gpu_set: "hint" = ふつうの確かめ（思わぬ入力も）と言葉の手がかりの前後、"opt" = 場面の説明・前の文・丁寧さの前後、"ab" = 指示の決まりの前後、
+             "lang" = ふつうの確かめと、短いふだんの文（元の言語の取り違えが出やすい文）
   dry-model-<id> … しまったモデルを GPU なしで確かめる（見つかるか、読む速さ、言葉の区切り、設定の受け付け。kaggle_look.py）
   cpubatch-<id> … llama.cpp で動かすモデルを、GPU なしの機械で本当に訳させる（本番の本文のまま。作り物の例文だけ。CPU なので遅い）。
                   道具の入手、モデルの写し、起動、指示文、訳の中身を、GPU の時間を使わずに確かめる。conf の cpu_n = 文の数、cpu_max_min = 上限の分
@@ -444,6 +445,8 @@ def gpu(api, user, ref, name, n=100, max_min=8, again=True, edges=None, min_left
         lines = kaggle_job.option_lines(name)
     elif kind == 'hint':                                 # ふつうの確かめ（思わぬ入力も）と、言葉の手がかりの前後を比べる用件
         lines = kaggle_job.probe_lines(name) + kaggle_job.hint_lines()
+    elif kind == 'lang':                                 # ふつうの確かめと、短いふだんの文（元の言語の取り違えが出やすい）
+        lines = kaggle_job.probe_lines(name) + kaggle_job.lang_lines()
     else:
         lines = kaggle_job.sample_lines(name, n) if edges is None else kaggle_job.probe_lines(name, edges=bool(edges))
     body = kaggle_job.batch_body(user, lines, name, ref=ref, max_min=max_min, job=job, again=again, slug=PROBE)

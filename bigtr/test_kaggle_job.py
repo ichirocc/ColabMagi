@@ -292,6 +292,11 @@ assert len(hint) == 96 and len({b['id'] for b in hint}) == 96 and not probe & {b
 for b, g in zip(hint[::2], hint[1::2]):
     assert b['id'][:-2] == g['id'][:-2] and b['id'][-2:] + g['id'][-2:] == '-b-g' and 'glossary' not in b and dict(b, id=0) == {k: v for k, v in dict(g, id=0).items() if k != 'glossary'}, b
     assert engine_vllm.pairs(g['glossary']) == [tuple(x) for x in g['glossary']] and 1 <= len(g['glossary']) <= 50, g
+# 短いふだんの文: 番号はほかの用件と重ならない。手がかりはサーバーが受け取る形
+lang = [json.loads(x)['body'] for x in kaggle_job.lang_lines()]
+assert len(lang) == len({b['id'] for b in lang}) == 13 and not (probe | {b['id'] for b in hint}) & {b['id'] for b in lang}
+for b in lang:
+    assert b['src'] != b['tgt'] and b['text'] and engine_vllm.pairs(b.get('glossary') or []) == [tuple(x) for x in b.get('glossary') or []], b
 # アプリが使ってよい版の表（app_refs.json）: 一覧にあるモデルだけ。版はコミットの 40 文字。つなぐ保管物は、本番の本文が付ける物と同じ
 refs = json.load(open(TOP + '/bigtr/app_refs.json', encoding='utf-8'))
 listed = {m['id'] for m in json.load(open(TOP + '/bigtr/models.json', encoding='utf-8'))['models']}

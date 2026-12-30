@@ -472,6 +472,56 @@ def 開き直したアプリの番号が前の回とぶつかっても混ざら�
     assert m1 == m + 15 and h.max_min == m + 30
     cmd(h, 'ping', now=200); assert h.seen_req == {} or all(200 - r[1] <= 60 for r in h.seen_req.values())   # 古い控えは持ち続けない
 
+@t
+def 開き直したあとに残る控えで_別の訳や古い答えを返さない():
+    # 2 度目の机上検証（12-30）で見つけた、同じ形の残り
+    # 1) 同じ番号・同じ文でも、モデルを替えたあとは訳し直す（前のモデルの訳を、いまのモデルの訳として返さない）
+    def by_model(src, tgt, text, extra):
+        calls.append((text, extra)); return '%s:%s' % (h.model, text)
+    h = hub(translate=by_model); ready(h, 'plamo31')
+    assert tr(h, 'u-1', text='こんにちは')['text'] == 'plamo31:こんにちは'
+    ready(h, 'tg27', now=5)
+    r = tr(h, 'u-1', text='こんにちは', now=6)
+    assert r['text'] == 'tg27:こんにちは' and r['model'] == 'tg27', r
+    n = len(calls)                                                        # 添えた物（設定、用語集など）が違う送りも、別の文として訳す
+    tr(h, 'u-2', text='おはよう', now=7); tr(h, 'u-2', text='おはよう', now=8, options={'style': 'polite'})
+    assert len(calls) == n + 2
+    tr(h, 'u-2', text='おはよう', now=9, options={'style': 'polite'}); assert len(calls) == n + 2     # 同じ中身の送り直しは、訳し直さない
+    # 2) 訳の控え（10 分）が消えたあとでも、届けていない前の訳を、同じ番号の新しい文の訳として渡さない
+    h = ready(hub())
+    atr(h, 'u-3', 3, '古い文'); h.finish('u-3', 1)                         # 訳し終えたが、アプリは取りに来なかった
+    cmd(h, 'ping', now=300); cmd(h, 'ping', now=650)                      # アプリは使われ続けている（端末は去っていない）
+    assert 'u-3' not in h.done and [x['id'] for x in h.undelivered.values()] == ['u-3']
+    assert atr(h, 'u-3', 1, '新しい文', now=651)['state'] == 'accepted'
+    assert cmd(h, 'pending', now=652)['results'] == [], '前の文の訳が、新しい文の番号で渡る'
+    h.finish('u-3', 653)
+    assert [x['text'] for x in cmd(h, 'pending', now=654)['results']] == ['[ja>ne]新しい文']
+    # 3) 受け付けたときに済ませた「受け取りました」（ack）を、訳し終えたときにもう一度当てない
+    h = ready(hub())
+    atr(h, 'u-9', 9, 'ながい文' * 30, ack=8)                                # 前の回の文が、まだ訳されずに待っている
+    tr(h, 'u-1', text='みじかい', seq=1, now=1)                             # 開き直したあとの最初の文（番号は 1 から）。訳せたが、まだ受け取っていない
+    h.finish('u-9', 2)
+    ids = sorted(x['id'] for x in cmd(h, 'pending', now=3)['results'])
+    assert ids == ['u-1', 'u-9'], ids                                     # 新しい文の訳の控えが、古い ack で消えない
+    # 4) 預かったあとで断ることになった文も、取りに来る端末へ届く（待たせたままにしない）
+    h = ready(hub())
+    atr(h, 'u-4', 4, '文')
+    cmd(h, 'prepare', {'model': 'tg27'}, by='user', now=1)                # 訳す前に、利用者がモデルを替えた
+    r = h.finish('u-4', 2)
+    assert r['error'] == 'not_ready' and r['seq'] == 4, r
+    assert [(x['id'], x.get('error')) for x in cmd(h, 'pending', now=3)['results']] == [('u-4', 'not_ready')]
+    # 5) 準備の合図: 同じ番号・同じ中身でも、前に始めた仕事がもう無ければ、もう一度実行する
+    h = hub()
+    a = cmd(h, 'prepare', {'model': 'plamo31'}, by='user', req='c-1')
+    b = cmd(h, 'prepare', {'model': 'plamo31'}, by='user', req='c-1', now=1)   # 通信の送り直し: 仕事は続いている → 同じ答え（「混んでいます」と返さない）
+    a.pop('st', None); b.pop('st', None); assert a == b and a['job'] == 'j-1' and h.jobs == 1
+    cmd(h, 'cancel', req='c-2', now=2); assert h.phase == 'idle'
+    c = cmd(h, 'prepare', {'model': 'plamo31'}, by='user', req='c-1', now=3)   # 開き直したあとの同じ番号: 取りやめたあとなので、新しく始める
+    assert c['state'] == 'accepted' and c['job'] == 'j-2' and h.phase == 'download', c
+    h.advance_job(ok=False, error='download')                              # 失敗したあとの同じ番号も、新しく始める
+    d = cmd(h, 'prepare', {'model': 'plamo31'}, by='user', req='c-1', now=4)
+    assert d['state'] == 'accepted' and d['job'] == 'j-3', d
+
 import json as _json
 
 @t

@@ -45,6 +45,16 @@ def crc(text):
     return zlib.crc32(text.encode('utf-8')) & 0xffffffff
 
 
+SAME_KEYS = ('glossary', 'history', 'options', 'keep', 'alts', 'check', 'replaces')   # 訳を変え得る添え物（運ぶための項目は入れない）
+
+
+def sentence_mark(b, model):
+    """「同じ文の送り直し」かどうかを見分ける印: 言語の組・文・訳すモデル・添えた物（用語集、会話の続き、設定など）。
+    番号（id）が同じでも、これが違えば別の文として訳す。"""
+    return mark_of(b.get('src'), b.get('tgt'), b.get('text'), model,
+                   json.dumps([b.get(k) for k in SAME_KEYS], sort_keys=True, ensure_ascii=False, default=str))
+
+
 class Sess:
     """端末ごとの持ち物。ほかの端末からは見えない。端末が去ったら丸ごと消す。"""
     def __init__(self):
@@ -288,6 +298,7 @@ class Hub:
         self.cur.qn -= 1
         saved, self.queue = self.queue, 0          # 受け付け済みの文は流れの加減で断らない
         q.pop('ttl_ms', None)
+        q.pop('_fp', None)
         in_at = q.pop('in_at', now)
         if 'deadline_ms' in q and (now - in_at) * 1000 > 3 * q['deadline_ms']:
             # 列の中で古くなった文は、遅れて訳すより捨てる（アプリは端末内の訳をもう出している）
@@ -298,6 +309,9 @@ class Hub:
         else:
             res = self._translate(q, now)
             self.queue = saved
+            if 'error' in res and 'seq' in q:    # 預かったあとで断ることになった文（途中でモデルを替えた、など）も、取りに来る端末へ必ず届ける
+                res['seq'] = q['seq']
+                self.undelivered[q['seq']] = res
             res['qms'] = int((now - in_at) * 1000)
         if self.push:
             try:
@@ -441,16 +455,16 @@ class Hub:
             for s in [s for s in self.undelivered if (s in a if isinstance(a, list) else s <= a)]:
                 self.done.pop(self.undelivered[s]['id'], None)
                 del self.undelivered[s]
-        fp = mark_of(b['src'], b['tgt'], b['text'])
+        fp = sentence_mark(b, self.model)
         old = self.done.get(b['id'])
         if old is not None and old.get('_fp') == fp:
             return {k: v for k, v in old.items() if not k.startswith('_')}       # 同じ文の送り直し: 訳し直さずに控えを返す
-        if old is not None:
-            # 同じ番号でも、文か言語の組が違えば別の文として訳す（アプリを開き直すと番号が 1 から始まる版がある。
-            # 前の文の訳を返すと、別の文に誤った訳が付く）。前の文の控えは、届けていない分も捨てる
-            del self.done[b['id']]
-            for s_ in [s_ for s_, r in self.undelivered.items() if r.get('id') == b['id']]:
-                del self.undelivered[s_]
+        # 同じ番号でも、文・言語の組・モデル・添えた物のどれかが違えば別の文として訳す（アプリを開き直すと番号が 1 から始まる版がある。
+        # 前の文の訳を返すと、別の文に誤った訳が付く）。前の文の控えは、届けていない分も捨てる。
+        # 訳の控え（done）は 10 分で消えるが、届けていない分（undelivered）は受け取りの知らせまで残るので、控えが無くても同じ番号の分を捨てる
+        self.done.pop(b['id'], None)
+        for s_ in [s_ for s_, r in self.undelivered.items() if r.get('id') == b['id']]:
+            del self.undelivered[s_]
         if self.phase != 'ready':
             return self._err('not_ready', phase=self.phase, id=b['id'])
         if b['src'] not in LANGS or b['tgt'] not in LANGS or b['src'] == b['tgt']:
@@ -472,7 +486,7 @@ class Hub:
                 return self._err('bad_request', missing='seq', id=b['id'])
             key = (self.client, b['id'])
             q0 = self.inflight.get(key)
-            if q0 is not None and mark_of(q0.get('src'), q0.get('tgt'), q0.get('text')) != fp:
+            if q0 is not None and q0.get('_fp') != fp:
                 del self.inflight[key]       # 同じ番号で別の文が来た: 待っている前の文は訳さない（下で新しい文を預かる）
                 self.queue -= 1
                 self.cur.qn -= 1
@@ -482,7 +496,8 @@ class Hub:
                     # 間に合わないと分かっている文は預からない（溜めて遅らせない）。アプリはすぐ端末内で訳す
                     self.n['declined'] = self.n.get('declined', 0) + 1
                     return self._ok(id=b['id'], seq=b['seq'], state='declined', eta_ms=eta)
-                q = dict(b); del q['async']; q['in_at'] = now; q['client'] = self.client
+                q = dict(b); del q['async']; q['in_at'] = now; q['client'] = self.client; q['_fp'] = fp
+                q.pop('ack', None); q.pop('new_talk', None)   # 受け付けたときに済ませた。訳し終えたときにもう一度やると、その間に届いた別の訳の控えを消してしまう
                 self.inflight[key] = q
                 self.queue += 1
                 self.cur.qn += 1
@@ -565,7 +580,7 @@ class Hub:
         # req だけで見分けると、アプリを開き直して番号が 1 から始まったとき、別の合図（止める、など）が実行されない
         what = mark_of(cmd, json.dumps(args, sort_keys=True, ensure_ascii=False, default=str), b.get('by'))
         old = self.seen_req.get((self.client, req))
-        if old is not None and cmd not in FRESH and old[0] == what and now - old[1] <= REQ_KEEP:
+        if old is not None and cmd not in FRESH and old[0] == what and now - old[1] <= REQ_KEEP and self._still_true(cmd, old[2]):
             return old[2]
         if cmd in NEEDS_USER and b.get('by') != 'user':
             return self._err('needs_user', req=req)
@@ -574,6 +589,13 @@ class Hub:
         res.setdefault('ok', 'error' not in res)
         self.seen_req[(self.client, req)] = (what, now, res)
         return res
+
+    def _still_true(self, cmd, res):
+        """控えの答えを返してよいか。準備の合図（prepare / switch / fetch）は、そのとき始めた仕事が今も続いている間だけ。
+        仕事が終わった・失敗した・取りやめたあとは、もう一度実行する（「受け付けました」と返して何も始めない、を防ぐ）。"""
+        if cmd not in HEAVY:
+            return True
+        return bool(res.get('job') and self.job and self.job['id'] == res['job'])
 
     def c_status(self, a, now):
         out = self.health(now)

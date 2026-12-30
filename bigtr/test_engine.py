@@ -46,10 +46,22 @@ assert procs[0][1].ended and e.model == 'qwen32'
 assert e.translate_batch([('ja', 'vi', 'はい', {})]) == ['はい']
 assert sent[-1][1]['chat_template_kwargs'] == {'enable_thinking': False}
 
-# 3) 起動に失敗: 記録に out of memory があれば MemoryError、無ければ別のエラー
+# 3) 起動に失敗: この回の記録に out of memory があれば MemoryError、無ければ別のエラー
+def boot_log(text):
+    def start(m, p):
+        open(e.work + '/vllm.log', 'ab').write(text); return Proc(code=1)
+    return start
 for text, exc in ((b'CUDA out of memory', MemoryError), (b'other', RuntimeError)):
-    e = mk(start=lambda m, p: Proc(code=1)); e.download('plamo31', lambda *a: None)
-    open(e.work + '/vllm.log', 'wb').write(text)
+    e = mk(start=boot_log(text)); e.download('plamo31', lambda *a: None)
+    try:
+        e.load('plamo31', lambda *a: None, alive=lambda: False); raise SystemExit('エラーにならない')
+    except exc:
+        pass
+
+# 3b) 記録は足し書き: 前に別のモデルで記憶不足になった文が残っていても、今回の失敗の理由と取り違えない。文の長さの分が入らない失敗も記憶不足
+for text, exc in ((b'bad argument', RuntimeError), (b'which is larger than the available KV cache memory (0.7 GiB)', MemoryError), (b'No available memory for the cache blocks.', MemoryError)):
+    e = mk(start=boot_log(text)); e.download('plamo31', lambda *a: None)
+    open(e.work + '/vllm.log', 'wb').write(b'CUDA out of memory (an earlier model)\n')
     try:
         e.load('plamo31', lambda *a: None, alive=lambda: False); raise SystemExit('エラーにならない')
     except exc:
@@ -82,4 +94,4 @@ r = m.handle('/translate', {'v': 1, 'id': 't1', 'src': 'ja', 'tgt': 'ne', 'text'
 assert r.get('text') == '12 ok', (r, m.hub.phase, m.hub.error)
 m.close()
 assert clean('ja', '“a”') == 'a'
-print('engine: 5 場面 OK')
+print('engine: 6 場面 OK')

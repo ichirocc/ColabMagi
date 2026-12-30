@@ -140,7 +140,7 @@ class Middle:
                 if q['key'] not in hub.inflight:  # 途中で止められた・端末が去った文は捨てる
                     continue
                 cur = hub.inflight[q['key']]
-                if (cur.get('src'), cur.get('tgt'), cur.get('text')) != (q['src'], q['tgt'], q['text']):
+                if (cur.get('src'), cur.get('tgt'), cur.get('text'), cur.get('_fp')) != (q['src'], q['tgt'], q['text'], q.get('_fp')):
                     continue                      # 訳している間に、同じ番号で別の文に入れ替わった: 前の文の訳は使わず、次の回で訳す
                 if isinstance(out, str):
                     self.cache[(q['src'], q['tgt'], q['text'])] = out

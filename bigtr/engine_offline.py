@@ -25,6 +25,20 @@ LOADERS = {
     'plain': {},
 }
 MIN_OUT = 64          # 訳に残す最小の長さ（トークン）。これも残らない長い文は断る
+# 記憶不足の印になる言葉（vLLM 0.36.0 の中身から）。本物の vLLM は、記憶不足でも呼んだ側には「立ち上げに失敗」
+# （Engine core initialization failed）としか返さない。原因は別のプロセスが記録に書くので、記録の、その回に増えた分から見分ける
+MEMORY_WORDS = engine_vllm.MEMORY_WORDS
+
+
+def memory_in_log(path, start=0, most=400000):
+    """記録の start バイト目からあとに、記憶不足の言葉があるか（前の回の記録は見ない）。読めなければ False。"""
+    try:
+        with open(path, 'rb') as f:
+            f.seek(max(start, os.path.getsize(path) - most))
+            tail = f.read().lower()
+        return any(w in tail for w in MEMORY_WORDS)
+    except (OSError, TypeError):
+        return False
 
 
 def warm(path, threads=16, chunk=128 << 20, info=None):
@@ -92,6 +106,16 @@ class OfflineEngine:
         if self.loader not in LOADERS:
             self.loader = 'plain'
         self.warm, self.step, self.max_len = {}, 0, LADDER[0]['max_model_len']
+        self.log = os.environ.get('MAGI_LOG') or None    # このプロセスの記録（エンジンの別プロセスも同じ所へ書く）
+
+    def _log_size(self):
+        try:
+            return os.path.getsize(self.log)
+        except (OSError, TypeError):
+            return 0
+
+    def _is_memory(self, e, start):
+        return isinstance(e, MemoryError) or 'memory' in str(e).lower() or memory_in_log(self.log, start)
 
     @property
     def fast(self):
@@ -111,24 +135,24 @@ class OfflineEngine:
         self.unload()
         err = None
         for n, step in enumerate(LADDER):            # 記憶が足りないときは、文の長さの上限を下げて載せ直す（3 段まで）
+            start = self._log_size()
             try:
                 try:
                     if self.loader == 'plain':
                         raise LookupError
                     self.llm = self.make(self.path[model], self.specs[model], self.gpus, step, self.loader)
-                except MemoryError:
-                    raise
                 except Exception as e:
-                    if 'memory' in str(e).lower():
+                    if self._is_memory(e, start):
                         raise
                     self.unload(); self.loader = 'plain'     # 選んだ読み方が使えなければ、何も足さない読み方に戻す
+                    start = self._log_size()
                     self.llm = self.make(self.path[model], self.specs[model], self.gpus, step, 'plain')
                 self.step, self.max_len, err = n, step['max_model_len'], None
                 break
             except Exception as e:
                 err = e
                 self.unload()
-                if 'memory' not in str(e).lower():
+                if not self._is_memory(e, start):
                     raise
         if err is not None:
             raise MemoryError()

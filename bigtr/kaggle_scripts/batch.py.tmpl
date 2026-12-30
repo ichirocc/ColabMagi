@@ -76,7 +76,8 @@ def batch(out, left_s):
     """訳すプロセスを 1 回動かす。記録は頭と末尾だけ残す（立ち上がりの段ごとの時刻は頭に、失敗の理由は末尾に出る）。失敗の理由か None を返す。"""
     os.makedirs(out, exist_ok=True)
     log = open(out + "/batch_log.txt", "wb")  # エンジンの記録（要求の中身は記録されない設定）。思わぬ失敗の手がかり
-    p = subprocess.Popen([py, SRC + "/bigtr/kaggle_batch.py", REQ, out + "/replies.jsonl"], env=dict(env, MAGI_MAX_MIN=str(max(1, int(left_s // 60)))),
+    p = subprocess.Popen([py, SRC + "/bigtr/kaggle_batch.py", REQ, out + "/replies.jsonl"],
+                         env=dict(env, MAGI_MAX_MIN=str(max(1, int(left_s // 60))), MAGI_LOG=out + "/batch_log.txt"),   # MAGI_LOG = 記憶不足の見分けに使う記録の場所
                          stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     try:
         why = None if p.wait(timeout=left_s + 180) == 0 else "batch"

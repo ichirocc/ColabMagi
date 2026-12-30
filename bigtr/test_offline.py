@@ -86,6 +86,25 @@ def broken(path, spec, gpus, step, loader='plain'): n.append(loader); raise Runt
 e = engine_offline.OfflineEngine({'qwen32': {}}, make=broken); e.download('qwen32', None)
 try: e.load('qwen32', None); raise AssertionError
 except RuntimeError: assert n[-2:] == ['prefetch', 'plain'] and not e.fast                 # 選んだ読み方がだめなら、何も足さない読み方で 1 回だけやり直す
+# 本物の vLLM 0.36 は、記憶不足でも「立ち上げに失敗」としか返さない（原因は別のプロセスが記録に書く）。記録の、その回に増えた分から見分ける
+lg = d + '/batch_log.txt'; open(lg, 'wb').write(b'INFO start\n'); os.environ['MAGI_LOG'] = lg; n[0] = 0
+def real_oom(path, spec, gpus, step, loader='plain'):
+    n[0] += 1
+    if step['max_model_len'] > 768:
+        open(lg, 'ab').write(b'ValueError: ... (1.2 GiB KV cache is needed, which is larger than the available KV cache memory (0.7 GiB). ...\n')
+        raise RuntimeError("Engine core initialization failed. See root cause above. Failed core proc(s): {'EngineCore_0': 1}")
+    return LLM(**step)
+e = engine_offline.OfflineEngine({'qwen32': {}}, make=real_oom); e.download('qwen32', None); e.load('qwen32', None)
+assert n[0] == 2 and e.step == 1 and e.fast and e.max_len == 768, (n, e.step, e.loader)       # 段を下げて載る。読み方は替えない（記憶不足は読み方のせいではない）
+loaders = []
+def other(path, spec, gpus, step, loader='plain'):
+    loaders.append((step['max_model_len'], loader)); raise RuntimeError("Engine core initialization failed. See root cause above. Failed core proc(s): {'EngineCore_0': 1}")
+e = engine_offline.OfflineEngine({'qwen32': {}}, make=other); e.download('qwen32', None)   # 記録には前の回の記憶不足の文が残っているが、今回の分には無い
+try: e.load('qwen32', None); raise AssertionError
+except RuntimeError: assert loaders == [(1024, 'prefetch'), (1024, 'plain')], loaders          # 記憶不足でない失敗は、段を下げて何度も載せ直さない（GPU の時間を使わない）
+assert engine_offline.memory_in_log(lg) and not engine_offline.memory_in_log(lg, os.path.getsize(lg)) and not engine_offline.memory_in_log(d + '/nai') and not engine_offline.memory_in_log(None)
+open(lg, 'ab').write(b'torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 20.00 MiB\n'); assert engine_offline.memory_in_log(lg, os.path.getsize(lg) - 80)
+del os.environ['MAGI_LOG']
 os.environ['MAGI_LOADER'] = 'streamer'; e = engine_offline.OfflineEngine({'qwen32': {}}); e.download('qwen32', None); e.load('qwen32', None)
 assert seen['kw']['load_format'] == 'runai_streamer' and seen['kw']['model_loader_extra_config']['memory_limit'] == 4 << 30
 os.environ['MAGI_LOADER'] = 'nai'; assert engine_offline.OfflineEngine({'qwen32': {}}).loader == 'plain'; del os.environ['MAGI_LOADER']
@@ -96,4 +115,4 @@ assert info['gb'] == round(400001 / 1e9, 2) and 'seconds' in info and engine_off
 import subprocess
 r = subprocess.run([sys.executable, os.path.dirname(os.path.abspath(__file__)) + '/engine_offline.py', 'warm', req], capture_output=True, text=True, timeout=30)
 assert r.returncode == 0, r.stderr                                                             # 別のプロセスでの先読みも動く
-print('offline: 30 件 OK')
+print('offline: 35 件 OK')

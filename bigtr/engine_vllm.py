@@ -15,6 +15,8 @@ import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
+# 記憶不足の印になる言葉（vLLM 0.36.0 の中身から: GPU の記憶切れ、文の長さの分の控えが入らない 2 通り）
+MEMORY_WORDS = (b'out of memory', b'no available memory for the cache blocks', b'available kv cache memory')
 NE_DIGITS = str.maketrans('०१२३४५६७८९', '0123456789')
 NAMES = {'ja': 'Japanese', 'ne': 'Nepali', 'vi': 'Vietnamese'}
 PATTERNS = ['*.json', '*.safetensors', '*.jinja', '*.model', '*.txt', 'tokenizer*', '*.py']
@@ -137,6 +139,10 @@ class VllmEngine:
         if self.model == model and self.proc is not None and self.proc.poll() is None:
             return
         self.unload()                               # GPU は 1 つ: 前のモデルを先に降ろす
+        try:
+            self.log_from = os.path.getsize(f'{self.work}/vllm.log')   # 記録は足し書き。この回に増えた分だけを見るための目印
+        except OSError:
+            self.log_from = 0
         self.proc = self._start(model, self.path[model])
         alive = alive or self._alive
         t0 = time.time()
@@ -153,10 +159,12 @@ class VllmEngine:
         self.model = model
 
     def _oom(self) -> bool:
+        """記憶が足りなくて止まったのか。この回の起動で増えた記録だけを見る（前に別のモデルで記憶不足になった記録を、今回の理由と取り違えない）。"""
         try:
             with open(f'{self.work}/vllm.log', 'rb') as f:
-                f.seek(max(0, os.path.getsize(f.name) - 20000))
-                return b'out of memory' in f.read().lower()
+                f.seek(max(getattr(self, 'log_from', 0), os.path.getsize(f.name) - 400000))
+                tail = f.read().lower()
+            return any(w in tail for w in MEMORY_WORDS)
         except OSError:
             return False
 

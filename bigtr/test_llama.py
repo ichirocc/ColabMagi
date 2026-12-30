@@ -2,7 +2,7 @@
 python3 bigtr/test_llama.py
 見る物: 道具の入手（決めた中身と違う物は使わない）、起動の言葉、しまったモデルの写し、起動のやり直し（知らない言葉、記憶不足）、
 指示文と残りの長さ、係の選び分け（Router）、Kaggle のまとめ訳と「つなぐ段」「しまう段」が llama.cpp の道へ分かれること。"""
-import hashlib, http.server, io, json, os, sys, tarfile, tempfile, threading, time
+import glob, hashlib, http.server, io, json, os, sys, tarfile, tempfile, threading, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 TMP = tempfile.mkdtemp()
@@ -170,7 +170,10 @@ res = engine_llama._get(url + '.none', TMP + '/got3.bin', sha_a, tries=1)
 ok(res[0] is False and res[2].startswith('fetch') and not os.path.exists(TMP + '/got3.bin'), res)
 p = engine_llama.pin()                                                                    # 置いてある決まり: 版と、どの包みにも SHA-256
 ok(p['tag'] and all(len(f['sha256']) == 64 and p['tag'] in f['file'] for k in ('cuda', 'cpu') for f in p['sets'][k]) and len(p['sets']['cuda']) == 2)
-ok(all(len(f['sha256']) == 64 and f['bytes'] > 0 and p['tag'] in f['file'] and f['url'].endswith('/' + f['file']) for k in (p.get('fit') or {}).values() for f in p['sets'][k]))
+for q in [p] + [engine_llama.pin(x) for x in glob.glob(os.path.join(engine_llama.HERE, 'llama_bin_own.json'))]:   # 組み立てた道具（まだ試しの間は別のファイル）
+    ok(all(len(f['sha256']) == 64 and f['bytes'] > 0 and q['tag'] in f['file'] and f['url'].endswith('/' + f['file']) for k in (q.get('fit') or {}).values() for f in q['sets'][k]))
+    ok(q['sets']['cuda'] == p['sets']['cuda'] and all(engine_llama.plans('cuda', q, [c], lambda least: d)[0][1] == q['sets'][n] + ([] if d else q['sets']['cudart'])
+                                                      for c, n in (q.get('fit') or {}).items() for d in (['/x'], None)))
 
 # ---- 2. 起動の言葉 ----
 d = tempfile.mkdtemp(); open(d + '/a.gguf', 'w').close(); open(d + '/z.gguf', 'w').close()

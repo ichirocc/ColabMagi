@@ -11,6 +11,8 @@
 BIGTR_PLAN=fast のときは、速い道（道具を別の置き場へ入れながらモデルを落とす）で通し、BIGTR_VARIANTS（again, eager）の読み込みも同じ機械で測る。
 結果は「RESULT 」で始まる 1 行（段ごとの秒数・失敗の種類・記録の末尾）。公開の記録には出ない（暗号化した記録だけ）。
 llama.cpp で動かすモデル（一覧の engine が "llama"）では、vLLM を入れ直す道は通さない（道具が違う）。GPU に載った量を結果に残す。
+BIGTR_OWN=<bigtr/ の中のファイル名> のときは、1 回目のあと、同じ機械で、道具の決まり（bigtr/llama_bin.json）をそのファイルの中身に替えて、もう 1 度通す。
+替えるのはその機械の中の控えだけ: 本番に出す前の道具を、枝の中身を変えずに試すため。動かなければ元へ戻してから、終わり方の確かめへ進む。
 機械を返すのはワークフロー（Colab を返す）。通しの間は、ここからは返さない（MAGI_KEEP=1）。
 BIGTR_END=1 のときは、結果を書き終えてから、本番の終わり方だけをもう 1 度通す（end。MAGI_KEEP を付けない）: 準備 → 訳す → 止める合図 →
 ノートブックが機械を返す頼みを出す → 機械が消える。消えたかは、ワークフローの側で見る（asr/colab_slots.py hold。条件の hold_s）。
@@ -18,8 +20,10 @@ BIGTR_END=1 のときは、結果を書き終えてから、本番の終わり�
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -49,6 +53,9 @@ def machine() -> dict:
     """機械の様子（GPU・ドライバー・置き場・入っている版）。失敗の理由を読むための手がかり。"""
     out = {'gpu': sh(['nvidia-smi', '--query-gpu=name,memory.total,memory.used,driver_version', '--format=csv,noheader']),
            'py': sys.version.split()[0], 'cores': os.cpu_count(), 'tbe': bool(os.environ.get('TBE_RUNTIME_ADDR'))}   # tbe = 機械を返す頼みの送り先が分かるか
+    out['cap'] = sh(['nvidia-smi', '--query-gpu=compute_cap', '--format=csv,noheader'])
+    out['libc'] = platform.libc_ver()[1]
+    out['cuda_libs'] = sorted({os.path.realpath(f) for f in glob.glob('/usr/local/cuda*/lib64/libcudart.so.*')})[:4]   # 組み立てた道具が使う部品が、機械にあるか
     head = sh(['nvidia-smi'])
     out['cuda'] = head.split('CUDA Version:')[1].split()[0] if 'CUDA Version:' in head else None
     try:
@@ -194,6 +201,25 @@ def venv_engine(work: str, budget_s: float) -> dict:
     return out
 
 
+def listed(model: str) -> dict:
+    """一覧（bigtr/models.json）の、このモデルの行。"""
+    with open(f'{TOP}/bigtr/models.json', encoding='utf-8') as f:
+        return {m['id']: m for m in json.load(f)['models']}.get(model, {})
+
+
+def swap_tool(name: str, top=None):
+    """この機械の中の控えだけ、道具の決まり（bigtr/llama_bin.json）を bigtr/<name> の中身に替える。返り = 元へ戻す関数。"""
+    path, new = f'{top or TOP}/bigtr/llama_bin.json', f'{top or TOP}/bigtr/{os.path.basename(name)}'
+    with open(path, 'rb') as f:
+        old = f.read()
+    shutil.copyfile(new, path)
+
+    def back():
+        with open(path, 'wb') as f:
+            f.write(old)
+    return back
+
+
 def is_llama(engine, model: str) -> bool:
     """llama.cpp で動かすモデルか（一覧の engine）。このモデルでは、vLLM を別の置き場に入れ直しても何も変わらない。"""
     return (getattr(engine, 'specs', None) or {}).get(model, {}).get('engine') == 'llama'
@@ -202,7 +228,7 @@ def is_llama(engine, model: str) -> bool:
 def llama_facts(engine) -> dict:
     """llama.cpp の動き: 道具の版と種類、GPU で増えた記憶（MB）、載せた層の数、読み込みを軽くしてやり直したか。"""
     d = engine.diag(400) if hasattr(engine, 'diag') else {}
-    return {k: d[k] for k in ('llama', 'gpu_mb', 'offload', 'retried', 'why') if k in d}
+    return {k: d[k] for k in ('llama', 'fell', 'gpu_mb', 'offload', 'retried', 'why') if k in d}
 
 
 def use_venv(engine, v: dict) -> None:
@@ -269,8 +295,9 @@ def retryable(p: dict) -> bool:
 def run(hours: float, fake=None, work=None, venv=venv_engine) -> dict:
     t_start = time.time()
     real = fake is None
-    deadline = t_start + hours * 3600 - (360 if real else 0)   # 残りの 6 分は、止めて記録を書き、機械を返すための時間（上限を守るのはこのプログラム）
     model = os.environ.get('BIGTR_MODEL', '')
+    spare = 180 if listed(model).get('engine') == 'llama' else 360   # 止めて記録を書き、機械を返すための時間（上限を守るのはこのプログラム。llama.cpp は数秒で止まる）
+    deadline = t_start + hours * 3600 - (spare if real else 0)
     work = work or os.environ.get('MAGI_WORK') or '/content/bigtr'
     os.makedirs(work, exist_ok=True)
     out = {'model': model, 'ok': False}
@@ -325,6 +352,18 @@ def run(hours: float, fake=None, work=None, venv=venv_engine) -> dict:
         out['hf_gb'] = round(sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(f'{work}/hf') for f in fs
                                  if not os.path.islink(os.path.join(d, f))) / 1e9, 2)
     out['stop'] = stop(talk, g, engine, real)
+    own = os.environ.get('BIGTR_OWN', '')
+    if own and llama and not p1['reply'].get('error'):
+        if deadline - time.time() < 150:
+            say(f'残り {deadline - time.time():.0f} 秒なので、組み立てた道具は試しません')
+        else:
+            back = swap_tool(own) if real else lambda: None
+            g = open_cell(work, fake)            # ▶ の押し直しと同じ形。モデルは機械に残っているので、道具を落として読み込むだけ
+            talk, engine = Talk(g), g['engine']
+            out['own'] = one_pass(talk, engine, model, deadline, 'own', rows[:8], real)
+            out['stop_own'] = stop(talk, g, engine, real)
+            if not out['own'].get('ok') or (out['own'].get('llama') or {}).get('fell'):
+                back()                           # 動かなかった: 終わり方の確かめは、いまの本番の道具で通す
     if fast:                                     # 速い道: 同じ機械で ▶ を押し直した形の読み込みを、条件を替えて測る（again = そのまま、eager = 先の作り込みをしない）
         out['stops'] = []
         for v in [x for x in os.environ.get('BIGTR_VARIANTS', '').split(',') if x and p1.get('ok')]:

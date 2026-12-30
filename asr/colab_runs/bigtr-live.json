@@ -1,18 +1,20 @@
 {
- "n": 4,
+ "n": 5,
  "branch": "claude/project-thread-uc34lk",
  "program": "colab_bigtr_live.py",
  "machines": [
   "--gpu T4"
  ],
  "wait_min": 10,
- "max_hours": 0.35,
+ "max_hours": 0.22,
+ "spare_min": 3,
  "env": {
   "BIGTR_MODEL": "plamo8",
-  "BIGTR_END": "1"
+  "BIGTR_END": "1",
+  "BIGTR_OWN": "llama_bin_own.json"
  },
  "key": "MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAryhZA9QqMIOYdLXaLl8tLc19-cUoq0TaqnsnjuYYUPfUJbuOEqwBChuIppMtrLN_8ikV6G8HXkdHdsimN0bN3g3B0ut55l-r0gP-etBGLlNXMtMannjFzDEX4nq9dYEnzetScZf6vQdtfFIGM1_ZwIuXCplEUfbAA9h7JdUa-5LxsqRiN93e1FCGr8Io10UOaOJ0yxOypufvLhdQOuP6J2PC3-vhr-Xbv-LzZnwGedlybTlYBs3SRBvT6498pp9VxWEPn6ke_UPMX3JILZ5iQcjK_oe-6Sf4KTJYiJzdEGuJGxDPnAk8mtCBcWfFPG8GwRxlp8ubuf-4QT7jQxh9ASg4GzfxsQ2ln0BZ1oAcnheqIjwX1in_V3MJnVglsBfINIoAMuhP_7MUC7WGciLthxUgCpNaAyQYGb1hcPsulbPVneZOMThNNz3rcu_AXFz1wfznPjYNyiopZy_m_r-zC17WZ5Lz8qk8WTpMUmr54MQ1-G37C8ESiIZvONVCa9hcgVerF4wzfEyMbFqd-h9JbNlMG9MNrRsn7UGJHdY0cr0OpCnxIJxivsnpozWn4szGbuJ5t6yZ4pZm8TM6PqA1YiEe1DT7p-HnndcMq1jDE0F8wfOzCdlZ0eQaX85vxTdnHa5MGIu-44FFhIK7CHwaDWD0GnPjHde1l0bam5vOE7MCAwEAAQ",
- "note": "高精度で訳すモード: PLaMo 3 Translate 8B を、アプリと同じサーバー側の道で Colab の T4 に通す（道具とモデルを配布元から落とす → 読み込む → 訳す → 止める）。そのあと、本番の終わり方だけをもう 1 度通し、機械が自分で返るかを見る。長くて約 27 分、うまくいけば 10 分前後。利用者に単位の見込みを伝えてから動かす",
- "hold_s": 330,
+ "note": "高精度で訳すモード: PLaMo 3 Translate 8B を、アプリと同じサーバー側の道で Colab の T4 に通す（道具とモデルを配布元から落とす → 読み込む → 訳す → 止める）。続けて同じ機械で、T4 用に組み立てた道具（bigtr/llama_bin_own.json。本番はまだ読まない）でも通し、読み込みの長さと訳を比べる。そのあと、本番の終わり方だけをもう 1 度通し、機械が自分で返るかを見る。うまくいけば 10〜12 分、固まっても約 26 分で機械を返す。利用者の了解: 2026-12-30 18:07 JST",
+ "hold_s": 240,
  "hold_log": "/content/bigtr_end.log"
 }

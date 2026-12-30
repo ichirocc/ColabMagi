@@ -49,3 +49,38 @@ def test_memory_shortage_is_not_retried():
 def test_too_big_is_refused_before_anything_starts():
     out = live(BIGTR_MODEL='hymt3')
     assert out['tries'][0]['reply']['error'] == 'too_big' and out['tries'][0]['reply']['gpu_gb'] == 24 and not out['ok']
+
+
+def test_smaller_machine_takes_the_smaller_model_the_user_named():
+    # L4 が取れず T4（16.1 GB）が来たとき: 選ばれたモデルは載らない。利用者が決めてある小さい方があれば、それで同じ道を通す
+    out = live(BIGTR_MODEL='qwen32', BIGTR_MODEL_SMALL='qwen14', MAGI_VRAM_GB='16.1')
+    assert out['asked'] == 'qwen32' and out['model'] == 'qwen14' and out['first']['gpu_gb'] == 16.1
+    assert out['models']['qwen32'][0] is False and out['models']['qwen14'][0] is True and out['models']['plamo8'][0] is False
+    assert out['ok'] and out['tries'][0]['status']['model'] == 'qwen14' and out['tries'][0]['translate']['n'] == 24 and 'also' not in out
+    # 小さい方を決めていなければ、替えない（載らないと断られて終わる）
+    out = live(BIGTR_MODEL='qwen32', MAGI_VRAM_GB='16.1')
+    assert 'asked' not in out and out['model'] == 'qwen32' and out['tries'][0]['reply']['error'] == 'too_big' and not out['ok']
+    # 選ばれたモデルが載る機械では、小さい方を書いてあっても替えない。もう 1 つのモデルも見ない
+    out = live(BIGTR_MODEL='qwen32', BIGTR_MODEL_SMALL='qwen14', BIGTR_ALSO='tg12')
+    assert 'asked' not in out and out['model'] == 'qwen32' and out['tries'][0]['status']['model'] == 'qwen32' and 'also' not in out
+    # 小さい方も載らない・一覧に無いときも替えない
+    out = live(BIGTR_MODEL='qwen32', BIGTR_MODEL_SMALL='plamo31', MAGI_VRAM_GB='16.1')
+    assert 'asked' not in out and out['tries'][0]['reply']['error'] == 'too_big'
+    out = live(BIGTR_MODEL='qwen32', BIGTR_MODEL_SMALL='no-such', MAGI_VRAM_GB='16.1')
+    assert 'asked' not in out and out['tries'][0]['reply']['error'] == 'too_big'
+
+
+def test_on_the_smaller_machine_one_more_model_is_only_loaded_to_see_whether_the_list_is_right():
+    # 一覧は大きさだけで「載る」と言う。小さい機械が来た回は、もう 1 つのモデルが本当に読み込めるかも見る（読み込めなければ理由を記録に残す）
+    out = live(BIGTR_MODEL='qwen32', BIGTR_MODEL_SMALL='qwen14', BIGTR_ALSO='tg12', MAGI_VRAM_GB='16.1', BIGTR_FAKE_FAIL='load:tg12')
+    assert out['ok'] and out['model'] == 'qwen14' and out['stop']['after'] == 'stopped'
+    a = out['also']
+    assert a['model'] == 'tg12' and a['how'] == 'also' and a['end']['error_kind'] == 'load' and a['diag'] and 'ok' not in a
+    assert out['stop_also']['after'] == 'stopped'
+    assert [x['how'] for x in out['tries']] == ['system', 'venv'] and out['tries'][1]['status']['model'] == 'qwen14'   # そのあとの別の置き場の道は、通したモデルのまま
+    # 読み込めたときは、少しだけ訳して止める
+    out = live(BIGTR_MODEL='qwen32', BIGTR_MODEL_SMALL='qwen14', BIGTR_ALSO='tg12', MAGI_VRAM_GB='16.1')
+    assert out['also']['ok'] and out['also']['translate']['n'] == 4 and out['also']['status']['model'] == 'tg12' and out['stop_also']['engine_gone']
+    # 同じモデル・載らないモデル・一覧に無いモデルは見ない
+    for also in ('qwen14', 'plamo31', 'no-such'):
+        assert 'also' not in live(BIGTR_MODEL='qwen32', BIGTR_MODEL_SMALL='qwen14', BIGTR_ALSO=also, MAGI_VRAM_GB='16.1')

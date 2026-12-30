@@ -5,7 +5,8 @@
 
 動かすのは本番のノートブック（notebooks/bigtr.ipynb）のセルそのもの。ページの橋だけを偽の受け口に替え、アプリと同じ合図を同じ順に送る:
   様子 → 一覧 → 準備（道具を入れる・落とす・読み込む・自己試験）→ 1 文ずつ訳す → 自己試験 → 止める。
-モデルは BIGTR_MODEL（利用者が選んだもの。無ければ何もしない＝勝手に選ばない）。訳すのは作り物の文（bigtr/own.tsv、公開）だけ。
+モデルは BIGTR_MODEL（利用者が選んだもの。無ければ何もしない＝勝手に選ばない）。来た機械にそれが載らないときだけ、BIGTR_MODEL_SMALL（これも利用者が決めたもの）で通す。
+その回に限り、BIGTR_ALSO のモデルが同じ機械で読み込めるかも、時間があれば見る（一覧の「載る」が正しいかの確かめ）。訳すのは作り物の文（bigtr/own.tsv、公開）だけ。
 道具を入れるのに失敗した・読み込めなかったときは、別の置き場（venv）に入れ直して 1 回だけやり直す（どちらで動くかを 1 回で知る）。
 結果は「RESULT 」で始まる 1 行（段ごとの秒数・失敗の種類・記録の末尾）。公開の記録には出ない（暗号化した記録だけ）。
 機械を返すのはワークフロー（Colab を返す）。ここからは返さない（MAGI_KEEP=1。受け口の外からは返せないため）。
@@ -290,6 +291,10 @@ def run(hours: float, fake=None, work=None, venv=venv_engine) -> dict:
     if model not in out['models']:
         out['why'] = 'unknown_model'
         return out
+    small = os.environ.get('BIGTR_MODEL_SMALL', '')
+    if out['models'][model][0] is False and (out['models'].get(small) or [False])[0]:
+        out['asked'], out['model'], model = model, small, small   # 来た機械に載らない: 利用者が決めてある小さい方で、同じ道を通す
+        say(f'{out["asked"]} はこの機械に載らないので、{model} で確かめます')
 
     def install(left_min: float):
         left = deadline - time.time()
@@ -313,6 +318,13 @@ def run(hours: float, fake=None, work=None, venv=venv_engine) -> dict:
         out['hf_gb'] = round(sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(f'{work}/hf') for f in fs
                                  if not os.path.islink(os.path.join(d, f))) / 1e9, 2)
     out['stop'] = stop(talk, g, engine, real)
+    also = os.environ.get('BIGTR_ALSO', '')
+    if p1.get('ok') and 'asked' in out and also != model and (out['models'].get(also) or [False])[0] and deadline - time.time() > 420:
+        # 小さい機械が来た回だけ: 一覧が「載る」と言うもう 1 つのモデルが、この機械で本当に読み込めるかを見る（▶ の押し直しと同じ形で）
+        g = open_cell(work, fake)
+        talk, engine = Talk(g), g['engine']
+        out['also'] = dict(one_pass(talk, engine, also, deadline, 'also', rows[:4], real), model=also)
+        out['stop_also'] = stop(talk, g, engine, real)
     if p1.get('ok'):                             # 動いた: 別の置き場の道（入れる速さ、2 回目の読み込み、▶ の押し直し）も、時間があれば確かめる
         v = install(480)
         if v:
@@ -328,7 +340,7 @@ def run(hours: float, fake=None, work=None, venv=venv_engine) -> dict:
 
 
 class FakeEngine:
-    """机上の試し用の偽の係（道具を入れる・落とす・読み込むのふりをする）。fail = 'load' なら 1 回目の読み込みで失敗する。"""
+    """机上の試し用の偽の係（道具を入れる・落とす・読み込むのふりをする）。fail = 'load' なら 1 回目の読み込みで、'load:<id>' ならそのモデルの読み込みで失敗する。"""
 
     def __init__(self, fail=''):
         self.fail, self.proc, self.py, self.loads = fail, None, None, 0
@@ -341,7 +353,7 @@ class FakeEngine:
     def load(self, m, progress):
         self.loads += 1
         progress('load', 5); time.sleep(0.2)
-        if self.fail == 'load' and self.loads == 1:
+        if self.fail == 'load' and self.loads == 1 or self.fail == f'load:{m}':
             raise RuntimeError('vllm exited')
         if self.fail == 'oom':
             raise MemoryError()

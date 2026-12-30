@@ -93,7 +93,8 @@ def build_entries_rl(data: str, rl_data: str, seed: int, replay_frac: float = 0.
     natural = [e for e in real if e.get('src') == 'fleurs_train'] * fleurs_rep
     script = []
     if talk:
-        natural += am.read_manifest(f'{talk}/manifests/train_talk.jsonl', root=f'{talk}/shards')
+        skip = set(filter(None, os.environ.get('ASR_TALK_SKIP_SETS', '').split(',')))  # 例 voices = IndicVoices を学ばない（会話の本は重なりの検証用、持ち主 12-30）
+        natural += [e for e in am.read_manifest(f'{talk}/manifests/train_talk.jsonl', root=f'{talk}/shards') if e.get('set') not in skip]
         asked = {e['text'] for k in ('eval_care2', 'eval_short') for e in am.read_manifest(f'{rl_data}/manifests/{k}.jsonl')}
         script = [e for e in am.read_manifest(f'{talk}/manifests/train_script.jsonl', root=f'{talk}/shards') if e['text'] not in asked]
     short = [e for e in real if e.get('src') != 'fleurs_train']

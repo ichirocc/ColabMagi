@@ -37,7 +37,8 @@ out = e.translate_batch([('ja', 'ne', '十二', {}), ('ja', 'vi', 'はい', {})]
 assert out == ['12 ok', '१२ ok'], out
 p = sent[0][1]
 assert sent[0][0] == '/v1/completions' and p['temperature'] == 0 and p['stop'] == ['<|plamo:tag|>', '<|plamo:bos|>'] and p['add_special_tokens'] is True
-assert {b['prompt'] for _, b in sent[:2]} == {plamo_prompt('ne', '十二'), plamo_prompt('vi', 'はい')}
+assert {b['prompt'] for _, b in sent[:2]} == {plamo_prompt('ne', '十二', 'ja'), plamo_prompt('vi', 'はい', 'ja')}
+assert all('input<|plamo:key|>lang<|plamo:val|>ja<|plamo:msg|>' in b['prompt'] for _, b in sent[:2])           # 元の言語をいつも書く（書かないと、短いネパール語をヒンディー語として読む）
 
 # 2) モデルを替えると、前のプロセスを先に降ろす。会話の形のモデルは考えの文と引用符を落とす
 e.download('qwen32', lambda *a: None)

@@ -166,7 +166,7 @@ class OfflineEngine:
         spec = self.specs[self.model]
         style = spec.get('prompt', 'chat')
         if style == 'plamo':
-            return plamo_prompt(tgt, text)
+            return plamo_prompt(tgt, text, src)
         rules = rules_of(spec, extra if isinstance(extra, dict) else {})
         content = (chat_prompt(src, tgt, text, hist, rules) if style == 'chat' else hymt_prompt(tgt, text, hist, rules) if style == 'hymt'
                    else f'<<<source>>>{src}<<<target>>>{tgt}<<<text>>>{text}')

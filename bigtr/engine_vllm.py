@@ -31,7 +31,8 @@ def pf(text) -> str:
 
 def plamo_prompt(tgt: str, text: str, src: str = '', history=(), context: str = '', glossary=(), style: str = '') -> str:
     """PLaMo 3 Translate の指示（PFML3）。書き方と並びは配布元の説明のとおり: 場面の説明 → 前の文と訳の組 → 用語 → 訳す文 → 訳先の言語。
-    添え物が無ければ、訳す文と訳先だけ。前の文があるときは、訳す文にも元の言語を書く。style（plain / polite）は日本語へ訳すときだけ効く。"""
+    元の言語（src）は、分かっていればいつも書く。書かないとモデルが文から当てるので、短いネパール語をヒンディー語として読む
+    （उहाँ हराउनुभयो「いなくなった」→「負けた」。2026-12-30 に測った）。style（plain / polite）は日本語へ訳すときだけ効く。"""
     lang = '<|plamo:key|>lang<|plamo:val|>'
     out = '<|plamo:tag|>dataset<|plamo:msg|>translation'
     if context:
@@ -40,7 +41,7 @@ def plamo_prompt(tgt: str, text: str, src: str = '', history=(), context: str = 
         out += f'<|plamo:tag|>input{lang}{h["src"]}<|plamo:msg|>{pf(h["text"])}<|plamo:tag|>output{lang}{h["tgt"]}<|plamo:msg|>{pf(h["out"])}'
     if glossary:
         out += '<|plamo:tag|>glossary' + ''.join(f'<|plamo:index|>{pf(a)}<|plamo:item|>{pf(b)}' for a, b in glossary)
-    out += f'<|plamo:tag|>input{lang + src if history and src else ""}<|plamo:msg|>{pf(text)}'
+    out += f'<|plamo:tag|>input{lang + src if src else ""}<|plamo:msg|>{pf(text)}'
     form = f'<|plamo:key|>form<|plamo:val|>{style}' if tgt == 'ja' and style in STYLES else ''
     return out + f'<|plamo:tag|>output{lang}{tgt}{form}<|plamo:msg|>'
 

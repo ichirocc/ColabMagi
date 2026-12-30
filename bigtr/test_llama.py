@@ -183,7 +183,7 @@ specs = {'m': {'repo': 'r', 'gguf': {'file': 'z.gguf'}, 'prompt': 'hymt', 'engin
 e = engine_llama.LlamaEngine(specs, work=d, bin_dir='/b', cpu=False)
 c = e.command('m', d)
 ok(c[0] == '/b/llama-server' and c[c.index('-m') + 1].endswith('/z.gguf') and c[c.index('--split-mode') + 1] == 'layer' and '-fa' not in c)
-ok(c[c.index('-ngl') + 1] == '99' and c[c.index('-c') + 1] == '8192' and c[c.index('-np') + 1] == '8' and '--jinja' in c and '--no-slots' in c and c[c.index('--port') + 1] == '8773')
+ok(c[c.index('-ngl') + 1] == '99' and c[c.index('-c') + 1] == '8192' and c[c.index('-np') + 1] == '8' and '--jinja' in c and '--no-slots' in c and c[c.index('--cache-ram') + 1] == '0' and c[c.index('--port') + 1] == '8773')
 nn = e.command('n', d); ok(nn[nn.index('-m') + 1].endswith('/a.gguf'))                    # 名前の指定が無ければ、置き場の最初の GGUF
 t = engine_llama.LlamaEngine(specs, work=d, bin_dir='/b', split='tensor', cpu=False).command('m', d)
 ok(t[t.index('--split-mode') + 1] == 'tensor' and t[t.index('-fa') + 1] == 'on' and t[t.index('-ctk') + 1] == 'f16')

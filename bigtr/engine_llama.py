@@ -19,7 +19,9 @@ SPLITS = ('layer', 'tensor', 'none')
 # 記憶不足の印になる言葉（llama.cpp の記録から。GPU の記憶切れ、載せる場所の確保の失敗）
 MEMORY_WORDS = (b'out of memory', b'failed to allocate', b'unable to allocate', b'insufficient memory')
 ARG_WORDS = (b'invalid argument', b'unknown argument', b'unrecognized', b'error: unknown')   # 起動の言葉を知らないと言われたときの印
-OPTIONAL = (['--no-webui'], ['--no-slots'], ['--reasoning-format', 'none'])                  # 無くても動く起動の言葉（版が替わって通らなければ外す）
+# 無くても動く起動の言葉（版が替わって通らなければ外す）
+# --cache-ram 0: 前の指示の計算を主記憶にためない。_ask は使い回さないのに、既定では 1 文ごとに約 6 MB、8 GB までたまる（T4 の機械の主記憶は 13.3 GB）
+OPTIONAL = (['--no-webui'], ['--no-slots'], ['--reasoning-format', 'none'], ['--cache-ram', '0'])
 CUDA_PARTS = ('libcudart.so.12', 'libcublas.so.12', 'libcublasLt.so.12')                     # 組み立てた道具が要る、CUDA 12 の実行の部品
 CUDA_DIRS = ('/usr/local/cuda/lib64', '/usr/local/cuda-12*/lib64', '/usr/lib/x86_64-linux-gnu')
 CUDA_PACKAGES = {'nvidia-cuda-runtime-cu12': CUDA_PARTS[:1], 'nvidia-cublas-cu12': CUDA_PARTS[1:]}

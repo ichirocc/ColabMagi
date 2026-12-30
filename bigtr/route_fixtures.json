@@ -1,0 +1,943 @@
+{
+ "about": "bigtr/route.py fixtures（bigtr/route.json から作る。表を変えたら作り直す）",
+ "v": 1,
+ "limits": {
+  "retry_max": 2,
+  "kaggle_min_left_s": 1200,
+  "colab_gone_s": 60
+ },
+ "cases": [
+  {
+   "f": "colab_health",
+   "in": [
+    null
+   ],
+   "out": "switch"
+  },
+  {
+   "f": "colab_health",
+   "in": [
+    {
+     "v": 1,
+     "phase": "idle",
+     "ready": false
+    }
+   ],
+   "out": "wait"
+  },
+  {
+   "f": "colab_health",
+   "in": [
+    {
+     "v": 1,
+     "phase": "download",
+     "ready": false
+    }
+   ],
+   "out": "wait"
+  },
+  {
+   "f": "colab_health",
+   "in": [
+    {
+     "v": 1,
+     "phase": "load",
+     "ready": false
+    }
+   ],
+   "out": "wait"
+  },
+  {
+   "f": "colab_health",
+   "in": [
+    {
+     "v": 1,
+     "phase": "ready",
+     "ready": true
+    }
+   ],
+   "out": "use"
+  },
+  {
+   "f": "colab_health",
+   "in": [
+    {
+     "v": 1,
+     "phase": "error",
+     "ready": false
+    }
+   ],
+   "out": "switch"
+  },
+  {
+   "f": "colab_health",
+   "in": [
+    {
+     "v": 1,
+     "phase": "stopping",
+     "ready": false
+    }
+   ],
+   "out": "switch"
+  },
+  {
+   "f": "colab_health",
+   "in": [
+    {
+     "v": 1,
+     "phase": "stopped",
+     "ready": false
+    }
+   ],
+   "out": "switch"
+  },
+  {
+   "f": "colab_health",
+   "in": [
+    {
+     "v": 1,
+     "phase": "warp"
+    }
+   ],
+   "out": "switch"
+  },
+  {
+   "f": "colab_health",
+   "in": [
+    {
+     "v": 1,
+     "error": "too_many"
+    }
+   ],
+   "out": "switch"
+  },
+  {
+   "f": "colab_reply",
+   "in": [
+    null
+   ],
+   "out": "switch"
+  },
+  {
+   "f": "colab_reply",
+   "in": [
+    {
+     "v": 1,
+     "id": "s1",
+     "text": "…"
+    }
+   ],
+   "out": "use"
+  },
+  {
+   "f": "colab_reply",
+   "in": [
+    {
+     "v": 1,
+     "error": "auth",
+     "id": "s1"
+    }
+   ],
+   "out": "switch"
+  },
+  {
+   "f": "colab_reply",
+   "in": [
+    {
+     "v": 1,
+     "error": "too_long",
+     "id": "s1"
+    }
+   ],
+   "out": "sentence"
+  },
+  {
+   "f": "colab_reply",
+   "in": [
+    {
+     "v": 1,
+     "error": "lang",
+     "id": "s1"
+    }
+   ],
+   "out": "sentence"
+  },
+  {
+   "f": "colab_reply",
+   "in": [
+    {
+     "v": 1,
+     "error": "busy",
+     "id": "s1"
+    }
+   ],
+   "out": "retry"
+  },
+  {
+   "f": "colab_reply",
+   "in": [
+    {
+     "v": 1,
+     "error": "expired",
+     "id": "s1"
+    }
+   ],
+   "out": "sentence"
+  },
+  {
+   "f": "colab_reply",
+   "in": [
+    {
+     "v": 1,
+     "error": "bad_sum",
+     "id": "s1"
+    }
+   ],
+   "out": "retry"
+  },
+  {
+   "f": "colab_reply",
+   "in": [
+    {
+     "v": 1,
+     "error": "needs_user",
+     "id": "s1"
+    }
+   ],
+   "out": "person"
+  },
+  {
+   "f": "colab_reply",
+   "in": [
+    {
+     "v": 1,
+     "error": "too_big",
+     "id": "s1"
+    }
+   ],
+   "out": "person"
+  },
+  {
+   "f": "colab_reply",
+   "in": [
+    {
+     "v": 1,
+     "error": "internal",
+     "id": "s1"
+    }
+   ],
+   "out": "switch"
+  },
+  {
+   "f": "colab_reply",
+   "in": [
+    {
+     "v": 1,
+     "error": "bad_request",
+     "id": "s1"
+    }
+   ],
+   "out": "sentence"
+  },
+  {
+   "f": "colab_reply",
+   "in": [
+    {
+     "v": 1,
+     "error": "unknown_cmd",
+     "id": "s1"
+    }
+   ],
+   "out": "switch"
+  },
+  {
+   "f": "colab_reply",
+   "in": [
+    {
+     "v": 1,
+     "error": "too_many",
+     "id": "s1"
+    }
+   ],
+   "out": "switch"
+  },
+  {
+   "f": "colab_reply",
+   "in": [
+    {
+     "v": 1,
+     "error": "not_ready",
+     "phase": "idle",
+     "id": "s1"
+    }
+   ],
+   "out": "wait"
+  },
+  {
+   "f": "colab_reply",
+   "in": [
+    {
+     "v": 1,
+     "error": "not_ready",
+     "phase": "download",
+     "id": "s1"
+    }
+   ],
+   "out": "wait"
+  },
+  {
+   "f": "colab_reply",
+   "in": [
+    {
+     "v": 1,
+     "error": "not_ready",
+     "phase": "load",
+     "id": "s1"
+    }
+   ],
+   "out": "wait"
+  },
+  {
+   "f": "colab_reply",
+   "in": [
+    {
+     "v": 1,
+     "error": "not_ready",
+     "phase": "ready",
+     "id": "s1"
+    }
+   ],
+   "out": "switch"
+  },
+  {
+   "f": "colab_reply",
+   "in": [
+    {
+     "v": 1,
+     "error": "not_ready",
+     "phase": "error",
+     "id": "s1"
+    }
+   ],
+   "out": "switch"
+  },
+  {
+   "f": "colab_reply",
+   "in": [
+    {
+     "v": 1,
+     "error": "not_ready",
+     "phase": "stopping",
+     "id": "s1"
+    }
+   ],
+   "out": "switch"
+  },
+  {
+   "f": "colab_reply",
+   "in": [
+    {
+     "v": 1,
+     "error": "not_ready",
+     "phase": "stopped",
+     "id": "s1"
+    }
+   ],
+   "out": "switch"
+  },
+  {
+   "f": "colab_reply",
+   "in": [
+    {
+     "v": 1,
+     "error": "not_ready",
+     "id": "s1"
+    },
+    {
+     "v": 1,
+     "phase": "load"
+    }
+   ],
+   "out": "wait"
+  },
+  {
+   "f": "colab_reply",
+   "in": [
+    {
+     "v": 1,
+     "error": "not_ready",
+     "id": "s1"
+    }
+   ],
+   "out": "switch"
+  },
+  {
+   "f": "colab_reply",
+   "in": [
+    {
+     "v": 1,
+     "error": "new_word"
+    }
+   ],
+   "out": "switch"
+  },
+  {
+   "f": "colab_reply",
+   "in": [
+    {
+     "v": 1,
+     "error": "too_big",
+     "gpu_gb": 16.1,
+     "why": "gpu"
+    }
+   ],
+   "out": "person"
+  },
+  {
+   "f": "kaggle_push",
+   "in": [
+    0,
+    null
+   ],
+   "out": "retry"
+  },
+  {
+   "f": "kaggle_push",
+   "in": [
+    200,
+    {
+     "ref": "x",
+     "versionNumber": 3
+    }
+   ],
+   "out": "use"
+  },
+  {
+   "f": "kaggle_push",
+   "in": [
+    200,
+    {
+     "error": "something"
+    }
+   ],
+   "out": "switch"
+  },
+  {
+   "f": "kaggle_push",
+   "in": [
+    200,
+    {
+     "invalidKernelSources": [
+      "a/b"
+     ]
+    }
+   ],
+   "out": "person"
+  },
+  {
+   "f": "kaggle_push",
+   "in": [
+    400,
+    {
+     "error": "x"
+    }
+   ],
+   "out": "switch"
+  },
+  {
+   "f": "kaggle_push",
+   "in": [
+    401,
+    null
+   ],
+   "out": "person"
+  },
+  {
+   "f": "kaggle_push",
+   "in": [
+    403,
+    {}
+   ],
+   "out": "person"
+  },
+  {
+   "f": "kaggle_push",
+   "in": [
+    404,
+    {}
+   ],
+   "out": "person"
+  },
+  {
+   "f": "kaggle_push",
+   "in": [
+    429,
+    {}
+   ],
+   "out": "retry"
+  },
+  {
+   "f": "kaggle_push",
+   "in": [
+    500,
+    null
+   ],
+   "out": "retry"
+  },
+  {
+   "f": "kaggle_push",
+   "in": [
+    503,
+    {}
+   ],
+   "out": "retry"
+  },
+  {
+   "f": "kaggle_status",
+   "in": [
+    "QUEUED"
+   ],
+   "out": "wait"
+  },
+  {
+   "f": "kaggle_status",
+   "in": [
+    "running"
+   ],
+   "out": "wait"
+  },
+  {
+   "f": "kaggle_status",
+   "in": [
+    "COMPLETE"
+   ],
+   "out": "use"
+  },
+  {
+   "f": "kaggle_status",
+   "in": [
+    "ERROR"
+   ],
+   "out": "switch"
+  },
+  {
+   "f": "kaggle_status",
+   "in": [
+    "CANCEL_ACKNOWLEDGED"
+   ],
+   "out": "switch"
+  },
+  {
+   "f": "kaggle_status",
+   "in": [
+    "cancelRequested"
+   ],
+   "out": "switch"
+  },
+  {
+   "f": "kaggle_status",
+   "in": [
+    ""
+   ],
+   "out": "wait"
+  },
+  {
+   "f": "kaggle_status",
+   "in": [
+    null
+   ],
+   "out": "wait"
+  },
+  {
+   "f": "kaggle_status",
+   "in": [
+    "NEW_SCRIPT"
+   ],
+   "out": "wait"
+  },
+  {
+   "f": "kaggle_job",
+   "in": [
+    null
+   ],
+   "out": "switch"
+  },
+  {
+   "f": "kaggle_job",
+   "in": [
+    {
+     "stage": "done",
+     "job": "j1"
+    }
+   ],
+   "out": "use"
+  },
+  {
+   "f": "kaggle_job",
+   "in": [
+    {
+     "stage": "failed",
+     "why": "source"
+    }
+   ],
+   "out": "retry"
+  },
+  {
+   "f": "kaggle_job",
+   "in": [
+    {
+     "stage": "failed",
+     "why": "engine"
+    }
+   ],
+   "out": "switch"
+  },
+  {
+   "f": "kaggle_job",
+   "in": [
+    {
+     "stage": "failed",
+     "why": "batch"
+    }
+   ],
+   "out": "switch"
+  },
+  {
+   "f": "kaggle_job",
+   "in": [
+    {
+     "stage": "failed",
+     "why": "time"
+    }
+   ],
+   "out": "switch"
+  },
+  {
+   "f": "kaggle_job",
+   "in": [
+    {
+     "stage": "failed",
+     "why": "new"
+    }
+   ],
+   "out": "switch"
+  },
+  {
+   "f": "kaggle_job",
+   "in": [
+    {
+     "stage": "failed"
+    }
+   ],
+   "out": "switch"
+  },
+  {
+   "f": "kaggle_job",
+   "in": [
+    {
+     "stage": "batch"
+    }
+   ],
+   "out": "switch"
+  },
+  {
+   "f": "kaggle_job",
+   "in": [
+    {
+     "stage": "engine"
+    }
+   ],
+   "out": "switch"
+  },
+  {
+   "f": "kaggle_line",
+   "in": [
+    null
+   ],
+   "out": "switch"
+  },
+  {
+   "f": "kaggle_line",
+   "in": [
+    {
+     "v": 1,
+     "id": "s1",
+     "text": "…"
+    }
+   ],
+   "out": "use"
+  },
+  {
+   "f": "kaggle_line",
+   "in": [
+    {
+     "v": 1,
+     "id": "s1",
+     "error": "too_long"
+    }
+   ],
+   "out": "sentence"
+  },
+  {
+   "f": "kaggle_line",
+   "in": [
+    {
+     "v": 1,
+     "id": "s1",
+     "error": "lang"
+    }
+   ],
+   "out": "sentence"
+  },
+  {
+   "f": "kaggle_line",
+   "in": [
+    {
+     "v": 1,
+     "id": "s1",
+     "error": "not_ready"
+    }
+   ],
+   "out": "switch"
+  },
+  {
+   "f": "kaggle_line",
+   "in": [
+    {
+     "v": 1,
+     "id": "s1",
+     "error": "busy"
+    }
+   ],
+   "out": "switch"
+  },
+  {
+   "f": "kaggle_line",
+   "in": [
+    {
+     "v": 1,
+     "id": "s1",
+     "error": "internal"
+    }
+   ],
+   "out": "switch"
+  },
+  {
+   "f": "kaggle_line",
+   "in": [
+    {
+     "v": 1,
+     "error": "bad_request"
+    }
+   ],
+   "out": "sentence"
+  },
+  {
+   "f": "kaggle_left_s",
+   "in": [
+    {
+     "quotaRefreshTime": "2027-01-02T00:00:00Z",
+     "gpuQuota": {
+      "timeUsed": "104426.378s",
+      "timeReserved": "0s",
+      "totalTimeAllowed": "108000s"
+     }
+    }
+   ],
+   "out": 3573
+  },
+  {
+   "f": "kaggle_left_s",
+   "in": [
+    {
+     "quotaRefreshTime": "2027-01-02T00:00:00Z",
+     "gpuQuota": {
+      "timeUsed": "0s",
+      "timeReserved": "0s",
+      "totalTimeAllowed": "108000s"
+     }
+    }
+   ],
+   "out": 108000
+  },
+  {
+   "f": "kaggle_left_s",
+   "in": [
+    {
+     "quotaRefreshTime": "2027-01-02T00:00:00Z",
+     "gpuQuota": {
+      "timeUsed": "108000s",
+      "timeReserved": "0s",
+      "totalTimeAllowed": "108000s"
+     }
+    }
+   ],
+   "out": 0
+  },
+  {
+   "f": "kaggle_left_s",
+   "in": [
+    {
+     "quotaRefreshTime": "2027-01-02T00:00:00Z",
+     "gpuQuota": {
+      "timeUsed": "109000s",
+      "timeReserved": "0s",
+      "totalTimeAllowed": "108000s"
+     }
+    }
+   ],
+   "out": 0
+  },
+  {
+   "f": "kaggle_left_s",
+   "in": [
+    {
+     "quotaRefreshTime": "2027-01-02T00:00:00Z",
+     "gpuQuota": {
+      "timeUsed": "100000s",
+      "timeReserved": "900s",
+      "totalTimeAllowed": "108000s"
+     }
+    }
+   ],
+   "out": 7100
+  },
+  {
+   "f": "kaggle_left_s",
+   "in": [
+    {
+     "quotaRefreshTime": "2027-01-02T00:00:00Z",
+     "gpuQuota": {
+      "timeUsed": "x",
+      "timeReserved": "0s",
+      "totalTimeAllowed": "108000s"
+     }
+    }
+   ],
+   "out": null
+  },
+  {
+   "f": "kaggle_left_s",
+   "in": [
+    {}
+   ],
+   "out": null
+  },
+  {
+   "f": "kaggle_left_s",
+   "in": [
+    null
+   ],
+   "out": null
+  },
+  {
+   "f": "kaggle_left_s",
+   "in": [
+    {
+     "gpuQuota": {
+      "timeUsed": "10s"
+     }
+    }
+   ],
+   "out": null
+  },
+  {
+   "f": "kaggle_time",
+   "in": [
+    {
+     "quotaRefreshTime": "2027-01-02T00:00:00Z",
+     "gpuQuota": {
+      "timeUsed": "104426.378s",
+      "timeReserved": "0s",
+      "totalTimeAllowed": "108000s"
+     }
+    },
+    15
+   ],
+   "out": "use"
+  },
+  {
+   "f": "kaggle_time",
+   "in": [
+    {
+     "quotaRefreshTime": "2027-01-02T00:00:00Z",
+     "gpuQuota": {
+      "timeUsed": "106801s",
+      "timeReserved": "0s",
+      "totalTimeAllowed": "108000s"
+     }
+    },
+    15
+   ],
+   "out": "switch"
+  },
+  {
+   "f": "kaggle_time",
+   "in": [
+    {
+     "quotaRefreshTime": "2027-01-02T00:00:00Z",
+     "gpuQuota": {
+      "timeUsed": "106800s",
+      "timeReserved": "0s",
+      "totalTimeAllowed": "108000s"
+     }
+    },
+    15
+   ],
+   "out": "use"
+  },
+  {
+   "f": "kaggle_time",
+   "in": [
+    {
+     "quotaRefreshTime": "2027-01-02T00:00:00Z",
+     "gpuQuota": {
+      "timeUsed": "104426.378s",
+      "timeReserved": "0s",
+      "totalTimeAllowed": "108000s"
+     }
+    },
+    60
+   ],
+   "out": "switch"
+  },
+  {
+   "f": "kaggle_time",
+   "in": [
+    {
+     "quotaRefreshTime": "2027-01-02T00:00:00Z",
+     "gpuQuota": {
+      "timeUsed": "0s",
+      "timeReserved": "0s",
+      "totalTimeAllowed": "108000s"
+     }
+    },
+    60
+   ],
+   "out": "use"
+  },
+  {
+   "f": "kaggle_time",
+   "in": [
+    null,
+    15
+   ],
+   "out": "use"
+  },
+  {
+   "f": "kaggle_time",
+   "in": [
+    {
+     "quotaRefreshTime": "2027-01-02T00:00:00Z",
+     "gpuQuota": {
+      "timeUsed": "108000s",
+      "timeReserved": "0s",
+      "totalTimeAllowed": "108000s"
+     }
+    },
+    10
+   ],
+   "out": "switch"
+  }
+ ]
+}

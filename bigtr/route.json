@@ -1,0 +1,77 @@
+{
+ "about": "つなぎ先（Colab・Kaggle）で起きた失敗を、アプリの中の仲介がどう扱うかの表。どちらへ送るかを選ぶのは仲介（アプリの仕様書 第24部）。この表は「その失敗が何を意味するか」だけを決める。手本は bigtr/route.py、見本は bigtr/route_fixtures.json、試験は bigtr/test_route.py",
+ "v": 1,
+ "can": {"colab": ["live", "batch"], "kaggle": ["batch"]},
+ "class": {
+  "use": "使える",
+  "wait": "いまは待つ（準備の途中、または前の用件が動いている）。まとめ訳は待つ。会話の最中の文は待たせず、スマホの中の訳を使う",
+  "retry": "一時的。同じ行き先でやり直す（retry_max 回まで。超えたら switch と同じ）。会話の最中の文は、やり直しを待たずにスマホの中の訳を使う",
+  "switch": "その行き先はいま使えない。設定が自動で、もう一方が使えるなら、残りの文をそちらへ回す。回す前に、同時に動かさない決まりを守る（先の方が終わってから）",
+  "sentence": "その文の問題。どこへも回さず、スマホの中の訳を使う。行き先は使えるまま",
+  "person": "人の操作か設定が要る。理由を画面に出す。それまでは switch と同じに扱う"
+ },
+ "limits": {
+  "retry_max": 2,
+  "kaggle_min_left_s": 1200,
+  "colab_gone_s": 60
+ },
+ "colab": {
+  "error": {
+   "auth": "switch",
+   "not_ready": "phase",
+   "too_long": "sentence",
+   "lang": "sentence",
+   "busy": "retry",
+   "expired": "sentence",
+   "bad_sum": "retry",
+   "needs_user": "person",
+   "too_big": "person",
+   "internal": "switch",
+   "bad_request": "sentence",
+   "unknown_cmd": "switch",
+   "too_many": "switch"
+  },
+  "phase": {
+   "idle": "wait",
+   "download": "wait",
+   "load": "wait",
+   "ready": "use",
+   "error": "switch",
+   "stopping": "switch",
+   "stopped": "switch"
+  },
+  "silent": "switch"
+ },
+ "kaggle": {
+  "push": {
+   "401": "person",
+   "403": "person",
+   "404": "person",
+   "429": "retry",
+   "5xx": "retry",
+   "net": "retry",
+   "sources": "person",
+   "other": "switch"
+  },
+  "status": {
+   "queued": "wait",
+   "running": "wait",
+   "complete": "use",
+   "error": "switch",
+   "cancel": "switch"
+  },
+  "job": {
+   "done": "use",
+   "source": "retry",
+   "engine": "switch",
+   "batch": "switch",
+   "time": "switch"
+  },
+  "line": "colab.error と同じ（返事の行に error があるとき、その言葉で引く）。返事に行が無い文は switch",
+  "left": {
+   "enough": "use",
+   "short": "switch",
+   "unknown": "use"
+  }
+ }
+}

@@ -7,6 +7,7 @@
                                     image（Kaggle に元から入っている部品と道具の一覧）/ net-<モデル>（通信で取る速さ。何も残さない）
                                     both-<モデル>（保管場所と通信を同時に。速さの上限が別々かどうか）/ sys（書く速さ、権限、設定）
                                     disk（置き場ごとの装置と、書き続けたときの速さ）
+                                    places（書ける置き場を全部ならべる。出力として保存されない速い置き場があるかを見る）
 結果は数字と設定だけ（会話の文も利用者名も入らない）。python3 bigtr/test_kaggle_job.py で机上検証。"""
 import glob, json, os, shutil, subprocess, sys, threading, time, urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -430,6 +431,64 @@ def disks(mb=12288, step=512, limit_s=25, places=('/tmp', '/kaggle/working', '/d
     return R
 
 
+def all_places(mb=6144, step=512, limit_s=12, settle_s=15, most=4, need_gb=12.0,
+               extra=('/kaggle/temp', '/kaggle/tmp', '/tmp', '/var/tmp', '/root', '/opt', '/usr/local', '/mnt', '/home', '/run'),
+               known=('/', '/tmp', '/kaggle/working', '/dev/shm')):
+    """書ける置き場を全部ならべる: つながっている場所の名前（機械に元からある名前だけ。深い所の名前は出さない）、種類、装置、空き、
+    書けるか、実行できる形で映せるか。装置がまだ測っていない物で、空きが need_gb 以上ある所は、書き続けたときの速さも測る（most か所まで）。
+    出力の置き場は速いが、残した物が出力として保存される。同じくらい速くて保存されない置き場があれば、そちらを使いたい。"""
+    R = {'rows': [], 'write': {}}
+    seen, cands = set(), []
+    try:
+        for ln in open('/proc/self/mountinfo'):
+            a = ln.split()
+            mp = a[4] if len(a) > 4 else ''
+            if mp == '/' or (mp.count('/') <= 2 and not mp.startswith(('/proc', '/sys', '/dev/', '/etc/')) and os.path.isdir(mp)):
+                cands.append(mp)
+    except Exception:
+        pass
+    made = []
+    for p in extra:
+        if p in ('/kaggle/temp', '/kaggle/tmp') and not os.path.exists(p):       # 無ければ作ってみる（作れた = 根の置き場の上のただのフォルダ）
+            try:
+                os.makedirs(p)
+                made.append(p)
+            except OSError:
+                pass
+        if os.path.isdir(p):
+            cands.append(p)
+    done_dev = set()
+    for p in cands:
+        if p in seen:
+            continue
+        seen.add(p)
+        row = dict(place(p), at=p, made=p in made)
+        if not str(row.get('src', '')).startswith('/dev/') and row.get('src') not in ('overlay', 'tmpfs', 'shm', 'proc', 'sysfs', 'none'):
+            row.pop('src', None)                                 # 装置でない元（保管場所の名前など）は出さない
+        row['w'] = os.access(p, os.W_OK)
+        row['x'] = can_exec(p) if row['w'] else None
+        R['rows'].append(row)
+        if p in known:
+            done_dev.add(row.get('dev'))
+    for row in R['rows']:
+        free = (row.get('gb') or [0, 0])[1]
+        if len(R['write']) >= most or not row.get('w') or row.get('dev') in done_dev or free < need_gb or row.get('fs') == 'tmpfs':
+            continue
+        done_dev.add(row.get('dev'))
+        w = write_speed(row['at'], mb, step, limit_s)
+        w['dirty_gb'] = meminfo(('Dirty', 'Writeback'))
+        R['write'][row['at']] = w
+        t = time.time()
+        while time.time() - t < settle_s and sum(meminfo(('Dirty', 'Writeback')).values()) > 0.3:
+            time.sleep(0.5)
+    for p in made:
+        try:
+            os.rmdir(p)
+        except OSError:
+            pass
+    return R
+
+
 PROBE = r"""
 import ctypes, json, mmap, os, random, sys, time
 path, how, t0, ticks, n = sys.argv[1], sys.argv[2], float(sys.argv[3]), [float(x) for x in sys.argv[4].split(',') if x], int(sys.argv[5])
@@ -591,7 +650,9 @@ def import_once(py, names=False, big_min=kaggle_env.BIG_MIN):
         return {'rc': -1, 'why': type(e).__name__, 'wall': round(time.time() - t0, 1)}
 
 
-LAZY = r'cudnn_(engines|graph|ext|adv|cnn|ops|heuristic)|nvrtc|cutlass|tokenspeed|llvmlite|tilelang|cv2|opencv|z3'   # install-need で写さない物（立ち上げで使わない見込みの物）
+# install-need で写さない物（立ち上げで使わない見込みの物）。実測（4 回目）: 立ち上げで要る物を 1 つでもリンクのままにすると、最初の読み込みが
+# 25〜47 秒遅れる（nvrtc がそうだった。libtorch_cuda が頼っている）。GPU の回で使われた物の一覧（times.json の libs_used）が取れるまで、本番では使わない
+LAZY = r'cudnn_(engines|graph|ext|adv|cnn|ops|heuristic)|cutlass|tokenspeed|llvmlite|tilelang|cv2|opencv|z3'
 
 
 def main(out, t0=None, mode='install', job=None, pattern='/kaggle/input/*/engine', env='/tmp/magi_env', run=None, opener=None, tune=None,
@@ -624,6 +685,11 @@ def main(out, t0=None, mode='install', job=None, pattern='/kaggle/input/*/engine
         return R
     if mode == 'disk':
         R['disk'] = disks(**tune)
+        R['ok'] = True
+        save()
+        return R
+    if mode == 'places':
+        R['places'] = all_places(**tune)
         R['ok'] = True
         save()
         return R

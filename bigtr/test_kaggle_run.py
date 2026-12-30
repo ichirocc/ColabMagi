@@ -127,7 +127,7 @@ open(site + '/torch/lib/libbig.so', 'wb').write(b'L' * (9 << 20))
 store = ROOT + '/in/a/engine'; pk = kaggle_env.pack(site, store, shards=2)
 json.dump({'python': kaggle_env.PYV, 'form': 'tar', 'shards': pk['shards'], 'zst': False, 'files': pk['files'], 'pkgs': []}, open(store + '/ENGINE_OK', 'w'))
 md = ROOT + '/in/b/models/qwen32'; os.makedirs(md); open(md + '/config.json', 'w').write('{}'); open(md + '/STORED_OK', 'w').write('x'); open(md + '/w.safetensors', 'wb').write(b'w' * 70000)
-os.environ.update(MAGI_ENGINE_STORE=ROOT + '/in/*/engine', MAGI_STORE=ROOT + '/in/*/models/{id}', MAGI_VRAM_GB='30')
+os.environ.update(MAGI_ENGINE_STORE=ROOT + '/in/*/engine', MAGI_STORE=ROOT + '/in/*/models/{id}', MAGI_VRAM_GB='30', MAGI_ENV_GB='0.001')
 K['someone/' + kaggle_job.model_slug('qwen32')] = {'version': 1, 'state': 'complete', 'out': ROOT, 'body': {}}
 before = len([c for c in SEEN['calls'] if c == 'SaveKernel'])
 json.dump({'steps': ['gpu-qwen32']}, open(conf, 'w'))                                                  # steps に書いただけでは GPU を使わない
@@ -137,7 +137,7 @@ try:
 finally:
     sys.stdout = real_out
 assert json.loads(buf.getvalue())['why'] == 'gpu not allowed' and len([c for c in SEEN['calls'] if c == 'SaveKernel']) == before
-json.dump({'gpu_ok': ['qwen32'], 'gpu_n': 9, 'steps': ['fail-out', 'model-nai', 'gpu-qwen32', 'delete-batch']}, open(conf, 'w'))
+json.dump({'gpu_ok': ['qwen32'], 'gpu_n': 9, 'steps': ['fail-out', 'model-nai', 'cpu-batch', 'gpu-qwen32', 'delete-probe']}, open(conf, 'w'))
 buf = io.StringIO(); sys.stdout = buf
 try:
     kaggle_run.main(conf, out)
@@ -146,16 +146,28 @@ finally:
 pub = {r['step']: r for r in map(json.loads, buf.getvalue().strip().split('\n'))}
 f = pub['fail-out']; assert f['ok'] and f['ended'] == ['error'] and f['kept'] is True and f['log_kept'] is True and f['why_len'] > 0, f
 assert pub['model-nai']['ok'] is False and pub['model-nai']['store'].get('why') in (None, 'unknown'), pub['model-nai']
+cb = pub['cpu-batch']                                                           # 本番の本文を GPU なしで: エンジンは出力の置き場の下に置かれ、終わったら残っていない
+assert cb['ok'] and cb['job_ok'] and cb['stage'] == 'done' and cb['engine']['place'] == 'out' and cb['engine']['big_how'] == 'copy' and cb['extra'] == 0 and cb['tidy_s'] >= 0, cb
+assert cb['names'] >= 5 and 'start_after_push_s' in cb and 'end_to_done_s' in cb and cb['batch']['left'] == 0 and cb['batch']['calls'] >= 1 and cb['invalid_sources'] == 0, cb
+assert 'machineShape' not in K['someone/' + kaggle_run.SLUG]['body'] and K['someone/' + kaggle_run.SLUG]['body']['kernelDataSources'] == ['someone/' + kaggle_job.ENGINE]   # GPU もモデルも付けていない
 g = pub['gpu-qwen32']
 assert g['ok'] and g['stage'] == 'done' and g['again'] == 'done' and g['job_ok'] and g['invalid_sources'] == 0, g
+assert g['engine'].get('place') == 'out', g['engine']
 assert g['engine']['big_how'] == 'copy' and g['engine']['copied'] == [1, 0.01] and g['engine']['libs'] == 1 and g['weights']['found'] is True and g['machine']['gpus'] == 0, g
 assert g['image']['gpus'] == 0 and 'python' in g['image'] and 'py_store' not in g['engine']
 assert g['first']['left'] == 0 and g['second']['left'] == 0 and g['first']['times']['calls'] >= 1 and 'roots' in g['first']['caches'], g
 assert g['first']['log']['took'] == [['07:00:01', 'gpu_worker.py', 12.5], ['07:00:09', 'core.py', 7.25]] and g['first']['log']['first'] == '07:00:01', g['first']['log']
-b = K.get('someone/' + kaggle_job.SLUG); assert b is None and pub['delete-batch']['ok'] and pub['delete-batch']['gone'] is True      # 受け取ったあとに消すと、置き場ごと無くなる
+assert K.get('someone/' + kaggle_run.PROBE) is None and pub['delete-probe']['ok'] and pub['delete-probe']['gone'] is True       # 受け取ったあとに消すと、置き場ごと無くなる
+assert 'someone/' + kaggle_job.SLUG not in K                                    # 利用者がアプリから使う名前には、置きも消しもしない
 text = buf.getvalue()
 assert 'someone' not in text and 'KGAT' not in text and 'http://' not in text and '明日の朝' not in text and 'sig=' not in text and 'fake' not in text
-for k in ('MAGI_ENGINE_STORE', 'MAGI_STORE', 'MAGI_VRAM_GB'):
+# モデルをしまっていない機械（本物の Kaggle で GPU なしの確かめをするときの形）: 訳せずに終わるが、エンジンはつながり、置いた物は残らない
+os.environ.update(MAGI_STORE=ROOT + '/nai/{id}'); os.environ.pop('MAGI_VRAM_GB')
+api = Real('someone', token='KGAT_secret', new=BASE + '/v1/kernels.KernelsApiService/')
+cb, priv = kaggle_run.cpu_batch(api, 'someone', kaggle_job.REF)
+assert cb['ok'] and cb['engine']['ok'] and cb['engine']['place'] == 'out' and cb['extra'] == 0 and cb['stage'] in ('done', 'failed'), cb
+assert cb['batch']['calls'] == 0 and cb['batch']['phase'] == 'idle', cb             # 訳していないことが数字で分かる（GPU が無いので、モデルは断られる）
+for k in ('MAGI_ENGINE_STORE', 'MAGI_STORE', 'MAGI_ENV_GB'):
     os.environ.pop(k)
 # 「置くだけ」が効かない相手だった場合: GPU 付きは置かない
 real_start = start
@@ -193,4 +205,4 @@ assert r['ok'] and r['store']['gb'] == 9.87 and 'tail' not in r['store'] and r['
 r, priv = kaggle_run.dry(api, 'someone', kaggle_job.REF, 'install')
 assert r['ok'] and r['dry']['install']['unpack_s'] == 30.1 and 5 <= r['start_after_push_s'] <= 9, r
 srv.shutdown()
-print('kaggle_run: 45 件 OK')
+print('kaggle_run: 52 件 OK')

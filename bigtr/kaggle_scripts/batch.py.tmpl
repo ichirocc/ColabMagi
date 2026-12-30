@@ -1,13 +1,14 @@
 # 高精度で訳す: まとめ訳（アプリが作った本文。訳して終わる。待ち受けなし。入口も開かない）
 # 用件は REQ_B64（UTF-8 の行を改行でつないで base64 にした物）。鍵はここに入れない。出力に会話の文は書かない（返事のファイルを除く）。
-import base64, json, os, signal, subprocess, sys, time
+import atexit, base64, json, os, shutil, signal, subprocess, sys, time
 T0 = time.time()
 REQ_B64 = "@@REQ_B64@@"
 ECHO, REF, MAX_MIN, JOB, ONLINE = @@ECHO@@, "@@REF@@", @@MAX_MIN@@, "@@JOB@@", @@ONLINE@@
 AGAIN = 0                                     # 確かめ用（アプリは触らない）: 1 なら、同じ機械でもう 1 度立ち上げて訳し、立ち上がりの差を again/ に残す
 LOCAL = os.environ.get("MAGI_LOCAL_SRC")      # 机上の試験のときだけ: 手元の写しを使う（Kaggle では無い）
 OUT, SRC = os.environ.get("MAGI_OUT") or "/kaggle/working", LOCAL or "/tmp/magi_src"
-REQ, ENV = os.path.join(os.environ.get("MAGI_TMP") or "/tmp", "requests.jsonl"), os.path.join(os.environ.get("MAGI_TMP") or "/tmp", "magi_env")
+TMP = os.environ.get("MAGI_TMP") or "/tmp"
+REQ, ENV = os.path.join(TMP, "requests.jsonl"), None      # ENV = エンジンを置く場所（つなぐときに決める）
 state = {"job": JOB, "t0": int(T0), "echo": ECHO, "ref": REF}
 
 
@@ -16,6 +17,16 @@ def mark(stage, **more):                      # どこまで進んだかを出�
     json.dump(state, open(OUT + "/job.json", "w"))
 
 
+def tidy():                                   # 出力の置き場に置いたエンジンを消す（残すと、Kaggle が約 10 GB を出力として保存してしまう）
+    if ENV and os.path.dirname(ENV) == OUT.rstrip("/"):
+        shutil.rmtree(ENV, ignore_errors=True)
+
+
+atexit.register(tidy)                         # どんな終わり方でも消す（途中の失敗、思わぬ例外でも）
+try:
+    signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))   # 機械が止められるときも、消してから終わる
+except Exception:
+    pass
 mark("source")
 
 
@@ -46,8 +57,10 @@ if ECHO:
 else:
     mark("engine")
     import kaggle_env
+    # 置き場は出力の置き場の下（実測: /tmp だとつなぐのに 45 秒、ここだと 23 秒）。空きが足りなければ /tmp
+    ENV, in_out = kaggle_env.pick_env(OUT, TMP, float(os.environ.get("MAGI_ENV_GB") or 13))
     r = kaggle_env.install(ENV, os.environ.get("MAGI_ENGINE_STORE") or "/kaggle/input/*/engine", online=ONLINE)
-    r["at"] = round(time.time() - T0, 1)
+    r["at"], r["place"] = round(time.time() - T0, 1), "out" if in_out else "tmp"
     json.dump(r, open(OUT + "/engine.json", "w"))
     if not r["ok"]:
         mark("failed", why="engine")
@@ -97,6 +110,9 @@ try:
     warm.kill()
 except Exception:
     pass
+t = time.time()
+tidy()
+state["tidy_s"] = round(time.time() - t, 1)
 if why:
     mark("failed", why=why)
 else:

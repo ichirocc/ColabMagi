@@ -83,7 +83,7 @@ json.dump({'python': kaggle_env.PYV, 'form': 'tar', 'shards': p['shards'], 'zst'
 md = tmp + '/in/b/models/qwen32'; os.makedirs(md); open(md + '/config.json', 'w').write('{}'); open(md + '/STORED_OK', 'w').write('x'); open(md + '/w.safetensors', 'wb').write(b'w' * 70000)
 lines = kaggle_job.sample_lines('qwen32', n=150)
 r, out, j = run(kaggle_job.batch_body('someone', lines, 'qwen32', job='real-1', max_min=3)['text'], tmp,
-                MAGI_ENGINE_STORE=tmp + '/in/*/engine', MAGI_STORE=tmp + '/in/*/models/{id}', MAGI_VRAM_GB='30')
+                MAGI_ENGINE_STORE=tmp + '/in/*/engine', MAGI_STORE=tmp + '/in/*/models/{id}', MAGI_VRAM_GB='30', MAGI_ENV_GB='0.001')
 assert r.returncode == 0, (r.stdout[-600:], r.stderr[-600:], open(out + '/batch_log.txt').read()[-900:] if os.path.exists(out + '/batch_log.txt') else '')
 got = {x['id']: x for x in map(json.loads, open(out + '/replies.jsonl', encoding='utf-8')) if x.get('id', '').startswith('s')}
 assert len(got) == 150 and all(v.get('text', '').startswith('[fake') for v in got.values()), len(got)
@@ -91,6 +91,8 @@ tm, eg, wm = j('times.json'), j('engine.json'), j('warm.json')
 assert j('job.json') == dict(j('job.json'), stage='done', job='real-1') and tm['job'] == 'real-1' and tm['left'] == 0 and tm['times']['calls'] <= 6, tm
 assert eg['ok'] and eg['how'] == 'stored' and wm['found'] is True and wm['gb'] == 0.0 and j('diag.json')['parts'].get('vllm') is None
 assert eg['big_how'] == 'copy' and eg['libs'] == 1 and eg['copied'] == [1, 0.01] and eg['warm'] is None, eg      # 大きな部品は、並べて置き場へ写してある
+assert eg['place'] == 'out' and j('job.json')['tidy_s'] >= 0 and not os.path.exists(out + '/.magi_env') and not os.path.exists(tmp + '/magi_env'), (eg, os.listdir(out))   # エンジンは出力の置き場の下に置き、終わったら消してある
+assert sorted(os.listdir(out)) == sorted(x for x in os.listdir(out) if not x.startswith('.')), os.listdir(out)             # 出力に隠しフォルダが残らない
 assert '明日の朝' not in open(out + '/batch_log.txt', encoding='utf-8', errors='replace').read()            # 記録に会話の文は出ない
 assert '明日の朝' not in r.stdout and '明日の朝' not in json.dumps([tm, eg, wm, j('diag.json'), j('job.json')], ensure_ascii=False)
 import kaggle_batch
@@ -105,9 +107,13 @@ Rss:                 100 kB
 Rss:                4096 kB
 7f40-7f50 rw-p 00000000 00:00 0
 Rss:                 900 kB
+7f50-7f60 r-xp 00000000 00:2f 15   /kaggle/working/.magi_env/lib/python3.13/site-packages/torch/lib/libtorch_cpu.so
+Rss:                2048 kB
 """
-assert kaggle_batch.libs_used(SM) == {'0000-libtorch_cuda.so': 4.0, '0003-libcublas.so.13': 1.5} and kaggle_batch.libs_used('') == {}   # 使われた大きな部品だけを、名前で数える
-assert tm['libs_used'] == {}                                                                         # 偽のエンジンは大きな部品を読み込まない
+big_or_not = lambda path: 1000 if 'small' in path else 9 << 20
+assert kaggle_batch.libs_used(SM, size_of=big_or_not) == {'libcublas.so.13': 1.5, 'libtorch_cpu.so': 2.0, 'libtorch_cuda.so': 4.0}   # 使われた大きな部品だけを名前で数える（写した物も、つないだままの物も。通し番号は外す）
+assert kaggle_batch.libs_used('') == {} and kaggle_batch.libs_used(SM) == {}                          # 手元に無いファイルは数えない
+assert 'libbig.so' not in tm['libs_used'] and all(isinstance(v, float) for v in tm['libs_used'].values()), tm['libs_used']   # 偽のエンジンは大きな部品を読み込まない
 tc = tempfile.mkdtemp(); os.makedirs(tc + '/c/k1'); open(tc + '/c/k1/a.so', 'wb').write(b'x' * 3000); os.makedirs(tc + '/v/startup_plan'); open(tc + '/v/startup_plan/p.json', 'w').write('{}')
 keep = {k: os.environ.get(k) for k in ('TRITON_CACHE_DIR', 'VLLM_CACHE_ROOT')}; os.environ.update(TRITON_CACHE_DIR=tc + '/c', VLLM_CACHE_ROOT=tc + '/v')
 c = kaggle_batch.caches(tc); assert c['roots']['triton'] == [1, 0.0] and c['roots']['vllm'] == [1, 0.0] and c['saved'] and c['top']['triton'] == [['k1/a.so', 3]], c   # 作り置きは置き場ごとに数えて、出力へ写す
@@ -121,12 +127,34 @@ assert 'roots' in tm['caches'] and j('times.json')['caches'] == tm['caches']
 # 5b) 確かめ用の 2 度目（again）: 同じ機械でもう 1 度立ち上げて訳し、again/ に残す。アプリの埋め方（@@…@@ だけ）では付かない
 ta = kaggle_job.batch_body('someone', lines[:9], 'qwen32', job='real-2', max_min=6, again=True)['text']
 assert ta.count('\nAGAIN = 1 ') == 1 and '\nAGAIN = 0 ' in kaggle_job.batch_body('someone', lines[:9], 'qwen32', job='real-2', max_min=6)['text']
-r2, out2, j2 = run(ta, tmp, MAGI_ENGINE_STORE=tmp + '/in/*/engine', MAGI_STORE=tmp + '/in/*/models/{id}', MAGI_VRAM_GB='30')
+r2, out2, j2 = run(ta, tmp, MAGI_ENGINE_STORE=tmp + '/in/*/engine', MAGI_STORE=tmp + '/in/*/models/{id}', MAGI_VRAM_GB='30', MAGI_ENV_GB='0.001')
 assert r2.returncode == 0 and j2('job.json')['stage'] == 'done' and j2('job.json')['again'] == 'done', (r2.stdout[-600:], r2.stderr[-600:])
+assert j2('engine.json')['place'] == 'out' and not os.path.exists(out2 + '/.magi_env')                               # 2 度目が終わるまで置いておき、そのあと消す
 assert j2('again/times.json')['job'] == 'real-2' and j2('again/times.json')['left'] == 0 and os.path.getsize(out2 + '/again/replies.jsonl') > 0
 r3, out3, j3 = run(kaggle_job.batch_body('someone', lines[:9], 'qwen32', job='real-3', max_min=3, again=True)['text'], tempfile.mkdtemp(),
                    MAGI_ENGINE_STORE=tmp + '/in/*/engine', MAGI_STORE=tmp + '/in/*/models/{id}', MAGI_VRAM_GB='30')
 assert j3('job.json')['stage'] == 'done' and 'again' not in j3('job.json') and not os.path.exists(out3 + '/again')        # 残り時間が少なければ 2 度目はしない
+# 5c) 出力の置き場の空きが足りなければ /tmp の側に置く。途中で失敗しても、止められても、出力の置き場に置いた物は残さない
+t4 = tempfile.mkdtemp()
+r4, out4, j4 = run(kaggle_job.batch_body('someone', lines[:9], 'qwen32', job='real-4', max_min=3)['text'], t4,
+                   MAGI_ENGINE_STORE=tmp + '/in/*/engine', MAGI_STORE=tmp + '/in/*/models/{id}', MAGI_VRAM_GB='30', MAGI_ENV_GB='99999999')
+assert j4('job.json')['stage'] == 'done' and j4('engine.json')['place'] == 'tmp' and os.path.isdir(t4 + '/magi_env') and not os.path.exists(out4 + '/.magi_env'), j4('engine.json')
+t5 = tempfile.mkdtemp()
+r5, out5, j5 = run(kaggle_job.batch_body('someone', lines[:9], 'qwen32', job='real-5', max_min=3)['text'], t5,
+                   MAGI_ENGINE_STORE=tmp + '/in/*/engine', MAGI_STORE=t5 + '/nai/{id}', MAGI_VRAM_GB='30', MAGI_ENV_GB='0.001')
+assert r5.returncode == 0 and j5('job.json')['stage'] in ('done', 'failed') and j5('engine.json')['place'] == 'out' and not os.path.exists(out5 + '/.magi_env'), (j5('job.json'), r5.stderr[-300:])   # モデルが無くて訳せない回でも消える
+t6 = tempfile.mkdtemp(); os.makedirs(t6 + '/out')
+slow = kaggle_job.batch_body('someone', lines[:9], 'qwen32', job='real-6', max_min=3)['text'].replace('\nmark("batch")\n', '\nmark("batch")\nprint("READY", flush=True)\ntime.sleep(60)\n')
+assert 'time.sleep(60)' in slow
+pp = subprocess.Popen([sys.executable, '-c', slow], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                      env=dict(os.environ, MAGI_LOCAL_SRC=TOP, MAGI_OUT=t6 + '/out', MAGI_TMP=t6, MAGI_ENGINE_STORE=tmp + '/in/*/engine', MAGI_STORE=tmp + '/in/*/models/{id}', MAGI_ENV_GB='0.001'))
+while True:
+    ln = pp.stdout.readline()
+    if not ln or 'READY' in ln:
+        break
+assert os.path.isdir(t6 + '/out/.magi_env')                                                           # 動いている間は置いてある
+pp.terminate(); pp.wait(timeout=60)
+assert not os.path.exists(t6 + '/out/.magi_env') and json.load(open(t6 + '/out/job.json'))['stage'] == 'batch', os.listdir(t6 + '/out')   # 止められたときも消してから終わる
 # 6) 下見（読む速さ、つなぐ時間、最初の読み込み）も、偽の置き場で通る
 dr = kaggle_dry.main(tmp + '/dry.json', mode='read', job='d1', pattern=tmp + '/in/*/engine')
 assert dr['ok'] and dr['found'] and len(dr['shards']) >= 1 and dr['read1']['threads'] == 1 and 'mb_s' in dr['read_rest'], dr
@@ -153,6 +181,11 @@ assert not os.path.exists(tmp + '/magi_w.bin') and 'someone' not in json.dumps(s
 dk = kaggle_dry.main(tmp + '/dry2f.json', mode='disk', job='d2f', tune={'mb': 32, 'step': 16, 'places': (tmp, tmp + '/nai'), 'settle_s': 0})
 assert dk['ok'] and dk['disk']['write'][tmp]['ok'] and dk['disk']['write'][tmp]['mb'] == 32 and 'fs' in dk['disk']['place'][tmp] and tmp + '/nai' not in dk['disk']['place'], dk
 assert kaggle_dry.write_speed(tmp, 64, 16, limit_s=1e-9)['mb'] == 16 and 'gb' in kaggle_dry.place(tmp) and kaggle_dry.place('/proc')['fs'] == 'proc'      # 時間の上限で止まる
+pl = kaggle_dry.main(tmp + '/dry2h.json', mode='places', job='d2h', tune={'mb': 32, 'step': 16, 'limit_s': 5, 'settle_s': 0, 'need_gb': 0.001, 'most': 1,
+                                                                        'extra': (tmp, tmp + '/nai'), 'known': ()})
+rows = {x['at']: x for x in pl['places']['rows']}
+assert pl['ok'] and rows[tmp]['w'] is True and rows[tmp]['x'] is True and tmp + '/nai' not in rows and '/' in rows and len(pl['places']['write']) == 1, pl   # 書ける置き場を全部ならべ、まだ測っていない装置だけ書く速さを測る
+assert all(x['at'].count('/') <= 2 or x['at'] == tmp for x in pl['places']['rows']) and not os.path.exists(tmp + '/magi_w.bin') and not os.path.exists(tmp + '/.magi_exec')   # 深い所の名前（保管場所の名前）は出さない
 ch = kaggle_dry.main(tmp + '/dry2g.json', mode='cache', job='d2g', pattern=tmp + '/in/*/engine', tune={'span': 2.0, 'ticks': (0.2, 1.0), 'n': 4, 'lo': 1})
 cs = ch['cache']['subjects']
 assert ch['ok'] and list(cs) == ['cdll'] and cs['cdll']['name'] == 'libbig.so' and 'err' in cs['cdll']['kid'] and 'res_end' in cs['cdll'] and ch['cache']['mem'], ch   # 偽の部品は読み込めない、と正しく残る
@@ -207,4 +240,4 @@ def flaky(repo, dst):
 assert kaggle_store.store_model('plamo8', tmp + '/models', fetch=flaky, nap=0)['ok'] and n[0] == 3                   # 2 回切れても 3 回目でしまう
 r, out, j = run(kaggle_job.model_body('someone', 'nai-model')['text'], tempfile.mkdtemp())
 assert r.returncode != 0 and j('store.json')['why'] == 'unknown'
-print('kaggle_job: 82 件 OK')
+print('kaggle_job: 93 件 OK')

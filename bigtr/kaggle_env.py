@@ -7,7 +7,10 @@ Kaggle に元からある部品は触らない（別の置き場 env に入れ�
   実測（Kaggle の CPU、2026-12-30）: 保管場所（gcsfuse）からは並べて読むと毎秒 約 800 MB で読める（CPU が頭打ち）。全部を tar にして /tmp へ
   展開すると 48 秒。リンクの形は、つなぐのは 9〜21 秒で済むが、最初の読み込みが 3 秒から 40〜130 秒に延びた（読んでおいた中身が、
   読み込みのときにメモリから消える。先に読まなければ 470 秒）。だからリンクの形は決まりにしない。
-  1 本ずつ順に写す形（3 回目までの copy）は 50 秒。並べて写す形の実測は 4 回目で取る。
+  1 本ずつ順に写す形（3 回目までの copy）は 50 秒。
+  4 回目の実測: 並べて写す形でも /tmp に置くと 45 秒（4 GB を超えると書き込みが約 20 秒止まる）、最初の読み込みは 10 秒。出力の置き場
+  （/kaggle/working）に置くと 23 秒、最初の読み込みは 3 秒。だから置き場は pick_env で決める（出力の置き場の下。使い終わったら必ず消す）。
+  立ち上げで要る大きな部品は 67 個のうち 16 個（3.1 GB）。そのうち 1 つでもリンクのままにすると、最初の読み込みが 25〜47 秒に延びた。
 実測（Kaggle の CPU、2026-12-30）: 部品（wheel）から入れ直すと 226 秒、入れ終わった形を動かして読み込むと 3 秒。だから入れ終わった形でしまう。
 ファイルは約 10 万個あるので、そのままは置かずに tar にまとめる。"""
 import glob, json, os, shutil, subprocess, sys, threading, time
@@ -17,6 +20,18 @@ PYV = '%d.%d' % sys.version_info[:2]
 MUST = ['vllm/__init__.py', 'torch/__init__.py']        # 展開のあと、これが無ければ使わない
 BIG_MIN = 8 << 20                                       # これ以上の共有ライブラリは tar に入れず、そのままの形でしまう
 FIRST = ('torch', 'nvidia', 'cudnn', 'nccl', 'cuda', 'vllm', 'triton')   # 先に読む順（いちばん上の名前）。最初の読み込みで要る物から
+
+
+def pick_env(out='/kaggle/working', tmp='/tmp', need_gb=13.0, name='.magi_env'):
+    """エンジンを置く場所を決める: (置き場, 出力の置き場の下かどうか)。
+    出力の置き場は書き続けても速いが、残した物は Kaggle が出力として保存してしまう。だから呼ぶ側が、使い終わったら必ず消す。
+    出力の置き場が無い・書けない・空きが need_gb に足りないときは、tmp の下に置く（遅いが、消し忘れても出力に残らない）。"""
+    try:
+        if os.path.isdir(out) and os.access(out, os.W_OK) and shutil.disk_usage(out).free >= need_gb * 1e9:
+            return os.path.join(out, name), True
+    except OSError:
+        pass
+    return os.path.join(tmp, 'magi_env'), False
 
 
 def _run(cmd, run=None):

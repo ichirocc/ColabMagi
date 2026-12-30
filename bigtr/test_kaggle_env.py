@@ -113,4 +113,9 @@ os.makedirs(inp + '/r'); rows = [{'path': '/cmd', 'body': {'req': 'p', 'cmd': 'p
 open(inp + '/r/requests.jsonl', 'w', encoding='utf-8').write('\n'.join(json.dumps(r, ensure_ascii=False) for r in rows))
 o = run(b)
 assert '訳せた文: 20' in o and '試しの訳' not in o and 'ひみつ' not in o, o          # 本物の用件のときは文を画面に出さない
-print('kaggle_env: 37 件 OK')
+# エンジンの置き場: 出力の置き場に空きがあればその下（終わったら消す約束の隠しフォルダ）、無ければ /tmp の側
+pe = tempfile.mkdtemp()
+assert kaggle_env.pick_env(pe, pe + '/t', need_gb=0.001) == (pe + '/.magi_env', True)
+assert kaggle_env.pick_env(pe, pe + '/t', need_gb=1e9) == (pe + '/t/magi_env', False)                 # 空きが足りない
+assert kaggle_env.pick_env(pe + '/nai', pe + '/t', need_gb=0.001) == (pe + '/t/magi_env', False)      # 置き場が無い
+print('kaggle_env: 40 件 OK')

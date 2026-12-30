@@ -63,9 +63,10 @@ def _body(user, slug, text, minutes, gpu=False, stores=(), no_run=False):
     return b
 
 
-def push_body(user, lines, echo=False, stores=(), slug=SLUG, ref=REF, max_min=60, job='j0', online=False, no_run=False, again=False):
-    """まとめ訳を置いて動かす本文。stores = しまった物（モデル、エンジン）の名前 'user/slug' の並び。試し（echo）は GPU も stores も付けない。"""
-    return _body(user, slug, script(lines, echo, ref, max_min, job, online, again), int(max_min) + 10, gpu=not echo,
+def push_body(user, lines, echo=False, stores=(), slug=SLUG, ref=REF, max_min=60, job='j0', online=False, no_run=False, again=False, gpu=None):
+    """まとめ訳を置いて動かす本文。stores = しまった物（モデル、エンジン）の名前 'user/slug' の並び。試し（echo）は GPU も stores も付けない。
+    gpu=False は確かめ用: 本番の本文を GPU なしの機械で動かす（エンジンをつなぐ所までを、GPU の時間を使わずに見る）。"""
+    return _body(user, slug, script(lines, echo, ref, max_min, job, online, again), int(max_min) + 10, gpu=(not echo) if gpu is None else bool(gpu),
                  stores=() if echo else stores, no_run=no_run)
 
 

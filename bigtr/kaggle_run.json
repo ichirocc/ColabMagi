@@ -1,1 +1,1 @@
-{"n": 3, "steps": ["fail-out", "dry-disk", "dry-cache", "dry-install", "dry-install-work", "dry-install-need", "dry-install-need-work", "dry-install-link", "delete-check"]}
+{"n": 4, "steps": ["dry-places", "cpu-batch", "delete-check"]}

@@ -80,11 +80,13 @@ class Echo:
     def translate_batch(self, items): return ['試し（%s→%s）: %s' % (s, t, x) for s, t, x, e in items]
 
 
-def libs_used(text=None, mark='/big/'):
+def libs_used(text=None, big=8 << 20, size_of=None):
     """このまとめ訳の間に実際に読み込まれた、大きな共有ライブラリの名前と、使われた量（MB）: {名前: MB}。
-    次の回から「先に読む物」を使った物だけに絞るための記録（名前だけ。会話の文は入らない）。text は机上の試験用。"""
+    置き場は問わない（写した物も、保管場所につないだままの物も拾う。保管場所の通し番号は名前から外す）。
+    次の回から「つなぐ物」を使った物だけに絞るための記録（名前だけ。会話の文は入らない）。text と size_of は机上の試験用。"""
     import re
     used = {}
+    size_of = size_of or os.path.getsize
     try:
         if text is not None:
             blobs = [text]
@@ -96,13 +98,22 @@ def libs_used(text=None, mark='/big/'):
                         blobs.append(open('/proc/%s/smaps' % pid).read())
                 except Exception:
                     pass
+        sizes = {}
         for blob in blobs:
             mine, name = {}, None
             for ln in blob.split('\n'):
                 m = re.match(r'^[0-9a-f]+-[0-9a-f]+ \S+ \S+ \S+ \S+(?:\s+(\S.*))?$', ln)
                 if m:                                # 区画の見出しの行（場所の無い区画もある）
-                    path = m.group(1) or ''
-                    name = os.path.basename(path) if mark in path and re.match(r'^\d{4}-', os.path.basename(path)) else None
+                    path, name = m.group(1) or '', None
+                    base = os.path.basename(path)
+                    if path.startswith('/') and ('.so' in base):
+                        if path not in sizes:
+                            try:
+                                sizes[path] = size_of(path)
+                            except OSError:
+                                sizes[path] = 0
+                        if sizes[path] >= big:
+                            name = re.sub(r'^\d{4}-', '', base)
                 elif name and ln.startswith('Rss:'):
                     mine[name] = mine.get(name, 0) + int(ln.split()[1])
             for k, v in mine.items():

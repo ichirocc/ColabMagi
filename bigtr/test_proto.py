@@ -95,6 +95,26 @@ def 載らないモデル():
     assert m['hymt3']['fits'] is False and m['plamo31']['fits'] is True
 
 @t
+def GPU_の世代で動かせないモデルは落とす前に断る():
+    with_g = MODELS + [{'id': 'g', 'size_gb': 8.4, 'caps': [], 'min_cap': 8.0}]      # 大きさは小さいが、世代 8.0 以上の GPU が要る
+    def on(**kw):
+        return Hub(with_g, fake, boot='b1', own=OWN, **kw)
+    old = on(vram_gb=16.1, gpu_cap=7.5)                                             # T4
+    m = {x['id']: x for x in cmd(old, 'models')['models']}
+    assert m['g']['fits'] is False and m['g']['why'] == 'gpu'
+    assert m['tg27']['fits'] is False and 'why' not in m['tg27']                     # 大きさで載らないものには付けない（これまでどおり）
+    r = cmd(old, 'prepare', {'model': 'g'}, by='user')
+    assert r['error'] == 'too_big' and r['why'] == 'gpu' and r['gpu_gb'] == 16.1 and old.job is None and old.phase == 'idle'
+    assert cmd(old, 'fetch', {'model': 'g'}, by='user')['error'] == 'too_big'        # 落とすだけの頼みも同じ
+    new = on(vram_gb=24.153, gpu_cap=8.9)                                           # L4
+    m = {x['id']: x for x in cmd(new, 'models')['models']}
+    assert m['g']['fits'] is True and 'why' not in m['g']
+    assert cmd(new, 'prepare', {'model': 'g'}, by='user')['state'] == 'accepted'
+    unknown = on(vram_gb=16.1)                                                      # 世代が読めなかった: 世代では断らない
+    assert {x['id']: x for x in cmd(unknown, 'models')['models']}['g']['fits'] is True
+    assert cmd(unknown, 'prepare', {'model': 'g'}, by='user')['state'] == 'accepted'
+
+@t
 def GPU_の大きさと準備の残りの目安():
     h = hub(vram_gb=24.153)                                                        # L4: 23034 MiB = 24.153 GB（10 進）
     assert h.handle('/health', {'v': 1}, 0)['gpu_gb'] == 24.2

@@ -15,14 +15,14 @@ from proto import Hub, strict_check  # noqa: F401
 
 class Middle:
     def __init__(self, models, engine, boot, own=(), push=None, carriers=('bridge',),
-                 max_batch=8, clock=time.time, vram_gb=24, check=None):
+                 max_batch=8, clock=time.time, vram_gb=24, check=None, gpu_cap=None):
         self.engine = engine
         self.clock = clock
         self.max_batch = max_batch
         self.lock = threading.RLock()
         self.cache = {}
         self.hub = Hub(models, self._cached, boot, now=clock(), own=own, push=push,
-                       carriers=carriers, vram_gb=vram_gb, check=check)
+                       carriers=carriers, vram_gb=vram_gb, check=check, gpu_cap=gpu_cap)
         self.fails = 0
         self.wake = threading.Event()
         self.alive = True

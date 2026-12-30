@@ -1,6 +1,6 @@
 {
  "updated": "2026-12-30",
- "note": "Colab で訳すモードの候補。score は本番（アプリの規則つき）と同じ文で比べた数で、null は未測定。訳文は載せない。 prompt = plamo（PFML3）/ tgemma（<<<source>>> の形）/ chat（モデル自身のチャットの形に、TranslateGemma と同じ指示文）。新しいモデルはこの一覧に 1 行足せば測れる（vLLM が読めて、GPU に載る大きさのもの）。",
+ "note": "Colab で訳すモードの候補。score は本番（アプリの規則つき）と同じ文で比べた数で、null は未測定。訳文は載せない。 prompt = plamo（PFML3）/ tgemma（<<<source>>> の形）/ chat（モデル自身のチャットの形に、TranslateGemma と同じ指示文）。新しいモデルはこの一覧に 1 行足せば測れる（vLLM が読めて、GPU に載る大きさのもの）。 min_cap = そのモデルが要る GPU の世代（CUDA の compute capability。T4 は 7.5、L4 は 8.9。書いていなければどの GPU でもよい）。",
  "models": [
   {
    "id": "plamo31",
@@ -80,10 +80,11 @@
    "machines": [
     "L4"
    ],
+   "min_cap": 8.0,
    "score": null,
    "measured": null,
    "selected": false,
-   "note": "Google の翻訳専用。ネパール語は公式の測定なし。4 ビット版は第三者の変換",
+   "note": "Google の翻訳専用。ネパール語は公式の測定なし。4 ビット版は第三者の変換。T4 の世代では動かない見込み（tg12 と同じ系統）",
    "prompt": "tgemma",
    "vllm": {
     "limit_mm_per_prompt": {
@@ -104,13 +105,13 @@
     "vi"
    ],
    "machines": [
-    "T4",
     "L4"
    ],
+   "min_cap": 8.0,
    "score": null,
    "measured": null,
    "selected": false,
-   "note": "T4 に載る大きさ",
+   "note": "大きさは T4 にも載るが、vLLM 0.36.0 では T4 で読み込めない（2026-12-30 に Colab の T4 で確かめた）。L4 では未確認",
    "prompt": "tgemma",
    "vllm": {
     "limit_mm_per_prompt": {
@@ -186,7 +187,7 @@
    "score": null,
    "measured": null,
    "selected": false,
-   "note": "汎用モデル。qwen32 と同じ系統で、T4 に載る大きさ",
+   "note": "汎用モデル。qwen32 と同じ系統で、T4 に載る大きさ。Colab の T4 で準備から訳すまで通った（2026-12-30）",
    "prompt": "chat",
    "vllm": {}
   }

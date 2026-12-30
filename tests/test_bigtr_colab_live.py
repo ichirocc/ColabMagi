@@ -84,3 +84,17 @@ def test_on_the_smaller_machine_one_more_model_is_only_loaded_to_see_whether_the
     # 同じモデル・載らないモデル・一覧に無いモデルは見ない
     for also in ('qwen14', 'plamo31', 'no-such'):
         assert 'also' not in live(BIGTR_MODEL='qwen32', BIGTR_MODEL_SMALL='qwen14', BIGTR_ALSO=also, MAGI_VRAM_GB='16.1')
+
+
+def test_a_model_that_needs_a_newer_gpu_is_not_offered_on_the_smaller_machine():
+    # T4 の世代（7.5）: 一覧の min_cap が 8.0 のモデルは、大きさが足りても「載らない」。もう 1 つのモデルとしても落とし始めない
+    out = live(BIGTR_MODEL='qwen32', BIGTR_MODEL_SMALL='qwen14', BIGTR_ALSO='tg12', MAGI_VRAM_GB='16.1', MAGI_GPU_CAP='7.5')
+    assert out['models']['tg12'][0] is False and out['models']['qwen14'][0] is True
+    assert out['ok'] and out['model'] == 'qwen14' and 'also' not in out
+    # 利用者が選んだものがその機械で動かせないときは、何も落とさずに断る
+    out = live(BIGTR_MODEL='tg12', MAGI_VRAM_GB='16.1', MAGI_GPU_CAP='7.5')
+    r = out['tries'][0]['reply']
+    assert not out['ok'] and r['error'] == 'too_big' and r['why'] == 'gpu' and r['gpu_gb'] == 16.1
+    # L4 の世代（8.9）では、これまでどおり選べる
+    out = live(BIGTR_MODEL='tg12', MAGI_VRAM_GB='24.15', MAGI_GPU_CAP='8.9')
+    assert out['ok'] and out['tries'][0]['status']['model'] == 'tg12'

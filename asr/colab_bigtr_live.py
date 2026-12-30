@@ -119,7 +119,7 @@ class Talk:
 def prepare(talk: Talk, model: str, deadline: float, tick=2.0) -> dict:
     """準備の合図を送り、使えるようになるか失敗するまで様子を聞く。段ごとの秒数と、残りの目安の当たり具合を残す。"""
     r = talk.cmd('prepare', {'model': model}, by='user')
-    out = {'reply': {k: r.get(k) for k in ('state', 'error', 'phase', 'job', 'gpu_gb') if k in r}, 'steps': [], 'eta': []}
+    out = {'reply': {k: r.get(k) for k in ('state', 'error', 'phase', 'job', 'gpu_gb', 'why') if k in r}, 'steps': [], 'eta': []}
     if r.get('error'):
         return out
     t0, last, said = time.time(), None, 0.0

@@ -82,7 +82,7 @@ class Hub:
     glossary = _per_client('glossary')
 
     def __init__(self, models, translate, boot, now=0.0, vram_gb=24, own=(), push=None,
-                 carriers=('bridge',), check=None):
+                 carriers=('bridge',), check=None, gpu_cap=None):
         self.check = check            # 自己試験の追加の確かめ (src, tgt, text, out) -> bool
         self.sess = {}                # client -> Sess
         self.cur = Sess()             # いま扱っている端末の持ち物
@@ -95,6 +95,7 @@ class Hub:
         self.down = set()             # 失敗した係（次の準備まで使わない）
         self.boot = boot
         self.vram = vram_gb
+        self.gpu_cap = gpu_cap        # GPU の世代（CUDA の compute capability。T4 = 7.5、L4 = 8.9）。None = 分からない（世代では断らない）
         self.own = list(own)          # selftest の文 [(src, tgt, text)]
         self.phase = 'idle'           # idle / download / load / ready / error / stopping / stopped
         self.model = None
@@ -636,7 +637,11 @@ class Hub:
     def c_models(self, a, now):
         return self._ok(models=[{'id': m['id'], 'name': m.get('name', m['id']), 'size_gb': m['size_gb'], 'score': m.get('score'),
                                  'downloaded': m['id'] in self.downloaded,
-                                 'fits': m['size_gb'] + 2.5 <= self.vram * 0.92} for m in self.models])
+                                 'fits': m['size_gb'] + 2.5 <= self.vram * 0.92 and self._runs_here(m),
+                                 **({} if self._runs_here(m) else {'why': 'gpu'})} for m in self.models])
+
+    def _runs_here(self, m):         # 大きさとは別に、この GPU の世代で動かせるか（一覧の min_cap。世代が分からないときは断らない）
+        return not m.get('min_cap') or self.gpu_cap is None or self.gpu_cap >= m['min_cap']
 
     def _start(self, cmd, a, now):
         m = self._model(a.get('model'))
@@ -644,6 +649,8 @@ class Hub:
             return self._err('bad_request', missing='model')
         if m['size_gb'] > self.vram * 0.92:      # 重みだけで枠を超える（GPU が無いときも）
             return self._err('too_big', gpu_gb=round(self.vram, 1))
+        if not self._runs_here(m):               # 大きさは足りるが、この GPU では動かせない: 落とし始める前に断る
+            return self._err('too_big', gpu_gb=round(self.vram, 1), why='gpu')
         if self.job:
             return self._err('busy', job=self.job['id'])
         self.jobs += 1

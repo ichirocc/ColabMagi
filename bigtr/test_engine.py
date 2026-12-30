@@ -67,6 +67,18 @@ for text, exc in ((b'bad argument', RuntimeError), (b'which is larger than the a
     except exc:
         pass
 
+# 3c) 失敗の手がかり: 記録の末尾が呼び出し元の積み重ねだけでも、この回の起動で出た例外の行を拾う（前の回の行は拾わない、同じ行は 1 度だけ）
+e = mk(start=boot_log(b'(EngineCore pid=7) ERROR [core.py:1] RuntimeError: `a` must be float16 or bfloat16\n' + b'  File "x.py", line 1\n' * 200
+                      + b'RuntimeError: Engine core initialization failed. See root cause above.\n' * 2)); e.download('plamo31', lambda *a: None)
+open(e.work + '/vllm.log', 'wb').write(b'ValueError: from an earlier start\n')
+try:
+    e.load('plamo31', lambda *a: None, alive=lambda: False); raise SystemExit('エラーにならない')
+except RuntimeError:
+    pass
+d = e.diag(300)
+assert 'must be float16' not in d['vllm.log'] and len(d['why']) == 2 and d['why'][0].endswith('RuntimeError: `a` must be float16 or bfloat16'), d
+assert 'earlier start' not in ' '.join(d['why']) and d['why'][1].startswith('RuntimeError: Engine core')
+
 # 4) 起動のコマンド: 外から届かない 127.0.0.1、要求を記録しない、モデルごとの設定
 import engine_vllm, subprocess
 seen = []

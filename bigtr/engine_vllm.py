@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 # 記憶不足の印になる言葉（vLLM 0.36.0 の中身から: GPU の記憶切れ、文の長さの分の控えが入らない 2 通り）
 MEMORY_WORDS = (b'out of memory', b'no available memory for the cache blocks', b'available kv cache memory')
+WHY = re.compile(r'\b[A-Z]\w*(Error|Exception)\b: ')   # 例外の名前で始まる説明の行（「RuntimeError: …」）。起動の記録に会話の文は出ない
 NE_DIGITS = str.maketrans('०१२३४५६७८९', '0123456789')
 NAMES = {'ja': 'Japanese', 'ne': 'Nepali', 'vi': 'Vietnamese'}
 PATTERNS = ['*.json', '*.safetensors', '*.jinja', '*.model', '*.txt', 'tokenizer*', '*.py']
@@ -193,6 +194,14 @@ class VllmEngine:
                     out[name] = f.read().decode('utf-8', 'replace')
             except OSError:
                 pass
+        try:                                        # 末尾は呼び出し元の積み重ねだけのことがある: この回の起動で出た、例外の名前の行を別に拾う
+            with open(f'{self.work}/vllm.log', 'rb') as f:
+                f.seek(max(getattr(self, 'log_from', 0), os.path.getsize(f.name) - 400000))
+                why = [ln.strip()[-300:] for ln in f.read().decode('utf-8', 'replace').splitlines() if WHY.search(ln)]
+            if why:
+                out['why'] = list(dict.fromkeys(why))[:8]
+        except OSError:
+            pass
         try:
             import shutil
             out['free_gb'] = int(shutil.disk_usage(self.work).free / 1e9)

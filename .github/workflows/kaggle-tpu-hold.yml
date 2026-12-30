@@ -29,6 +29,13 @@ jobs:
           PY
           kaggle quota || true
           kaggle datasets files "$KAGGLE_USERNAME/magi-store" | head -8 || true
+      - name: 並ぶ・取り消すのは TPU の kernel だけ（状態を見るために書いた別の名前を、消したり上書きしたりしない）
+        if: ${{ env.ACTION != 'status' }}
+        run: |
+          for k in "$KERNEL" "$OLD"; do
+            case "$k" in ''|magi-tpu-*) ;; *) echo "TPU の kernel ではない名前です: $k"; exit 1 ;; esac
+          done
+          case "$KERNEL" in magi-tpu-*) ;; *) echo 'kernel が空です'; exit 1 ;; esac
       - name: 前の順番を取り消す（並んだときの材料のままなので）
         if: ${{ env.ACTION == 'requeue' }}
         run: |

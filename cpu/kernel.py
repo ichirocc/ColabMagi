@@ -108,6 +108,11 @@ def script(j: dict) -> str:
     return (f"pip install -q {j['pip']}\n" if j.get('pip') else '') + j['cmd'] + '\n'
 
 
+def limit_s(j: dict) -> int:
+    """Kaggle 側に渡す打ち切りの秒数。仕事の上限に、コードを取る・出力を包む分の 40 分を足す（Kaggle の上限 12 時間の内側）。"""
+    return int(min(j.get('max_min', 660) + 40, 715) * 60)
+
+
 def slug(name: str) -> str:
     return 'magi-cpu-' + name
 
@@ -137,6 +142,8 @@ if __name__ == '__main__':
         print(json.dumps({'include': [{'name': j['name']} for j in jobs()]}))
     elif c == 'need':
         print(int(bool(next(x for x in jobs() if x['name'] == sys.argv[2]).get('input'))))
+    elif c == 'limit':
+        print(limit_s(next(x for x in jobs() if x['name'] == sys.argv[2])))
     elif c == 'action':
         print(run_doc().get('action', 'run'))
     else:

@@ -30,6 +30,8 @@ if os.environ.get('FAKE_OOM'):
     print('ggml_backend_cuda_buffer_type_alloc_buffer: allocating 18000.00 MiB on device 0: cudaMalloc failed: out of memory'); sys.exit(1)
 if not os.path.exists(val('-m', '')):
     print('error: failed to load model'); sys.exit(1)
+if os.environ.get('FAKE_OFFLOAD'):
+    print('load_tensors: offloaded %s layers to GPU' % os.environ['FAKE_OFFLOAD'], flush=True)
 open(os.environ['FAKE_SEEN'], 'w').write(json.dumps({'argv': a, 'ld': os.environ.get('LD_LIBRARY_PATH', '')}))
 CTX, T0 = int(val('-c')) // int(val('-np')), time.time()
 count = lambda s: len(s) // 2
@@ -205,11 +207,31 @@ try:
     ea.load('m', lambda *a: None, wait_s=20); raise SystemExit('NG')
 except RuntimeError as x:
     ok(str(x) == 'no gpu offload' and ea.proc is None and ea.model is None)
-engine_llama.gpu_used_mb = lambda: 5000
+seq = iter([100, 5100])                                                                    # 起こす前 100、読み込んだあと 5100 = このモデルで 5000 増えた
+engine_llama.gpu_used_mb = lambda: next(seq)
 ea.load('m', lambda *a: None, wait_s=20)
 ok(ea.gpu_mb == 5000 and ea.diag()['gpu_mb'] == 5000 and ea._alive()); ea.unload()
 engine_llama.gpu_used_mb = lambda: None                                                    # 読めないときは、止めない
 ea.load('m', lambda *a: None, wait_s=20); ok(ea._alive() and 'gpu_mb' not in ea.diag()); ea.unload()
+# llama.cpp が「載せた層の数」を書いていれば、それで決める: 0 層なら、記憶が使われていても断る / 全部載っていれば、記憶の読みが小さくても使う
+os.environ['FAKE_OFFLOAD'] = '0/33'
+engine_llama.gpu_used_mb = lambda: 9000
+try:
+    ea.load('m', lambda *a: None, wait_s=20); raise SystemExit('NG')
+except RuntimeError as x:
+    ok(str(x) == 'no gpu offload' and ea.proc is None and ea.offload == [0, 33])
+os.environ['FAKE_OFFLOAD'] = '33/33'
+engine_llama.gpu_used_mb = lambda: 1
+ea.load('m', lambda *a: None, wait_s=20)
+ok(ea._alive() and ea.diag()['offload'] == [33, 33] and ea.diag()['gpu_mb'] == 0, ea.diag()); ea.unload()
+del os.environ['FAKE_OFFLOAD']
+# 起こす前から使われていた記憶は数えない（ほかのプログラムの分を、このモデルの分と取り違えない）
+seq = iter([5000, 5001])
+engine_llama.gpu_used_mb = lambda: next(seq)
+try:
+    ea.load('m', lambda *a: None, wait_s=20); raise SystemExit('NG')
+except RuntimeError as x:
+    ok(str(x) == 'no gpu offload' and ea.gpu_mb == 1)
 engine_llama.gpu_used_mb = real_used
 e4 = engine_llama.LlamaEngine(specs, work=TMP + '/w4', bin_dir=r['bin'], cpu=True, offline=True, port=8768); os.makedirs(e4.work)
 e4.path['m'] = tempfile.mkdtemp(); open(e4.path['m'] + '/q.gguf', 'w').close(); os.remove(e4.path['m'] + '/q.gguf')

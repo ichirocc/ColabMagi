@@ -21,6 +21,7 @@ ARG_WORDS = (b'invalid argument', b'unknown argument', b'unrecognized', b'error:
 OPTIONAL = (['--no-webui'], ['--no-slots'], ['--reasoning-format', 'none'])                  # 無くても動く起動の言葉（版が替わって通らなければ外す）
 DRIVER_DIRS = ('/usr/lib64-nvidia', '/usr/local/nvidia/lib64', '/usr/local/cuda/lib64')      # ドライバーの部品がある場所（Colab、Kaggle）
 WHY = re.compile(r'\b(error|failed|unable|cannot|unknown|unsupported|not supported)\b', re.I)
+OFFLOAD = re.compile(rb'offloaded (\d+)/(\d+) layers to GPU')                                 # llama.cpp が自分で書く「GPU に載せた層の数」
 
 
 def pin(path=None) -> dict:
@@ -354,6 +355,7 @@ class LlamaEngine(engine_vllm.VllmEngine):
         dirs = [self.bin_dir] + [d for d in self.libs if d != self.bin_dir] + [d for d in DRIVER_DIRS if os.path.isdir(d)]
         env = dict(os.environ, LD_LIBRARY_PATH=':'.join(dirs + [os.environ.get('LD_LIBRARY_PATH', '')]).strip(':'))   # 一緒に置いた .so を見つけさせる
         log = open(f'{self.work}/vllm.log', 'ab')   # 記録の名前は vLLM と同じ（diag が読む）
+        self.gpu_before = None if self.is_cpu() else gpu_used_mb()      # 起こす前に GPU で使われていた記憶（あとで、増えた分を見る）
         return subprocess.Popen(self.command(model, path), stdout=log, stderr=subprocess.STDOUT, env=env)
 
     def _alive(self) -> bool:
@@ -385,17 +387,21 @@ class LlamaEngine(engine_vllm.VllmEngine):
         self._on_gpu(model)
 
     def _on_gpu(self, model) -> None:
-        """GPU で動かすはずのとき、モデルが本当に GPU に載ったかを、使われている記憶の量で確かめる。
-        GPU 用の部品を読めないと、llama.cpp は黙って CPU で動く（訳は出るが、桁違いに遅い）。その形では使わない。"""
-        self.gpu_mb = None
+        """GPU で動かすはずのとき、モデルが本当に GPU に載ったかを確かめる。
+        GPU 用の部品を読めないと、llama.cpp は黙って CPU で動く（訳は出るが、桁違いに遅い）。その形では使わない。
+        見る物は 2 つ: llama.cpp が自分で書く「載せた層の数」と、起こす前から増えた GPU の記憶。層の数が書いてあればそれで決め、無ければ記憶の量で決める。"""
+        self.gpu_mb = self.offload = None
         if self.is_cpu():
             return
+        m = OFFLOAD.findall(self._log_part())
+        self.offload = [int(m[-1][0]), int(m[-1][1])] if m else None
+        after = gpu_used_mb()
+        self.gpu_mb = None if after is None else max(0, after - (getattr(self, 'gpu_before', None) or 0))
         try:
             need = os.path.getsize(self.gguf(model, self.path[model])) / 1e6 * 0.5
         except (OSError, RuntimeError, KeyError):
-            return
-        self.gpu_mb = gpu_used_mb()
-        if self.gpu_mb is not None and self.gpu_mb < need:
+            need = None
+        if self.offload[0] == 0 if self.offload else (need is not None and self.gpu_mb is not None and self.gpu_mb < need):
             self.unload()
             raise RuntimeError('no gpu offload')
 
@@ -409,7 +415,9 @@ class LlamaEngine(engine_vllm.VllmEngine):
         if getattr(self, 'retried', None):
             out['retried'] = self.retried
         if getattr(self, 'gpu_mb', None) is not None:
-            out['gpu_mb'] = self.gpu_mb             # 読み込んだ直後に、GPU で使われていた記憶（MB）
+            out['gpu_mb'] = self.gpu_mb             # 読み込みで増えた、GPU の記憶（MB）
+        if getattr(self, 'offload', None):
+            out['offload'] = self.offload           # GPU に載せた層の数 [載せた数, 全部の数]
         return out
 
     # ---- 訳す ----

@@ -307,6 +307,16 @@ def cpu_batch(api, user, ref, name='qwen32', n=8):
     return r, {'files': {k: v[:20000] for k, v in got.items()}, 'names': names, 'log_tail': str(raw.get('log') or '')[-2000:]}
 
 
+def llama_facts(tm):
+    """llama.cpp の係のようすのうち、公開の記録に出せる物（数と決まった言葉だけ。起動の記録の行は、暗号化した結果の times.json にある）。"""
+    la = tm.get('llama')
+    if not isinstance(la, dict):
+        return None
+    return {'cpu': la.get('cpu'), 'slots': la.get('slots'), 'ctx': la.get('ctx'), 'lean': la.get('lean'), 'gpu_mb': la.get('gpu_mb'), 'offload': la.get('offload'),
+            'placed': {k: v for k, v in (la.get('placed') or {}).items() if k in ('how', 'gb', 'seconds', 'mb_s')},
+            'bin': {k: v for k, v in (la.get('bin') or {}).items() if k in ('tag', 'kind', 'how', 'seconds')}}
+
+
 def cpubatch(api, user, ref, name, n=24, max_min=40):
     """llama.cpp で動かすモデルを、GPU なしの機械で訳させる。公開の記録には段ごとの秒数と数だけ。訳（作り物の文の訳）は暗号化した結果にだけ入れる。"""
     api.form = 'new'
@@ -328,11 +338,7 @@ def cpubatch(api, user, ref, name, n=24, max_min=40):
         r.update(stage=jb.get('stage'), at=jb.get('at'), failed=jb.get('why'), tidy_s=jb.get('tidy_s'))
         r['engine'] = {k: eg.get(k) for k in ('ok', 'why', 'how', 'seconds', 'at', 'place') if k in eg}
         r['engine']['llama'] = {k: v for k, v in (eg.get('llama') or {}).items() if k in ('tag', 'kind', 'how', 'seconds', 'mb', 'why')}
-        la = tm.get('llama') or {}                           # 公開の記録には数と決まった言葉だけ（起動の記録の行は、暗号化した結果の times.json にある）
-        r['batch'] = dict({k: tm.get(k) for k in ('bad', 'left', 'seconds', 'phase', 'error', 'times') if k in tm}, why_n=len(tm.get('why') or []),
-                          llama={'cpu': la.get('cpu'), 'slots': la.get('slots'), 'ctx': la.get('ctx'), 'lean': la.get('lean'), 'gpu_mb': la.get('gpu_mb'),
-                                 'placed': {k: v for k, v in (la.get('placed') or {}).items() if k in ('how', 'gb', 'seconds', 'mb_s')},
-                                 'bin': {k: v for k, v in (la.get('bin') or {}).items() if k in ('tag', 'kind', 'how', 'seconds')}})
+        r['batch'] = dict({k: tm.get(k) for k in ('bad', 'left', 'seconds', 'phase', 'error', 'times') if k in tm}, why_n=len(tm.get('why') or []), llama=llama_facts(tm))
         r['free'] = {k: d0.get(k) for k in ('tmp_free_gb', 'work_free_gb', 'ram_gb', 'cores') if k in d0}
         try:
             r['start_after_push_s'] = jb['t0'] - r['t_pushed']
@@ -456,6 +462,8 @@ def gpu(api, user, ref, name, n=100, max_min=8, again=True, edges=None, min_left
                 c = t.get('caches') or {}
                 r[key] = dict({k: t.get(k) for k in TIME_KEYS if k in t}, libs_used=[len(used), round(sum(used.values()))],
                               caches={'roots': c.get('roots'), 'mb': c.get('mb'), 'saved': c.get('saved', False)}, log=log_marks(log))
+                if llama_facts(t):
+                    r[key].update(llama=llama_facts(t), why_n=len(t.get('why') or []))
         try:
             r['start_after_push_s'] = jb['t0'] - r['t_pushed']
         except Exception:

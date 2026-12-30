@@ -118,6 +118,37 @@ def sample_lines(model='echo', n=4):
     return [json.dumps(r, ensure_ascii=False) for r in rows]
 
 
+PROBE_JA_NE = ['おはようございます。', '今日は何曜日ですか。', '昼ごはんのあとに、この薬を一錠飲んでください。', '明日の午後三時から、二階の部屋で体操があります。',
+               '足が痛いときは、我慢しないで、すぐに教えてください。', 'お風呂は月曜日と木曜日の午前中です。着替えを用意しておきます。',
+               '昨日の夜はよく眠れましたか。途中で目が覚めましたか。', '熱は三十七度五分でした。少し高いので、夕方にもう一度測ります。',
+               '水分をしっかりとってください。お茶と水のどちらがいいですか。', '来週の火曜日に、家族の方が面会に来る予定です。',
+               'トイレに行きたいときは、このボタンを押して呼んでください。一人で立たないでください。', '食事は半分くらい残していました。食欲がないようです。',
+               '血圧は上が百三十、下が八十でした。', '窓を開けてもいいですか。少し暑いです。', '眼鏡が見つかりません。一緒に探してもらえますか。',
+               'この書類に名前を書いて、明日の朝までに事務所へ出してください。', '寒くないですか。毛布をもう一枚持ってきましょうか。',
+               '先生は今日は休みなので、明日の午前中に診てもらいます。', 'ゆっくりで大丈夫です。', '転ばないように、手すりにつかまって歩いてください。',
+               '今朝は少しめまいがすると言っていたので、午前中は部屋で休んでもらい、昼ごはんのあとにもう一度ようすを見ます。',
+               '薬は朝と夜の二回です。昼は飲みません。飲み忘れたときは、二回分を一度に飲まないでください。']
+PROBE_JA_VI = ['明日は仕事が休みです。', 'この道をまっすぐ行って、二つ目の角を右に曲がってください。', '駅まで歩いて十五分くらいかかります。',
+               '会議は十時に始まります。遅れないでください。', '手を洗ってから、食事の準備を手伝ってください。', '何か困ったことがあれば、いつでも言ってください。']
+PROBE_NE_JA = ['म आज अलि थाकेको छु।', 'औषधि कति बजे खाने हो?', 'मलाई टाउको दुखेको छ, पानी दिनुहोस्।', 'भोलि बिहान नौ बजे भेटौँला।']
+PROBE_VI_JA = ['Hôm nay tôi hơi mệt.', 'Mấy giờ thì uống thuốc ạ?', 'Tôi bị đau đầu, cho tôi xin một cốc nước.', 'Ngày mai tôi nghỉ làm.']
+
+
+def probe_lines(model, edges=True):
+    """GPU の確かめ用の用件（作り物の文だけ。長さと向きをばらけさせる）。edges = 思わぬ入力も混ぜる:
+    空の文、空白だけ、長すぎる文、長いが入る文、同じ文を別の番号で 2 つ、同じ番号で同じ文を 2 度、知らない言語、記号と改行、数字と単位。"""
+    rows = [('n%02d' % i, 'ja', 'ne', t) for i, t in enumerate(PROBE_JA_NE)] + [('v%02d' % i, 'ja', 'vi', t) for i, t in enumerate(PROBE_JA_VI)] + \
+           [('a%02d' % i, 'ne', 'ja', t) for i, t in enumerate(PROBE_NE_JA)] + [('b%02d' % i, 'vi', 'ja', t) for i, t in enumerate(PROBE_VI_JA)]
+    if edges:
+        fit = '。'.join(PROBE_JA_NE[2:8])                       # 約 190 字: 長いが入る
+        rows += [('e-empty', 'ja', 'ne', ''), ('e-space', 'ja', 'ne', '   '), ('e-long', 'ja', 'ne', '。'.join(PROBE_JA_NE) * 4),
+                 ('e-fit', 'ja', 'ne', fit), ('e-dup-a', 'ja', 'ne', PROBE_JA_NE[4]), ('e-dup-b', 'ja', 'ne', PROBE_JA_NE[4]),
+                 ('e-same', 'ja', 'vi', PROBE_JA_VI[2]), ('e-same', 'ja', 'vi', PROBE_JA_VI[2]), ('e-lang', 'xx', 'ne', PROBE_JA_NE[1]),
+                 ('e-sym', 'ja', 'ne', '「はい」と言って、\n"OK" \\ 100% (笑) 😀 と書きました。'), ('e-num', 'ja', 'ne', '午後3時に2錠、熱は37.5度、体重は48.2kgでした。')]
+    return [json.dumps({'path': '/cmd', 'body': {'req': 'p', 'cmd': 'prepare', 'args': {'model': model}, 'by': 'user'}}, ensure_ascii=False)] + \
+           [json.dumps({'path': '/translate', 'body': {'id': i, 'src': s, 'tgt': t, 'text': x}}, ensure_ascii=False) for i, s, t, x in rows]
+
+
 if __name__ == '__main__':
     import sys
     if sys.argv[1:] == ['fixtures']:

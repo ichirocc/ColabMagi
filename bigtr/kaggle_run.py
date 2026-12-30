@@ -23,7 +23,7 @@ steps（どれも GPU を動かさない。訳すのは作り物の例文だけ�
 import io, json, os, sys, tarfile, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-import kaggle_api, kaggle_job
+import kaggle_api, kaggle_job, route
 
 SLUG = 'magi-bigtr-check'
 GPU_SLUG = 'magi-bigtr-check-gpu'
@@ -342,15 +342,63 @@ GPU_WANT = ('times.json', 'job.json', 'engine.json', 'warm.json', 'diag.json', '
 TIME_KEYS = ('ok', 'bad', 'left', 'seconds', 'step', 'fast', 'loader', 'phase', 'error', 'times', 'warm')
 
 
-def gpu(api, user, ref, name, n=100, max_min=8, again=True):
-    """GPU を使う確かめ。訳すのは作り物の例文だけ。公開の記録には、段ごとの秒数と数だけを出す（記録の本文は暗号化した結果にだけ入れる）。"""
+SCRIPTS = {'ne': (0x0900, 0x097F), 'ja': (0x3040, 0x30FF)}     # 訳の文字の種類（ネパール語 = デーヴァナーガリー、日本語 = かな）
+
+
+def reply_shape(text, lines):
+    """返事のファイルを、アプリの受け取り側（KaggleBatch.texts）と同じ見方で数える。公開の記録には数と番号だけを出す（訳の文は出さない）。"""
+    asked = [json.loads(x)['body'] for x in lines[1:]]
+    rows, broken, taken, errs = [], 0, {}, {}
+    for ln in (text or '').split('\n'):
+        if ln.strip():
+            try:
+                rows.append(json.loads(ln))
+            except ValueError:
+                broken += 1
+    for r in rows:
+        if not isinstance(r, dict):
+            broken += 1
+        elif r.get('error') is not None:
+            if r.get('id') is not None:
+                errs[r['id']] = str(r['error'])
+        elif isinstance(r.get('id'), str) and isinstance(r.get('text'), str) and r['text'].strip():
+            taken[r['id']] = r['text'].strip()
+    ids, kinds, off = sorted({b['id'] for b in asked}), {}, []
+    for e in errs.values():
+        kinds[e] = kinds.get(e, 0) + 1
+    for b in asked:                                    # 訳の文字が、頼んだ言語の物か（別の言語で返す、元の文をそのまま返す、を見つける）
+        lo, hi = SCRIPTS.get(b['tgt'], (0, 0))
+        t = taken.get(b['id'])
+        if t and hi and not any(lo <= ord(c) <= hi for c in t) and b['id'] not in off:
+            off.append(b['id'])
+    return {'rows': len(rows), 'broken': broken, 'asked': len(ids), 'taken': len([i for i in ids if i in taken]),
+            'missing': [i for i in ids if i not in taken and i not in errs][:20], 'errors': kinds, 'wrong_script': off[:20],
+            'edges': {i: ('ok:%d' % len(taken[i]) if i in taken else errs.get(i, 'none')) for i in ids if i.startswith('e-')},
+            'same_dup': taken.get('e-dup-a') == taken.get('e-dup-b') if 'e-dup-a' in taken else None,
+            'ms': sorted(int(r['ms']) for r in rows if isinstance(r, dict) and isinstance(r.get('ms'), (int, float)))[-3:]}
+
+
+def gpu(api, user, ref, name, n=100, max_min=8, again=True, edges=None, min_left_s=1200):
+    """GPU を使う確かめ。訳すのは作り物の例文だけ。公開の記録には、段ごとの秒数と数だけを出す（記録の本文は暗号化した結果にだけ入れる）。
+    edges を True / False にすると、作り物の文を長さと向きのばらけた物に替える（True = 思わぬ入力も混ぜる）。
+    始める前に GPU の残りを読み、足りなければ置かない（アプリと同じ決まり: 20 分、または上限 + 5 分）。"""
     api.form = 'new'
+    q0 = api.quota()
+    left0 = route.kaggle_left_s(q0)
+    if left0 is None or left0 < max(min_left_s, route.kaggle_need_s(max_min)):
+        return {'ok': False, 'why': 'quota', 'left_read': left0 is not None}, {'quota_before': q0}
     job = 'x%d' % int(time.time())
-    body = kaggle_job.batch_body(user, kaggle_job.sample_lines(name, n), name, ref=ref, max_min=max_min, job=job, again=again, slug=PROBE)
+    lines = kaggle_job.sample_lines(name, n) if edges is None else kaggle_job.probe_lines(name, edges=bool(edges))
+    body = kaggle_job.batch_body(user, lines, name, ref=ref, max_min=max_min, job=job, again=again, slug=PROBE)
     r = kaggle_api.run(api, body, want=('job.json',), poll_s=5, max_s=(max_min + 12) * 60)
     r.pop('files', None)
     r['why'] = len(r.get('why') or '') or None           # Kaggle の失敗の文は公開しない（長さだけ）。本文は暗号化した結果に入れる
-    got, names, raw = ({}, [], {}) if (r.get('push') or {}).get('error') or 't_pushed' not in r else fetch_named(api, PROBE, GPU_WANT)
+    got, names, raw = ({}, [], {}) if (r.get('push') or {}).get('error') or 't_pushed' not in r else fetch_named(api, PROBE, GPU_WANT + ('replies.jsonl',))
+    q1 = api.quota()
+    left1 = route.kaggle_left_s(q1)
+    r['quota_read'] = [left0 is not None, left1 is not None]          # 残りの秒そのものは暗号化した結果にだけ入れる
+    r['lines'] = len(lines) - 1
+    r['shape'] = reply_shape(got.get('replies.jsonl'), lines)
     jb, tm, eg, wm, dg, t2, d0 = (load(got, k) for k in ('job.json', 'times.json', 'engine.json', 'warm.json', 'diag.json', 'again/times.json', 'diag0.json'))
     mine = jb.get('job') == job
     r.update(names=len(names), job_ok=mine, invalid_sources=len((r.get('push') or {}).get('invalidKernelSources') or []))
@@ -373,7 +421,8 @@ def gpu(api, user, ref, name, n=100, max_min=8, again=True):
         except Exception:
             pass
     r['ok'] = bool(mine and jb.get('stage') == 'done' and tm.get('left') == 0 and not tm.get('bad'))
-    return r, {'files': {k: v[:70000] for k, v in got.items()}, 'names': names, 'log_tail': str(raw.get('log') or '')[-3000:]}
+    return r, {'files': {k: v[:70000] for k, v in got.items()}, 'names': names, 'log_tail': str(raw.get('log') or '')[-3000:],
+               'quota_before': q0, 'quota_after': q1, 'left_s': [left0, left1], 'asked': lines}
 
 
 def main(conf, out):
@@ -418,7 +467,8 @@ def main(conf, out):
                 if step[4:] not in (c.get('gpu_ok') or []):                    # 二重の歯止め: steps と gpu_ok の両方に書いた回だけ GPU を使う
                     r, priv = {'ok': False, 'why': 'gpu not allowed'}, {}
                 else:
-                    r, priv = gpu(api, user, ref, step[4:], n=int(c.get('gpu_n', 100)), max_min=int(c.get('gpu_max_min', 8)), again=bool(c.get('gpu_again', True)))
+                    r, priv = gpu(api, user, ref, step[4:], n=int(c.get('gpu_n', 100)), max_min=int(c.get('gpu_max_min', 8)), again=bool(c.get('gpu_again', True)),
+                                  edges=c.get('gpu_edges'), min_left_s=int(c.get('gpu_min_left_s', 1200)))
             elif step in DELETES:
                 d = api.delete(DELETES[step])
                 gone = api.get(DELETES[step])

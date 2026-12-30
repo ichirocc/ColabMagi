@@ -1,7 +1,8 @@
 # Kaggle の CPU のノートブック（非公開・時間の枠なし）で、各担当の仕事を回す。GPU の枠は使わない。
-# 起動: cpu/RUN.json を push（jobs = 仕事の一覧、only = そのうち動かす名前、action = run / collect。collect は終わった出力を取り直すだけ）
+# 起動: cpu/RUN.json を push（jobs = 仕事の一覧、only = そのうち動かす名前、action = run / collect。collect は終わった出力を取り直すだけ。
+#   collect は印を確かめないので、status.json の stamp（実行ID.回数）でどの回の物かを見る）
 # 入力の文は公開の場所に置かない: 実行ごとに鍵を作り、公開鍵を成果物 inbox-key-<名前> に出す。
-#   頼んだ側がそれで暗号化して cpu/in/<実行ID>.<名前>.bin をこの枝に push すると、続きが動く（秘密鍵はこの実行の中だけ）。
+#   頼んだ側がそれで暗号化して cpu/in/<実行ID>.<回数>.<名前>.bin をこの枝に push すると、続きが動く（秘密鍵はこの実行の中だけ）。
 # 出力は受け取る担当の公開鍵で暗号化して成果物 cpu-out-<名前> に置く。ログには status.json（終了コード・分・ファイル名）だけ。
 name: Kaggle の CPU で仕事を回す
 on:
@@ -35,6 +36,8 @@ jobs:
     name: ${{ matrix.name }}
     env:
       NAME: ${{ matrix.name }}
+      # この実行の印。ノートブックが status.json に書き戻す。同じ名前の前の回の出力と取りちがえないため
+      CPU_STAMP: ${{ github.run_id }}.${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -57,10 +60,11 @@ jobs:
           name: inbox-key-${{ matrix.name }}
           path: ${{ runner.temp }}/pub/in.pub.pem
           retention-days: 1
-      - name: 暗号化した入力を待つ（cpu/in/<実行ID>.<名前>.bin）
+      - name: 暗号化した入力を待つ（cpu/in/<実行ID>.<回数>.<名前>.bin）
         if: steps.a.outputs.action == 'run' && steps.a.outputs.need == '1'
         run: |
-          F="cpu/in/${{ github.run_id }}.$NAME.bin"
+          # やり直し（re-run）のたびに鍵が変わるので、名前に回数を入れる（前の回の暗号文を拾わない）
+          F="cpu/in/${{ github.run_id }}.${{ github.run_attempt }}.$NAME.bin"
           for i in $(seq 120); do
             if git fetch -q --depth 1 origin "$GITHUB_REF_NAME" 2>/dev/null && git cat-file -e "FETCH_HEAD:$F" 2>/dev/null; then
               git show "FETCH_HEAD:$F" > "$RUNNER_TEMP/in.bin"; break
@@ -87,18 +91,36 @@ jobs:
           sleep 20; kaggle kernels status "$KAGGLE_USERNAME/magi-cpu-$NAME"
       - name: 終わるのを待つ
         run: |
+          # 「終わった」は Kaggle の状態の行だけで決める（通信の誤りの文に error とあっても終わりにしない）。
+          # run のときは、出力の印がこの実行の物になるまで待つ（push の直後は前の回の「完了」が見えることがある）
           for i in $(seq 325); do
             S=$(kaggle kernels status "$KAGGLE_USERNAME/magi-cpu-$NAME" 2>&1 || true)
-            if echo "$S" | grep -qiE 'complete|error|cancel'; then echo "$S"; exit 0; fi
+            if echo "$S" | grep -qiE 'has status .*(complete|error|cancel)'; then
+              [ "${{ steps.a.outputs.action }}" != run ] && { echo "$S"; exit 0; }
+              rm -rf /tmp/o; mkdir -p /tmp/o
+              kaggle kernels output "$KAGGLE_USERNAME/magi-cpu-$NAME" -p /tmp/o > /dev/null 2>&1 || true
+              G=$(python -c "import json; print(json.load(open('/tmp/o/status.json')).get('stamp', ''))" 2>/dev/null || true)
+              if [ "$G" = "$CPU_STAMP" ]; then echo "$S"; exit 0; fi
+              # 印が合わないまま 10 分たったら見切る（途中で落ちて出力が無い、など。次の段で止まる）
+              N=$((${N:-0} + 1)); if [ "$N" -ge 10 ]; then echo "$S"; exit 0; fi
+            fi
             sleep 60
           done
           echo "まだ動いています（あとで action collect で取り直す）: $S"; exit 1
       - name: 出力を取る（平文は status.json だけ）
         run: |
-          mkdir -p /tmp/o /tmp/up
-          kaggle kernels output "$KAGGLE_USERNAME/magi-cpu-$NAME" -p /tmp/o > /dev/null 2>&1 || true
+          mkdir -p /tmp/up
+          for i in 1 2 3; do
+            rm -rf /tmp/o; mkdir -p /tmp/o
+            kaggle kernels output "$KAGGLE_USERNAME/magi-cpu-$NAME" -p /tmp/o > /dev/null 2>&1 || true
+            [ -f /tmp/o/status.json ] && [ -f /tmp/o/out.bin ] && break
+            sleep 30
+          done
           [ -f /tmp/o/status.json ] || { echo '出力がありません（ノートブックが途中で落ちました）'; exit 1; }
           cat /tmp/o/status.json; echo
+          if [ "${{ steps.a.outputs.action }}" = run ]; then
+            python -c "import json, os, sys; g = json.load(open('/tmp/o/status.json')).get('stamp', ''); sys.exit(0 if g == os.environ['CPU_STAMP'] else '前の回の出力です（印 %r）。この実行の出力ではありません' % g)"
+          fi
           cp /tmp/o/status.json /tmp/o/out.bin /tmp/up/
       - uses: actions/upload-artifact@v4
         with:

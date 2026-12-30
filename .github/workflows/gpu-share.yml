@@ -37,7 +37,7 @@ jobs:
           H=$(python share/plan.py share/RUN --hours)
           echo "HOURS=$H" >> "$GITHUB_ENV"
           echo "K=$KAGGLE_USERNAME/magi-gpu-share" >> "$GITHUB_ENV"
-          python runner/gpu_share.py build /tmp/share $(cat /tmp/jobs.txt)
+          SHARE_STAMP="$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT" python runner/gpu_share.py build /tmp/share $(cat /tmp/jobs.txt)
       - name: 枠を予約して動かす
         run: |
           python runner/gpu_ledger.py reserve --owner asr --hours "$(python -c "print($HOURS + 0.4)")" --run "$GITHUB_RUN_ID" --kernel "$K"
@@ -45,9 +45,18 @@ jobs:
           sleep 20; kaggle kernels status "$K" || true
       - name: 終わるのを待つ
         run: |
+          # 「終わった」は Kaggle の状態の行だけで決める。同じ名前の kernel を毎回使うので、出力の印（share_stamp.txt）が
+          # この実行の物になるまで待つ（前の回の「完了」や通信の誤りで、前の回の時間を台帳に書かないため）
           for i in $(seq 340); do
             S=$(kaggle kernels status "$K" 2>&1 || true)
-            if echo "$S" | grep -qiE 'complete|error|cancel'; then echo "$S"; exit 0; fi
+            if echo "$S" | grep -qiE 'has status .*(complete|error|cancel)'; then
+              [ "$(head -1 share/RUN | cut -d' ' -f1)" = read ] && { echo "$S"; exit 0; }
+              rm -rf /tmp/st; mkdir -p /tmp/st
+              kaggle kernels output "$K" -p /tmp/st -o -q --file-pattern 'share_stamp\.txt$' > /dev/null 2>&1 || true
+              if [ "$(cat /tmp/st/share_stamp.txt 2>/dev/null)" = "$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT" ]; then echo "$S"; exit 0; fi
+              # 印が合わないまま 15 分たったら見切る（台帳は次の段で確定しない）
+              N=$((${N:-0} + 1)); if [ "$N" -ge 15 ]; then echo "$S"; exit 0; fi
+            fi
             sleep 60
           done
           echo "まだ動いています（kernel は Kaggle で続きます。終わったら share/RUN を read にして push）: $S"
@@ -57,6 +66,7 @@ jobs:
           mkdir -p out && kaggle kernels output "$K" -p out -o -q --file-pattern '(\.log|\.json|\.txt|\.onnx)$' > /dev/null 2>&1 || true
           # 公開リポジトリなので、ログには終了コードと時間（share.json）だけを出す。記録と出力は案ごとに暗号化して渡す
           cat out/share.json 2>/dev/null || echo 'share.json がまだありません'
+          MINE=0; [ "$(cat out/share_stamp.txt 2>/dev/null)" = "$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT" ] && MINE=1
           mkdir -p enc
           for d in out/*/; do
             [ -d "$d" ] || continue; n=$(basename "$d"); P=asr/HANDOFF_PUB.pem; [ -f "/tmp/pub_$n.pem" ] && P="/tmp/pub_$n.pem"
@@ -64,8 +74,12 @@ jobs:
           done
           cp out/share.json enc/ 2>/dev/null || true
           if [ "$(head -1 share/RUN | cut -d' ' -f1)" != read ] && [ -f out/share.json ]; then
-            U=$(python -c "import json;r=json.load(open('out/share.json'));print(round(max(v['start_h']+v['hours'] for v in r.values() if 'start_h' in v)+0.1,2))")
-            python runner/gpu_ledger.py release --owner asr --run "$GITHUB_RUN_ID" --used "$U" || true
+            if [ "$MINE" = 1 ]; then
+              U=$(python -c "import json;r=json.load(open('out/share.json'));print(round(max(v['start_h']+v['hours'] for v in r.values() if 'start_h' in v)+0.1,2))")
+              python runner/gpu_ledger.py release --owner asr --run "$GITHUB_RUN_ID" --used "$U" || true
+            else
+              echo 'この出力は前の回の物です（印が合いません）。台帳は確定しません。予約は期限まで残ります。終わってから read で読み直してください'
+            fi
           fi
       - uses: actions/upload-artifact@v4
         if: always()

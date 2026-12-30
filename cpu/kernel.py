@@ -61,7 +61,7 @@ for d in ('/tmp/in', '/tmp/out'):
     os.makedirs(d, exist_ok=True)
 for n, b in FILES.items():
     open('/tmp/in/' + n, 'wb').write(gzip.decompress(base64.b64decode(b)))
-st = {'name': SPEC['name'], 'exit': -1}
+st = {'name': SPEC['name'], 'stamp': SPEC.get('stamp', ''), 'exit': -1}
 try:
     subprocess.run('git init -q /tmp/code && cd /tmp/code && git fetch -q --depth 1 https://github.com/ichirocc/ColabMagi %s && git checkout -q FETCH_HEAD' % SPEC['sha'], shell=True, check=True)
     with open('/tmp/job.log', 'w') as lg:
@@ -118,7 +118,7 @@ def build(name: str, kdir: str, indir: str | None) -> None:
     if j.get('input'):
         assert indir, '入力のフォルダが要ります'
         files[j['input']] = base64.b64encode(gzip.compress(open(os.path.join(indir, j['input']), 'rb').read())).decode()
-    spec = {'name': name, 'sha': j['sha'], 'script': script(j), 'max_min': j.get('max_min', 660),
+    spec = {'name': name, 'stamp': os.environ.get('CPU_STAMP', ''), 'sha': j['sha'], 'script': script(j), 'max_min': j.get('max_min', 660),
             'pub': open(os.path.join(HERE, 'keys', j['key']), encoding='utf-8').read()}
     code = ENTRY.replace('__SPEC__', repr(spec)).replace('__FILES__', repr(files))
     compile(code, 'entry.py', 'exec')

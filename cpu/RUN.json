@@ -1,8 +1,8 @@
 {
- "n": 15,
+ "n": 16,
  "action": "run",
  "only": [
-  "engine-pack"
+  "selfcheck"
  ],
  "jobs": [
   {
@@ -146,6 +146,14 @@
    "cmd": "cd bigtr && python kaggle_measure.py",
    "key": "bigtr.pub.pem",
    "max_min": 50
+  },
+  {
+   "name": "selfcheck",
+   "kind": "cmd",
+   "sha": "62a9d9538f3fd7cd90bef5b8816914e1332e71e2",
+   "cmd": "echo ok > \"$OUT/ok.txt\"",
+   "key": "same_sound.pub.pem",
+   "max_min": 5
   }
  ]
 }

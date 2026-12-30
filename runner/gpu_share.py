@@ -25,6 +25,9 @@ import json, os, subprocess, sys, threading, time
 ROOT = os.environ.get('SHARE_ROOT', '/kaggle')
 JOBS = __JOBS__
 GPUS = __GPUS__
+STAMP = __STAMP__  # この回の印。見張りが前の回の share.json と取りちがえないように、始めに書く
+os.makedirs(f'{ROOT}/working', exist_ok=True)
+open(f'{ROOT}/working/share_stamp.txt', 'w').write(STAMP)
 t0, res, lock = time.time(), {}, threading.Lock()
 free = list(range(GPUS))
 todo = list(JOBS)
@@ -121,7 +124,7 @@ def build(out: str, jobs: list[tuple[str, str]], slug: str = 'magi-gpu-share', g
         metas.append(meta)
     user = metas[0]['id'].split('/')[0]
     m = merge_meta(metas, slug, user)
-    code = RUNNER.replace('__JOBS__', repr(js[:len(jobs)])).replace('__SPARES__', repr(js[len(jobs):])).replace('__GPUS__', repr(gpus))
+    code = RUNNER.replace('__JOBS__', repr(js[:len(jobs)])).replace('__SPARES__', repr(js[len(jobs):])).replace('__GPUS__', repr(gpus)).replace('__STAMP__', repr(os.environ.get('SHARE_STAMP', '')))
     compile(code, 'entry.py', 'exec')
     os.makedirs(out, exist_ok=True)
     with open(os.path.join(out, 'entry.py'), 'w', encoding='utf-8') as f:

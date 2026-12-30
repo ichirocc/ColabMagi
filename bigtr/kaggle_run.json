@@ -1,1 +1,1 @@
-{"n": 13, "steps": ["gpu-plamo8"], "gpu_ok": ["plamo8"], "gpu_max_min": 15, "gpu_again": false, "gpu_set": "hint"}
+{"n": 14, "steps": ["watch-plamo8"], "gpu_max_min": 60, "gpu_again": false, "gpu_set": "hint"}

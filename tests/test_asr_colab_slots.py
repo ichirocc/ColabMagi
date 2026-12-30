@@ -59,10 +59,12 @@ def test_tool_and_cell_get_this_run(repo, tmp_path):
     repo(one=GOOD)
     os.makedirs('tr/tools')
     with open('tr/tools/colab_remote.py', 'w') as f:
-        f.write("NAME, WATCH_S, PAUSE_S = 'magi', 19000, 90\n    if colab_lock.is_held(lock):\n")
+        f.write("NAME, WATCH_S, PAUSE_S = 'magi', 19000, 90\n    if colab_lock.is_held(lock):\nif __name__ == '__main__':\n    main()\n")
     cs.fit('one', 'tr', 'abc', 'my/branch')
     tool, cell = open('tr/tools/colab_remote.py').read(), open('tr/tools/colab_cell.py', encoding='utf-8').read()
     assert "'magi-one', 19000" in tool and 'is_held' not in tool and json.load(open('tr/tools/colab_remote.json'))['action'] == 'start'
+    patient, main = tool.index('cli = colab_patient.wrap(DIR, why, 1800.0)'), tool.index("if __name__ == '__main__':")
+    assert tool.index('import colab_patient') < patient < main and tool.count('__main__') == 1      # 待ち続けない形に替えてから動き出す
     assert "SHA = 'abc'" in cell and "'asr/colab_runs/one.json', 'one'" in cell and "'my/branch'" in cell and 'eqbu74' not in cell
     compile(cell, 'cell', 'exec')
 

@@ -2,6 +2,7 @@
 # 1 本だけ動かす asr-colab-remote.yml との違い: Colab の名前も、結果の置き場も、1 本ごとに分ける。同じ所を書き換えないので、共通の札は見ない・立てない。
 #   条件: branch（この枝に push したときだけ動く。ほかの枝へ取り込んだときに、同じものが 2 度動かないように）、program、machines、max_hours（4.5 まで）、wait_min、
 #         env（プログラムに渡す設定。例 {"ASR_STAGE": "s3h"}）、key（暗号化した記録を読む公開鍵）、n（同じ名前でもう一度動かすときに増やす）
+#         hold_s・hold_log（プログラムが機械を自分で返す確かめのときだけ。終わったあと hold_s 秒まで見て、残っていれば hold_log を読む）
 #   max_units は書かない: 1 時間に減るユニットは、つないでいる Colab 全部の合計でしか分からず、並べると正しく数えられない。時間で決める
 # Colab の中のコードは、push した枝の、その commit から取る。1 本 = 1 つの job（6 時間まで）。終わったら、途中で止まったときも、Colab を返す
 name: Colab で学習を並べて動かす
@@ -52,6 +53,8 @@ jobs:
       - name: 条件・セル・名前を、この 1 本のものに差し替える
         run: python3 asr/colab_slots.py fit "$SLOT" tr "$GITHUB_SHA" "$GITHUB_REF_NAME"
       - run: python tr/tools/colab_remote.py first
+      - name: 機械が自分で返るかを見る（条件に hold_s があるときだけ）
+        run: python3 asr/colab_slots.py hold "$SLOT" tr
       - name: Colab を返す
         if: always()
         run: python3 asr/colab_slots.py back "$SLOT" tr

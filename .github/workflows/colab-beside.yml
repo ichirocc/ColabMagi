@@ -15,6 +15,7 @@ jobs:
       KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
       KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
       PYTHONPATH: tr/runner:tr/tools
+      REQUEST_TIMEOUT: '90'   # できたての機械は、つながるまで 20〜40 秒かかることがある（asr/colab_patient.py）
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4

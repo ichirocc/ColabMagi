@@ -8,6 +8,7 @@
 モデルは BIGTR_MODEL（利用者が選んだもの。無ければ何もしない＝勝手に選ばない）。来た機械にそれが載らないときだけ、BIGTR_MODEL_SMALL（これも利用者が決めたもの）で通す。
 その回に限り、BIGTR_ALSO のモデルが同じ機械で読み込めるかも、時間があれば見る（一覧の「載る」が正しいかの確かめ）。訳すのは作り物の文（bigtr/own.tsv、公開）だけ。
 道具を入れるのに失敗した・読み込めなかったときは、別の置き場（venv）に入れ直して 1 回だけやり直す（どちらで動くかを 1 回で知る）。
+BIGTR_PLAN=fast のときは、速い道（道具を別の置き場へ入れながらモデルを落とす）で通し、BIGTR_VARIANTS（again, eager）の読み込みも同じ機械で測る。
 結果は「RESULT 」で始まる 1 行（段ごとの秒数・失敗の種類・記録の末尾）。公開の記録には出ない（暗号化した記録だけ）。
 機械を返すのはワークフロー（Colab を返す）。ここからは返さない（MAGI_KEEP=1。受け口の外からは返せないため）。
 """
@@ -175,33 +176,13 @@ def translate(talk: Talk, rows: list, deadline: float) -> dict:
 
 
 def venv_engine(work: str, budget_s: float) -> dict:
-    """訳す道具を、別の置き場（venv）に入れる。機械に元からある版と混ざらないので、版の食い違いで動かないときの逃げ道。
-    uv があれば uv で（速い）、無ければ venv + pip。返りの py = その置き場の python（係に渡すと、vLLM をそこから動かす）。"""
-    env = f'{work}/venv'
-    py = f'{env}/bin/python'
-    spec = os.environ.get('BIGTR_VLLM', 'vllm==0.36.0')
-    t0 = time.time()
-    out = {'how': 'uv' if shutil.which('uv') else 'pip', 'ok': False}
-    log = open(f'{work}/venv.log', 'ab')
-    try:
-        if out['how'] == 'uv':
-            steps = [['uv', 'venv', '--python', sys.executable, env], ['uv', 'pip', 'install', '--python', py, spec]]
-        else:
-            steps = [[sys.executable, '-m', 'venv', env], [py, '-m', 'pip', 'install', '-q', spec]]
-        for c in steps:
-            rc = subprocess.run(c, stdout=log, stderr=subprocess.STDOUT, timeout=max(30, budget_s - (time.time() - t0))).returncode
-            if rc:
-                out.update(rc=rc, at=' '.join(c[:3]))
-                break
-        else:
-            out['ok'] = True
-    except Exception as e:  # noqa: BLE001
-        out['kind'] = type(e).__name__
-    out['seconds'] = round(time.time() - t0, 1)
+    """訳す道具を、別の置き場（venv）に入れる（入れ方は係の部品 engine_vllm.make_env と同じもの）。入った版と大きさも残す。"""
+    sys.path.insert(0, f'{TOP}/bigtr')
+    import engine_vllm
+    out = engine_vllm.make_env(work, os.environ.get('BIGTR_VLLM', 'vllm==0.36.0'), budget_s)
     if out['ok']:
-        out['py'] = py
-        out['versions'] = sh([py, '-c', 'import vllm, torch; print(vllm.__version__, torch.__version__, torch.cuda.is_available())'], 180)[-80:]
-        out['gb'] = round(sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(env) for f in fs
+        out['versions'] = sh([out['py'], '-c', 'import vllm, torch; print(vllm.__version__, torch.__version__, torch.cuda.is_available())'], 180)[-80:]
+        out['gb'] = round(sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(f'{work}/venv') for f in fs
                               if not os.path.islink(os.path.join(d, f))) / 1e9, 1)
     else:
         out['log'] = tail(f'{work}/venv.log')
@@ -220,6 +201,8 @@ def one_pass(talk: Talk, engine, model: str, deadline: float, how: str, rows: li
     p['how'] = how
     end = p.get('end') or {}
     p['durations'] = durations(p['steps'], end.get('seconds', 0))
+    if hasattr(engine, 'marks') and not p['reply'].get('error'):
+        p['marks'] = engine.marks()              # 起動の記録の中で、3 秒以上あいた所の前後（どの段が長いか）
     if end.get('phase') != 'ready':
         d = engine.diag(TAIL) if hasattr(engine, 'diag') else {}
         if how != 'system':
@@ -281,6 +264,9 @@ def run(hours: float, fake=None, work=None, venv=venv_engine) -> dict:
         say('機械 ' + json.dumps(out['machine'], ensure_ascii=False))
     with open(f'{TOP}/bigtr/own.tsv', encoding='utf-8') as f:
         rows = [tuple(ln.rstrip('\n').split('\t')[:4]) for ln in f if ln.strip()]
+    fast = os.environ.get('BIGTR_PLAN') == 'fast'
+    if fast:
+        os.environ['MAGI_FAST'] = '1'            # ノートブックの速い道（道具を別の置き場へ入れながら、モデルを落とす）を通す
     g = open_cell(work, fake)
     talk, engine = Talk(g), g['engine']
     h = talk.call('/health')
@@ -306,10 +292,12 @@ def run(hours: float, fake=None, work=None, venv=venv_engine) -> dict:
         out['venv'] = v
         return v if v.get('ok') else None
 
-    # 1 回目 = 出荷しているノートブックのまま（機械の側に道具を入れる）
-    p1 = one_pass(talk, engine, model, deadline, 'system', rows, real)
+    # 1 回目 = 出荷しているノートブックのまま（機械の側に道具を入れる）。速い道の確かめでは、その道で
+    p1 = one_pass(talk, engine, model, deadline, 'fast' if fast else 'system', rows, real)
     out['tries'] = [p1]
-    if p1.get('ok') is None and retryable(p1):   # 読み込めなかった: 別の置き場に入れ直して、同じ仲立ちで 1 回だけやり直す
+    if fast:
+        out['env'] = {k: v for k, v in (getattr(engine, '_env', None) or {}).items() if k != 'py'}
+    if p1.get('ok') is None and retryable(p1) and not fast:   # 読み込めなかった: 別の置き場に入れ直して、同じ仲立ちで 1 回だけやり直す
         v = install(420)
         if v:
             use_venv(engine, v)
@@ -318,6 +306,22 @@ def run(hours: float, fake=None, work=None, venv=venv_engine) -> dict:
         out['hf_gb'] = round(sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(f'{work}/hf') for f in fs
                                  if not os.path.islink(os.path.join(d, f))) / 1e9, 2)
     out['stop'] = stop(talk, g, engine, real)
+    if fast:                                     # 速い道: 同じ機械で ▶ を押し直した形の読み込みを、条件を替えて測る（again = そのまま、eager = 先の作り込みをしない）
+        out['stops'] = []
+        for v in [x for x in os.environ.get('BIGTR_VARIANTS', '').split(',') if x and p1.get('ok')]:
+            if deadline - time.time() < 330:
+                say(f'残り {deadline - time.time():.0f} 秒なので、{v} は測りません')
+                break
+            g = open_cell(work, fake)
+            talk, engine = Talk(g), g['engine']
+            if v == 'eager' and hasattr(engine, 'specs'):
+                engine.specs[model] = dict(engine.specs[model], vllm=dict(engine.specs[model].get('vllm') or {}, enforce_eager=True))
+            out['tries'].append(one_pass(talk, engine, model, deadline, v, rows, real))
+            out['stops'].append(stop(talk, g, engine, real))
+        out['ok'] = bool(p1.get('ok'))
+        out['ok_any'] = any(t.get('ok') for t in out['tries'])
+        out['total_s'] = round(time.time() - t_start)
+        return out
     also = os.environ.get('BIGTR_ALSO', '')
     if p1.get('ok') and 'asked' in out and also != model and (out['models'].get(also) or [False])[0] and deadline - time.time() > 420:
         # 小さい機械が来た回だけ: 一覧が「載る」と言うもう 1 つのモデルが、この機械で本当に読み込めるかを見る（▶ の押し直しと同じ形で）
@@ -367,6 +371,9 @@ class FakeEngine:
 
     def diag(self, n=1500):
         return {'vllm.log': 'made-up tail'}
+
+    def marks(self):
+        return [[0, 'made-up']]
 
 
 def main() -> int:

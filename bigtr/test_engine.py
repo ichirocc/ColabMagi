@@ -79,6 +79,32 @@ d = e.diag(300)
 assert 'must be float16' not in d['vllm.log'] and len(d['why']) == 2 and d['why'][0].endswith('RuntimeError: `a` must be float16 or bfloat16'), d
 assert 'earlier start' not in ' '.join(d['why']) and d['why'][1].startswith('RuntimeError: Engine core')
 
+# 3d) 読み込みのどこで時間がかかったか: 起動を頼んでからの秒で、3 秒以上あいた所の前後の行だけ（最初の行までの秒 = 部品を読み込んでいた時間）
+e = mk(); e.load_at = time.time() - 100
+def at(off):
+    t = time.localtime(e.load_at + off); return '%02d-%02d %02d:%02d:%02d' % (t.tm_mon, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec)
+open(e.work + '/vllm.log', 'w').write('\n'.join(['no stamp', 'INFO %s [a.py:1] first' % at(21), 'INFO %s [a.py:2] quick' % at(22), 'INFO %s [b.py:3] weights' % at(23),
+                                                '(EngineCore pid=9) INFO %s [b.py:4] took 40 s' % at(63), 'INFO %s [c.py:5] next' % at(64), 'INFO %s [d.py:6] ready' % at(65)]))
+assert e.marks() == [[21, '[a.py:1] first'], [23, '[b.py:3] weights'], [63, '[b.py:4] took 40 s'], [65, '[d.py:6] ready']], e.marks()
+os.remove(e.work + '/vllm.log'); assert e.marks() == []
+
+# 3e) 訳す道具を別の置き場へ: uv があれば uv、無ければ venv + pip。入れ終わった印があれば入れ直さない。失敗は場所と番号を返し、印を書かない
+from engine_vllm import make_env
+ran = []
+class R:
+    def __init__(self, rc): self.returncode = rc
+def runner(rc_at=None):
+    def run(c, **kw):
+        ran.append(c); return R(1 if rc_at is not None and len(ran) - 1 == rc_at else 0)
+    return run
+w = tempfile.mkdtemp(); os.makedirs(w + '/venv')
+r = make_env(w, 'vllm==9', run=runner(), which=lambda n: '/bin/uv')
+assert r['ok'] and r['how'] == 'uv' and r['py'] == w + '/venv/bin/python' and ran[0][:2] == ['uv', 'venv'] and ran[1][:3] == ['uv', 'pip', 'install'] and ran[1][-1] == 'vllm==9'
+del ran[:]; r = make_env(w, 'vllm==9', run=runner(), which=lambda n: '/bin/uv')
+assert r['ok'] and r['how'] == 'kept' and ran == []                       # 同じ物が入っている: 何も動かさない
+r = make_env(w, 'vllm==10', run=runner(rc_at=1), which=lambda n: None)    # 別の版を頼むと入れ直す。uv が無ければ venv + pip。2 つ目で失敗
+assert not r['ok'] and r['how'] == 'pip' and r['rc'] == 1 and ran[0][1:3] == ['-m', 'venv'] and open(w + '/venv/.magi_ok').read() == 'vllm==9'
+
 # 4) 起動のコマンド: 外から届かない 127.0.0.1、要求を記録しない、モデルごとの設定
 import engine_vllm, subprocess
 seen = []

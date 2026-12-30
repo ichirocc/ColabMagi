@@ -74,6 +74,46 @@ def flag(key, value) -> list:
     return ['--' + name, str(value)]
 
 
+STAMP = re.compile(r'\b\d\d-\d\d (\d\d):(\d\d):(\d\d)\b')   # vLLM の記録の時刻（月-日 時:分:秒）
+
+
+def make_env(work: str, spec='vllm==0.36.0', budget_s=900, run=subprocess.run, which=None) -> dict:
+    """訳す道具を、別の置き場（work/venv）に入れる。機械に元からある物と混ざらないので、受け口のプロセスが動いている間
+    （モデルを落としている間）に入れても、動いている側の部品を入れ替えてしまわない。
+    uv があれば uv で（速い）、無ければ venv + pip。返り: ok, how, seconds, py（その置き場の python。係に渡すと vLLM をそこから動かす）。
+    入れ終わったら印（venv/.magi_ok に入れた物の名前）を書く。同じ物が入っていれば、入れ直さない。"""
+    import shutil
+    env = f'{work}/venv'
+    py, mark = f'{env}/bin/python', f'{env}/.magi_ok'
+    t0 = time.time()
+    out = {'how': 'uv' if (which or shutil.which)('uv') else 'pip', 'ok': False}
+    try:
+        with open(mark, encoding='utf-8') as f:
+            if f.read() == spec:
+                return dict(out, how='kept', ok=True, py=py, seconds=0.0)
+    except OSError:
+        pass
+    try:
+        with open(f'{work}/venv.log', 'ab') as log:
+            if out['how'] == 'uv':
+                steps = [['uv', 'venv', '--allow-existing', '--python', sys.executable, env], ['uv', 'pip', 'install', '--python', py, spec]]
+            else:
+                steps = [[sys.executable, '-m', 'venv', env], [py, '-m', 'pip', 'install', '-q', spec]]
+            for c in steps:
+                rc = run(c, stdout=log, stderr=subprocess.STDOUT, timeout=max(30, budget_s - (time.time() - t0))).returncode
+                if rc:
+                    out.update(rc=rc, at=' '.join(c[:3]))
+                    break
+            else:
+                with open(mark, 'w', encoding='utf-8') as f:
+                    f.write(spec)
+                out.update(ok=True, py=py)
+    except Exception as e:  # noqa: BLE001
+        out['kind'] = type(e).__name__
+    out['seconds'] = round(time.time() - t0, 1)
+    return out
+
+
 class VllmEngine:
     def __init__(self, specs: dict, work='/content/bigtr', port=8211, start=None, post=None, fetch=None, max_tokens=400):
         self.specs, self.work, self.port, self.max_tokens = specs, work, port, max_tokens
@@ -159,6 +199,7 @@ class VllmEngine:
             self.log_from = os.path.getsize(f'{self.work}/vllm.log')   # 記録は足し書き。この回に増えた分だけを見るための目印
         except OSError:
             self.log_from = 0
+        self.load_at = time.time()
         self.proc = self._start(model, self.path[model])
         alive = alive or self._alive
         t0 = time.time()
@@ -183,6 +224,31 @@ class VllmEngine:
             return any(w in tail for w in MEMORY_WORDS)
         except OSError:
             return False
+
+    def marks(self, gap_s=3, keep=40) -> list:
+        """読み込みのどこで時間がかかったか。この回の起動の記録から、gap_s 秒以上あいた所の前後の行だけを [起動を頼んでからの秒, 行の先頭] で返す
+        （起動の記録に会話の文は出ない）。最初の行までの秒 = 部品を読み込んでいた時間。"""
+        try:
+            with open(f'{self.work}/vllm.log', 'rb') as f:
+                f.seek(getattr(self, 'log_from', 0))
+                lines = f.read().decode('utf-8', 'replace').splitlines()
+        except OSError:
+            return []
+        lt = time.localtime(getattr(self, 'load_at', 0))
+        base = lt.tm_hour * 3600 + lt.tm_min * 60 + lt.tm_sec
+        rows = []
+        for ln in lines:
+            m = STAMP.search(ln)
+            if m:
+                at = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+                rows.append([(at - base) % 86400, ln[m.end():].strip()[:110]])
+        out = rows[:1]
+        for a, b in zip(rows, rows[1:]):
+            if b[0] - a[0] >= gap_s:
+                out += [r for r in (a, b) if r is not out[-1]]
+        if rows and rows[-1] is not out[-1]:
+            out.append(rows[-1])
+        return out[:keep]
 
     def diag(self, n=1500) -> dict:
         """思わぬ失敗の手がかり: 起動と取り込みの記録の末尾（要求の中身は記録されない設定）と、置き場の空き。"""

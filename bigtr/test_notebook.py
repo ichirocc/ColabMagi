@@ -46,4 +46,26 @@ assert r['bye'] is True
 t0 = time.time()
 while not gone and time.time() - t0 < 5: time.sleep(0.05)
 assert gone and Fake.unloaded                                   # GPU を降ろして Colab を返した
+
+# 速い道（MAGI_FAST=1。本物の機械で確かめるまでは合図があるときだけ）: 道具を別の置き場へ入れながらモデルを落とす。入らなければ、これまでの道（機械の側へ pip）
+import importlib.util
+if importlib.util.find_spec('vllm') is None:                    # 机上の機械に vLLM が入っていないときだけ見られる
+    E, ev, sp = g['Engine'], g['engine_vllm'], g['subprocess']
+    real_env, real_run, pips = ev.make_env, sp.run, []
+    sp.run = lambda c, **kw: pips.append(c)
+    def mk():
+        return E({'m': {'repo': 'r', 'size_gb': 0}}, work=tempfile.mkdtemp(), fetch=lambda r, p: (time.sleep(0.1), '/m')[1])
+    os.environ['MAGI_FAST'] = '1'
+    ev.make_env = lambda work, spec: (time.sleep(2.6), {'ok': True, 'py': '/v/bin/python'})[1]   # 落とす側は、進みの見張りが止まるまで 2 秒かかる
+    e, steps = mk(), []
+    t0 = time.time(); e.download('m', lambda step, pct: steps.append(step)); took = time.time() - t0
+    assert e.py == '/v/bin/python' and e.path['m'] == '/m' and not pips and steps == ['install'] and took < 3.6, (took, steps)   # 並べて進む（2 + 2.6 ではなく 2.6 ほど）。落とし終わったあとの残りは「道具を入れている」
+    ev.make_env = lambda work, spec: {'ok': False, 'rc': 1}
+    e = mk(); e.download('m', lambda step, pct: None)
+    assert getattr(e, 'py', None) is None and e.path['m'] == '/m' and pips and pips[0][1:4] == ['-m', 'pip', 'install'], pips   # 入らなかった: これまでの道
+    del os.environ['MAGI_FAST'], pips[:]
+    ev.make_env = lambda work, spec: 1 / 0                     # 合図が無ければ、別の置き場は使わない
+    e = mk(); e.download('m', lambda step, pct: None)
+    assert pips and getattr(e, 'py', None) is None and e.path['m'] == '/m'
+    ev.make_env, sp.run = real_env, real_run
 print('notebook: OK（▶ %.2f 秒）' % dt)

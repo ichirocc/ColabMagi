@@ -98,3 +98,14 @@ def test_a_model_that_needs_a_newer_gpu_is_not_offered_on_the_smaller_machine():
     # L4 の世代（8.9）では、これまでどおり選べる
     out = live(BIGTR_MODEL='tg12', MAGI_VRAM_GB='24.15', MAGI_GPU_CAP='8.9')
     assert out['ok'] and out['tries'][0]['status']['model'] == 'tg12'
+
+
+def test_the_speed_check_goes_the_fast_way_and_measures_restarts():
+    # 速い道の確かめ: 1 回目は速い道で、そのあと同じ機械で ▶ を押し直した形の読み込みを、条件を替えて測る
+    out = live(BIGTR_MODEL='qwen14', BIGTR_PLAN='fast', BIGTR_VARIANTS='again,eager', MAGI_VRAM_GB='16.1')
+    assert [t['how'] for t in out['tries']] == ['fast', 'again', 'eager'] and all(t['ok'] for t in out['tries'])
+    assert out['ok'] and len(out['stops']) == 2 and all(x['after'] == 'stopped' for x in [out['stop']] + out['stops'])
+    assert out['tries'][0]['marks'] and 'venv' not in out and 'also' not in out
+    # 1 回目が通らなければ、読み込みの測り直しはしない（別の置き場への入れ直しもしない: はじめからそこに入れている）
+    out = live(BIGTR_MODEL='qwen14', BIGTR_PLAN='fast', BIGTR_VARIANTS='again', MAGI_VRAM_GB='16.1', BIGTR_FAKE_FAIL='load')
+    assert not out['ok'] and [t['how'] for t in out['tries']] == ['fast'] and out['stops'] == []

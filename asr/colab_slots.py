@@ -2,6 +2,7 @@
 
   python3 asr/colab_slots.py                            # この push で足した・書き換えた条件の名前を、slots=[...] の形で書く
   python3 asr/colab_slots.py fit NAME TR SHA BRANCH     # 借りた道具（TR）を、この 1 本の条件・セル・Colab の名前に合わせる
+  python3 asr/colab_slots.py back NAME TR               # Colab を返す。返せるまで繰り返し、返せなければ job を失敗にする
   python3 asr/colab_slots.py record NAME TR OUT         # 記録を暗号にする
 """
 from __future__ import annotations
@@ -14,6 +15,7 @@ import re
 import subprocess
 import sys
 import tarfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RUNS, LONGEST_H = 'asr/colab_runs', 4.5
@@ -61,6 +63,21 @@ def fit(name: str, tr: str, sha: str, branch: str) -> None:
                                    ("'claude/project-thread-eqbu74'", repr(branch))], f'{tr}/tools/colab_cell.py')
 
 
+def back(name: str, tr: str, sessions: str = '/tmp/colab_remote/sessions.json') -> None:
+    for i in range(8):
+        time.sleep(30 if i else 0)   # 返す操作は、通信の失敗で通らないことがある（12-30 の ne-s3k）
+        out = subprocess.run([sys.executable, f'{tr}/tools/colab_remote.py', 'stop'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout
+        print(out, end='', flush=True)
+        try:
+            with open(sessions, encoding='utf-8') as f:
+                held = f'"magi-{name}"' in f.read()   # 返せたときに、この名前が控えから消える
+        except OSError:
+            held = False
+        if not held or ('残っている Colab: 0' in out and 'colab sessions が終了コード' not in out):
+            return
+    raise SystemExit(f'::error::Colab（magi-{name}）を返せたことを確かめられません。機械が残って、ユニットが減り続けているかもしれません')
+
+
 def record(name: str, tr: str, out: str) -> None:
     sys.path.insert(0, f'{tr}/tools')
     from drop_decrypt import encrypt
@@ -77,4 +94,4 @@ if __name__ == '__main__':
     if len(sys.argv) == 1:
         print('slots=' + json.dumps(changed(os.environ['BEFORE'], os.environ['BRANCH'])))
     else:
-        {'fit': fit, 'record': record}[sys.argv[1]](*sys.argv[2:])
+        {'fit': fit, 'back': back, 'record': record}[sys.argv[1]](*sys.argv[2:])

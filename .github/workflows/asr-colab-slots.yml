@@ -54,7 +54,7 @@ jobs:
       - run: python tr/tools/colab_remote.py first
       - name: Colab を返す
         if: always()
-        run: python tr/tools/colab_remote.py stop || true
+        run: python3 asr/colab_slots.py back "$SLOT" tr
       - name: 記録を、公開鍵で暗号化して渡す
         if: always()
         run: python3 asr/colab_slots.py record "$SLOT" tr /tmp/record.bin

@@ -200,6 +200,49 @@ def ab_lines(model):
     return out
 
 
+# ---- PLaMo に渡せる添え物（場面の説明、前の文、日本語の丁寧さ）が、訳をどう変えるかを比べる用件（作り物の文だけ） ----
+# 介護の場面の文: 1 つの語に 2 つの意味があり、場面が分からないと取り違えやすい物（先生、起こす、上と下、熱、便、横になる）を多く入れる
+OPT_CARE_JA = ['先生に聞いてから、お返事します。', '熱はありますか。', '便は出ましたか。', '体の向きを変えますよ。', '起こしますね。', 'お通じが三日ありません。',
+               '車いすに移りましょう。', 'むせていませんか。', '夜勤の人に伝えておきます。', '湿布を貼り替えます。', '寒くないですか。毛布をもう一枚持ってきましょうか。', '横になりますか。',
+               'お薬はもう飲みましたか。', '先生が来たら呼びますね。', '血圧が少し高めです。', '食事は全部食べられましたか。', '下着を替えましょうか。', 'ベッドの柵を上げておきます。',
+               '点滴が終わったら教えてください。', '入れ歯を外しますね。', '床ずれができないように、二時間ごとに向きを変えます。', '尿の量が少ないです。', '痰がからんでいます。',
+               '右側を下にして寝てください。', '食後に薬を出しますね。', '明日は歯医者さんが来ます。', 'トイレは間に合いましたか。', '歩くときは私の腕につかまってください。',
+               '今日は機嫌がいいですね。', '記録はもう書きましたか。', '目が離せない状態です。', '転んだときに頭を打ちましたか。']
+# ふだんの会話の文: 場面の説明のせいで、介護の話に寄ってしまわないかを見る
+OPT_DAILY_JA = ['週末は家族で温泉に行きました。', '新しい仕事はどうですか。', '先生は数学を教えています。', 'この席は空いていますか。', '電話番号を教えてください。',
+                '明日の会議は何時からですか。', '写真を撮ってもいいですか。', 'お金を下ろしてきます。', '妹は料理が上手です。', '試験に落ちてしまいました。',
+                '先生、宿題を忘れました。', '熱いお茶をください。', '夏休みに国へ帰る予定です。', '車を運転できますか。']
+OPT_NE_JA = ['उहाँलाई अहिले कस्तो छ?', 'बिरामीले खाना खानुभयो।', 'म ब्लड प्रेसर नाप्छु।', 'उहाँ बाथरुम जान चाहनुहुन्छ।', 'डाक्टर कति बजे आउनुहुन्छ?', 'औषधि खुवाइसकेँ।',
+             'उहाँको खुट्टा सुन्निएको छ।', 'बिस्तारै उठ्नुहोस्।', 'तपाईंको टाउको अझै दुख्छ?', 'भोलि म बिदामा छु।']
+OPT_VI_JA = ['Bà ấy đã uống thuốc chưa?', 'Để tôi đo huyết áp cho bác nhé.', 'Ông ấy muốn đi vệ sinh.', 'Mấy giờ bác sĩ đến?', 'Chân của bà ấy bị sưng.', 'Bác ngồi dậy từ từ nhé.',
+             'Hôm nay bà ấy không ăn được nhiều.', 'Tôi đã thay tã cho ông ấy rồi.', 'Chị có đau ở đâu không?', 'Ngày mai tôi được nghỉ.']
+OPT_CONTEXT = '介護施設での会話です。'
+
+
+def option_lines(model, context=OPT_CONTEXT):
+    """添え物の前後を比べる用件。番号の末尾が形: -b そのまま / -c 場面の説明つき / -p 丁寧な日本語 / -cp その両方 / -h 前の文つき / -hc 前の文と場面の説明。
+    番号の先頭: c 介護の文、d ふだんの文（n = ネパール語へ、v = ベトナム語へ）、j 日本語へ、h 前の文があれば決まる文。"""
+    c, p = {'context': context}, {'style': 'polite'}
+    rows = []
+    for head, texts in (('c', OPT_CARE_JA), ('d', OPT_DAILY_JA)):
+        for i, text in enumerate(texts, 1):
+            for tag, tgt in (('n', 'ne'), ('v', 'vi')):
+                rows += [('%s%02d%s-%s' % (head, i, tag, k), 'ja', tgt, text, None, o) for k, o in (('b', {}), ('c', c))]
+    for tag, src, texts in (('n', 'ne', OPT_NE_JA), ('v', 'vi', OPT_VI_JA)):
+        for i, text in enumerate(texts, 1):
+            rows += [('j%02d%s-%s' % (i, tag, k), src, 'ja', text, None, o) for k, o in (('b', {}), ('c', c), ('p', p), ('cp', dict(c, **p)))]
+    for i, (src, tgt, text, hist) in enumerate(AB_HISTORY, 1):
+        h = [{'src': a, 'text': x, 'tgt': b, 'out': o} for a, x, b, o in hist]
+        rows += [('h%02d-%s' % (i, k), src, tgt, text, hh, o) for k, hh, o in (('b', None, {}), ('h', h, {}), ('hc', h, c))]
+    out = [json.dumps({'path': '/cmd', 'body': {'req': 'p', 'cmd': 'prepare', 'args': {'model': model}, 'by': 'user'}}, ensure_ascii=False)]
+    for i, src, tgt, text, hist, o in rows:
+        body = {'id': i, 'src': src, 'tgt': tgt, 'text': text, 'options': dict({'context': '', 'style': ''}, **o)}      # 一覧の値に左右されないように、毎回はっきり書く
+        if hist:
+            body['history'] = hist
+        out.append(json.dumps({'path': '/translate', 'body': body}, ensure_ascii=False))
+    return out
+
+
 if __name__ == '__main__':
     import sys
     if sys.argv[1:] == ['fixtures']:

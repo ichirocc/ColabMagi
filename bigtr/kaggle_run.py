@@ -439,6 +439,8 @@ def gpu(api, user, ref, name, n=100, max_min=8, again=True, edges=None, min_left
     job = 'x%d' % int(time.time())
     if kind == 'ab':                                     # 前後を比べる用件（指示に足す決まりと、前の文つき。作り物の文だけ）
         lines = kaggle_job.ab_lines(name)
+    elif kind == 'opt':                                  # PLaMo に渡せる添え物（場面の説明、前の文、丁寧さ）の前後を比べる用件
+        lines = kaggle_job.option_lines(name)
     else:
         lines = kaggle_job.sample_lines(name, n) if edges is None else kaggle_job.probe_lines(name, edges=bool(edges))
     body = kaggle_job.batch_body(user, lines, name, ref=ref, max_min=max_min, job=job, again=again, slug=PROBE)

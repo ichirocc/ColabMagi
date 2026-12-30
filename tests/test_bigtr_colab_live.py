@@ -109,3 +109,23 @@ def test_the_speed_check_goes_the_fast_way_and_measures_restarts():
     # 1 回目が通らなければ、読み込みの測り直しはしない（別の置き場への入れ直しもしない: はじめからそこに入れている）
     out = live(BIGTR_MODEL='qwen14', BIGTR_PLAN='fast', BIGTR_VARIANTS='again', MAGI_VRAM_GB='16.1', BIGTR_FAKE_FAIL='load')
     assert not out['ok'] and [t['how'] for t in out['tries']] == ['fast'] and out['stops'] == []
+
+
+def test_a_llama_model_is_not_retried_with_another_vllm():
+    # llama.cpp で動かすモデル: 別の置き場に vLLM を入れ直しても何も変わらないので、その道は通さない
+    out = live(BIGTR_MODEL='plamo8', MAGI_VRAM_GB='16.1', BIGTR_FAKE_LLAMA='1')
+    assert out['ok'] and [t['how'] for t in out['tries']] == ['system'] and 'venv' not in out and 'stop2' not in out
+    assert out['tries'][0]['llama'] == {'gpu_mb': 5000} and out['stop']['after'] == 'stopped'
+    out = live(BIGTR_MODEL='plamo8', MAGI_VRAM_GB='16.1', BIGTR_FAKE_LLAMA='1', BIGTR_FAKE_FAIL='load')
+    assert not out['ok'] and len(out['tries']) == 1 and out['tries'][0]['end']['error_kind'] == 'load' and 'venv' not in out
+
+
+def test_the_real_ending_asks_for_the_machine_to_be_returned():
+    # 本番の終わり方: 止める合図のあと、ノートブックが機械を返す頼みを出す（机上では、受け付けられたことにする）。返事が続く間は「まだ返っていない」
+    r = subprocess.run([sys.executable, os.path.join(ROOT, 'asr/colab_bigtr_live.py'), 'end', '--model', 'plamo8', '--wait', '0', '--hold', '6', '--fake'],
+                       capture_output=True, text=True, timeout=60, env=dict(os.environ))
+    assert r.returncode == 0, r.stderr[-800:]
+    out = json.loads([ln for ln in r.stdout.splitlines() if ln.startswith('END ')][-1][4:])
+    assert out['end']['phase'] == 'ready' and out['translated'] and out['stop']['bye'] and out['returned'] is False
+    last = out['after'][-1]
+    assert last[1] == 'stopped' and last[2]['n'] >= 1 and last[2]['last'] == 200 and last[2]['ok'] == last[2]['n']

@@ -273,4 +273,15 @@ for b in tr:
     assert ('history' in b) == b['id'].endswith(('-h', '-ha')) and (b.get('options') or {}).get('rules', []) == {'a': ['no_add'], 'y': ['no_you'], 'ha': ['no_add']}.get(b['id'].split('-')[1], []), b['id']
     assert proto.clean_history(b.get('history')) == (b.get('history') or []) and len(b['text']) <= 60, b['id']
 assert max(len(b.get('history') or []) for b in tr) == 3 and all(set(r) <= set(engine_vllm_rules) for b in tr for r in [(b.get('options') or {}).get('rules', [])])
-print('kaggle_job: 108 件 OK')
+# PLaMo の添え物の前後を比べる用件: 番号は重ならず、同じ文の「そのまま」がそろい、番号の末尾と添え物が合う。添え物は毎回はっきり書く（一覧の値に左右されない）
+op = [json.loads(x) for x in kaggle_job.option_lines('plamo8')]
+tr = [x['body'] for x in op[1:]]
+ids = [b['id'] for b in tr]
+assert op[0]['body']['args'] == {'model': 'plamo8'} and len(ids) == len(set(ids)) == 291
+for b in tr:
+    form, o = b['id'].split('-')[1], b['options']
+    base = [x for x in tr if x['id'] == b['id'].split('-')[0] + '-b'][0]
+    assert (b['src'], b['tgt'], b['text']) == (base['src'], base['tgt'], base['text']) and 'history' not in base, b['id']
+    assert set(o) == {'context', 'style'} and bool(o['context']) == ('c' in form) and bool(o['style']) == ('p' in form) and ('history' in b) == ('h' in form), b['id']
+    assert not o['style'] or b['tgt'] == 'ja'
+print('kaggle_job: 111 件 OK')

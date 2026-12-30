@@ -10,7 +10,10 @@
 道具を入れるのに失敗した・読み込めなかったときは、別の置き場（venv）に入れ直して 1 回だけやり直す（どちらで動くかを 1 回で知る）。
 BIGTR_PLAN=fast のときは、速い道（道具を別の置き場へ入れながらモデルを落とす）で通し、BIGTR_VARIANTS（again, eager）の読み込みも同じ機械で測る。
 結果は「RESULT 」で始まる 1 行（段ごとの秒数・失敗の種類・記録の末尾）。公開の記録には出ない（暗号化した記録だけ）。
-機械を返すのはワークフロー（Colab を返す）。ここからは返さない（MAGI_KEEP=1。受け口の外からは返せないため）。
+llama.cpp で動かすモデル（一覧の engine が "llama"）では、vLLM を入れ直す道は通さない（道具が違う）。GPU に載った量を結果に残す。
+機械を返すのはワークフロー（Colab を返す）。通しの間は、ここからは返さない（MAGI_KEEP=1）。
+BIGTR_END=1 のときは、結果を書き終えてから、本番の終わり方だけをもう 1 度通す（end。MAGI_KEEP を付けない）: 準備 → 訳す → 止める合図 →
+ノートブックが機械を返す頼みを出す → 機械が消える。消えたかは、ワークフローの側で見る（asr/colab_slots.py hold。条件の hold_s）。
 """
 from __future__ import annotations
 
@@ -26,6 +29,7 @@ import types
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOP = os.path.dirname(HERE)
 SAVED = '/content/asr_saved'   # asr/colab_cell.py が見る「終わった」印（無いと同じ仕事がもう一度走り、ユニットを 2 倍使う）
+END_LOG = '/content/bigtr_end.log'   # 本番の終わり方（end）の記録。機械が返れば消える。返らなかったときだけ、asr/colab_slots.py hold が読む
 TAIL = 2500                    # 失敗のときに残す記録の末尾の字数
 
 
@@ -72,8 +76,8 @@ def tail(path: str, n=TAIL) -> str:
         return ''
 
 
-def open_cell(work: str, fake) -> dict:
-    """本番のノートブックのセルを、偽の受け口で動かす。返り = セルの中の名前（mid, engine, magi ...）。"""
+def open_cell(work: str, fake, keep=True) -> dict:
+    """本番のノートブックのセルを、偽の受け口で動かす。返り = セルの中の名前（mid, engine, magi ...）。keep=False なら、止めたあと機械を返す（本番どおり）。"""
     reg = {}
     colab = types.ModuleType('google.colab')
     colab.output = types.SimpleNamespace(register_callback=lambda n, f: reg.__setitem__(n, f))
@@ -94,10 +98,11 @@ def open_cell(work: str, fake) -> dict:
     sys.modules['IPython.display'] = disp        # 画面に出す所だけを替える
     with open(f'{TOP}/notebooks/bigtr.ipynb', encoding='utf-8') as f:
         cell = ''.join(json.load(f)['cells'][0]['source'])
-    os.environ.update(MAGI_LOCAL=TOP, MAGI_KEEP='1', MAGI_WORK=work)
+    os.environ.update(MAGI_LOCAL=TOP, MAGI_WORK=work, MAGI_KEEP='1' if keep else '')
     g = {'__name__': 'cell'}
     if fake is not None:
         g['MAGI_ENGINE'] = fake
+        g['MAGI_RELEASE'] = lambda: 200          # 机上の試し: 機械を返す頼みは、受け付けられたことにする（本物の管理係へは送らない）
     exec(compile(cell, 'cell', 'exec'), g)
     g['_reg'] = reg
     return g
@@ -189,6 +194,17 @@ def venv_engine(work: str, budget_s: float) -> dict:
     return out
 
 
+def is_llama(engine, model: str) -> bool:
+    """llama.cpp で動かすモデルか（一覧の engine）。このモデルでは、vLLM を別の置き場に入れ直しても何も変わらない。"""
+    return (getattr(engine, 'specs', None) or {}).get(model, {}).get('engine') == 'llama'
+
+
+def llama_facts(engine) -> dict:
+    """llama.cpp の動き: 道具の版と種類、GPU で増えた記憶（MB）、載せた層の数、読み込みを軽くしてやり直したか。"""
+    d = engine.diag(400) if hasattr(engine, 'diag') else {}
+    return {k: d[k] for k in ('llama', 'gpu_mb', 'offload', 'retried', 'why') if k in d}
+
+
 def use_venv(engine, v: dict) -> None:
     """係に、別の置き場の python で vLLM を動かさせる（engine_vllm.VllmEngine._spawn が engine.py を見る）。"""
     engine.py = v.get('py')                      # セルの係は、py があれば機械の側に入れ直さない
@@ -212,6 +228,8 @@ def one_pass(talk: Talk, engine, model: str, deadline: float, how: str, rows: li
         return p
     if real:
         p['gpu_ready'] = gpu_used()
+    if is_llama(engine, model):
+        p['llama'] = llama_facts(engine)
     p['translate'] = translate(talk, rows, deadline)
     say('訳 ' + json.dumps(p['translate'], ensure_ascii=False))
     st = talk.cmd('selftest')
@@ -297,7 +315,8 @@ def run(hours: float, fake=None, work=None, venv=venv_engine) -> dict:
     out['tries'] = [p1]
     if fast:
         out['env'] = {k: v for k, v in (getattr(engine, '_env', None) or {}).items() if k != 'py'}
-    if p1.get('ok') is None and retryable(p1) and not fast:   # 読み込めなかった: 別の置き場に入れ直して、同じ仲立ちで 1 回だけやり直す
+    llama = is_llama(engine, model)
+    if p1.get('ok') is None and retryable(p1) and not fast and not llama:   # 読み込めなかった: 別の置き場に入れ直して、同じ仲立ちで 1 回だけやり直す
         v = install(420)
         if v:
             use_venv(engine, v)
@@ -329,7 +348,7 @@ def run(hours: float, fake=None, work=None, venv=venv_engine) -> dict:
         talk, engine = Talk(g), g['engine']
         out['also'] = dict(one_pass(talk, engine, also, deadline, 'also', rows[:4], real), model=also)
         out['stop_also'] = stop(talk, g, engine, real)
-    if p1.get('ok'):                             # 動いた: 別の置き場の道（入れる速さ、2 回目の読み込み、▶ の押し直し）も、時間があれば確かめる
+    if p1.get('ok') and not llama:               # 動いた: 別の置き場の道（入れる速さ、2 回目の読み込み、▶ の押し直し）も、時間があれば確かめる
         v = install(480)
         if v:
             g = open_cell(work, fake)            # 止めたあとの ▶ の押し直しと同じ（新しい仲立ち。落とした物は機械に残っている）
@@ -343,11 +362,39 @@ def run(hours: float, fake=None, work=None, venv=venv_engine) -> dict:
     return out
 
 
+def end(model: str, wait_s=45.0, hold_s=240.0, fake=None, work=None, tick=5.0) -> dict:
+    """本番の終わり方を、そのまま通す: ▶ → 準備（落とした物は機械に残っている）→ 1 文訳す → 止める合図 → 機械が消えるまで、アプリと同じ間隔で様子を聞く。
+    返れば、ここは途中で消える（記録も消える）。最後まで動いたときは、返らなかったということ: 返す頼みの回数と応答が、記録に残っている。"""
+    time.sleep(wait_s)                           # 通しの記録がワークフローに渡るのを待つ
+    work = work or os.environ.get('MAGI_WORK') or '/content/bigtr'
+    g = open_cell(work, fake, keep=False)
+    talk = Talk(g)
+    p = prepare(talk, model, time.time() + 300, tick=min(2.0, tick))
+    out = {'end': p.get('end') or p['reply']}
+    say('終わり方: 準備 ' + json.dumps(out['end'], ensure_ascii=False))
+    r = talk.call('/translate', {'id': 'u-1', 'src': 'ja', 'tgt': 'ne', 'text': 'こんにちは。'})
+    out['translated'] = bool(r.get('text'))
+    t1, out['after'] = time.time(), []
+    r = talk.cmd('stop', {'mode': 'now'}, by='user')
+    out['stop'] = {k: r.get(k) for k in ('state', 'bye', 'error') if k in r}
+    say('終わり方: 止める合図 ' + json.dumps(out['stop'], ensure_ascii=False))
+    while time.time() - t1 < hold_s:
+        time.sleep(tick)
+        h = talk.call('/health')
+        row = [round(time.time() - t1, 1), h.get('phase'), h.get('release')]
+        out['after'].append(row)
+        say('終わり方: ' + json.dumps(row, ensure_ascii=False))
+    out['returned'] = False                      # ここまで動いている = 機械は返っていない
+    return out
+
+
 class FakeEngine:
     """机上の試し用の偽の係（道具を入れる・落とす・読み込むのふりをする）。fail = 'load' なら 1 回目の読み込みで、'load:<id>' ならそのモデルの読み込みで失敗する。"""
 
     def __init__(self, fail=''):
         self.fail, self.proc, self.py, self.loads = fail, None, None, 0
+        if os.environ.get('BIGTR_FAKE_LLAMA'):
+            self.specs = {'plamo8': {'engine': 'llama'}}
 
     def download(self, m, progress):
         progress('install', 0); time.sleep(0.2)
@@ -370,7 +417,7 @@ class FakeEngine:
         self.proc = None
 
     def diag(self, n=1500):
-        return {'vllm.log': 'made-up tail'}
+        return {'vllm.log': 'made-up tail', **({'gpu_mb': 5000} if hasattr(self, 'specs') else {})}
 
     def marks(self):
         return [[0, 'made-up']]
@@ -378,10 +425,21 @@ class FakeEngine:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument('cmd', choices=['run'])
-    ap.add_argument('--max-hours', type=float, required=True)
+    ap.add_argument('cmd', choices=['run', 'end'])
+    ap.add_argument('--max-hours', type=float, default=0.3)
+    ap.add_argument('--model', default='')
+    ap.add_argument('--wait', type=float, default=45)
+    ap.add_argument('--hold', type=float, default=240)
     ap.add_argument('--fake', action='store_true')
     a = ap.parse_args()
+    if a.cmd == 'end':
+        if a.fake:
+            import tempfile
+            os.environ.setdefault('MAGI_VRAM_GB', '24')
+            say('END ' + json.dumps(end(a.model, a.wait, a.hold, FakeEngine(), tempfile.mkdtemp(), tick=0.5), ensure_ascii=False))
+        else:
+            say('END ' + json.dumps(end(a.model, a.wait, a.hold), ensure_ascii=False))
+        return 0
     out = {'ok': False}
     try:
         if a.fake:
@@ -399,6 +457,9 @@ def main() -> int:
         if not a.fake:
             open(SAVED, 'w').close()             # 失敗でも書く（無いと、同じ仕事がもう一度走る）
             say('保管場所へ戻しました')           # asr/colab_cell.py の「どこまで進んだか」が読む目印
+            if os.environ.get('BIGTR_END') == '1' and out.get('ok'):   # 通しが済んだ回だけ: 本番の終わり方を、切り離した別のプロセスで通す
+                subprocess.Popen([sys.executable, '-u', os.path.abspath(__file__), 'end', '--model', out['model']], stdout=open(END_LOG, 'wb'),
+                                 stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
     return 0
 
 

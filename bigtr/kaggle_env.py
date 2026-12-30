@@ -361,16 +361,16 @@ def llama_model(req=None):
 
 
 def install_llama(env, fetch=None, gpu=None):
-    """llama.cpp で動かすモデルのとき: vLLM はつながず、llama-server（公式の配布物。約 0.8 GB、版と中身は bigtr/llama_bin.json で固定）を置く。
+    """llama.cpp で動かすモデルのとき: vLLM はつながず、llama-server（版と中身は bigtr/llama_bin.json で固定。どの包みを使うかは engine_llama.plans）を置く。
     置き場は出力の外（tmp の下）。場所は印のファイルに書き、まとめ訳のプロセスが読む。Python は機械に元からある物を使う。"""
     import engine_llama
     t0 = time.time()
     kind = 'cuda' if (engine_llama.has_gpu() if gpu is None else gpu) else 'cpu'
     r = (fetch or engine_llama.fetch_bin)(os.path.join(os.environ.get('MAGI_TMP') or '/tmp', 'magi_llama'), kind)
-    info = {k: r.get(k) for k in ('tag', 'kind', 'how', 'why', 'mb', 'file') if r.get(k) is not None}
+    info = {k: r.get(k) for k in ('tag', 'kind', 'set', 'host', 'how', 'why', 'first', 'mb', 'file') if r.get(k) is not None}
     if not r.get('ok'):
         return {'ok': False, 'why': 'llama', 'llama': info, 'seconds': int(time.time() - t0)}
-    engine_llama.write_marker({'bin': r['bin'], 'libs': r.get('libs') or [], 'env': env, 'kind': kind, 'tag': r.get('tag')})
+    engine_llama.write_marker({'bin': r['bin'], 'libs': r.get('libs') or [], 'env': env, 'kind': kind, 'tag': r.get('tag'), 'fit': engine_llama.fit_name(r)})
     return {'ok': True, 'how': 'llama', 'py': sys.executable, 'seconds': int(time.time() - t0), 'unpack_s': None, 'big_how': None, 'llama': info}
 
 

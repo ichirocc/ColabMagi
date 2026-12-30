@@ -1,7 +1,8 @@
 """llama.cpp（llama-server）でモデルを動かす係。vLLM では載らないモデルと機械の道（T4 の世代で動かす 4 ビットの GGUF など）。python3 bigtr/test_llama.py
 受け口は vLLM と同じ形（OpenAI の /v1）なので、訳す側は VllmEngine をそのまま使う。変わるのは、道具の入手、モデルのファイル（GGUF 1 本）、
 起動の言葉、残りの長さの数え方だけ。
-  fetch_bin   … 道具（llama-server）を置く。公式の release の配布物を、版と SHA-256 を決めて落とす（bigtr/llama_bin.json）
+  fetch_bin   … 道具（llama-server）を置く。版と SHA-256 を決めて落とす（bigtr/llama_bin.json）。GPU の世代に合わせて公式の原稿から組み立てた物
+                （.github/workflows/bigtr-llama-build.yml）を先に試し、だめなら公式の release の配布物を使う
   LlamaEngine … 1 つのモデルを llama-server で動かす。Colab = 道具もモデルも自分で落とす / Kaggle = しまってある物だけを使う（offline=True）
   Router      … モデルごとに、動かす係（vLLM / llama.cpp）を選ぶ。仲立ちからは 1 つの係に見える（models.json の engine が "llama" なら llama.cpp）
 先行の例から: GPU 2 枚は既定の「層ごと」（layer）で分ける。「テンソルごと」（tensor）は llama.cpp が試験中としている分け方で、
@@ -19,6 +20,9 @@ SPLITS = ('layer', 'tensor', 'none')
 MEMORY_WORDS = (b'out of memory', b'failed to allocate', b'unable to allocate', b'insufficient memory')
 ARG_WORDS = (b'invalid argument', b'unknown argument', b'unrecognized', b'error: unknown')   # 起動の言葉を知らないと言われたときの印
 OPTIONAL = (['--no-webui'], ['--no-slots'], ['--reasoning-format', 'none'])                  # 無くても動く起動の言葉（版が替わって通らなければ外す）
+CUDA_PARTS = ('libcudart.so.12', 'libcublas.so.12', 'libcublasLt.so.12')                     # 組み立てた道具が要る、CUDA 12 の実行の部品
+CUDA_DIRS = ('/usr/local/cuda/lib64', '/usr/local/cuda-12*/lib64', '/usr/lib/x86_64-linux-gnu')
+CUDA_PACKAGES = {'nvidia-cuda-runtime-cu12': CUDA_PARTS[:1], 'nvidia-cublas-cu12': CUDA_PARTS[1:]}
 DRIVER_DIRS = ('/usr/lib64-nvidia', '/usr/local/nvidia/lib64', '/usr/local/cuda/lib64')      # ドライバーの部品がある場所（Colab、Kaggle）
 WHY = re.compile(r'\b(error|failed|unable|cannot|unknown|unsupported|not supported)\b', re.I)
 OFFLOAD = re.compile(rb'offloaded (\d+)/(\d+) layers to GPU')                                 # llama.cpp が自分で書く「GPU に載せた層の数」
@@ -42,6 +46,41 @@ def gpu_used_mb(run=subprocess.run):
     try:
         r = run(['nvidia-smi', '--query-gpu=memory.used', '--format=csv,noheader,nounits'], capture_output=True, text=True, timeout=10)
         return sum(int(x) for x in r.stdout.split()) if r.returncode == 0 and r.stdout.split() else None
+    except Exception:
+        return None
+
+
+def gpu_caps(run=subprocess.run) -> list:
+    """GPU ごとの計算の世代（T4 = 7.5、L4 = 8.9）。読めなければ空。"""
+    try:
+        r = run(['nvidia-smi', '--query-gpu=compute_cap', '--format=csv,noheader'], capture_output=True, text=True, timeout=10)
+        return [x.strip() for x in r.stdout.splitlines() if x.strip()] if r.returncode == 0 else []
+    except Exception:
+        return []
+
+
+def _numbers(text) -> tuple:
+    return tuple(int(x) for x in re.findall(r'\d+', text or '')[:3])
+
+
+def host_cuda(least, dirs=None, packages=None):
+    """機械に初めからある CUDA 12 の実行の部品（libcudart、libcublas、libcublasLt）の置き場。3 つとも least 以上の版で揃わなければ None。
+    CUDA の道具一式（/usr/local/cuda）を先に見て、無ければ Python の nvidia-*-cu12 を見る。同じ 12 でも、組み立てた版より古い物は使わない。"""
+    for d in CUDA_DIRS if dirs is None else dirs:
+        for d in sorted(glob.glob(d), reverse=True):
+            real = [os.path.realpath(os.path.join(d, x)) for x in CUDA_PARTS]
+            if all(os.path.exists(r) and _numbers(r.split('.so.')[-1])[:2] >= tuple(least) for r in real):
+                return [d]
+    try:
+        import importlib.metadata as md
+        found = []
+        for pack, part in (packages or CUDA_PACKAGES).items():
+            dist = md.distribution(pack)
+            if _numbers(dist.version)[:2] < tuple(least):
+                return None
+            f = next(x for x in dist.files or [] if x.name in part)
+            found.append(os.path.dirname(os.path.realpath(dist.locate_file(f))))
+        return sorted(set(found))
     except Exception:
         return None
 
@@ -123,16 +162,47 @@ def _find(dst):
     return {'bin': os.path.dirname(server), 'libs': sorted(libs)} if server else None
 
 
-def fetch_bin(dst, kind, p=None, get=None, progress=None) -> dict:
-    """道具を dst に置く: 公式の配布物を落とし、SHA-256 を確かめ、展開する。印（BIN_OK）が同じ版・同じ種類・同じ中身なら何もしない。
-    kind = cuda / cpu。返り: {ok, bin（llama-server のある場所）, libs（共有ライブラリのある場所の並び）, tag, kind, how, seconds, why}"""
+def fit_name(r):
+    """fetch_bin の答えが、GPU の世代に合わせて組み立てた道具なら、その名前。公式の配布物なら None。"""
+    return r.get('set') if r.get('set') != r.get('kind') else None
+
+
+def plans(kind, p, caps=None, host=None) -> list:
+    """落とす物の候補を、試す順に並べる: [(名前, 落とすファイルの並び, 機械にある部品の置き場の並び)]。
+    GPU が全部同じ世代で、その世代に合わせて組み立てた道具（p の fit）があれば先に試す。CUDA の実行の部品は、機械にあればそれを使い、無ければ公式の包みから足す。
+    そのあとに公式の配布物。MAGI_LLAMA_SET=official なら公式だけ（比べるとき、組み立てた物が動かなかったとき）。"""
+    sets, out = p.get('sets') or {}, []
+    if kind == 'cuda' and p.get('fit') and os.environ.get('MAGI_LLAMA_SET') != 'official':
+        caps = gpu_caps() if caps is None else caps
+        name = p['fit'].get(caps[0]) if len(set(caps)) == 1 else None
+        if sets.get(name):
+            dirs = (host or host_cuda)(tuple(p.get('cuda') or (12, 8)))
+            out.append((name, sets[name] + ([] if dirs else sets.get('cudart') or []), dirs or []))
+    return out + [(kind, sets.get(kind) or [], [])]
+
+
+def fetch_bin(dst, kind, p=None, get=None, progress=None, caps=None, host=None) -> dict:
+    """道具を dst に置く: 落とし、SHA-256 を確かめ、展開する。印（BIN_OK）が同じ版・同じ種類・同じ中身なら何もしない。
+    kind = cuda / cpu。候補（plans）を順に試し、使えた物を返す: {ok, bin（llama-server のある場所）, libs（共有ライブラリのある場所の並び）,
+    tag, kind, set（どの候補か）, host（CUDA の部品は機械の物を使ったか）, how, seconds, why, first（先の候補がだめだったときの理由）}"""
+    p, t0, first = p or pin(), time.time(), None
+    for name, files, dirs in plans(kind, p, caps, host):
+        r = _fetch_set(dst, kind, name, files, p, get, progress)
+        if r['ok']:
+            r = dict(r, set=name, host=bool(dirs), libs=r['libs'] + dirs, seconds=round(time.time() - t0, 1) if first else r['seconds'])
+        r = dict(r, first=first) if first else r
+        if r['ok']:
+            break
+        first = first or '%s: %s' % (name, r.get('why'))
+    return r
+
+
+def _fetch_set(dst, kind, name, files, p, get, progress) -> dict:
     t0 = time.time()
-    p = p or pin()
-    files = (p.get('sets') or {}).get(kind) or []
     out = {'ok': False, 'tag': p.get('tag'), 'kind': kind}
     if not files or not all(f.get('sha256') for f in files):
         return dict(out, why='unpinned')           # 中身を決めていない物は落とさない
-    want = ' '.join([str(p.get('tag')), kind] + [f['sha256'] for f in files])
+    want = ' '.join([str(p.get('tag')), name] + [f['sha256'] for f in files])
     mark = os.path.join(dst, 'BIN_OK')
     try:
         with open(mark, encoding='utf-8') as f:
@@ -152,7 +222,8 @@ def fetch_bin(dst, kind, p=None, get=None, progress=None) -> dict:
             progress('install', min(99, int(100 * done[0] / total)))
     try:
         for f in files:
-            ok, sha, why = (get or _get)('%s/%s/%s' % (p['base'], p['tag'], f['file']), os.path.join(dst, 'dl', f['file']), f['sha256'], note)
+            url = f.get('url') or '%s/%s/%s' % (p['base'], p['tag'], f['file'])
+            ok, sha, why = (get or _get)(url, os.path.join(dst, 'dl', f['file']), f['sha256'], note)
             if not ok:
                 return dict(out, why=why, file=f['file'], sha256=sha, seconds=round(time.time() - t0, 1))
         for f in files:
@@ -226,6 +297,9 @@ class LlamaEngine(engine_vllm.VllmEngine):
         self.offline, self.local = offline, local   # offline = しまってある物だけを使う / local = モデルを手元へ写す置き場（保管場所から直接は読まない）
         self._get_bin = get_bin or fetch_bin
         self.lean, self.placed, self.bin = False, {}, {}
+        self.fit = mark.get('fit')                  # GPU の世代に合わせて組み立てた道具の名前（公式の配布物なら None）
+        self.fell = self._loading = None            # fell = 組み立てた道具をやめて、公式の配布物に替えた理由 / _loading = いま読み込んでいるスレッド
+        self.cancelled = False                      # 読み込みの途中で、よそから止められた
         if 'start' not in kw:
             self._start = self._spawn
         if 'fetch' not in kw:
@@ -294,7 +368,7 @@ class LlamaEngine(engine_vllm.VllmEngine):
             self.bin = self._get_bin(os.path.join(self.work, 'llama_bin'), 'cpu' if self.is_cpu() else 'cuda', progress=progress)
             if not self.bin.get('ok'):
                 raise RuntimeError('llama bin: %s' % self.bin.get('why'))
-            self.bin_dir, self.libs = self.bin['bin'], list(self.bin.get('libs') or [])
+            self._use_bin()
         if model in self.path:
             return
         kept = engine_vllm.stored(model)            # 先にしまってあれば（CPU の段で落とした物）、落とさずにそれを使う
@@ -324,6 +398,10 @@ class LlamaEngine(engine_vllm.VllmEngine):
         finally:
             stop[0] = True
             w.join()
+
+    def _use_bin(self) -> None:
+        self.bin_dir, self.libs = self.bin['bin'], list(self.bin.get('libs') or [])
+        self.fit = fit_name(self.bin)
 
     # ---- 読み込む ----
     def gguf(self, model, path) -> str:
@@ -373,7 +451,30 @@ class LlamaEngine(engine_vllm.VllmEngine):
         except OSError:
             return b''
 
+    def unload(self) -> None:
+        if self._loading is not None and self._loading is not threading.current_thread():
+            self.cancelled = True                   # 読み込みの途中で止められた: 起動の失敗と取り違えて、起こし直さない
+        super().unload()
+
     def load(self, model, progress, wait_s=900, alive=None) -> None:
+        self._loading, self.cancelled = threading.current_thread(), False
+        try:
+            self._load(model, progress, wait_s, alive)
+        except RuntimeError as e:
+            # 組み立てた道具で起動できない、または GPU に載らない: 公式の配布物に入れ替えて、1 回だけやり直す（記憶不足などは、道具を替えても同じ）
+            if not self.fit or self.cancelled or str(e) not in ('vllm exited', 'no gpu offload'):
+                raise
+            self.fell, self.fit = '%s: %s' % (self.fit, e), None
+            got = self._get_bin(os.path.join(self.work, 'llama_bin'), 'cuda', progress=progress, caps=[])
+            if not got.get('ok') or self.cancelled:
+                raise
+            self.bin = got
+            self._use_bin()
+            self._load(model, progress, wait_s, alive)
+        finally:
+            self._loading = None
+
+    def _load(self, model, progress, wait_s, alive) -> None:
         try:
             super().load(model, progress, wait_s, alive)
         except MemoryError:
@@ -411,7 +512,9 @@ class LlamaEngine(engine_vllm.VllmEngine):
         if rows:                                    # llama.cpp は例外の名前でなく「error: …」と書く: その行を手がかりに足す（ASCII の行だけ。終わりに近い方から）
             out['why'] = list(dict.fromkeys(list(out.get('why') or []) + rows[-8:]))[-8:]
         if self.bin:
-            out['llama'] = {k: self.bin.get(k) for k in ('tag', 'kind', 'how', 'why', 'seconds') if k in self.bin}
+            out['llama'] = {k: self.bin.get(k) for k in ('tag', 'kind', 'set', 'host', 'how', 'why', 'first', 'seconds') if k in self.bin}
+        if self.fell:
+            out['fell'] = self.fell
         if getattr(self, 'retried', None):
             out['retried'] = self.retried
         if getattr(self, 'gpu_mb', None) is not None:

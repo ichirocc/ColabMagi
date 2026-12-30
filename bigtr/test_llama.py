@@ -33,7 +33,7 @@ if not os.path.exists(val('-m', '')):
 if os.environ.get('FAKE_OFFLOAD'):
     print('load_tensors: offloaded %s layers to GPU' % os.environ['FAKE_OFFLOAD'], flush=True)
 open(os.environ['FAKE_SEEN'], 'w').write(json.dumps({'argv': a, 'ld': os.environ.get('LD_LIBRARY_PATH', '')}))
-CTX, T0 = int(val('-c')) // int(val('-np')), time.time()
+CTX, T0 = int(val('-c')) // int(val('-np')), time.time() + float(os.environ.get('FAKE_SLOW') or 0)
 count = lambda s: len(s) // 2
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *x): pass
@@ -106,6 +106,57 @@ bad = engine_llama.fetch_bin(TMP + '/b4', 'cpu', {'tag': 'b1', 'base': 'http://x
                              get=lambda u, d, w, note=None: (open(d, 'wb').write(open(evil, 'rb').read()) and True, sha_e, None))
 ok(not bad['ok'] and bad['why'].startswith('unpack') and not os.path.exists(TMP + '/outside.txt') and not os.path.exists(TMP + '/b4/BIN_OK'), bad)
 
+# GPU の世代に合わせて組み立てた道具: 全部同じ世代で、組み立てた物があるときだけ、先に試す
+own_tar = TMP + '/t4.tar.gz'
+sha_o = make_tar(own_tar, [('llama-b1/libggml-cuda.so', b't4', 0o644)])
+OWN = dict(PINNED, cuda=[12, 8], fit={'7.5': 'cuda_75', '8.9': 'cuda_89'},
+           sets=dict(PINNED['sets'], cudart=PINNED['sets']['cuda'][1:], cuda_75=[{'file': 't4.tar.gz', 'url': 'http://own/t4.tar.gz', 'sha256': sha_o, 'bytes': 7}]))
+have, lack = (lambda least: ['/host/cuda']), (lambda least: None)
+names = lambda *a, **k: [x[0] for x in engine_llama.plans(*a, **k)]
+ok(names('cuda', OWN, ['7.5'], have) == names('cuda', OWN, ['7.5', '7.5'], have) == ['cuda_75', 'cuda'])
+ok(names('cuda', OWN, ['8.9'], have) == names('cuda', OWN, ['7.5', '8.9'], have) == names('cuda', OWN, [], have) == names('cuda', OWN, ['8.6'], have) == ['cuda'])   # 組み立てた物が無い、世代が混じる、読めない: 公式
+ok(names('cpu', OWN, ['7.5'], have) == ['cpu'] and names('cuda', PINNED, ['7.5'], have) == ['cuda'])
+ok([len(x[1]) for x in engine_llama.plans('cuda', OWN, ['7.5'], have)] == [1, 2] and [len(x[1]) for x in engine_llama.plans('cuda', OWN, ['7.5'], lack)] == [2, 2])   # CUDA の部品が機械に無ければ、公式の包みから足す
+os.environ['MAGI_LLAMA_SET'] = 'official'
+ok(names('cuda', OWN, ['7.5'], have) == ['cuda']); del os.environ['MAGI_LLAMA_SET']
+
+
+def own_get(url, dst, want, note=None):
+    if url != 'http://own/t4.tar.gz':
+        return fake_get(url, dst, want, note)
+    calls.append(url)
+    open(dst, 'wb').write(open(own_tar, 'rb').read())
+    return True, sha_o, None
+
+
+mine = len(calls)
+r5 = engine_llama.fetch_bin(TMP + '/b5', 'cuda', OWN, get=own_get, caps=['7.5'], host=have)
+ok(r5['ok'] and r5['set'] == 'cuda_75' and r5['host'] is True and r5['kind'] == 'cuda' and r5['libs'][-1] == '/host/cuda' and calls[mine:] == ['http://own/t4.tar.gz'] and engine_llama.fit_name(r5) == 'cuda_75', r5)
+ok(engine_llama.fetch_bin(TMP + '/b5', 'cuda', OWN, get=own_get, caps=['7.5'], host=have)['how'] == 'kept' and len(calls) == mine + 1)
+r6 = engine_llama.fetch_bin(TMP + '/b5', 'cuda', OWN, get=own_get, caps=['7.5'], host=lack)
+ok(r6['ok'] and r6['set'] == 'cuda_75' and r6['host'] is False and calls[-1] == 'http://x/b1/b.tar.gz' and len(r6['libs']) == 2, r6)
+r7 = engine_llama.fetch_bin(TMP + '/b6', 'cuda', OWN, caps=['7.5'], host=have, get=lambda u, d, w, note=None: (False, None, 'fetch: URLError') if 'own' in u else fake_get(u, d, w, note))
+ok(r7['ok'] and r7['set'] == 'cuda' and r7['first'] == 'cuda_75: fetch: URLError' and engine_llama.fit_name(r7) is None, r7)                 # 落とせなければ、公式の配布物で続ける
+r8 = engine_llama.fetch_bin(TMP + '/b7', 'cuda', OWN, caps=['7.5'], host=have, get=lambda u, d, w, note=None: (False, None, 'fetch: URLError'))
+ok(not r8['ok'] and r8['why'] == 'fetch: URLError' and r8['first'].startswith('cuda_75'), r8)
+del calls[mine:]
+
+# 機械にある CUDA の部品: 3 つとも、組み立てた版以上のときだけ使う
+def lib_dir(name, ver, parts=engine_llama.CUDA_PARTS):
+    d = '%s/%s' % (TMP, name); os.makedirs(d)
+    for x in parts:
+        full = x + ver
+        open('%s/%s' % (d, full), 'w').close(); os.symlink(full, '%s/%s' % (d, x)) if ver else None
+    return d
+
+
+new, old, part, bare = lib_dir('cu128', '.8.90'), lib_dir('cu125', '.5.39'), lib_dir('cu129', '.9.1', engine_llama.CUDA_PARTS[:2]), lib_dir('cuxx', '')
+none = {'no-such-package-magi': ('x',)}
+ok(engine_llama.host_cuda((12, 8), [old, part, new], none) == [new] and engine_llama.host_cuda((12, 8), [old, part, bare, TMP + '/nowhere'], none) is None)
+ok(engine_llama.host_cuda((12, 8), [TMP + '/cu12*'], none) == [new] and engine_llama.host_cuda((12, 5), [TMP + '/cu125'], none) == [old])
+smi = lambda out, rc=0: (lambda *a, **k: type('R', (), {'returncode': rc, 'stdout': out})())
+ok(engine_llama.gpu_caps(smi('7.5\n7.5\n')) == ['7.5', '7.5'] and engine_llama.gpu_caps(smi('', 9)) == [] and engine_llama.gpu_caps(lambda *a, **k: 1 / 0) == [])
+
 # 本物の落とし方（_get）: 手元の HTTP から落として、SHA-256 を確かめる
 web = http.server.ThreadingHTTPServer(('127.0.0.1', 0), lambda *a: http.server.SimpleHTTPRequestHandler(*a, directory=TMP))
 web.RequestHandlerClass.log_message = lambda *a: None
@@ -119,6 +170,7 @@ res = engine_llama._get(url + '.none', TMP + '/got3.bin', sha_a, tries=1)
 ok(res[0] is False and res[2].startswith('fetch') and not os.path.exists(TMP + '/got3.bin'), res)
 p = engine_llama.pin()                                                                    # 置いてある決まり: 版と、どの包みにも SHA-256
 ok(p['tag'] and all(len(f['sha256']) == 64 and p['tag'] in f['file'] for k in ('cuda', 'cpu') for f in p['sets'][k]) and len(p['sets']['cuda']) == 2)
+ok(all(len(f['sha256']) == 64 and f['bytes'] > 0 and p['tag'] in f['file'] and f['url'].endswith('/' + f['file']) for k in (p.get('fit') or {}).values() for f in p['sets'][k]))
 
 # ---- 2. 起動の言葉 ----
 d = tempfile.mkdtemp(); open(d + '/a.gguf', 'w').close(); open(d + '/z.gguf', 'w').close()
@@ -232,6 +284,43 @@ try:
     ea.load('m', lambda *a: None, wait_s=20); raise SystemExit('NG')
 except RuntimeError as x:
     ok(str(x) == 'no gpu offload' and ea.gpu_mb == 1)
+# 組み立てた道具で GPU に載らない: 公式の配布物に入れ替えて、1 回だけやり直す
+def own_engine(work, port, **kw):
+    e = engine_llama.LlamaEngine(specs, work=TMP + work, cpu=False, offline=True, port=port, get_bin=lambda dst, kind, progress=None, caps=None:
+                                 engine_llama.fetch_bin(dst, kind, OWN, get=own_get, progress=progress, caps=['7.5'] if caps is None else caps, host=have), **kw)
+    e.download('m', lambda *a: None)
+    e.path['m'] = big_store
+    return e
+
+
+mine = len(calls)
+ef = own_engine('/wf', 8777)
+ok(ef.fit == 'cuda_75' and ef.libs[-1] == '/host/cuda' and ef.fell is None)
+seq = iter([0, 1, 0, 5000])                                                               # 1 回目は載らず、入れ替えた後は載る
+engine_llama.gpu_used_mb = lambda: next(seq)
+ef.load('m', lambda *a: None, wait_s=20)
+ok(ef._alive() and ef.fell == 'cuda_75: no gpu offload' and ef.fit is None and ef.bin['set'] == 'cuda' and ef.diag()['fell'] == ef.fell
+   and calls[mine:] == ['http://own/t4.tar.gz', 'http://x/b1/a.tar.gz', 'http://x/b1/b.tar.gz'], (ef.fell, calls[mine:]))
+ef.unload()
+eg = own_engine('/wg', 8778)                                                              # 組み立てた道具で動けば、そのまま使う
+engine_llama.gpu_used_mb = lambda: None
+eg.load('m', lambda *a: None, wait_s=20); ok(eg._alive() and eg.fell is None and eg.fit == 'cuda_75' and eg.diag()['llama']['set'] == 'cuda_75'); eg.unload()
+os.environ['FAKE_OOM'] = '1'                                                              # 記憶が足りないのは、道具のせいではない: 入れ替えない
+try:
+    eg.load('m', lambda *a: None, wait_s=20); raise SystemExit('NG')
+except MemoryError:
+    ok(eg.fell is None and eg.fit == 'cuda_75')
+del os.environ['FAKE_OOM']
+eh = own_engine('/wh', 8779)                                                              # 読み込みの途中で止められたら、入れ替えて起こし直さない
+os.environ['FAKE_SLOW'] = '30'
+before = len(calls)
+threading.Timer(1.5, eh.unload).start()
+try:
+    eh.load('m', lambda *a: None, wait_s=20); raise SystemExit('NG')
+except Exception as x:
+    ok(eh.cancelled and eh.fell is None and len(calls) == before and eh.proc is None, (type(x).__name__, x, eh.cancelled, eh.fell))
+del os.environ['FAKE_SLOW']
+del calls[mine:]
 engine_llama.gpu_used_mb = real_used
 e4 = engine_llama.LlamaEngine(specs, work=TMP + '/w4', bin_dir=r['bin'], cpu=True, offline=True, port=8768); os.makedirs(e4.work)
 e4.path['m'] = tempfile.mkdtemp(); open(e4.path['m'] + '/q.gguf', 'w').close(); os.remove(e4.path['m'] + '/q.gguf')

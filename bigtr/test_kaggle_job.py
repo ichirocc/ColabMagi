@@ -253,4 +253,11 @@ def flaky(repo, dst):
 assert kaggle_store.store_model('plamo8', tmp + '/models', fetch=flaky, nap=0)['ok'] and n[0] == 3                   # 2 回切れても 3 回目でしまう
 r, out, j = run(kaggle_job.model_body('someone', 'nai-model')['text'], tempfile.mkdtemp())
 assert r.returncode != 0 and j('store.json')['why'] == 'unknown'
-print('kaggle_job: 100 件 OK')
+# アプリの試験用の見本は、いまのひな形から作った物と同じ（ひな形だけ変えて見本を作り直し忘れたら、ここで落ちる）
+fx = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'kaggle_fixtures.json'), encoding='utf-8'))
+assert fx == json.loads(json.dumps(kaggle_job.fixtures(), ensure_ascii=False)), 'python3 bigtr/kaggle_job.py fixtures > bigtr/kaggle_fixtures.json'
+by = {c['name']: c for c in fx['cases']}
+assert sorted(by) == ['batch', 'echo', 'engine', 'model'] and not [c for c in fx['cases'] if '@@' in c['body']['text']]
+assert by['batch']['body']['kernelDataSources'] == ['someone/magi-bigtr-engine', 'someone/magi-bigtr-model-demo-model-1'] and by['batch']['body']['enableGpu'] is True
+assert 'enableGpu' not in by['echo']['body'] and 'kernelDataSources' not in by['echo']['body'] and by['engine']['body']['sessionTimeoutSeconds'] == 2700
+print('kaggle_job: 104 件 OK')

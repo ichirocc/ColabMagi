@@ -1,0 +1,101 @@
+{
+ "about": "bigtr/kaggle_job.py fixtures",
+ "cases": [
+  {
+   "name": "batch",
+   "in": {
+    "user": "someone",
+    "lines": [
+     "{\"path\": \"/cmd\", \"body\": {\"req\": \"p\", \"cmd\": \"prepare\", \"args\": {\"model\": \"Demo_Model.1\"}, \"by\": \"user\"}}",
+     "{\"path\": \"/translate\", \"body\": {\"id\": \"s0\", \"src\": \"ja\", \"tgt\": \"ne\", \"text\": \"明日の朝は九時に来てください。\"}}",
+     "{\"path\": \"/translate\", \"body\": {\"id\": \"s1\", \"src\": \"ja\", \"tgt\": \"vi\", \"text\": \"昼ごはんは食べましたか。\"}}",
+     "{\"path\": \"/translate\", \"body\": {\"id\": \"s2\", \"src\": \"ne\", \"tgt\": \"ja\", \"text\": \"म भोलि बिहान आउँछु।\"}}",
+     "{\"path\": \"/translate\", \"body\": {\"id\": \"s3\", \"src\": \"vi\", \"tgt\": \"ja\", \"text\": \"Tôi hơi mệt một chút.\"}}"
+    ],
+    "model": "Demo_Model.1",
+    "ref": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "max_min": 10,
+    "job": "j-1"
+   },
+   "body": {
+    "slug": "someone/magi-bigtr-batch",
+    "newTitle": "magi-bigtr-batch",
+    "text": "# 高精度で訳す: まとめ訳（アプリが作った本文。訳して終わる。待ち受けなし。入口も開かない）\n# 用件は REQ_B64（UTF-8 の行を改行でつないで base64 にした物）。鍵はここに入れない。出力に会話の文は書かない（返事のファイルを除く）。\nimport atexit, base64, json, os, shutil, signal, subprocess, sys, time\nT0 = time.time()\nREQ_B64 = \"eyJwYXRoIjogIi9jbWQiLCAiYm9keSI6IHsicmVxIjogInAiLCAiY21kIjogInByZXBhcmUiLCAiYXJncyI6IHsibW9kZWwiOiAiRGVtb19Nb2RlbC4xIn0sICJieSI6ICJ1c2VyIn19CnsicGF0aCI6ICIvdHJhbnNsYXRlIiwgImJvZHkiOiB7ImlkIjogInMwIiwgInNyYyI6ICJqYSIsICJ0Z3QiOiAibmUiLCAidGV4dCI6ICLmmI7ml6Xjga7mnJ3jga/kuZ3mmYLjgavmnaXjgabjgY/jgaDjgZXjgYTjgIIifX0KeyJwYXRoIjogIi90cmFuc2xhdGUiLCAiYm9keSI6IHsiaWQiOiAiczEiLCAic3JjIjogImphIiwgInRndCI6ICJ2aSIsICJ0ZXh0IjogIuaYvOOBlOOBr+OCk+OBr+mjn+OBueOBvuOBl+OBn+OBi+OAgiJ9fQp7InBhdGgiOiAiL3RyYW5zbGF0ZSIsICJib2R5IjogeyJpZCI6ICJzMiIsICJzcmMiOiAibmUiLCAidGd0IjogImphIiwgInRleHQiOiAi4KSuIOCkreCli+CksuCkvyDgpKzgpL/gpLngpL7gpKgg4KSG4KSJ4KSB4KSb4KWB4KWkIn19CnsicGF0aCI6ICIvdHJhbnNsYXRlIiwgImJvZHkiOiB7ImlkIjogInMzIiwgInNyYyI6ICJ2aSIsICJ0Z3QiOiAiamEiLCAidGV4dCI6ICJUw7RpIGjGoWkgbeG7h3QgbeG7mXQgY2jDunQuIn19\"\nECHO, REF, MAX_MIN, JOB, ONLINE = False, \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", 10, \"j-1\", False\nAGAIN = 0                                     # 確かめ用（アプリは触らない）: 1 なら、同じ機械でもう 1 度立ち上げて訳し、立ち上がりの差を again/ に残す\nLOCAL = os.environ.get(\"MAGI_LOCAL_SRC\")      # 机上の試験のときだけ: 手元の写しを使う（Kaggle では無い）\nOUT, SRC = os.environ.get(\"MAGI_OUT\") or \"/kaggle/working\", LOCAL or \"/tmp/magi_src\"\nTMP = os.environ.get(\"MAGI_TMP\") or \"/tmp\"\nREQ, ENV = os.path.join(TMP, \"requests.jsonl\"), None      # ENV = エンジンを置く場所（つなぐときに決める）\nstate = {\"job\": JOB, \"t0\": int(T0), \"echo\": ECHO, \"ref\": REF}\n\n\ndef mark(stage, **more):                      # どこまで進んだかを出力に残す（途中で止まっても、どの段かが分かる）\n    state.update(stage=stage, at=round(time.time() - T0, 1), **more)\n    json.dump(state, open(OUT + \"/job.json\", \"w\"))\n\n\ndef tidy():                                   # 出力の置き場に置いたエンジンを消す（残すと、Kaggle が約 10 GB を出力として保存してしまう）\n    if ENV and os.path.dirname(ENV) == OUT.rstrip(\"/\"):\n        shutil.rmtree(ENV, ignore_errors=True)\n\n\natexit.register(tidy)                         # どんな終わり方でも消す（途中の失敗、思わぬ例外でも）\ntry:\n    signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))   # 機械が止められるときも、消してから終わる\nexcept Exception:\n    pass\nmark(\"source\")\n\n\ndef source():                                # この保管庫の決めた版を取ってくる（切れたら 3 回まで）\n    for turn in range(0 if LOCAL else 3):\n        if subprocess.run(\"rm -rf /tmp/magi_src && git init -q /tmp/magi_src && cd /tmp/magi_src && git fetch -q --depth 1 https://github.com/ichirocc/ColabMagi %s && git checkout -q FETCH_HEAD\" % REF, shell=True).returncode == 0:\n            return True\n        time.sleep(3)\n    return bool(LOCAL)\n\n\nif not source():\n    mark(\"failed\", why=\"source\")\n    raise SystemExit(0)                       # 失敗の理由は job.json に書いた。出力が必ず読めるように、スクリプトは普通に終える\nopen(REQ, \"wb\").write(base64.b64decode(REQ_B64))\nsys.path.insert(0, SRC + \"/bigtr\")\ntry:                                          # 元からある機械のようすを先に書く（エンジンをつなぐ所で止まっても、手がかりが残る。会話の文は入らない）\n    import kaggle_batch\n    json.dump(dict(kaggle_batch.diag(), job=JOB), open(OUT + \"/diag0.json\", \"w\"))\nexcept Exception:\n    pass\nenv = dict(os.environ, MAGI_MAX_MIN=str(MAX_MIN), MAGI_STORE=os.environ.get(\"MAGI_STORE\") or \"/kaggle/input/*/models/{id}\", MAGI_T0=str(T0), MAGI_JOB=JOB, MAGI_HARD_EXIT=\"1\",\n           VLLM_NO_USAGE_STATS=\"1\", DO_NOT_TRACK=\"1\",     # エンジンが利用のようすを外へ送らないようにする（通信を待たない）\n           VLLM_ENABLE_STARTUP_PLAN=\"1\")                  # エンジンが測った記憶の割り当てを控える（控えが残っていれば、次の立ち上げで測り直さない）\npy, warm = sys.executable, None\nif ECHO:\n    env[\"MAGI_ECHO\"] = \"1\"\nelse:\n    mark(\"engine\")\n    import kaggle_env\n    # 置き場は出力の置き場の下（実測: /tmp だとつなぐのに 45 秒、ここだと 23 秒）。空きが足りなければ /tmp\n    ENV, in_out = kaggle_env.pick_env(OUT, TMP, float(os.environ.get(\"MAGI_ENV_GB\") or 13))\n    r = kaggle_env.install(ENV, os.environ.get(\"MAGI_ENGINE_STORE\") or \"/kaggle/input/*/engine\", online=ONLINE)\n    r[\"at\"], r[\"place\"] = round(time.time() - T0, 1), \"out\" if in_out else \"tmp\"\n    json.dump(r, open(OUT + \"/engine.json\", \"w\"))\n    if not r[\"ok\"]:\n        mark(\"failed\", why=\"engine\")\n        raise SystemExit(0)\n    py = r[\"py\"]\n    # 重みを読む作業（別のプロセス）は、エンジンを読み終えてから始める。保管場所から読む速さは合計で頭打ちなので、先に要る物から読む。\n    # エンジンが立ち上がる間（部品の読み込み、GPU の用意）に、重みがメモリに載っていく\n    warm = subprocess.Popen([sys.executable, SRC + \"/bigtr/engine_offline.py\", \"warm\", REQ, OUT + \"/warm.json\"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n    env[\"MAGI_WARM\"] = \"0\"\n\n\ndef batch(out, left_s):\n    \"\"\"訳すプロセスを 1 回動かす。記録は頭と末尾だけ残す（立ち上がりの段ごとの時刻は頭に、失敗の理由は末尾に出る）。失敗の理由か None を返す。\"\"\"\n    os.makedirs(out, exist_ok=True)\n    log = open(out + \"/batch_log.txt\", \"wb\")  # エンジンの記録（要求の中身は記録されない設定）。思わぬ失敗の手がかり\n    p = subprocess.Popen([py, SRC + \"/bigtr/kaggle_batch.py\", REQ, out + \"/replies.jsonl\"],\n                         env=dict(env, MAGI_MAX_MIN=str(max(1, int(left_s // 60))), MAGI_LOG=out + \"/batch_log.txt\"),   # MAGI_LOG = 記憶不足の見分けに使う記録の場所\n                         stdout=log, stderr=subprocess.STDOUT, start_new_session=True)\n    try:\n        why = None if p.wait(timeout=left_s + 180) == 0 else \"batch\"\n    except subprocess.TimeoutExpired:\n        why = \"time\"\n    try:\n        os.killpg(p.pid, signal.SIGKILL)      # 残ったプロセスを止める（GPU の時間を使わせない）\n    except Exception:\n        pass\n    log.close()\n    try:\n        whole = open(out + \"/batch_log.txt\", \"rb\").read()\n        if len(whole) > 60000:\n            open(out + \"/batch_log.txt\", \"wb\").write(whole[:30000] + b\"\\n...\\n\" + whole[-30000:])\n    except Exception:\n        pass\n    try:\n        print(open(out + \"/times.json\").read()[:2000])      # 数だけ（会話の文は出さない）\n    except Exception:\n        why = why or \"batch\"\n    return why\n\n\nmark(\"batch\")\nwhy = batch(OUT, MAX_MIN * 60)\nleft = MAX_MIN * 60 - (time.time() - T0)\nif AGAIN and not ECHO and not why and left > 240:           # 確かめ用の 2 度目。作り置きとメモリの中身が残った状態での立ち上がりを測る\n    mark(\"again\")\n    state[\"again\"] = batch(OUT + \"/again\", left) or \"done\"\ntry:\n    warm.kill()\nexcept Exception:\n    pass\nt = time.time()\ntidy()\nstate[\"tidy_s\"] = round(time.time() - t, 1)\nif why:\n    mark(\"failed\", why=why)\nelse:\n    mark(\"done\")\n",
+    "language": "python",
+    "kernelType": "script",
+    "isPrivate": true,
+    "enableInternet": true,
+    "sessionTimeoutSeconds": 1200,
+    "enableGpu": true,
+    "machineShape": "NvidiaTeslaT4",
+    "kernelDataSources": [
+     "someone/magi-bigtr-engine",
+     "someone/magi-bigtr-model-demo-model-1"
+    ]
+   }
+  },
+  {
+   "name": "echo",
+   "in": {
+    "user": "someone",
+    "lines": [
+     "{\"path\": \"/cmd\", \"body\": {\"req\": \"p\", \"cmd\": \"prepare\", \"args\": {\"model\": \"Demo_Model.1\"}, \"by\": \"user\"}}",
+     "{\"path\": \"/translate\", \"body\": {\"id\": \"s0\", \"src\": \"ja\", \"tgt\": \"ne\", \"text\": \"明日の朝は九時に来てください。\"}}",
+     "{\"path\": \"/translate\", \"body\": {\"id\": \"s1\", \"src\": \"ja\", \"tgt\": \"vi\", \"text\": \"昼ごはんは食べましたか。\"}}",
+     "{\"path\": \"/translate\", \"body\": {\"id\": \"s2\", \"src\": \"ne\", \"tgt\": \"ja\", \"text\": \"म भोलि बिहान आउँछु।\"}}",
+     "{\"path\": \"/translate\", \"body\": {\"id\": \"s3\", \"src\": \"vi\", \"tgt\": \"ja\", \"text\": \"Tôi hơi mệt một chút.\"}}"
+    ],
+    "ref": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "max_min": 10,
+    "job": "j-2"
+   },
+   "body": {
+    "slug": "someone/magi-bigtr-batch",
+    "newTitle": "magi-bigtr-batch",
+    "text": "# 高精度で訳す: まとめ訳（アプリが作った本文。訳して終わる。待ち受けなし。入口も開かない）\n# 用件は REQ_B64（UTF-8 の行を改行でつないで base64 にした物）。鍵はここに入れない。出力に会話の文は書かない（返事のファイルを除く）。\nimport atexit, base64, json, os, shutil, signal, subprocess, sys, time\nT0 = time.time()\nREQ_B64 = \"eyJwYXRoIjogIi9jbWQiLCAiYm9keSI6IHsicmVxIjogInAiLCAiY21kIjogInByZXBhcmUiLCAiYXJncyI6IHsibW9kZWwiOiAiRGVtb19Nb2RlbC4xIn0sICJieSI6ICJ1c2VyIn19CnsicGF0aCI6ICIvdHJhbnNsYXRlIiwgImJvZHkiOiB7ImlkIjogInMwIiwgInNyYyI6ICJqYSIsICJ0Z3QiOiAibmUiLCAidGV4dCI6ICLmmI7ml6Xjga7mnJ3jga/kuZ3mmYLjgavmnaXjgabjgY/jgaDjgZXjgYTjgIIifX0KeyJwYXRoIjogIi90cmFuc2xhdGUiLCAiYm9keSI6IHsiaWQiOiAiczEiLCAic3JjIjogImphIiwgInRndCI6ICJ2aSIsICJ0ZXh0IjogIuaYvOOBlOOBr+OCk+OBr+mjn+OBueOBvuOBl+OBn+OBi+OAgiJ9fQp7InBhdGgiOiAiL3RyYW5zbGF0ZSIsICJib2R5IjogeyJpZCI6ICJzMiIsICJzcmMiOiAibmUiLCAidGd0IjogImphIiwgInRleHQiOiAi4KSuIOCkreCli+CksuCkvyDgpKzgpL/gpLngpL7gpKgg4KSG4KSJ4KSB4KSb4KWB4KWkIn19CnsicGF0aCI6ICIvdHJhbnNsYXRlIiwgImJvZHkiOiB7ImlkIjogInMzIiwgInNyYyI6ICJ2aSIsICJ0Z3QiOiAiamEiLCAidGV4dCI6ICJUw7RpIGjGoWkgbeG7h3QgbeG7mXQgY2jDunQuIn19\"\nECHO, REF, MAX_MIN, JOB, ONLINE = True, \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", 10, \"j-2\", False\nAGAIN = 0                                     # 確かめ用（アプリは触らない）: 1 なら、同じ機械でもう 1 度立ち上げて訳し、立ち上がりの差を again/ に残す\nLOCAL = os.environ.get(\"MAGI_LOCAL_SRC\")      # 机上の試験のときだけ: 手元の写しを使う（Kaggle では無い）\nOUT, SRC = os.environ.get(\"MAGI_OUT\") or \"/kaggle/working\", LOCAL or \"/tmp/magi_src\"\nTMP = os.environ.get(\"MAGI_TMP\") or \"/tmp\"\nREQ, ENV = os.path.join(TMP, \"requests.jsonl\"), None      # ENV = エンジンを置く場所（つなぐときに決める）\nstate = {\"job\": JOB, \"t0\": int(T0), \"echo\": ECHO, \"ref\": REF}\n\n\ndef mark(stage, **more):                      # どこまで進んだかを出力に残す（途中で止まっても、どの段かが分かる）\n    state.update(stage=stage, at=round(time.time() - T0, 1), **more)\n    json.dump(state, open(OUT + \"/job.json\", \"w\"))\n\n\ndef tidy():                                   # 出力の置き場に置いたエンジンを消す（残すと、Kaggle が約 10 GB を出力として保存してしまう）\n    if ENV and os.path.dirname(ENV) == OUT.rstrip(\"/\"):\n        shutil.rmtree(ENV, ignore_errors=True)\n\n\natexit.register(tidy)                         # どんな終わり方でも消す（途中の失敗、思わぬ例外でも）\ntry:\n    signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))   # 機械が止められるときも、消してから終わる\nexcept Exception:\n    pass\nmark(\"source\")\n\n\ndef source():                                # この保管庫の決めた版を取ってくる（切れたら 3 回まで）\n    for turn in range(0 if LOCAL else 3):\n        if subprocess.run(\"rm -rf /tmp/magi_src && git init -q /tmp/magi_src && cd /tmp/magi_src && git fetch -q --depth 1 https://github.com/ichirocc/ColabMagi %s && git checkout -q FETCH_HEAD\" % REF, shell=True).returncode == 0:\n            return True\n        time.sleep(3)\n    return bool(LOCAL)\n\n\nif not source():\n    mark(\"failed\", why=\"source\")\n    raise SystemExit(0)                       # 失敗の理由は job.json に書いた。出力が必ず読めるように、スクリプトは普通に終える\nopen(REQ, \"wb\").write(base64.b64decode(REQ_B64))\nsys.path.insert(0, SRC + \"/bigtr\")\ntry:                                          # 元からある機械のようすを先に書く（エンジンをつなぐ所で止まっても、手がかりが残る。会話の文は入らない）\n    import kaggle_batch\n    json.dump(dict(kaggle_batch.diag(), job=JOB), open(OUT + \"/diag0.json\", \"w\"))\nexcept Exception:\n    pass\nenv = dict(os.environ, MAGI_MAX_MIN=str(MAX_MIN), MAGI_STORE=os.environ.get(\"MAGI_STORE\") or \"/kaggle/input/*/models/{id}\", MAGI_T0=str(T0), MAGI_JOB=JOB, MAGI_HARD_EXIT=\"1\",\n           VLLM_NO_USAGE_STATS=\"1\", DO_NOT_TRACK=\"1\",     # エンジンが利用のようすを外へ送らないようにする（通信を待たない）\n           VLLM_ENABLE_STARTUP_PLAN=\"1\")                  # エンジンが測った記憶の割り当てを控える（控えが残っていれば、次の立ち上げで測り直さない）\npy, warm = sys.executable, None\nif ECHO:\n    env[\"MAGI_ECHO\"] = \"1\"\nelse:\n    mark(\"engine\")\n    import kaggle_env\n    # 置き場は出力の置き場の下（実測: /tmp だとつなぐのに 45 秒、ここだと 23 秒）。空きが足りなければ /tmp\n    ENV, in_out = kaggle_env.pick_env(OUT, TMP, float(os.environ.get(\"MAGI_ENV_GB\") or 13))\n    r = kaggle_env.install(ENV, os.environ.get(\"MAGI_ENGINE_STORE\") or \"/kaggle/input/*/engine\", online=ONLINE)\n    r[\"at\"], r[\"place\"] = round(time.time() - T0, 1), \"out\" if in_out else \"tmp\"\n    json.dump(r, open(OUT + \"/engine.json\", \"w\"))\n    if not r[\"ok\"]:\n        mark(\"failed\", why=\"engine\")\n        raise SystemExit(0)\n    py = r[\"py\"]\n    # 重みを読む作業（別のプロセス）は、エンジンを読み終えてから始める。保管場所から読む速さは合計で頭打ちなので、先に要る物から読む。\n    # エンジンが立ち上がる間（部品の読み込み、GPU の用意）に、重みがメモリに載っていく\n    warm = subprocess.Popen([sys.executable, SRC + \"/bigtr/engine_offline.py\", \"warm\", REQ, OUT + \"/warm.json\"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n    env[\"MAGI_WARM\"] = \"0\"\n\n\ndef batch(out, left_s):\n    \"\"\"訳すプロセスを 1 回動かす。記録は頭と末尾だけ残す（立ち上がりの段ごとの時刻は頭に、失敗の理由は末尾に出る）。失敗の理由か None を返す。\"\"\"\n    os.makedirs(out, exist_ok=True)\n    log = open(out + \"/batch_log.txt\", \"wb\")  # エンジンの記録（要求の中身は記録されない設定）。思わぬ失敗の手がかり\n    p = subprocess.Popen([py, SRC + \"/bigtr/kaggle_batch.py\", REQ, out + \"/replies.jsonl\"],\n                         env=dict(env, MAGI_MAX_MIN=str(max(1, int(left_s // 60))), MAGI_LOG=out + \"/batch_log.txt\"),   # MAGI_LOG = 記憶不足の見分けに使う記録の場所\n                         stdout=log, stderr=subprocess.STDOUT, start_new_session=True)\n    try:\n        why = None if p.wait(timeout=left_s + 180) == 0 else \"batch\"\n    except subprocess.TimeoutExpired:\n        why = \"time\"\n    try:\n        os.killpg(p.pid, signal.SIGKILL)      # 残ったプロセスを止める（GPU の時間を使わせない）\n    except Exception:\n        pass\n    log.close()\n    try:\n        whole = open(out + \"/batch_log.txt\", \"rb\").read()\n        if len(whole) > 60000:\n            open(out + \"/batch_log.txt\", \"wb\").write(whole[:30000] + b\"\\n...\\n\" + whole[-30000:])\n    except Exception:\n        pass\n    try:\n        print(open(out + \"/times.json\").read()[:2000])      # 数だけ（会話の文は出さない）\n    except Exception:\n        why = why or \"batch\"\n    return why\n\n\nmark(\"batch\")\nwhy = batch(OUT, MAX_MIN * 60)\nleft = MAX_MIN * 60 - (time.time() - T0)\nif AGAIN and not ECHO and not why and left > 240:           # 確かめ用の 2 度目。作り置きとメモリの中身が残った状態での立ち上がりを測る\n    mark(\"again\")\n    state[\"again\"] = batch(OUT + \"/again\", left) or \"done\"\ntry:\n    warm.kill()\nexcept Exception:\n    pass\nt = time.time()\ntidy()\nstate[\"tidy_s\"] = round(time.time() - t, 1)\nif why:\n    mark(\"failed\", why=why)\nelse:\n    mark(\"done\")\n",
+    "language": "python",
+    "kernelType": "script",
+    "isPrivate": true,
+    "enableInternet": true,
+    "sessionTimeoutSeconds": 1200
+   }
+  },
+  {
+   "name": "engine",
+   "in": {
+    "user": "someone",
+    "ref": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "job": "j-3"
+   },
+   "body": {
+    "slug": "someone/magi-bigtr-engine",
+    "newTitle": "magi-bigtr-engine",
+    "text": "# 高精度で訳す: エンジンをしまう（1 回だけの準備。CPU だけで動かす。GPU は使わない）\n# 終わると、出力の engine/ に、入れ終わった部品を tar にした物と印（ENGINE_OK）が残る。まとめ訳は、これをつないで使う。\nimport json, os, subprocess, sys, time\nT0 = time.time()\nREF, JOB = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"j-3\"\nLOCAL = os.environ.get(\"MAGI_LOCAL_SRC\")      # 机上の試験のときだけ: 手元の写しを使う（Kaggle では無い）\nOUT, SRC = os.environ.get(\"MAGI_OUT\") or \"/kaggle/working\", LOCAL or \"/tmp/magi_src\"\n\n\ndef source():                                # この保管庫の決めた版を取ってくる（切れたら 3 回まで）\n    for turn in range(0 if LOCAL else 3):\n        if subprocess.run(\"rm -rf /tmp/magi_src && git init -q /tmp/magi_src && cd /tmp/magi_src && git fetch -q --depth 1 https://github.com/ichirocc/ColabMagi %s && git checkout -q FETCH_HEAD\" % REF, shell=True).returncode == 0:\n            return True\n        time.sleep(3)\n    return bool(LOCAL)\n\n\nif not source():\n    raise SystemExit(\"source\")\nsys.path.insert(0, SRC + \"/bigtr\")\nimport kaggle_env\nr = kaggle_env.store(OUT + \"/engine\")\nr.update(job=JOB, t0=int(T0), all_s=round(time.time() - T0, 1))\njson.dump(r, open(OUT + \"/store.json\", \"w\"))\nprint(json.dumps({k: r.get(k) for k in (\"ok\", \"why\", \"gb\", \"files\", \"seconds\")}))\nif not r.get(\"ok\"):\n    raise SystemExit(\"store\")\n",
+    "language": "python",
+    "kernelType": "script",
+    "isPrivate": true,
+    "enableInternet": true,
+    "sessionTimeoutSeconds": 2700
+   }
+  },
+  {
+   "name": "model",
+   "in": {
+    "user": "someone",
+    "model": "Demo_Model.1",
+    "ref": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "job": "j-4"
+   },
+   "body": {
+    "slug": "someone/magi-bigtr-model-demo-model-1",
+    "newTitle": "magi-bigtr-model-demo-model-1",
+    "text": "# 高精度で訳す: モデルをしまう（利用者が選んだモデルを 1 回だけ落とす準備。CPU だけで動かす。GPU は使わない）\n# 終わると、出力の models/<id>/ にモデルと印（STORED_OK）が残る。まとめ訳は、これをつないで載せる（GPU の時間を落とすのに使わない）。\nimport json, os, subprocess, sys, time\nT0 = time.time()\nMODEL, REF, JOB = \"Demo_Model.1\", \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"j-4\"\nLOCAL = os.environ.get(\"MAGI_LOCAL_SRC\")      # 机上の試験のときだけ: 手元の写しを使う（Kaggle では無い）\nOUT, SRC = os.environ.get(\"MAGI_OUT\") or \"/kaggle/working\", LOCAL or \"/tmp/magi_src\"\n\n\ndef source():                                # この保管庫の決めた版を取ってくる（切れたら 3 回まで）\n    for turn in range(0 if LOCAL else 3):\n        if subprocess.run(\"rm -rf /tmp/magi_src && git init -q /tmp/magi_src && cd /tmp/magi_src && git fetch -q --depth 1 https://github.com/ichirocc/ColabMagi %s && git checkout -q FETCH_HEAD\" % REF, shell=True).returncode == 0:\n            return True\n        time.sleep(3)\n    return bool(LOCAL)\n\n\nif not source():\n    raise SystemExit(\"source\")\nsys.path.insert(0, SRC + \"/bigtr\")\nimport kaggle_store\nr = kaggle_store.store_model(MODEL, OUT + \"/models\")\nr.update(job=JOB, t0=int(T0), all_s=round(time.time() - T0, 1))\njson.dump(r, open(OUT + \"/store.json\", \"w\"))\nprint(json.dumps({k: r.get(k) for k in (\"ok\", \"why\", \"gb\", \"seconds\")}))\nif not r.get(\"ok\"):\n    raise SystemExit(\"store\")\n",
+    "language": "python",
+    "kernelType": "script",
+    "isPrivate": true,
+    "enableInternet": true,
+    "sessionTimeoutSeconds": 5400
+   }
+  }
+ ]
+}

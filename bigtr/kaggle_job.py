@@ -96,9 +96,29 @@ def max_min_for(n):
     return max(10, min(60, 8 + n // 40))
 
 
+def fixtures():
+    """アプリの試験用の見本: 決まった入力と、そのときの「置く本文」。アプリが同じ入力から作った本文は、これと 1 字も違わないこと。
+    python3 bigtr/kaggle_job.py fixtures > bigtr/kaggle_fixtures.json（ひな形を変えたら作り直す。試験が食い違いを見つける）"""
+    user, ref, model = 'someone', 'a' * 40, 'Demo_Model.1'
+    lines = sample_lines(model, 4)
+    return {'about': 'bigtr/kaggle_job.py fixtures', 'cases': [
+        {'name': 'batch', 'in': {'user': user, 'lines': lines, 'model': model, 'ref': ref, 'max_min': max_min_for(4), 'job': 'j-1'},
+         'body': batch_body(user, lines, model, ref=ref, max_min=max_min_for(4), job='j-1')},
+        {'name': 'echo', 'in': {'user': user, 'lines': lines, 'ref': ref, 'max_min': 10, 'job': 'j-2'},
+         'body': push_body(user, lines, echo=True, ref=ref, max_min=10, job='j-2')},
+        {'name': 'engine', 'in': {'user': user, 'ref': ref, 'job': 'j-3'}, 'body': engine_body(user, ref=ref, job='j-3')},
+        {'name': 'model', 'in': {'user': user, 'model': model, 'ref': ref, 'job': 'j-4'}, 'body': model_body(user, model, ref=ref, job='j-4')}]}
+
+
 def sample_lines(model='echo', n=4):
     """試し用の用件（作り物の例文だけ）。"""
     S = [('ja', 'ne', '明日の朝は九時に来てください。'), ('ja', 'vi', '昼ごはんは食べましたか。'), ('ne', 'ja', 'म भोलि बिहान आउँछु।'), ('vi', 'ja', 'Tôi hơi mệt một chút.')]
     rows = [{'path': '/cmd', 'body': {'req': 'p', 'cmd': 'prepare', 'args': {'model': model}, 'by': 'user'}}] + \
            [{'path': '/translate', 'body': {'id': 's%d' % i, 'src': S[i % 4][0], 'tgt': S[i % 4][1], 'text': S[i % 4][2] + ('' if i < 4 else ' %d' % i)}} for i in range(n)]
     return [json.dumps(r, ensure_ascii=False) for r in rows]
+
+
+if __name__ == '__main__':
+    import sys
+    if sys.argv[1:] == ['fixtures']:
+        print(json.dumps(fixtures(), ensure_ascii=False, indent=1))

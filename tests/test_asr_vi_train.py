@@ -62,3 +62,30 @@ def test_material_kernel_needs_no_gpu(tmp_path, monkeypatch):
     assert json.loads((tmp_path / 'kernel-metadata.json').read_text())['kernel_sources'] == ['someone/magi-asr-vi-material']
     v.kernel(str(tmp_path), 'abc', False)
     assert json.loads((tmp_path / 'kernel-metadata.json').read_text())['kernel_sources'] == []
+
+
+def test_material_cut_short_or_mixed_is_not_read(tmp_path, monkeypatch):
+    import os
+    import numpy as np
+    monkeypatch.setenv('MAGI_INPUT', str(tmp_path))
+    out, mark = str(tmp_path / v.MATERIAL), v.stamp(True, 10, 0, v.V2)
+    d = {'learn': [(np.ones(5000, np.float32), 'a'), (np.ones(6000, np.float32), 'b')], 'test_read': [(np.ones(7000, np.float32), 'c')]}
+    v.keep(d, out, mark)
+    assert v.kept(mark) is not None
+    rows = json.load(open(out + '/rows_learn.json'))                     # 一覧だけが別の回の物（長さが合わない）
+    json.dump(rows[:1], open(out + '/rows_learn.json', 'w'))
+    assert v.kept(mark) is None
+    v.keep(d, out, mark)
+    os.remove(out + '/audio_test_read.npy')                              # 取り込みが途中で切れて 1 組が無い
+    assert v.kept(mark) is None
+    v.keep(d, out, mark)
+    real = np.lib.format.open_memmap
+    def stop(*a, **k):
+        raise RuntimeError('途中で止まる')
+    monkeypatch.setattr(np.lib.format, 'open_memmap', stop)              # 書き直しの途中で止まったら、前の印は残らない
+    try:
+        v.keep(d, out, mark)
+    except RuntimeError:
+        pass
+    monkeypatch.setattr(np.lib.format, 'open_memmap', real)
+    assert v.kept(mark) is None

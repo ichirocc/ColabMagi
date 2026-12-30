@@ -195,6 +195,8 @@ def stamp(short: bool, yodas_hours: float, pieces: int, prev: str) -> str:
 def keep(d: dict[str, list], out: str, mark: str) -> None:
     """材料を置く: 組ごとに、音をつなげた 1 本（作ったときの型のまま）と、長さと文の一覧。印は最後に書く（途中で止まった物を読まないため）。"""
     os.makedirs(out, exist_ok=True)
+    if os.path.exists(out + '/stamp.json'):                              # 前の回の印を先に消す（書き直しの途中で止まっても、古い印で新旧の混ざった音を読ませない）
+        os.remove(out + '/stamp.json')
     for k, v in d.items():
         kind = {x.dtype.str for x, _ in v} or {'<f4'}
         assert len(kind) == 1, (k, kind)
@@ -220,8 +222,15 @@ def kept(mark: str) -> dict[str, list] | None:
         return None
     d: dict[str, list] = {}
     for k in s['sets']:
+        if not (os.path.exists(f'{y}/audio_{k}.npy') and os.path.exists(f'{y}/rows_{k}.json')):
+            print(f'先に作った材料は {k} が欠けているので、その場で作ります', flush=True)
+            return None
         a, at, d[k] = np.load(f'{y}/audio_{k}.npy', mmap_mode='r'), 0, []
-        for n, t in json.load(open(f'{y}/rows_{k}.json', encoding='utf-8')):
+        rows = json.load(open(f'{y}/rows_{k}.json', encoding='utf-8'))
+        if sum(n for n, _ in rows) != len(a):                           # 音の長さと一覧が合わない = 取り込みが途中で切れた・別の回の物が混ざった
+            print(f'先に作った材料は {k} の長さが合わないので、その場で作ります', flush=True)
+            return None
+        for n, t in rows:
             d[k].append((np.array(a[at:at + n]), t))
             at += n
     print('先に作った材料を読みました', flush=True)

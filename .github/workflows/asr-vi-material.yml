@@ -35,9 +35,15 @@ jobs:
           sleep 20; kaggle kernels status "$KAGGLE_USERNAME/magi-asr-vi-material"
       - name: 終わるのを待つ
         run: |
+          # push の直後は、前の回の「complete」がまだ見えることがある。今回の回が動いているのを 1 度見てから、完了を受け取る
+          SEEN=
           for i in $(seq 180); do
             S=$(kaggle kernels status "$KAGGLE_USERNAME/magi-asr-vi-material" 2>&1 || true)
-            if echo "$S" | grep -qiE 'complete'; then echo "$S"; exit 0; fi
+            if echo "$S" | grep -qiE 'running|queued'; then SEEN=1; fi
+            if echo "$S" | grep -qiE 'complete'; then
+              if [ -n "$SEEN" ]; then echo "$S"; exit 0; fi
+              if [ "$i" -ge 10 ]; then echo "今回の回が動いた様子を見ないまま complete です（前の回の出力かもしれません）: $S"; exit 1; fi
+            fi
             if echo "$S" | grep -qiE 'error|cancel'; then echo "$S"; exit 1; fi
             sleep 60
           done

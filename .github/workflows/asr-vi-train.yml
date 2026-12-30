@@ -1,5 +1,5 @@
 # アプリのベトナム語のモデルを、人が書き起こした医療の会話で追加で学習する（asr/vi_train.py の説明）。Kaggle の GPU を使い、枠は共有台帳で予約する。
-# 起動: asr/VI_TRAIN を書き換えて push（先頭が short なら数歩だけの試し、run なら本番、read なら前の回の記録を読むだけ、colab なら Colab で学んだ結果を読むだけ）
+# 起動: asr/VI_TRAIN を書き換えて push（1 行目に with-material と書くと、先に作った材料をつなぐ。先頭が short なら数歩だけの試し、run なら本番、read なら前の回の記録を読むだけ、colab なら Colab で学んだ結果を読むだけ）
 name: ベトナム語の音声モデルの学習
 on:
   push:
@@ -31,7 +31,10 @@ jobs:
         run: |
           M=$(head -1 asr/VI_TRAIN | cut -d' ' -f1); echo "MODE=$M" >> "$GITHUB_ENV"
           echo "KERNEL=$KAGGLE_USERNAME/magi-asr-vi-gpu" >> "$GITHUB_ENV"
-          if [ "$M" = short ]; then echo "HOURS=0.4" >> "$GITHUB_ENV"; echo "MORE=--short" >> "$GITHUB_ENV"; else echo "HOURS=4" >> "$GITHUB_ENV"; fi
+          if [ "$M" = short ]; then echo "HOURS=0.4" >> "$GITHUB_ENV"; MORE=--short; else echo "HOURS=4" >> "$GITHUB_ENV"; MORE=; fi
+          # 1 行目に with-material とあれば、先に作った材料（asr-vi-material.yml）をつなぐ。印が合わなければ、その場で作る
+          if head -1 asr/VI_TRAIN | grep -qw with-material; then MORE="$MORE --with-material"; fi
+          echo "MORE=$MORE" >> "$GITHUB_ENV"
       - name: 枠を予約して動かす
         if: env.MODE != 'read' && env.MODE != 'colab'
         run: |

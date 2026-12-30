@@ -49,6 +49,7 @@ deep = d + '/deep/a/b/models/qwen32'; os.makedirs(deep); open(deep + '/config.js
 import engine_vllm
 assert engine_vllm.stored('qwen32', d + '/deep/*/models/{id}') == deep           # つなぐ場所が 1 段深くても見つかる
 assert k['tensor_parallel_size'] >= 1 and k['dtype'] == 'half' and k['enforce_eager'] is True and k['gpu_memory_utilization'] == 0.90 and k['model'] == m
+assert k['disable_custom_all_reduce'] is True              # 2 枚の間のやり取りは標準の道（T4 の 2 枚で止まらないように）
 assert seen['think'] is False and engine_offline.model_of(req) == 'qwen32' and engine_offline.model_of(d + '/nai') is None
 # 長い文: 訳の長さの上限は文ごとに決まる。入らない長さの文だけ断り、ほかは訳す
 seen['max'] = []

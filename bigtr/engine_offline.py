@@ -14,7 +14,10 @@ import os, sys, time
 import engine_vllm
 from engine_vllm import plamo_prompt, chat_prompt, clean
 
-KAGGLE_T4 = dict(gpu_memory_utilization=0.90, dtype='half', enforce_eager=True, disable_log_stats=True)
+# disable_custom_all_reduce: 2 枚の GPU の間のやり取りを、vLLM 独自の速い道でなく、標準の道（NCCL）にする。
+#   vLLM 0.36.0 は、独自の道が使えるかを自分では確かめず、ドライバーの申告を信じる（VLLM_SKIP_P2P_CHECK の既定が 1）。
+#   Kaggle の T4 の 2 枚は GPU どうしを直接つなげない機械なので、申告が外れると立ち上げで止まる。先行の例も切っている。
+KAGGLE_T4 = dict(gpu_memory_utilization=0.90, dtype='half', enforce_eager=True, disable_log_stats=True, disable_custom_all_reduce=True)
 
 LADDER = [dict(max_model_len=1024), dict(max_model_len=768, gpu_memory_utilization=0.95), dict(max_model_len=512, gpu_memory_utilization=0.97)]
 

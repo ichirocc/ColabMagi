@@ -7,3 +7,5 @@ Source: huggingface.co/PaddlePaddle/PP-OCRv5_mobile_det_onnx (rev e6f4fa85) and 
 - int16act = int8 weights, int16 activations (16x8), integer input/output.
 
 Made-up test pages (synthetic text only): fp32 with fixed shapes 1.5% character errors vs 1.6% for the original ONNX with free shapes (det read in 1024 tiles, rec read with overlapping 320-wide windows); int16act and fp16 at fp32 level. Full int8 was not usable and is not included.
+
+The .tflite files are not in this repository: they are in the release ppocrv5-tflite-1 (https://github.com/ichirocc/ColabMagi/releases/tag/ppocrv5-tflite-1); check them with SHA256SUMS.txt.

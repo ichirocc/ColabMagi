@@ -1,0 +1,44 @@
+# G5 の TPU 向けコンパイルを GitHub の機械で動かす（Colab を使わない）。中身は asr/tpu_compile.py と同じ。
+# コンパイラ（非公開）は実行中の機械の中だけに置き、ログには「通ったか・大きさ・時間」だけを出す。詳しい記録は非公開のデータセットへ入る。
+# 起動: asr/tpu_gh.json（env と n）を書き換えて push
+name: TPU 向けコンパイル（GitHub）
+on:
+  push:
+    branches: ['claude/project-thread-8bpmxw']
+    paths: ['asr/tpu_gh.json']
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+      KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 準備
+        run: |
+          sudo mkdir -p /content && sudo chown "$USER" /content
+          sudo fallocate -l 12G /mnt/more.swap && sudo chmod 600 /mnt/more.swap && sudo mkswap /mnt/more.swap > /dev/null && sudo swapon /mnt/more.swap || true
+          free -g; df -h / /mnt | tail -2
+          pip install -q kaggle cryptography numpy flatbuffers six
+      - name: コンパイル
+        run: |
+          python - <<'PY'
+          import json, os, re, subprocess, sys, time
+          c = json.load(open('asr/tpu_gh.json'))
+          t = time.time()
+          with open('/content/run.log', 'w') as f:
+              rc = subprocess.run([sys.executable, 'asr/tpu_compile.py', 'run', '--max-hours', '2'], env={**os.environ, **c['env']}, stdout=f, stderr=subprocess.STDOUT).returncode
+          print('rc', rc, round(time.time() - t), 's')
+          p = '/content/tpu_io/out/summary.json'
+          for k, s in (json.load(open(p)) if os.path.exists(p) else {}).items():
+              print(k, 'rc', s['rc'], 'failed' if 'COMPILATION FAILURES' in s['report'] or not s['outputs_mb'] else 'compiled', s['outputs_mb'], re.findall(r'\d+ */ *\d+', s['report'])[:4])
+          if not os.path.exists(p):   # the last step reached, by the program's own words only
+              print([l[:60] for l in open('/content/run.log') if re.match(r'\d\d:\d\d:\d\d ', l)][-3:])
+          sys.exit(rc)
+          PY

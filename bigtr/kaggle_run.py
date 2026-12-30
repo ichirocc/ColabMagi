@@ -16,6 +16,7 @@ steps（どれも GPU を動かさない。訳すのは作り物の例文だけ�
   gpu-<id> … GPU を使う確かめ（本人の合図があった回だけ = steps に書いた回だけ。conf の gpu_ok に同じ id が要る）:
              本番と同じ本文で作り物の例文を訳し、同じ機械でもう 1 度立ち上げて、作り置きが残っているときの差も測る
              置く名前は確かめ専用の magi-bigtr-probe（利用者がアプリから使う magi-bigtr-batch とぶつからないように）
+             conf の gpu_set: "hint" = ふつうの確かめ（思わぬ入力も）と言葉の手がかりの前後、"opt" = 場面の説明・前の文・丁寧さの前後、"ab" = 指示の決まりの前後
   dry-model-<id> … しまったモデルを GPU なしで確かめる（見つかるか、読む速さ、言葉の区切り、設定の受け付け。kaggle_look.py）
   cpubatch-<id> … llama.cpp で動かすモデルを、GPU なしの機械で本当に訳させる（本番の本文のまま。作り物の例文だけ。CPU なので遅い）。
                   道具の入手、モデルの写し、起動、指示文、訳の中身を、GPU の時間を使わずに確かめる。conf の cpu_n = 文の数、cpu_max_min = 上限の分
@@ -315,7 +316,7 @@ def llama_facts(tm):
         return None
     return {'cpu': la.get('cpu'), 'slots': la.get('slots'), 'ctx': la.get('ctx'), 'lean': la.get('lean'), 'gpu_mb': la.get('gpu_mb'), 'offload': la.get('offload'),
             'placed': {k: v for k, v in (la.get('placed') or {}).items() if k in ('how', 'gb', 'seconds', 'mb_s')},
-            'bin': {k: v for k, v in (la.get('bin') or {}).items() if k in ('tag', 'kind', 'how', 'seconds')}}
+            'bin': {k: v for k, v in (la.get('bin') or {}).items() if k in ('tag', 'kind', 'set', 'how', 'seconds')}}
 
 
 def cpubatch(api, user, ref, name, n=24, max_min=40):
@@ -441,6 +442,8 @@ def gpu(api, user, ref, name, n=100, max_min=8, again=True, edges=None, min_left
         lines = kaggle_job.ab_lines(name)
     elif kind == 'opt':                                  # PLaMo に渡せる添え物（場面の説明、前の文、丁寧さ）の前後を比べる用件
         lines = kaggle_job.option_lines(name)
+    elif kind == 'hint':                                 # ふつうの確かめ（思わぬ入力も）と、言葉の手がかりの前後を比べる用件
+        lines = kaggle_job.probe_lines(name) + kaggle_job.hint_lines()
     else:
         lines = kaggle_job.sample_lines(name, n) if edges is None else kaggle_job.probe_lines(name, edges=bool(edges))
     body = kaggle_job.batch_body(user, lines, name, ref=ref, max_min=max_min, job=job, again=again, slug=PROBE)
@@ -460,6 +463,8 @@ def gpu(api, user, ref, name, n=100, max_min=8, again=True, edges=None, min_left
     if mine:
         r.update(stage=jb.get('stage'), at=jb.get('at'), failed=jb.get('why'), again=jb.get('again'))
         r['engine'] = {k: eg.get(k) for k in ('ok', 'why', 'how', 'seconds', 'unpack_s', 'tar_s', 'big_s', 'libs', 'big_how', 'copied', 'lazy', 'warm', 'at', 'place', 'py_here', 'py_store') if k in eg}
+        if isinstance(eg.get('llama'), dict):
+            r['engine']['llama'] = {k: eg['llama'].get(k) for k in ('set', 'host', 'mb', 'first', 'cuda') if k in eg['llama']}
         r['image'] = {k: d0.get(k) for k in ('python', 'libc', 'kernel', 'parts', 'ram_gb', 'cores') if k in d0}          # 元からある部品の版（エンジンを入れる前）
         r['image']['gpus'] = [x.split(',')[0].strip() + ' / ' + x.split(',')[-1].strip() for x in d0.get('gpus')] if isinstance(d0.get('gpus'), list) else 0   # GPU の名前とドライバの版
         r['weights'] = {k: wm.get(k) for k in ('found', 'gb', 'seconds', 'mb_s', 't_start') if k in wm}

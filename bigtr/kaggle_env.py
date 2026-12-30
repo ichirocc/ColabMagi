@@ -368,6 +368,8 @@ def install_llama(env, fetch=None, gpu=None):
     kind = 'cuda' if (engine_llama.has_gpu() if gpu is None else gpu) else 'cpu'
     r = (fetch or engine_llama.fetch_bin)(os.path.join(os.environ.get('MAGI_TMP') or '/tmp', 'magi_llama'), kind)
     info = {k: r.get(k) for k in ('tag', 'kind', 'set', 'host', 'how', 'why', 'first', 'mb', 'file') if r.get(k) is not None}
+    if kind == 'cuda':
+        info['cuda'] = engine_llama.cuda_seen()
     if not r.get('ok'):
         return {'ok': False, 'why': 'llama', 'llama': info, 'seconds': int(time.time() - t0)}
     engine_llama.write_marker({'bin': r['bin'], 'libs': r.get('libs') or [], 'env': env, 'kind': kind, 'tag': r.get('tag'), 'fit': engine_llama.fit_name(r)})

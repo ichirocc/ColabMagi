@@ -85,6 +85,11 @@ def host_cuda(least, dirs=None, packages=None):
         return None
 
 
+def cuda_seen(dirs=('/usr/local/cuda*/lib64', '/usr/local/cuda*/targets/x86_64-linux/lib', '/usr/lib/x86_64-linux-gnu')) -> list:
+    """機械に初めからある CUDA の実行の部品の版（記録用。道具をどの版に合わせて組み立てれば、落とす物を減らせるかを決めるため）。"""
+    return sorted({os.path.realpath(x).split('.so.')[-1] for d in dirs for x in glob.glob(os.path.join(d, 'libcudart.so.*'))})[:6]
+
+
 def marker_path() -> str:
     return os.path.join(os.environ.get('MAGI_TMP') or '/tmp', 'magi_llama.json')
 

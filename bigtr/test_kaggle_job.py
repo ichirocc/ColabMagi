@@ -284,6 +284,14 @@ for b in tr:
     assert (b['src'], b['tgt'], b['text']) == (base['src'], base['tgt'], base['text']) and 'history' not in base, b['id']
     assert set(o) == {'context', 'style'} and bool(o['context']) == ('c' in form) and bool(o['style']) == ('p' in form) and ('history' in b) == ('h' in form), b['id']
     assert not o['style'] or b['tgt'] == 'ja'
+import engine_vllm
+# 言葉の手がかりの前後を比べる用件: 同じ文が「無し」「つき」の順に並び、番号はふつうの確かめと重ならない。手がかりはサーバーが受け取る形と数に収まる
+hint = [json.loads(x)['body'] for x in kaggle_job.hint_lines()]
+probe = {json.loads(x)['body'].get('id') for x in kaggle_job.probe_lines('plamo8')}
+assert len(hint) == 96 and len({b['id'] for b in hint}) == 96 and not probe & {b['id'] for b in hint}
+for b, g in zip(hint[::2], hint[1::2]):
+    assert b['id'][:-2] == g['id'][:-2] and b['id'][-2:] + g['id'][-2:] == '-b-g' and 'glossary' not in b and dict(b, id=0) == {k: v for k, v in dict(g, id=0).items() if k != 'glossary'}, b
+    assert engine_vllm.pairs(g['glossary']) == [tuple(x) for x in g['glossary']] and 1 <= len(g['glossary']) <= 50, g
 # アプリが使ってよい版の表（app_refs.json）: 一覧にあるモデルだけ。版はコミットの 40 文字。つなぐ保管物は、本番の本文が付ける物と同じ
 refs = json.load(open(TOP + '/bigtr/app_refs.json', encoding='utf-8'))
 listed = {m['id'] for m in json.load(open(TOP + '/bigtr/models.json', encoding='utf-8'))['models']}
@@ -292,4 +300,4 @@ for i, x in refs['models'].items():
     assert re.fullmatch(r'[0-9a-f]{40}', x['ref']) and x['checked'] and x['note'], i
     b = kaggle_job.batch_body('someone', kaggle_job.sample_lines(), i, ref=x['ref'])
     assert b['kernelDataSources'] == ['someone/' + s for s in x['stores']] and x['ref'] in b['text'], i
-print('kaggle_job: 112 件 OK')
+print('kaggle_job: 161 件 OK')

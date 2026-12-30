@@ -243,6 +243,19 @@ def option_lines(model, context=OPT_CONTEXT):
     return out
 
 
+def hint_lines(path=os.path.join(HERE, 'hint_lines.tsv')):
+    """言葉の手がかりの前後を比べる用件。-b 手がかり無し / -g 手がかりつき。文はアプリの公開の試験にある物、手がかりはアプリの公開の表がその文に出した物。"""
+    out = []
+    for row in open(path, encoding='utf-8'):
+        if row.startswith('#'):
+            continue
+        i, src, tgt, text, words = row.rstrip('\n').split('\t')
+        body = {'id': i + '-b', 'src': src, 'tgt': tgt, 'text': text}
+        for b in (body, dict(body, id=i + '-g', glossary=[w.split('=', 1) for w in words.split(';') if w])):
+            out.append(json.dumps({'path': '/translate', 'body': b}, ensure_ascii=False))
+    return out
+
+
 if __name__ == '__main__':
     import sys
     if sys.argv[1:] == ['fixtures']:

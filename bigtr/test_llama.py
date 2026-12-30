@@ -154,6 +154,7 @@ new, old, part, bare = lib_dir('cu128', '.8.90'), lib_dir('cu125', '.5.39'), lib
 none = {'no-such-package-magi': ('x',)}
 ok(engine_llama.host_cuda((12, 8), [old, part, new], none) == [new] and engine_llama.host_cuda((12, 8), [old, part, bare, TMP + '/nowhere'], none) is None)
 ok(engine_llama.host_cuda((12, 8), [TMP + '/cu12*'], none) == [new] and engine_llama.host_cuda((12, 5), [TMP + '/cu125'], none) == [old])
+ok(engine_llama.cuda_seen([TMP + '/cu12*', TMP + '/nowhere']) == ['12.5.39', '12.8.90', '12.9.1'] and engine_llama.cuda_seen([TMP + '/nowhere']) == [])
 smi = lambda out, rc=0: (lambda *a, **k: type('R', (), {'returncode': rc, 'stdout': out})())
 ok(engine_llama.gpu_caps(smi('7.5\n7.5\n')) == ['7.5', '7.5'] and engine_llama.gpu_caps(smi('', 9)) == [] and engine_llama.gpu_caps(lambda *a, **k: 1 / 0) == [])
 
@@ -454,7 +455,7 @@ ok(kaggle_env.llama_model() == 'hymt30' and kaggle_env.llama_model(TMP + '/none.
 open(TMP + '/q.jsonl', 'w', encoding='utf-8').write('\n'.join(kaggle_job.sample_lines('qwen32', 2)))
 ok(kaggle_env.llama_model(TMP + '/q.jsonl') is None)                                      # vLLM のモデルは、これまでどおりの道
 bad = kaggle_env.install_llama(TMP + '/out/.magi_env', fetch=lambda dst, kind: {'ok': False, 'why': 'sha256', 'kind': kind, 'tag': 'b1'}, gpu=True)
-ok(bad['ok'] is False and bad['why'] == 'llama' and bad['llama'] == {'tag': 'b1', 'kind': 'cuda', 'why': 'sha256'} and engine_llama.read_marker() == {}, bad)
+ok(bad['ok'] is False and bad['why'] == 'llama' and {k: v for k, v in bad['llama'].items() if k != 'cuda'} == {'tag': 'b1', 'kind': 'cuda', 'why': 'sha256'} and isinstance(bad['llama']['cuda'], list) and engine_llama.read_marker() == {}, bad)
 inst = kaggle_env.install_llama(TMP + '/out/.magi_env', fetch=lambda dst, kind: engine_llama.fetch_bin(dst, kind, PINNED, get=fake_get), gpu=False)
 mk = engine_llama.read_marker()
 ok(inst['ok'] and inst['how'] == 'llama' and inst['py'] == sys.executable and inst['llama']['kind'] == 'cpu' and mk['bin'].startswith(TMP + '/magi_llama/')

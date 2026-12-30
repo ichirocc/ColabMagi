@@ -2,6 +2,7 @@
 # 流れ: Kaggle ノートブックを起動（private データセット magi-store を添付）→ 待機 → 結果を magi-store の新バージョンとして保存
 # Actions の待機上限(約5.5時間)を超えたら、自分自身を「attach（実行中を待つ）」で起動し直して待ち続ける
 # 自動続行(auto_next): 12時間上限の手前で一時停止 → 続きから / train 完了 → loop / loop 完了 → gate。失敗したら止まる
+# 強化ラウンド: gate 後の誤訳採取で自己蒸留 CPO が十分増えたら cpo,loop,gate を自動で繰り返す（上限 rules.json distill.rounds.max_rounds）
 # 本番昇格は自動では絶対にしない（自動続行は常に allow_promote=false）
 name: GPUステージ（Kaggle 無料GPU）
 on:
@@ -11,7 +12,7 @@ on:
         description: 実行するステージ（T4 は遅いので1つずつを推奨。1回12時間まで）
         type: choice
         default: train
-        options: ["train", "loop", "gate", "loop,gate", "train,loop,gate", "flores", "attach"]
+        options: ["train", "loop", "gate", "loop,gate", "train,loop,gate", "cpo,loop,gate", "flores", "mine", "attach"]
       allow_promote:
         description: ゲート合格時に本番 personal_lora.gguf まで即反映する（OFF なら承認待ちに置く）
         type: boolean
@@ -26,7 +27,7 @@ on:
         default: "0"
 concurrency: magi-pipeline
 permissions:
-  contents: read
+  contents: write  # GPU 枠の共有台帳（ブランチ kaggle-ledger の ledger.json）に予約・実績を書くため
   actions: write  # 自分自身を workflow_dispatch で起動し直すため
 env:
   KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
@@ -44,12 +45,27 @@ jobs:
           python-version: '3.11'
       - run: pip install -q -U kaggle six  # kaggle 2.2.5 は six を依存に書き忘れている
       - name: Kaggle ノートブックを起動（実行中なら起動せずにそれを待つ）
+        id: launch
         run: |
           S=$(kaggle kernels status "$K" 2>&1 || true); echo "今の状態: $S"
           if echo "$S" | grep -qiE 'running|queued'; then
             echo "▶️ 実行中のノートブックがあるので、新しく起動せずにそれを待ちます（途中で止めない）" | tee -a "$GITHUB_STEP_SUMMARY"; exit 0
           fi
           if [ "${{ inputs.stages }}" = "attach" ]; then echo "attach: 新しくは起動しません"; exit 0; fi
+          # Colab が同じ保管場所を使っている間は起動しない（runner/colab_lock.py。同時に書き換えると片方の結果が消えるため）
+          set +e; python runner/colab_lock.py check | tee -a "$GITHUB_STEP_SUMMARY"; LRC=${PIPESTATUS[0]}; set -e
+          if [ "$LRC" = "6" ]; then echo "blocked=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          # GPU 枠の共有台帳（ASR スレッドと共通・runner/gpu_ledger.py）: 起動前に見込み時間を予約。枠が無ければ起動しない
+          case "${{ inputs.stages }}" in
+            train|train,loop,gate) H=4.0 ;; cpo,loop,gate) H=2.5 ;; gate|loop,gate) H=1.6 ;; *) H=0.8 ;;
+          esac
+          set +e; python runner/gpu_ledger.py reserve --owner translation --hours "$H" --run "${{ github.run_id }}" --kernel "$K"; RC=$?; set -e
+          if [ "$RC" != "0" ]; then
+            echo "blocked=true" >> "$GITHUB_OUTPUT"
+            echo "⛔ GPU 週枠（ASR と共有の台帳）が足りないため起動しません（終了コード $RC）。枠が戻る土曜 9:00 JST 以降に再開します" | tee -a "$GITHUB_STEP_SUMMARY"
+            python runner/gpu_ledger.py status | tee -a "$GITHUB_STEP_SUMMARY" || true
+            exit 0
+          fi
           for i in $(seq 1 30); do  # 直前に保存した magi-store の新バージョンが使えるようになるまで待つ
             D=$(kaggle datasets status "$KAGGLE_USERNAME/magi-store" 2>&1 || true); echo "magi-store: $D"
             echo "$D" | grep -qi ready && break; sleep 20
@@ -59,6 +75,7 @@ jobs:
           echo "🚀 起動: ${{ inputs.stages }}（自動続行 ${{ inputs.hop }} 回目）" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: 終了を待つ（最大約5.3時間）
         id: wait
+        if: steps.launch.outputs.blocked != 'true'
         run: |
           for i in $(seq 1 160); do
             sleep 120
@@ -79,7 +96,11 @@ jobs:
         run: |
           kaggle kernels output "$K" -p /tmp/kaggle/output -o
           tail -n 60 /tmp/kaggle/output/*.log 2>/dev/null || true
-          python runner/kaggle_gpu.py collect ${{ inputs.allow_promote && '--allow-promote' || '' }}
+          set +e; python runner/kaggle_gpu.py collect ${{ inputs.allow_promote && '--allow-promote' || '' }}; RC=$?; set -e
+          # GPU 枠の台帳: 実際の kernel 時間で確定（attach で別の実行が回収しても、翻訳の未確定の予約をまとめて確定）
+          U=$(python -c "import json;print(json.load(open('/tmp/kaggle/output/result.json')).get('elapsed_h',''))" 2>/dev/null || true)
+          python runner/gpu_ledger.py release --owner translation ${U:+--used $U} || echo "⚠️ 台帳の確定に失敗（期限で自動的に予定どおり使ったとみなされます）"
+          exit $RC
       - name: 次の段を自動で始める（本番昇格はしない）
         if: steps.collect.outputs.next != '' && inputs.auto_next && fromJSON(inputs.hop) < 12
         run: |

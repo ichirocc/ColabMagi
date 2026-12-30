@@ -1,6 +1,6 @@
 import os, sys
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "asr"))
-import ne_numbers
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from asr import ne_numbers  # pipeline/ne_numbers.py（翻訳側の写し）と取り違えない
 
 # MagiTranslator PR 150（f174c59）の NeNumberNormalizerTest と同じ例。答えに、翻訳のために足したり言いかえたりした語（डिग्री、नाप्दा、हरेक、3 चोटि → 3 पटक、बिहान 1 → बिहान एउटा など）が
 # 入るものだけは除く（評価の写しには、その部分を入れていない）

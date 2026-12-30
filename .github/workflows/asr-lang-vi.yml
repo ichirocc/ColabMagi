@@ -68,6 +68,8 @@ jobs:
           pip install -q numpy scipy soundfile pyarrow sherpa-onnx
           git clone -q --depth 1 https://github.com/ichirocc/MagiTranslator app && git -C app log --oneline -1
           cp asr/app_vi/lang_vi_clips.rs app/rtranslator-native/examples/
+          # Whisper の決まりは 12-29（41afb176）にアプリから消えた。数えるのに使う決まりは、その直前のソースから読む（Whisper の列だけに効く）
+          (mkdir rules && cd rules && git init -q && git remote add o https://github.com/ichirocc/MagiTranslator && git fetch -q --depth 1 o 106bbb85fe68eb824af0385eb3dbf878651c3955 && git checkout -q FETCH_HEAD || touch ../failed) &
           (cd app/rtranslator-native && cargo build -q --release --example lang_vi_clips 2>&1 | grep -E "^error" -A9 || true) &
           M=https://github.com/ichirocc/MagiTranslator/releases/download/models-v1
           Z=https://huggingface.co/zzasdf/viet_iter3_pseudo_label/resolve/main
@@ -92,7 +94,7 @@ jobs:
         run: |
           export RTRANSLATOR_THREADS=4
           time timeout 60m app/rtranslator-native/target/release/examples/lang_vi_clips w "$(dirname "$(find ja -name config.json)")" vi d/list.txt d/raw.tsv ${{ inputs.vi_model && '1.5' || '0' }} || echo '時間切れ（測れた分だけで数える）'
-          python3 -m asr.lang_vi score --data d --raw d/raw.tsv --tokenizer tokenizer.json --app app --out s${{ matrix.shard }}.json
+          python3 -m asr.lang_vi score --data d --raw d/raw.tsv --tokenizer tokenizer.json --app rules --out s${{ matrix.shard }}.json
       - uses: actions/upload-artifact@v4
         with:
           name: s${{ matrix.shard }}

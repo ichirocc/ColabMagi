@@ -7,7 +7,7 @@
 name: Kaggle の CPU で仕事を回す
 on:
   push:
-    branches: ['claude/project-thread-0opwwx']
+    branches: ['claude/project-thread-fsoy7n-kaggle-limits-try']
     paths: ['cpu/RUN.json']
 permissions:
   contents: read

@@ -432,6 +432,46 @@ def 同じ文を二度受け付けない():
     h.finish('u1', 1)
     assert h.queue == 0 and atr(h, 'u1', 1, 'a')['text']        # 訳し終えた後の送り直しは結果が返る
 
+@t
+def 開き直したアプリの番号が前の回とぶつかっても混ざらない():
+    # magi.628〜636 は、文の番号（u-1…）と合図の番号（c-1…）を、アプリを開くたびに 1 から数える
+    h = ready(hub())
+    n = len(calls)
+    assert tr(h, 'u-1', text='薬を飲みましたか', seq=1)['text'] == '[ja>ne]薬を飲みましたか'
+    r = tr(h, 'u-1', text='今日は休みです', seq=1, now=30)             # 開き直したあとの、別の文
+    assert r['text'] == '[ja>ne]今日は休みです' and len(calls) == n + 2, '前の回の別の文の訳が返る'
+    assert [x['text'] for x in cmd(h, 'pending', now=31)['results']] == ['[ja>ne]今日は休みです']      # 届けていない前の訳も残さない
+    again = tr(h, 'u-1', text='今日は休みです', seq=1, now=32); again.pop('st', None); r.pop('st', None)
+    assert again == r and len(calls) == n + 2                          # 同じ文の送り直しは、これまでどおり訳し直さない
+    assert tr(h, 'u-1', text='今日は休みです', now=33, src='ja', tgt='vi')['text'] == '[ja>vi]今日は休みです'   # 言語の組が違っても別の文
+    assert '_fp' not in again and '_at' not in again                   # 控えの印は外へ出さない
+    assert '今日は休みです' not in repr({k: v for k, v in h.done['u-1'].items() if k != 'text'}).replace('[ja>vi]今日は休みです', '')   # 見分けの印に、元の文そのものは持たない
+    # 待っている文（まだ訳していない）も、同じ番号で別の文が来たら入れ替える
+    h = ready(hub())
+    atr(h, 'u-2', 2, '古い文'); assert atr(h, 'u-2', 2, '新しい文', now=1)['state'] == 'accepted' and h.queue == 1 and h.cur.qn == 1
+    assert h.inflight[('a', 'u-2')]['text'] == '新しい文' and h.finish('u-2', 2)['text'] == '[ja>ne]新しい文'
+    # 合図: 同じ req でも別の合図なら実行する。止める合図は必ず実行する
+    h = hub()
+    a = cmd(h, 'prepare', {'model': 'plamo31'}, by='user', req='c-1'); h.advance_job(); h.advance_job()
+    b = cmd(h, 'stop', by='user', req='c-1', now=5)
+    assert a['state'] == 'accepted' and b.get('bye') and h.phase == 'stopped', '前の答えだけ返って、止まらない'
+    h = ready(hub())
+    assert cmd(h, 'stop', by='app', req='c-9')['error'] == 'needs_user' and h.phase == 'ready'      # 本人の合図でない「止める」は今までどおり断る
+    s1 = cmd(h, 'status', req='c-2', now=1); s2 = cmd(h, 'status', req='c-2', now=125)
+    assert s1['used_min'] == 0 and s2['used_min'] == 2                             # 様子は、同じ番号でも毎回いまの物を返す
+    e1 = cmd(h, 'extend', {'min': 15}, by='user', req='c-4', now=10); m = h.max_min
+    e2 = cmd(h, 'extend', {'min': 15}, by='user', req='c-4', now=12)
+    assert h.max_min == m and e1['stop_at'] == e2['stop_at']                       # 通信の送り直し（同じ合図・同じ中身・すぐ）は 1 回だけ動く
+    cmd(h, 'extend', {'min': 15}, by='user', req='c-4', now=10 + 61); assert h.max_min == m + 15   # 時間が空いた同じ番号は、新しい合図
+    cmd(h, 'extend', {'min': 30}, by='user', req='c-4', now=10 + 62); assert h.max_min == m + 45   # 中身が違えば、新しい合図
+    # 合図の控えは端末ごと（ほかの端末の同じ番号とぶつからない）
+    h = ready(hub())
+    ccmd(h, 'p1', 'extend', {'min': 15}); m = h.max_min
+    h.handle('/cmd', {'v': 1, 'req': 'k1', 'cmd': 'extend', 'args': {'min': 15}, 'by': 'user'}, 0, 'p1'); m1 = h.max_min
+    h.handle('/cmd', {'v': 1, 'req': 'k1', 'cmd': 'extend', 'args': {'min': 15}, 'by': 'user'}, 1, 'p2')
+    assert m1 == m + 15 and h.max_min == m + 30
+    cmd(h, 'ping', now=200); assert h.seen_req == {} or all(200 - r[1] <= 60 for r in h.seen_req.values())   # 古い控えは持ち続けない
+
 import json as _json
 
 @t
@@ -505,7 +545,7 @@ def 端末ごとに会話が混ざらない():
     assert [x['id'] for x in h.sess['p1'].history] == ['u1'] and h.sess['p1'].history[0]['src'] == 'ja'
     assert h.sess['p2'].history[0]['src'] == 'vi'
     # 同じ id・同じ seq を別の端末が使ってもぶつからない
-    assert ctr(h, 'p1', 'u1')['text'].startswith('[ja>ne]') and ctr(h, 'p2', 'u1', src='vi', tgt='ja')['text'].startswith('[vi>ja]')
+    assert ctr(h, 'p1', 'u1')['text'].startswith('[ja>ne]') and ctr(h, 'p2', 'u1', src='vi', tgt='ja', text='xin chào')['text'].startswith('[vi>ja]')
     # 言語の持ち越しも端末ごと
     assert ctr(h, 'p1', 'u2', text=None or 'a', **{})['text'] and h.handle('/translate', {'v': 1, 'id': 'u3', 'text': 'b'}, 0, 'p2')['text'] == '[vi>ja]b'
     # ほかの端末の訳は受け取れない

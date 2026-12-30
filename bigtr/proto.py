@@ -4,6 +4,8 @@ Hub.handle(path, body, now) が JSON を受けて JSON を返す。HTTP でも�
 モデルは translate(src, tgt, text, extra) の関数として渡す（試験では偽物）。
 文と訳は保存せず、ログにも出さない（件数だけ）。
 """
+import hashlib
+import json
 import re
 import zlib
 
@@ -18,6 +20,8 @@ CMDS = ('join', 'leave', 'route', 'preload', 'status', 'models', 'prepare', 'swi
 LANGS = ('ja', 'ne', 'vi')
 ID_OK = re.compile(r'[A-Za-z0-9._-]{1,64}\Z')
 DONE_KEEP = 600               # 同じ id の返りを持つ秒数（送り直し用）
+REQ_KEEP = 60                 # 同じ req の返りを持つ秒数（通信の送り直し用）。長く持つと、開き直したアプリの別の合図に前の答えを返してしまう
+FRESH = ('stop', 'status', 'ping', 'pending', 'help', 'models', 'stats', 'clients')   # 何度でもその場で実行する合図（控えの答えを返さない）
 
 
 def strict_check(src, tgt, text, out):
@@ -27,6 +31,14 @@ def strict_check(src, tgt, text, out):
     latin = any(c.isalpha() and c < '\u0250' or '\u1ea0' <= c <= '\u1ef9' for c in out)
     script = {'ne': deva, 'ja': kana, 'vi': latin and not kana and not deva}[tgt]
     return out.strip() != text.strip() and script and len(out) <= len(text) * 10 + 20
+
+
+def mark_of(*parts):
+    """中身を見分けるための短い印（文そのものは控えに持たない）。"""
+    h = hashlib.sha256()
+    for p in parts:
+        h.update(str(p).encode('utf-8', 'surrogatepass') + b'\0')
+    return h.hexdigest()[:24]
 
 
 def crc(text):
@@ -78,7 +90,7 @@ class Hub:
         self.job = None               # {id, cmd, model, phase, progress}
         self.jobs = 0
         self.downloaded = set()
-        self.seen_req = {}            # req -> 返り（同じ req は 1 回だけ動く）
+        self.seen_req = {}            # (端末, req) -> (合図と中身, 時刻, 返り)。同じ合図の送り直しにだけ、REQ_KEEP 秒の間、同じ返りを返す
         self.done = {}                # id -> 返り（同じ id は 1 回だけ訳す）
         self.undelivered = {}         # seq -> 返り（ack まで持つ）
         self.glossary = []
@@ -178,6 +190,8 @@ class Hub:
         for s in self.sess.values():
             for i in [i for i, r in s.done.items() if now - r.get('_at', now) > DONE_KEEP]:
                 del s.done[i]
+        for k in [k for k, r in self.seen_req.items() if now - r[1] > REQ_KEEP]:
+            del self.seen_req[k]
         if now >= self.stop_at() or now >= self.idle_stop_at():
             self._stop('max' if now >= self.stop_at() else 'idle')
 
@@ -192,6 +206,7 @@ class Hub:
         self.pre, self.psum = {}, 0
         self.inflight = {}
         self.queue = 0
+        self.seen_req = {}
 
     def advance_job(self, ok=True, error=None):
         """試験や実物が、落とす・読み込むの 1 段を終えたときに呼ぶ。"""
@@ -426,8 +441,16 @@ class Hub:
             for s in [s for s in self.undelivered if (s in a if isinstance(a, list) else s <= a)]:
                 self.done.pop(self.undelivered[s]['id'], None)
                 del self.undelivered[s]
-        if b['id'] in self.done:
-            return {k: v for k, v in self.done[b['id']].items() if k != '_at'}
+        fp = mark_of(b['src'], b['tgt'], b['text'])
+        old = self.done.get(b['id'])
+        if old is not None and old.get('_fp') == fp:
+            return {k: v for k, v in old.items() if not k.startswith('_')}       # 同じ文の送り直し: 訳し直さずに控えを返す
+        if old is not None:
+            # 同じ番号でも、文か言語の組が違えば別の文として訳す（アプリを開き直すと番号が 1 から始まる版がある。
+            # 前の文の訳を返すと、別の文に誤った訳が付く）。前の文の控えは、届けていない分も捨てる
+            del self.done[b['id']]
+            for s_ in [s_ for s_, r in self.undelivered.items() if r.get('id') == b['id']]:
+                del self.undelivered[s_]
         if self.phase != 'ready':
             return self._err('not_ready', phase=self.phase, id=b['id'])
         if b['src'] not in LANGS or b['tgt'] not in LANGS or b['src'] == b['tgt']:
@@ -447,8 +470,13 @@ class Hub:
             # 先頭詰まりを避ける形: 受け口はすぐ返し、訳は裏で進める。結果は pending で取る。
             if 'seq' not in b:
                 return self._err('bad_request', missing='seq', id=b['id'])
-            eta = self.eta_ms(b, now)
             key = (self.client, b['id'])
+            q0 = self.inflight.get(key)
+            if q0 is not None and mark_of(q0.get('src'), q0.get('tgt'), q0.get('text')) != fp:
+                del self.inflight[key]       # 同じ番号で別の文が来た: 待っている前の文は訳さない（下で新しい文を預かる）
+                self.queue -= 1
+                self.cur.qn -= 1
+            eta = self.eta_ms(b, now)
             if key not in self.inflight:
                 if eta is not None and 'deadline_ms' in b and eta > b['deadline_ms']:
                     # 間に合わないと分かっている文は預からない（溜めて遅らせない）。アプリはすぐ端末内で訳す
@@ -506,7 +534,7 @@ class Hub:
             res['rebooted'] = True       # アプリの覚えと違う起動 → 覚えを捨てて置き直す（訳は止めない）
         if b.get('check') == 'back':
             res['back'] = self.translate(b['tgt'], b['src'], out, {})
-        self.done[b['id']] = dict(res, _at=now)
+        self.done[b['id']] = dict(res, _at=now, _fp=fp)
         code, members = self.room_of(self.client)
         if code and b.get('share', True):
             # 同じ部屋の端末へ、元の文と訳を配る（それぞれの画面に同じ会話が出る）
@@ -533,14 +561,18 @@ class Hub:
             return self._err('unknown_cmd')
         if not isinstance(req, str) or not ID_OK.match(req):
             return self._err('bad_request', missing='req')
-        if req in self.seen_req:
-            return self.seen_req[req]
+        # 控えの答えを返すのは「同じ端末が、同じ合図を同じ中身で、少しの間に送り直したとき」だけ。
+        # req だけで見分けると、アプリを開き直して番号が 1 から始まったとき、別の合図（止める、など）が実行されない
+        what = mark_of(cmd, json.dumps(args, sort_keys=True, ensure_ascii=False, default=str), b.get('by'))
+        old = self.seen_req.get((self.client, req))
+        if old is not None and cmd not in FRESH and old[0] == what and now - old[1] <= REQ_KEEP:
+            return old[2]
         if cmd in NEEDS_USER and b.get('by') != 'user':
             return self._err('needs_user', req=req)
         res = getattr(self, 'c_' + cmd)(args, now)
         res['req'] = req
         res.setdefault('ok', 'error' not in res)
-        self.seen_req[req] = res
+        self.seen_req[(self.client, req)] = (what, now, res)
         return res
 
     def c_status(self, a, now):

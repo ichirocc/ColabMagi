@@ -143,6 +143,20 @@ def 複数の端末から同時に来ても混ざらない():
     assert m.hub.queue == 0 and m.hub.inflight == {}
     m.close()
 
+@t
+def 訳している間に同じ番号で別の文が来たら_新しい文の訳を返す():
+    # アプリを開き直すと番号が 1 から始まる版がある。前の文を訳している最中に、同じ番号の別の文が届く場面
+    f = Fake(); m = Middle(MODELS, f, 'b1', own=[('ja', 'ne', 'a')]); up(m)
+    old = 'ふるい' * 60                                           # 訳すのに 0.36 秒かかる文
+    send(m, 'u-1', 1, old)
+    assert wait(lambda: [180] in f.batches)                       # 前の文を訳し始めた
+    assert send(m, 'u-1', 1, 'あたらしい文')['state'] == 'accepted'
+    assert wait(lambda: m.hub.inflight == {} and m.hub.queue == 0)
+    r = m.handle('/cmd', {'v': 1, 'req': 'p-1', 'cmd': 'pending', 'args': {}})['results']
+    assert [x['text'] for x in r] == ['[ja>ne]あたらしい文'], [x.get('text', '')[:20] for x in r]   # 前の文の訳は、どこにも出ない
+    assert [6] in f.batches                                       # 新しい文は、次の回でまとめて訳した
+    m.close()
+
 bad = 0
 for f in T:
     try:

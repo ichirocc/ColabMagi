@@ -1,0 +1,101 @@
+# 追加学習なしの元の PLaMo を（実機で TPU と CPU の速さ・一致を測るため。本番の重みを外に出さない）。tpu-src.yml の写しで、違いは追加学習を混ぜないことと置き場だけ。
+# 訳モデル（PLaMo 3 0.8B ＋ 本番の追加学習）を Gemma 3 の形に書き直し、Google Tensor の TPU 向けの形（コンパイル前、litert-torch export_hf --target=npu）に書き出して、
+# 非公開の Kaggle データセット <user>/magi-tpu-src に置く。コンパイル（ベータの道具）は Colab 側（ColabMagi claude/tpu-compile の asr/tpu_compile.py）。
+# 起動: tools/tpu_src_base.json を n+1 して push する。公開ログには大きさと sha256 の先頭だけを出す（重みと訳は出さない）
+# lora_rank が 1 以上のとき: 追加学習（LoRA の A と B）を「実行時の入力」として受け取る形で書き出す（tools/tpu/export_lora_inputs.py）。
+# 図に入る重みは元の PLaMo だけで、入力を全部 0 にすると元の PLaMo と同じ。追加学習そのものは、この workflow にもデータセットにも入らない。
+name: 訳モデルを TPU 向けの形にする
+on:
+  push:
+    branches: ['claude/project-thread-8bpmxw']
+    paths: ['tools/tpu_src_base.json']
+concurrency:
+  group: tpu-src-base
+  cancel-in-progress: false
+env:
+  MODEL: pfnet/plamo-3-translate-0.8b
+  MODEL_REV: 81cf269eda669a128657aae7337fe6518eda772a
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+      KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 場所を空ける
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h / | tail -1
+      - name: 道具を入れる
+        run: |
+          pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -q litert-torch==0.12.0 transformers safetensors gguf kaggle six
+      - name: 元のモデルを取り出す
+        run: |
+          mkdir -p /tmp/hf
+          for f in config.json model.safetensors; do curl -fsSL --retry 5 -o "/tmp/hf/$f" "https://huggingface.co/$MODEL/resolve/$MODEL_REV/$f"; done
+          echo "LORA=none" >> "$GITHUB_ENV"
+      - name: Gemma 3 の形に書き直して書き出す
+        run: |
+          read PL CL RC TL LR < <(python -c "import json;r=json.load(open('tools/tpu_src_base.json'));print(','.join(map(str,r['prefill_lengths'])),r['cache_length'],r['recipe'],r['tiny_layers'],int(r.get('lora_rank',0)))")
+          if [ "$LR" -gt 0 ]; then EXP="python tools/tpu/export_lora_inputs.py $LR"; else EXP="python -m litert_torch.generative.export_hf"; fi
+          python tools/tpu/plamo_to_gemma3.py /tmp/hf "$LORA" /tmp/g3 | tail -1
+          python tools/tpu/plamo_to_gemma3.py /tmp/hf "$LORA" /tmp/g3tiny "$TL" | tail -1
+          # with LoRA inputs, a second form of each (name + b): the products as batch matmuls
+          if [ "$LR" -gt 0 ]; then FORMS=":0 b:1"; else FORMS=":0"; fi
+          for v in g3:w8 g3tiny:tiny2; do
+            for f in $FORMS; do
+              O=/tmp/x_${v##*:}${f%%:*}
+              LORA_BMM=${f##*:} $EXP /tmp/${v%%:*} --output_dir=$O --target=npu --bundle_litert_lm=False \
+                --prefill_lengths="[$PL]" --cache_length=$CL --quantization_recipe=$RC > $O.log 2>&1 || { tail -30 $O.log; exit 1; }
+            done
+            rm -rf /tmp/${v%%:*}
+          done
+          ls -d /tmp/x_*/ | sed 's#/tmp/x_##; s#/##' | tr '\n' ' ' > /tmp/variants; cat /tmp/variants
+      - name: できたファイルの大きさ
+        run: |
+          grep -h "LORA INPUTS" /tmp/x_*.log | sort | uniq -c || true
+          python - <<'PY'
+          import collections, glob, os
+          try:
+              from ai_edge_litert import schema_py_generated as S
+          except ImportError:   # sizes only
+              S = None
+          names = {v: k for k, v in S.BuiltinOperator.__dict__.items() if not k.startswith('_')} if S else {}
+          for v in open('/tmp/variants').read().split():
+              p = glob.glob(f'/tmp/x_{v}/*/model_quantized.tflite')[0]
+              d = os.path.dirname(p)
+              print(v, sorted((os.path.basename(f), os.path.getsize(f)) for f in glob.glob(d + '/*.tflite')))
+              if not S: continue
+              # what the products became: fully connected layers whose weights are not constants, and batch matmuls
+              m = S.ModelT.InitFromPackedBuf(open(p, 'rb').read(), 0)
+              for g in m.subgraphs[:2]:
+                  made = {int(t) for o in g.operators for t in o.outputs} | {int(t) for t in g.inputs}
+                  h = collections.Counter()
+                  for o in g.operators:
+                      n = names.get(max(m.operatorCodes[o.opcodeIndex].builtinCode, m.operatorCodes[o.opcodeIndex].deprecatedBuiltinCode), '?')
+                      if n == 'FULLY_CONNECTED': n += ' weights at run time' if int(o.inputs[1]) in made else ' constant weights'
+                      if n.startswith('FULLY') or n == 'BATCH_MATMUL': h[n] += 1
+                  print('  ', g.name.decode(), len(g.operators), 'operators,', len(g.inputs), 'inputs,', dict(h))
+          PY
+      - name: 非公開のデータセットに置く
+        run: |
+          D=$(python -c "import json;print(json.load(open('tools/tpu_src_base.json'))['dataset'])")
+          for v in $(cat /tmp/variants); do
+            mkdir -p /tmp/ds/$v
+            S=$(dirname $(ls /tmp/x_$v/*/model_quantized.tflite))
+            (cd $S && sha256sum model_quantized.tflite embedder_quantized.tflite auxiliary.tflite > /tmp/ds/$v/SHA256SUMS)
+            split -b 400M -d $S/model_quantized.tflite /tmp/ds/$v/model_quantized.tflite.part
+            cp $S/embedder_quantized.tflite $S/auxiliary.tflite /tmp/ds/$v/
+            cut -c1-12,65- /tmp/ds/$v/SHA256SUMS
+          done
+          printf '{"title": "%s", "id": "%s/%s", "licenses": [{"name": "other"}]}\n' "$D" "$KAGGLE_USERNAME" "$D" > /tmp/ds/dataset-metadata.json
+          if kaggle datasets status "$KAGGLE_USERNAME/$D" > /dev/null 2>&1; then
+            kaggle datasets version -p /tmp/ds -m "tpu-src $(date -u +%FT%H%MZ)" --dir-mode zip -q
+          else
+            kaggle datasets create -p /tmp/ds --dir-mode zip -q
+          fi
+          echo "置いた: $KAGGLE_USERNAME/$D（非公開）"

@@ -1872,7 +1872,8 @@ def prepare_reboot_v1_data(
     for d, rows in human_by_dir.items():
         _hg_rng.shuffle(rows)
         rows.sort(key=lambda r: r['domain'] not in _hg_first)  # 材料に無かった言葉を補う文は、枠があふれても必ず使う
-        del rows[int(float(HG.get('max_share', 0.6)) * max(0, TARGET_PER_DIR.get(d, 0) - len(domain_by_dir[d]))):]
+        _hg_cap = int(float(HG.get('max_share', 0.6)) * max(0, TARGET_PER_DIR.get(d, 0) - len(domain_by_dir[d])))
+        del rows[max(_hg_cap, sum(r['domain'] in _hg_first for r in rows)):]  # 枠が first の行より小さい方向（ne->ja）でも first は切らない
     if human_by_dir:
         print(f"🤝 一般文に人の訳を使用: { {d: len(v) for d, v in human_by_dir.items()} }")
 

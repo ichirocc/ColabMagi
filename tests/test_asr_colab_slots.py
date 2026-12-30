@@ -94,3 +94,30 @@ def test_result_goes_to_its_own_place(tmp_path, monkeypatch):
     (store / 'state_s3t/GATED').write_text('{"adopt": true}')
     assert ca.save_try(str(store)) and sent[-1][1] == 'taken'
     assert ca.write_lock(True) is True and ca.read_lock() == (None, '')    # 札には触れない
+
+
+def test_back_repeats_until_the_machine_is_returned(tmp_path, monkeypatch):
+    import pytest
+    from asr import colab_slots as cs
+    ses, n = tmp_path / 'sessions.json', []
+    monkeypatch.setattr(cs.time, 'sleep', lambda s: None)
+
+    def stop(ok_at, left):
+        def run(*a, **k):
+            n.append(1)
+            if len(n) == ok_at:
+                ses.write_text('{}')
+            return cs.subprocess.CompletedProcess(a, 0, stdout=f'残っている Colab: {left}\n')
+        n.clear()
+        ses.write_text('{"magi-x1": {}}')
+        monkeypatch.setattr(cs.subprocess, 'run', run)
+    stop(3, 2)
+    cs.back('x1', 'tr', str(ses))
+    assert len(n) == 3
+    stop(0, 0)   # 機械がもう無い
+    cs.back('x1', 'tr', str(ses))
+    assert len(n) == 1
+    stop(0, 1)
+    with pytest.raises(SystemExit):
+        cs.back('x1', 'tr', str(ses))
+    assert len(n) == 8

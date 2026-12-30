@@ -3,9 +3,8 @@
  "branch": "claude/project-thread-qxoyx9",
  "program": "colab_asr.py",
  "machines": [
-  "--gpu T4 --high-mem",
-  "--gpu L4",
-  "--gpu T4"
+  "--gpu T4",
+  "--gpu T4 --high-mem"
  ],
  "wait_min": 120,
  "max_hours": 1.75,

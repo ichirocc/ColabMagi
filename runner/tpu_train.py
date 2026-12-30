@@ -137,6 +137,7 @@ def read_plan(root: str = ROOT) -> dict:
 def supervise() -> int:
     """run を順番に子で動かす。直したコードや足した計画は、動いている間でも GitHub から取り直して続ける。
     TPU が使えない・run が失敗したときは、直す時間として fix_min 分だけ枠を手放さずに待つ（並び直すと 1 日以上かかるため）。"""
+    import lab_share
     import tpu_boot
     t0, fake = float(os.environ.setdefault('TPU_T0', str(time.time()))), bool(os.environ.get('TPU_FAKE'))
     limit = float(os.environ.get('TPU_LIMIT_H', '7.6')) * 3600
@@ -156,6 +157,10 @@ def supervise() -> int:
     while time.time() - t0 < limit - 600:
         plan = read_plan(root)
         todo = [r for r in plan.get('runs', []) if r['id'] not in state['done'] and state['failed'].get(r['id']) != plan.get('n')] if env else []
+        if todo and lab_share.share() and lab_share.needs(todo[0]):  # 前の run の、ほかの台の分がそろってから選ぶ
+            lack = lab_share.wait_for(OUT, lab_share.needs(todo[0]), lab_share.tag(plan), 60 * float(plan.get('share_wait_min', 120)))
+            if lack:
+                log(f'⚠️ ほかの台の結果が届かないまま進みます（選ぶ条件が 1 台のときと違うかもしれない）: {lack}')
         if todo:
             rid, began = todo[0]['id'], time.time()
             log(f'===== run {rid} を始めます')
@@ -173,6 +178,11 @@ def supervise() -> int:
             log(f'===== run {rid} 終了コード {rc}')
             if rc == 0:
                 state['done'].append(rid)
+                if lab_share.share():
+                    try:
+                        lab_share.publish(OUT, state['done'], lab_share.tag(plan))
+                    except Exception as e:  # noqa: BLE001  渡せなくても学習は続ける（次の run のあとに全部まとめて渡し直す）
+                        log(f'⚠️ ほかの台へ結果を渡せませんでした: {type(e).__name__}: {str(e)[:300]}')
                 bundle(state['done'])
             elif time.time() - began < 1800 and state.setdefault('again', {}).get(rid) != plan.get('n'):
                 state['again'][rid] = plan.get('n')  # 早い失敗は、通信や TPU の後片付けの遅れかもしれないので 1 回だけやり直す
@@ -208,6 +218,15 @@ def bundle(runs: list, top: int = 8) -> None:
         for _, rid, v in ranking(runs)[:top]:
             t.add(os.path.join(OUT, rid, v['name']), f"{rid}/{v['name']}")
     os.replace(path + '.part', path)
+
+
+def partial(rid: str) -> None:
+    """動いている途中の run も入れて、受け取り用のファイルを作り直す（終わった条件だけが入る）。"""
+    path, done = os.path.join(OUT, 'state.json'), []
+    if os.path.exists(path):
+        with open(path, encoding='utf-8') as f:
+            done = json.load(f)['done']
+    bundle([r for r in done if r != rid] + [rid])
 
 
 # ---------------------------------------------------------------- 子: 材料の用意
@@ -257,6 +276,50 @@ def renew() -> None:
         shutil.rmtree(p) if os.path.isdir(p) else os.path.exists(p) and os.remove(p)
 
 
+def expect_store(work: str) -> None:
+    """保管場所の版が、名前を除いた材料を入れたあとのものかを確かめる（2026-12-28）。違えば学習せずに止まる。
+    一覧 = tools/tpu_store_expect.json（ファイル名 → sha256）。無ければ何もしない。"""
+    p = os.path.join(ROOT, 'tools', 'tpu_store_expect.json')
+    if not os.path.exists(p):
+        return
+    with open(p, encoding='utf-8') as f:
+        want = json.load(f)
+    bad = [n for n, h in want.items() if sha256(os.path.join(work, n)) != h]
+    if bad:
+        raise SystemExit(f'保管場所の版が古い（名前を除く前の材料）: {len(bad)} ファイルが合いません。学習しません: {bad[:5]}')
+    log(f'保管場所の版を確かめました: {len(want)} ファイル一致')
+
+
+DROP_FIELDS = ('source', 'target', 'chosen', 'rejected', 'src', 'tgt', 'prompt', 'read')
+
+
+def drop_rows(work: str, listing: str) -> None:
+    """持ち主が学習から外すと決めた行を、材料のファイルから除く（2026-12-27）。listing = 外す文の SHA-256（norm した文）。
+    判定の問題（eval_benchmark_*）と訳の控え（*_cache.json）は変えない。"""
+    import gzip
+    with open(listing, encoding='utf-8') as f:
+        bad = {x.strip() for x in f if x.strip()}
+    gone = 0
+    for p in sorted(glob.glob(os.path.join(work, '**', '*.jsonl'), recursive=True) + glob.glob(os.path.join(work, '**', '*.jsonl.gz'), recursive=True)):
+        if os.path.basename(p).startswith('eval_benchmark'):
+            continue
+        op = gzip.open if p.endswith('.gz') else open
+        with op(p, 'rt', encoding='utf-8') as f:
+            lines = [x for x in f if x.strip()]
+        keep = []
+        for x in lines:
+            r = json.loads(x)
+            if isinstance(r, dict) and any(isinstance(r.get(k), str) and hashlib.sha256(norm(r[k]).encode('utf-8')).hexdigest() in bad for k in DROP_FIELDS):
+                continue
+            keep.append(x if x.endswith('\n') else x + '\n')
+        if len(keep) != len(lines):
+            gone += len(lines) - len(keep)
+            with op(p, 'wt', encoding='utf-8') as f:
+                f.writelines(keep)
+    log(f'外すと決めた行を除きました: {gone} 行')
+    assert gone > 0, '外す行が見つかりません（一覧か材料の版がちがう）'
+
+
 def prepare() -> None:
     """保管場所の材料とモデルをそろえ、学習データを作る（1 回だけ。2 つ目の run からは使い回す）。計画の pull の数を変えると、保管場所から取り直して作り直す。"""
     mark, turn = os.path.join(TMP, 'prepared'), str(read_plan().get('pull', 0))
@@ -274,6 +337,9 @@ def prepare() -> None:
             for m in t:
                 if m.isfile() and not re.search(r'\.gguf$|^build/|backup|_cache', m.name):
                     t.extract(m, WORK + '.new', filter='data')
+        expect_store(WORK + '.new')
+        if read_plan().get('drop_rows'):
+            drop_rows(WORK + '.new', os.path.join(ROOT, 'tools', read_plan()['drop_rows']))
         os.replace(WORK + '.new', WORK)
     base = f'https://huggingface.co/{MODEL}/resolve/{REV}/'
     for fn in ('config.json', 'generation_config.json', 'modeling_plamo.py', 'special_tokens_map.json', 'tokenization_plamo.py', 'tokenizer.jsonl',
@@ -597,10 +663,10 @@ def merged(v: dict) -> dict:
 
 def ranking(runs: list, by: str = 'score') -> list:
     """終わった run の条件を点の高い順に。[(点, run の id, 条件の中身), ...]。by = plain なら、致命の数を引く前の点で並べる。"""
+    import lab_share
     cands = []
     for rid in runs:
-        p = os.path.join(OUT, rid, 'result.json')
-        if os.path.exists(p):
+        for p in lab_share.results(os.path.join(OUT, rid)):  # 何台かで分けて回したときは、ほかの台の点も（runner/lab_share.py）
             with open(p, encoding='utf-8') as f:
                 x = json.load(f)
             for v in x['run']['variants']:
@@ -676,6 +742,7 @@ class Session:
             self.dev = self.dev[::max(1, len(self.dev) // run['dev_max'])]
         self.clean = unlike(self.dev, self.answers())
         self.max_new = int(run.get('max_new', 256))
+        self.gen_bs = int(run.get('gen_bs', 64))  # 学習用の文を訳すとき 1 台で 1 度に訳す数。GPU 1 台で広げると速い（抽選の訳は束ごとの種で決まるので、64 のときと同じ訳にはならない）
         self.c = Chips()
         self.M = self.c.M
         self.all, self.made = [merged(v) for v in run['variants']], {}
@@ -914,7 +981,7 @@ class Session:
         c, ids = self.c, [self.enc.ids(p, True) for p in texts]
         ok = [i for i, x in enumerate(ids) if len(x) <= BUCKETS[-1]]
         out = [''] * len(ids)
-        gen = c.translate(self.base['bf16'], c.put([lora] * c.n), self.twos(), [[ids[i] for i in ok[d::c.n]] for d in range(c.n)], self.stops, self.max_new, draw=draw)
+        gen = c.translate(self.base['bf16'], c.put([lora] * c.n), self.twos(), [[ids[i] for i in ok[d::c.n]] for d in range(c.n)], self.stops, self.max_new, bs=self.gen_bs, draw=draw)
         for d in range(c.n):
             for i, g in zip(ok[d::c.n], gen[d]):
                 out[i] = text_of(self.tok, g)
@@ -1247,6 +1314,8 @@ class Session:
         for i in range(0, len(self.all), self.c.n):  # 条件が台の数より多いときは、順に分けて動かす
             self.use(self.all[i:i + self.c.n])
             self.part(ref, res, f'_{i}' if i else '')
+            if i + self.c.n < len(self.all):  # 条件を順に動かすとき: 終わった条件の点と重みを、run が打ち切られても受け取れるようにする
+                partial(self.run['id'])
 
     def part(self, ref: dict, res: dict, tag: str) -> None:
         c = self.c
@@ -1457,6 +1526,15 @@ def main(argv: list) -> int:
     LANES, LENGTH = int(run.get('lanes', LANES)), int(run.get('length', LENGTH))
     prepare()
     run = resolve(run)
+    import lab_share
+    if lab_share.share():
+        run = {**run, 'variants': lab_share.mine(run['variants'])}
+        log(f"台 {os.environ['TPU_SHARE']}: この台の条件 {[v['name'] for v in run['variants']]}")
+        if not run['variants']:  # この台の分が無い run は、空の点を残して次へ（ほかの台が待てるように）
+            os.makedirs(os.path.join(OUT, run['id']), exist_ok=True)
+            with open(os.path.join(OUT, run['id'], 'result.json'), 'w', encoding='utf-8') as f:
+                json.dump({'run': run, 'result': {}}, f, ensure_ascii=False)
+            return 0
     fetch_wanted(run)
     s = Session(run)
     s.regrade() if run.get('regrade') else s.go()

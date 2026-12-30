@@ -1,0 +1,1 @@
+{"n": 1, "prefill_lengths": [128, 256], "cache_length": 1024, "recipe": "dynamic_wi8_afp32", "tiny_layers": "0,7", "dataset": "magi-tpu-src"}

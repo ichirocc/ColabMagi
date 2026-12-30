@@ -3,9 +3,9 @@
 name: Colab を動かす
 on:
   push:
-    branches: ['claude/project-thread-uqmpqm']   # ほかの枝が main を取り込んだときに、勝手に始まらないように
+    branches: ['claude/project-thread-tompli']   # ほかの枝が main を取り込んだときに、勝手に始まらないように
     paths: ['tools/colab_remote.json']
-concurrency: magi-colab-remote
+concurrency: magi-colab-remote-tr
 permissions:
   contents: read
 env:

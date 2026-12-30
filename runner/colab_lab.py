@@ -22,6 +22,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import colab_lock  # noqa: E402
+import lab_share  # noqa: E402
 import store  # noqa: E402
 
 ROOT = os.environ.get('LAB_ROOT', '/content/magi')
@@ -46,7 +47,10 @@ def gather(dst: str) -> list:
 
 
 def save() -> bool:
-    """いまの成果を保管場所に足す。失敗しても学習は止めない（次の run のあとで、もう一度まとめて置く）。"""
+    """いまの成果を保管場所に足す。失敗しても学習は止めない（次の run のあとで、もう一度まとめて置く）。
+    何台かで分けて回すとき（TPU_SHARE）は台 0 だけが置く（ほかの台の点と重みも受け取っているので、全体の上位を置ける）。"""
+    if (lab_share.share() or (0, 1))[0] != 0:
+        return True
     work, lock = f'{ROOT}/lab_save', [sys.executable, f'{HERE}/colab_lock.py']
     try:
         if subprocess.run([*lock, 'wait-free', '20']).returncode or subprocess.run([*lock, 'take', HOLDER]).returncode:
@@ -93,6 +97,14 @@ def main(argv: list | None = None) -> int:
         if over:
             break
         time.sleep(10)
+    if lab_share.share() and lab_share.share()[0] == 0:  # 最後の run の、ほかの台の分も入れて置き直す
+        import tpu_train as T
+        plan = T.read_plan()
+        runs = sorted(os.path.basename(os.path.dirname(x)) for x in glob.glob(f'{OUT}/*/result.json'))
+        lack = lab_share.wait_for(OUT, runs, lab_share.tag(plan), 60 * min(30.0, float(plan.get('share_wait_min', 120))))
+        if lack:
+            print(f'⚠️ ほかの台の結果が届かないまま置きます: {lack}', flush=True)
+        save()
     print(f'🕒 終わり（{(time.time() - t0) / 60:.0f} 分）終了コード {p.returncode}', flush=True)
     return p.returncode
 

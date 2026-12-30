@@ -17,11 +17,11 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.path.join(HERE, '..', 'runner')]
 DIR = os.environ.get('COLAB_REMOTE_DIR', '/tmp/colab_remote')   # 接続の情報。次の job へは暗号化して渡す
-NAME, WATCH_S, PAUSE_S = 'magi', 19000, 90
+NAME, WATCH_S, PAUSE_S = os.environ.get('COLAB_SESSION', 'magi-tr'), 19000, 90  # 2 台目は COLAB_SESSION=magi-tr-2 など、台ごとに別の名前
 
 
 def conf() -> dict:
-    with open(os.path.join(HERE, 'colab_remote.json'), encoding='utf-8') as f:
+    with open(os.path.join(HERE, os.environ.get('COLAB_REMOTE_CONF', 'colab_remote.json')), encoding='utf-8') as f:  # 2 台目は colab_remote_2.json
         return json.load(f)
 
 
@@ -69,6 +69,8 @@ def cell(start: bool, hours: float = 8.0, waited: float = 0.0) -> int:
     if start:
         a += ['--env', f"KAGGLE_API_TOKEN={e['KAGGLE_API_TOKEN']}", '--env', f"KAGGLE_USERNAME={e['KAGGLE_USERNAME']}", '--env', f"MAGI_STAGES={conf().get('stages', 'cpo,loop,gate')}",
               '--env', f'MAGI_HOURS={hours:.2f}']
+        if share := e.get('COLAB_SHARE') or conf().get('share'):  # 計画を何台かで分ける（runner/lab_share.py）。例 0/2・1/2
+            a += ['--env', f'TPU_SHARE={share}']
     rc, text = cli(*a, keep='exec.log')
     last = ([ln for ln in text.splitlines() if ln.startswith('WATCH ')] or [''])[-1]
     return output('finished' if last == 'WATCH finished' else 'running' if last else 'lost')

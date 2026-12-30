@@ -25,7 +25,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'
 
 DIRS = ['ja->ne', 'ne->ja', 'ja->vi', 'vi->ja']
 SETS = {'flores': 300, 'care_ref': 10 ** 6, 'field_reg': 10 ** 6, 'weak': 10 ** 6, 'glossary': 10 ** 6, 'fresh': 10 ** 6, 'blind': 600,
-        'dev': 0, 'care_new': 0, 'field': 0, 'draw': 0, 'words': 0, 'ask': 0}  # dev = 判定に入れていない開発用の問題（追加学習の強さ選びと同じもの。lora_strength.dev_items）/ care_new = そのうち新しく書いた介護の文だけ /
+        'dev': 0, 'care_new': 0, 'field': 0, 'draw': 0, 'words': 0, 'ask': 0, 'newq': 0}  # newq = 主な判定の新しい問題（new_gate_questions.py で採点する）/ dev = 判定に入れていない開発用の問題（追加学習の強さ選びと同じもの。lora_strength.dev_items）/ care_new = そのうち新しく書いた介護の文だけ /
                                               # field = 現場の誤りの型（学習に使わない対。lora_strength.field_held）/ draw = 学習用の文（draw_sources.jsonl。自分の訳を何通りも作って、強化学習の対にする）
                                               # words = 学習の材料に無かった介護の言葉（dev_words_claude.jsonl。学習に使わない）/ ask = 弱点を探すために訳させる文（保管場所の ask_words.jsonl）。どちらも鍵の語が訳に出たかを数える
 CHRF_SETS = ('flores', 'care_ref', 'fresh', 'dev', 'care_new', 'field')  # 正解訳との近さで測るセット（fresh = アプリの会話集などから抜いた、まっさらな問題）
@@ -82,6 +82,9 @@ def load_items(work: str, sizes: dict) -> list:
                 rows = [json.loads(l) for l in f if l.strip()]
             # gloss = アプリの用語のヒントを付けて訳させるとき（方向ごとの [[元の語, 訳], …]）
             add(name, [{'sl': d[:2], 'tl': d[-2:], 'src': r[d[:2]], 'ref': r[d[-2:]], 'key': r['key'][d[-2:]], 'glossary': (r.get('gloss') or {}).get(d)} for d in DIRS for r in rows])
+    if sizes.get('newq'):  # 番号は問題のものをそのまま使う
+        out += [{'id': r['id'], 'set': 'newq', 'sl': r['sl'], 'tl': r['tl'], 'src': r['src'], 'in': ps(r['sl'], r['src']), 'glossary': [], 'row': r}
+                for r in P._new_main_rows(work)[:sizes['newq']]]
     if sizes.get('blind'):
         with open(os.path.join(work, 'eval_benchmark_2000.json'), encoding='utf-8') as f:
             rows = json.load(f)['items']
@@ -304,7 +307,7 @@ def gen(argv: list) -> int:
     t0, n = time.time(), next((int(a[2:]) for a in argv if a.startswith('n=')), 0)
     eng = Llama(model, None if lora == 'none' else lora, **({'seqs': 2 * (1 + n), 'ctx_per_seq': 512, 'shared': True} if n else {}))  # 「ファイル@0.7」= 追加学習を 0.7 倍の強さで効かせる
     scale = '+'.join(x.partition('@')[2] or '1' for x in lora.split('+'))
-    preds = eng.translate(prompts, [256 if x['set'] in ('flores', 'care_ref', 'dev', 'care_new', 'field') else 128 for x in items], log=200, draw=n)
+    preds = eng.translate(prompts, [256 if x['set'] in ('flores', 'care_ref', 'dev', 'care_new', 'field') or len(x['in']) > 60 else 128 for x in items], log=200, draw=n)
     ps = P._app_preprocess_fn((P._load_rules_cfg(work).get('stat_eval') or {}).get('blind_promotion_gate') or {})
     again = [i for i, (x, y) in enumerate(zip(items, preds)) if x['row'].get('back') and y and not n]
     back = dict(zip(again, eng.translate([prompt(items[i]['tl'], items[i]['sl'], ps(items[i]['tl'], preds[i]), []) for i in again], [128] * len(again), log=200))) if again else {}

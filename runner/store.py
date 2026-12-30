@@ -38,7 +38,9 @@ PULL_PATTERNS = [
     'pivot_human_*.jsonl',           # 英語を軸に突き合わせた公開の人訳（ALT 日越・SMOL 日ネ, CC BY 4.0）。仕上げに少量混ぜる
     'human_phrases_*.jsonl',         # アプリの会話集（オーナーの定型文・教材の日ネ対訳）。仕上げに回ごとに続きを混ぜる
     'eval_benchmark_fresh_judge.jsonl',  # まっさらな問題（参考表示だけ。学習・採取から隔離）
+    'eval_benchmark_new_main.jsonl',  # 主な判定の新しい問題（学習・採取から隔離）
     'fresh_judge_cache.json',
+    'new_main_cache.json',
     'eval_benchmark_glossary_*.jsonl',  # Drive v4: 用語集つき 50 問（Quad-Gate・学習から隔離）
     'glossary50_cache.json',         # Glossary-50 の訳（同じアダプターなら再利用）
     'eval_benchmark_field_regression*.jsonl',  # Drive v4: 現場回帰 FieldReg-48（Penta-Gate・学習から隔離）
@@ -106,6 +108,7 @@ PUSH_PATTERNS = [
     'weak_area_cache.json',
     'stat_eval_fresh_*.json',       # まっさらな問題の集計（文と訳は入れない）
     'fresh_judge_cache.json',
+    'new_main_cache.json',
     'stat_eval_rescore*',
     'logs/*',                        # Kaggle の実行ログ全体（Actions には末尾しか出ないため）
 ]
@@ -121,7 +124,7 @@ PROMOTION_PATTERNS = [
 # 学習データ（build/）を作り直さなくてよい追加ファイル。Phase 3 が実行時に直接読む（Claude 作成の強化学習ペア）。
 # SOURCE_PATTERNS に無い名前は取り込み時に黙って捨てられるので、届けるファイルは必ずどちらかに載せる
 SIDE_PATTERNS = ['distill_cpo_claude.jsonl', 'distill_cpo_mined.jsonl', 'eval_benchmark_field_regression_weak.jsonl', 'pivot_human_*.jsonl',
-                 'human_phrases_*.jsonl', 'eval_benchmark_fresh_judge.jsonl', 'care_ref_anchor_*.json',  # 弱点評価と累積の比較相手は判定の参考だけ（prepare のやり直し不要）
+                 'human_phrases_*.jsonl', 'eval_benchmark_fresh_judge.jsonl', 'eval_benchmark_new_main.jsonl', 'care_ref_anchor_*.json',  # 弱点評価と累積の比較相手は判定の参考だけ（prepare のやり直し不要）
                  'draw_sources.jsonl',  # 自分の訳を何通りも作らせる学習用の文（tools/phone_gap_cpu.py の draw）
                  'ask_words.jsonl',  # 弱点を探すために訳させる文（同じく ask）
                  'app_path_rows.jsonl', 'own_kept_rows.jsonl',  # runner/tpu_train.py の helped の材料と、学習のあとも訳を変えたくない自作の文
@@ -318,7 +321,8 @@ def _build_pack(work: str, prev_pack: str | None, out_pack: str, allow_promote: 
     added = []
     with tarfile.open(out_pack, 'w') as out:
         names = sorted(set(prev_names) | {r for r in work_files if _match(r, KEEP_PATTERNS)})
-        _drop_pend = (not pending) and os.path.isfile(os.path.join(_side(work), 'drop_pending'))
+        # pending のときは、下で今回の候補を置くので前の候補は写さない（[2026-12-25] 同じ名前が 2 つ入り、読み方によっては前の候補が出てきた）
+        _drop_pend = pending or os.path.isfile(os.path.join(_side(work), 'drop_pending'))
         for rel in names:
             if any(rel.startswith(p) for p in drop_prefixes):
                 continue

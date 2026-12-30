@@ -4,6 +4,7 @@ import math
 import os
 import re
 import sys
+import tarfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'pipeline'))
@@ -168,17 +169,25 @@ def test_store_roundtrip_keeps_mtimes_and_guards_production(tmp_path, monkeypatc
     assert m['pending_promotion/personal_lora.gguf'] == b'v2'
     assert m['adapter_reboot_v1/adapter_model.safetensors'] == b'v2'
 
+    # 次の候補も合格したら、前の候補と入れ替わる（同じ名前を 2 つ入れない）
+    store.pull(str(tmp_path / 'w1' / 'work'))
+    (tmp_path / 'w1' / 'work' / 'personal_lora.gguf').write_bytes(b'v2b')
+    store.push(str(tmp_path / 'w1' / 'work'), 'gate again', allow_promote=False, pending=True)
+    with tarfile.open(remote / store.PACK) as t:
+        names = t.getnames()
+    assert len(names) == len(set(names)) and _members(remote / store.PACK)['pending_promotion/personal_lora.gguf'] == b'v2b'
+
     # 承認されたファイルと違えば、反映しない
     with pytest.raises(RuntimeError, match='承認されていない候補'):
         store.promote(str(tmp_path / 'w3' / 'work'), 'promote', approved='0' * 64)
     assert _members(remote / store.PACK)['personal_lora.gguf'] == b'v1'
 
     # 承認 → 本番に反映、pending は消える
-    store.promote(str(tmp_path / 'w2' / 'work'), 'promote', approved=hashlib.sha256(b'v2').hexdigest())
+    store.promote(str(tmp_path / 'w2' / 'work'), 'promote', approved=hashlib.sha256(b'v2b').hexdigest())
     m = _members(remote / store.PACK)
-    assert m['personal_lora.gguf'] == b'v2'
+    assert m['personal_lora.gguf'] == b'v2b'
     assert not any(k.startswith('pending_promotion/') for k in m)
-    assert versions == ['create', 'gate', 'promote']
+    assert versions == ['create', 'gate', 'gate again', 'promote']
 
 
 def test_kaggle_entry_and_collect(tmp_path, monkeypatch):

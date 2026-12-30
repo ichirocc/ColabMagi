@@ -48,7 +48,7 @@ def sh(cmd: list, timeout=30) -> str:
 def machine() -> dict:
     """機械の様子（GPU・ドライバー・置き場・入っている版）。失敗の理由を読むための手がかり。"""
     out = {'gpu': sh(['nvidia-smi', '--query-gpu=name,memory.total,memory.used,driver_version', '--format=csv,noheader']),
-           'py': sys.version.split()[0], 'cores': os.cpu_count()}
+           'py': sys.version.split()[0], 'cores': os.cpu_count(), 'tbe': bool(os.environ.get('TBE_RUNTIME_ADDR'))}   # tbe = 機械を返す頼みの送り先が分かるか
     head = sh(['nvidia-smi'])
     out['cuda'] = head.split('CUDA Version:')[1].split()[0] if 'CUDA Version:' in head else None
     try:

@@ -186,6 +186,19 @@ pl = kaggle_dry.main(tmp + '/dry2h.json', mode='places', job='d2h', tune={'mb': 
 rows = {x['at']: x for x in pl['places']['rows']}
 assert pl['ok'] and rows[tmp]['w'] is True and rows[tmp]['x'] is True and tmp + '/nai' not in rows and '/' in rows and len(pl['places']['write']) == 1, pl   # 書ける置き場を全部ならべ、まだ測っていない装置だけ書く速さを測る
 assert all(x['at'].count('/') <= 2 or x['at'] == tmp for x in pl['places']['rows']) and not os.path.exists(tmp + '/magi_w.bin') and not os.path.exists(tmp + '/.magi_exec')   # 深い所の名前（保管場所の名前）は出さない
+os.makedirs(tmp + '/side'); os.makedirs(tmp + '/out6')                                                # 出力の置き場と同じ装置の上の、別の置き場
+bs = kaggle_dry.main(tmp + '/dry2i.json', mode='beside', job='d2i', tune={'out': tmp + '/out6', 'cands': (tmp + '/nai', tmp + '/side')})['beside']
+assert bs['pick'] == tmp + '/side' and bs['marks'] == [tmp + '/side'] and os.path.exists(tmp + '/side/magi_mark.txt') and os.path.exists(tmp + '/out6/.magi_keep/magi_mark.txt'), bs
+assert bs['dirs'][tmp + '/nai'] == {'err': 'FileNotFoundError'} and bs['dirs'][tmp + '/side']['same_dev'] is True and not [k for k in bs['env'] if 'KEY' in k or 'TOKEN' in k], bs
+ib = kaggle_dry.main(tmp + '/dry2j.json', mode='install-beside', job='d2j', pattern=tmp + '/in/*/engine', work=tmp + '/out6/.magi_env', tune={'cands': (tmp + '/side',)})
+assert ib['ok'] and ib['beside'] == tmp + '/side' and os.path.isdir(tmp + '/side/.magi_env') and 'cleaned' not in ib and not os.path.exists(tmp + '/out6/.magi_env'), ib   # 別の置き場に置き、消さずに終わる
+assert ib['beside_had'] is False and ib['free_gb'] > 0, ib
+ib2 = kaggle_dry.main(tmp + '/dry2l.json', mode='install-beside', job='d2l', pattern=tmp + '/in/*/engine', work=tmp + '/out6/.magi_env', tune={'cands': (tmp + '/side',)})
+assert ib2['ok'] and ib2['beside_had'] is True, ib2                                                    # 前の回の物が残っていれば、そう書く（入れ直す）
+nb = kaggle_dry.main(tmp + '/dry2k.json', mode='install-beside', job='d2k', pattern=tmp + '/in/*/engine', work=tmp + '/out6/.magi_env', tune={'cands': (tmp + '/nai',)})
+assert nb['ok'] is False and nb['beside'] is None and 'install' not in nb                              # 別の置き場が無ければ、何も置かない
+r6, out6, j6 = run(kaggle_job.dry_body('someone', 'image', job='d9')['text'], tempfile.mkdtemp())
+assert r6.returncode == 0 and j6('dry.json')['job'] == 'd9' and j6('dry.json')['at_end'] >= j6('dry.json')['at_start'] >= 0, (r6.stderr[-300:], j6('dry.json'))   # 下見の本文は、終わりの時刻も書く
 ch = kaggle_dry.main(tmp + '/dry2g.json', mode='cache', job='d2g', pattern=tmp + '/in/*/engine', tune={'span': 2.0, 'ticks': (0.2, 1.0), 'n': 4, 'lo': 1})
 cs = ch['cache']['subjects']
 assert ch['ok'] and list(cs) == ['cdll'] and cs['cdll']['name'] == 'libbig.so' and 'err' in cs['cdll']['kid'] and 'res_end' in cs['cdll'] and ch['cache']['mem'], ch   # 偽の部品は読み込めない、と正しく残る
@@ -240,4 +253,4 @@ def flaky(repo, dst):
 assert kaggle_store.store_model('plamo8', tmp + '/models', fetch=flaky, nap=0)['ok'] and n[0] == 3                   # 2 回切れても 3 回目でしまう
 r, out, j = run(kaggle_job.model_body('someone', 'nai-model')['text'], tempfile.mkdtemp())
 assert r.returncode != 0 and j('store.json')['why'] == 'unknown'
-print('kaggle_job: 93 件 OK')
+print('kaggle_job: 100 件 OK')

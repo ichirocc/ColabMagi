@@ -8,6 +8,8 @@
                                     both-<モデル>（保管場所と通信を同時に。速さの上限が別々かどうか）/ sys（書く速さ、権限、設定）
                                     disk（置き場ごとの装置と、書き続けたときの速さ）
                                     places（書ける置き場を全部ならべる。出力として保存されない速い置き場があるかを見る）
+                                    beside（出力の置き場と同じ装置の上の別の置き場のようす。印を置いて、出力に入るかを見る）
+                                    install-beside（その別の置き場へエンジンを置き、消さずに終わる。終わりが見えるまでの時間が延びないかを見る）
 結果は数字と設定だけ（会話の文も利用者名も入らない）。python3 bigtr/test_kaggle_job.py で机上検証。"""
 import glob, json, os, shutil, subprocess, sys, threading, time, urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -431,6 +433,48 @@ def disks(mb=12288, step=512, limit_s=25, places=('/tmp', '/kaggle/working', '/d
     return R
 
 
+BESIDE = ('/kaggle/huggingface', '/kaggle/nbdev')        # 5 回目の実測: 出力の置き場と同じ装置（速い）の上にある、書ける別の置き場
+
+
+def beside(out='/kaggle/working', cands=BESIDE):
+    """出力の置き場と同じ装置の上にある、書ける別の置き場（出力としては保存されない見込みの所）。無ければ None。"""
+    try:
+        dev = os.stat(out).st_dev
+        for c in cands:
+            if os.path.isdir(c) and os.access(c, os.W_OK) and os.stat(c).st_dev == dev:
+                return c
+    except OSError:
+        pass
+    return None
+
+
+def beside_look(out='/kaggle/working', cands=BESIDE, hidden='.magi_keep'):
+    """別の置き場に元から何があるか（名前だけ）、その置き場を指す設定、を見て、印のファイルを置く（消さない）。
+    出力の置き場には隠しフォルダの印も置く。あとで出力の一覧を見れば、どれが出力として保存されるかが分かる。"""
+    import re
+    R = {'env': {k: v[:80] for k, v in os.environ.items() if v.startswith('/kaggle') and not re.search('KEY|TOKEN|SECRET|PASS', k.upper())},
+         'dirs': {}, 'marks': [], 'pick': beside(out, cands)}
+    for c in tuple(cands) + (out,):
+        try:
+            names = sorted(os.listdir(c))
+            R['dirs'][c] = {'n': len(names), 'names': [x[:40] for x in names[:12]], 'same_dev': os.stat(c).st_dev == os.stat(out).st_dev}
+        except OSError as e:
+            R['dirs'][c] = {'err': type(e).__name__}
+    for c in cands:
+        try:
+            open(os.path.join(c, 'magi_mark.txt'), 'w').write('x')
+            R['marks'].append(c)
+        except OSError:
+            pass
+    try:
+        os.makedirs(os.path.join(out, hidden), exist_ok=True)
+        open(os.path.join(out, hidden, 'magi_mark.txt'), 'w').write('x')
+        R['hidden'] = hidden
+    except OSError:
+        pass
+    return R
+
+
 def all_places(mb=6144, step=512, limit_s=12, settle_s=15, most=4, need_gb=12.0,
                extra=('/kaggle/temp', '/kaggle/tmp', '/tmp', '/var/tmp', '/root', '/opt', '/usr/local', '/mnt', '/home', '/run'),
                known=('/', '/tmp', '/kaggle/working', '/dev/shm')):
@@ -693,6 +737,11 @@ def main(out, t0=None, mode='install', job=None, pattern='/kaggle/input/*/engine
         R['ok'] = True
         save()
         return R
+    if mode == 'beside':
+        R['beside'] = beside_look(**tune)
+        R['ok'] = True
+        save()
+        return R
     if mode.startswith('net'):                                   # net-<モデルの id>
         R['net'] = net(mode[4:], opener=opener)
         R['ok'] = bool(R['net'].get('ok'))
@@ -744,10 +793,19 @@ def main(out, t0=None, mode='install', job=None, pattern='/kaggle/input/*/engine
         save()
         return R
     in_work = mode.endswith('-work')                             # 置き場を出力の置き場の下にする（/tmp より速く書けるかを見る）。終わったら必ず消す
-    base = mode[:-5] if in_work else mode
+    in_beside = mode.endswith('-beside')                         # 出力の置き場と同じ装置の上の、別の置き場に置く。消さずに終わる
+    base = mode[:-5] if in_work else mode[:-7] if in_beside else mode
     kw = {'install-link': {'big': 'link'}, 'install-lazy': {'big': 'link', 'warm_threads': 0}, 'install-need': {'lazy': LAZY}}.get(base, {})
     load = base[13:] if base.startswith('install-busy-') else None    # install-busy-<モデルの id>: 読み込みの間、通信で大きな物を取り続ける
     env = work if in_work else env
+    if in_beside:
+        top = beside(os.path.dirname(work), tune.get('cands', BESIDE))
+        R['beside'] = top
+        if not top:
+            save()
+            return R
+        env = os.path.join(top, '.magi_env')
+        R['beside_had'] = os.path.exists(env)                    # 前の回の物が残っているか（残るなら、回をまたいで持ち越される置き場）
     try:
         c0 = cpu()
         r = kaggle_env.install(env, pattern, run=run, online=False, **kw)    # 本番と同じ道（冷えた状態から）
@@ -756,6 +814,10 @@ def main(out, t0=None, mode='install', job=None, pattern='/kaggle/input/*/engine
         R['install_cpu'] = busy(c0, cpu())
         R['at_installed'] = round(time.time() - R['t0'], 1)
         R['mem_installed'] = meminfo()
+        try:
+            R['free_gb'] = round(shutil.disk_usage(os.path.dirname(env)).free / 1e9, 1)     # 置いたあとの、その装置の空き
+        except OSError:
+            pass
         save()
         if not r.get('ok'):
             return R

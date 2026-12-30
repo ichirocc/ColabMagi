@@ -1,1 +1,1 @@
-{"n": 4, "steps": ["dry-places", "cpu-batch", "delete-check"]}
+{"n": 5, "steps": ["dry-beside", "dry-install-beside", "cpu-batch", "dry-install-work", "dry-install-beside#2", "cpu-batch#2", "dry-install-work#2", "cpu-batch#3", "dry-install-need-work", "delete-check"]}

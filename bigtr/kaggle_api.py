@@ -164,6 +164,7 @@ def run(api, body, want=('replies.jsonl',), poll_s=5, max_s=1800, sleep=time.sle
     files, raw = api.outputs(slug)
     r['list_s'] = round(now() - t0, 1)
     r['names'] = sorted(n for n, _ in files)[:50]
+    r['names_n'] = len(files)
     if raw.get('error'):
         r['why'] = str(raw['error'])[:300]
         return r

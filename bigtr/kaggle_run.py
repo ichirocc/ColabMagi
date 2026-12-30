@@ -9,6 +9,7 @@ steps（どれも GPU を動かさない。訳すのは作り物の例文だけ�
   stream / stream-noout … 動いている途中に記録や出力が外から読めるか、終わりが見えるまで何秒か（出力のファイルあり / なし）
   engine … エンジンをしまう（CPU、10 分前後）    dry-<下見の種類> … しまったエンジンをつないだ下見（CPU）。種類は kaggle_dry.py の先頭
   fail-out … スクリプトが失敗で終わった回でも、書いた出力が外から読めるかを見る（CPU）
+  どの段も、名前のあとに #2 のような印を付けると、同じ段をもう一度動かせる（回による差を見る）
   cpu-batch … 本番の本文を GPU なしの機械で動かす（モデルは無いので訳せずに終わる）。エンジンをつなぐ時間、後片付け、
               出力に余計な物が残らないことを、GPU の時間を使わずに見る
   model-<id> … 利用者が選んだモデルをしまう（CPU。落とすのは本人の合図があった回だけ = steps に書いた回だけ）
@@ -214,9 +215,14 @@ def dry(api, user, ref, mode):
     files = texts(r)
     d = load(files, 'dry.json')
     r['dry'] = d
+    b = d.get('beside')
+    if isinstance(b, dict):                                  # 元からある置き場の中身の名前と設定の値は、公開の記録に出さない（数と、設定の名前だけ）
+        r['dry'] = dict(d, beside={'pick': b.get('pick'), 'marks': b.get('marks'), 'hidden': b.get('hidden'), 'env': sorted(b.get('env') or {}),
+                                   'dirs': {c: {k: v for k, v in x.items() if k != 'names'} for c, x in (b.get('dirs') or {}).items()}})
     r['invalid_sources'] = len((r.get('push') or {}).get('invalidKernelSources') or [])
     try:
         r['start_after_push_s'] = d['t0'] - r['t_pushed']                # つないだ物があるときの、動き出すまでの時間
+        r['end_to_done_s'] = round(r['done_s'] - (d['t0'] - r['t_pushed']) - d['at_end'], 1)   # スクリプトの終わりから「終わり」が見えるまで
     except Exception:
         pass
     r['ok'] = bool(r.get('ok') and d.get('ok') and d.get('job') == job)
@@ -370,7 +376,8 @@ def main(conf, out):
     api = kaggle_api.Api(user, key=token) if basic else kaggle_api.Api(user, token=token)
     ref = os.environ.get('GITHUB_SHA') or kaggle_job.REF
     public, private, bad = [], {}, 0
-    for step in c.get('steps', []):
+    for whole in c.get('steps', []):
+        step = whole.split('#')[0]                       # 'dry-install#2' のように # のあとへ印を付ければ、同じ段をくり返せる（回による差を見る）
         t0 = time.time()
         try:
             if step.startswith('echo-'):
@@ -409,8 +416,8 @@ def main(conf, out):
                 r, priv = {'ok': False, 'why': 'unknown step'}, {}
         except Exception as e:
             r, priv = {'ok': False, 'why': type(e).__name__}, {'err': repr(e)}
-        r['step'], r['wall_s'] = step, round(time.time() - t0, 1)
-        private[step] = dict(priv, public=r)
+        r['step'], r['wall_s'] = whole, round(time.time() - t0, 1)
+        private[whole] = dict(priv, public=r)
         bad += 0 if r.get('ok') else 1
         r = clean(dict(r), user)
         if 'why' in r:

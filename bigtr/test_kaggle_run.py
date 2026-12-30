@@ -83,7 +83,7 @@ kaggle_run.WATCH.update(cpu=1.5, gpu=1.5, poll=0.3)
 os.environ.update(KAGGLE_USERNAME='someone', KAGGLE_API_TOKEN='KGAT_secret'); os.environ.pop('GITHUB_SHA', None)
 K['someone/' + kaggle_job.ENGINE] = {'version': 1, 'state': 'complete', 'out': ROOT, 'body': {}}       # しまったエンジンは、もうある物とする
 conf = ROOT + '/conf.json'; out = ROOT + '/out.bin'
-json.dump({'n': 1, 'big_n': 300, 'steps': ['echo-new', 'big', 'quota', 'save-cpu', 'save-gpu', 'delete-check', 'nai']}, open(conf, 'w'))
+json.dump({'n': 1, 'big_n': 300, 'steps': ['echo-new', 'big', 'quota', 'quota#2', 'save-cpu', 'save-gpu', 'delete-check', 'nai']}, open(conf, 'w'))
 buf = io.StringIO(); real_out = sys.stdout; sys.stdout = buf
 try:
     rc = kaggle_run.main(conf, out)
@@ -93,7 +93,7 @@ pub = {r['step']: r for r in map(json.loads, buf.getvalue().strip().split('\n'))
 assert rc == 0 and pub['echo-new']['ok'] and pub['echo-new']['replies_ok'] and pub['echo-new']['job_ok'], pub['echo-new']
 assert [s for _, s in pub['echo-new']['seen']][-1] == 'complete' and 'job.json' in pub['echo-new']['names'] and 'start_after_push_s' in pub['echo-new']
 assert pub['big']['ok'] and pub['big']['text_kb'] > 30, pub['big']                                    # 300 文の用件も、同じ道で通る
-assert pub['quota']['ok'] and 'gpuQuota' in pub['quota']['keys']
+assert pub['quota']['ok'] and 'gpuQuota' in pub['quota']['keys'] and pub['quota#2']['ok'] and pub['quota#2']['step'] == 'quota#2'   # 印を付けた段は、同じ段のくり返し
 c = pub['save-cpu']
 assert c['ok'] and c['ran'] is False and c['output_changed'] is False and c['had_output'] is True and c['version'] == 3, c   # 置くだけ = 版は増えるが、動かない
 g = pub['save-gpu']
@@ -196,13 +196,18 @@ assert api.get('x-1')['currentVersionNumber'] == 1 and api.status('x-1')[0] == '
 def fake_run(api, body, want=(), poll_s=5, max_s=0):
     job = [ln for ln in body['text'].split('\n') if 'JOB = ' in ln][0].split('"')[-2]
     data = {'store.json': {'ok': True, 'gb': 9.87, 'files': 100443, 'seconds': 368, 'install_s': 321.2, 'job': job, 'tail': '/home/someone/x', 'big': [['nvidia', 4500]]},
-            'dry.json': {'ok': True, 'job': job, 't0': int(time.time()) + 7, 'install': {'ok': True, 'unpack_s': 30.1}}}
+            'dry.json': {'ok': True, 'job': job, 't0': int(time.time()) + 7, 'at_end': 0.5, 'install': {'ok': True, 'unpack_s': 30.1},
+                         'beside': {'pick': '/kaggle/huggingface', 'marks': ['/kaggle/huggingface'], 'hidden': '.magi_keep', 'env': {'HF_HOME': '/kaggle/huggingface/naisho'},
+                                    'dirs': {'/kaggle/nbdev': {'n': 2, 'names': ['naisho.py', 'b'], 'same_dev': True}, '/kaggle/x': {'err': 'OSError'}}}}}
     return {'ok': True, 'stage': 'done', 'seen': [[1.0, 'complete']], 'push_s': 1.0, 'push': {'_http': 200}, 't_pushed': int(time.time()), 'done_s': 9.0,
             'names': ['engine/ENGINE_OK', 'engine/engine0.tar', 'store.json'], 'files': {w: json.dumps(data[w]).encode() for w in want}}
 kaggle_run.kaggle_api.run = fake_run
 r, priv = kaggle_run.engine(api, 'someone', kaggle_job.REF)
 assert r['ok'] and r['store']['gb'] == 9.87 and 'tail' not in r['store'] and r['store']['big'] == [['nvidia', 4500]], r
 r, priv = kaggle_run.dry(api, 'someone', kaggle_job.REF, 'install')
-assert r['ok'] and r['dry']['install']['unpack_s'] == 30.1 and 5 <= r['start_after_push_s'] <= 9, r
+assert r['ok'] and r['dry']['install']['unpack_s'] == 30.1 and 5 <= r['start_after_push_s'] <= 9 and -1 <= r['end_to_done_s'] <= 4, r
+bs = r['dry']['beside']                                  # 元からある置き場の中身の名前と設定の値は、公開の記録に出ない。暗号の中には残る
+assert 'naisho' not in json.dumps(r) and bs['env'] == ['HF_HOME'] and bs['dirs'] == {'/kaggle/nbdev': {'n': 2, 'same_dev': True}, '/kaggle/x': {'err': 'OSError'}} and bs['pick'], r
+assert priv['dry']['beside']['env']['HF_HOME'].endswith('naisho') and priv['dry']['beside']['dirs']['/kaggle/nbdev']['names'][0] == 'naisho.py'
 srv.shutdown()
-print('kaggle_run: 52 件 OK')
+print('kaggle_run: 55 件 OK')

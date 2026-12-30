@@ -19,4 +19,6 @@ if not source():
 sys.path.insert(0, SRC + "/bigtr")
 import kaggle_dry
 r = kaggle_dry.main(OUT + "/dry.json", t0=T0, mode=MODE, job=JOB)
+r["at_end"] = round(time.time() - T0, 1)     # スクリプトの終わり（ここから「終わり」が見えるまでの時間を、外から測る）
+json.dump(r, open(OUT + "/dry.json", "w"))
 print(json.dumps({"ok": bool(r.get("ok")), "mode": MODE}))

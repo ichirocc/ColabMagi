@@ -158,6 +158,12 @@ assert g['image']['gpus'] == 0 and 'python' in g['image'] and 'py_store' not in 
 assert g['first']['left'] == 0 and g['second']['left'] == 0 and g['first']['times']['calls'] >= 1 and 'roots' in g['first']['caches'], g
 assert g['first']['log']['took'] == [['07:00:01', 'gpu_worker.py', 12.5], ['07:00:09', 'core.py', 7.25]] and g['first']['log']['first'] == '07:00:01', g['first']['log']
 assert K.get('someone/' + kaggle_run.PROBE) is None and pub['delete-probe']['ok'] and pub['delete-probe']['gone'] is True       # 受け取ったあとに消すと、置き場ごと無くなる
+# 利用者のアプリが置いたまとめ訳が動いている間は、GPU の確かめを置かない（GPU の仕事は 1 度に 1 つ）
+K['someone/' + kaggle_job.SLUG] = {'version': 1, 'state': 'running', 'out': ROOT, 'body': {}}
+before = len([c for c in SEEN['calls'] if c == 'SaveKernel'])
+r, _ = kaggle_run.gpu(Real('someone', key='k', new=BASE + '/v1/kernels.KernelsApiService/', old=BASE + '/api/v1/kernels/'), 'someone', kaggle_job.REF, 'qwen32')
+assert r == {'ok': False, 'why': 'busy'} and len([c for c in SEEN['calls'] if c == 'SaveKernel']) == before, r
+del K['someone/' + kaggle_job.SLUG]
 assert 'someone/' + kaggle_job.SLUG not in K                                    # 利用者がアプリから使う名前には、置きも消しもしない
 text = buf.getvalue()
 assert 'someone' not in text and 'KGAT' not in text and 'http://' not in text and '明日の朝' not in text and 'sig=' not in text and 'fake' not in text
@@ -232,4 +238,4 @@ assert r['ok'] and r['lines'] == 3 and r['shape']['taken'] == 3 and r['batch']['
 assert 'naisho' not in json.dumps(r, ensure_ascii=False) and 'ひみつ' not in json.dumps(r, ensure_ascii=False) and 'ひみつ' in priv['files']['replies.jsonl']
 kaggle_run.fetch_named = real_named
 srv.shutdown()
-print('kaggle_run: 59 件 OK')
+print('kaggle_run: 60 件 OK')

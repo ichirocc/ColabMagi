@@ -430,6 +430,9 @@ def gpu(api, user, ref, name, n=100, max_min=8, again=True, edges=None, min_left
     left0 = route.kaggle_left_s(q0)
     if left0 is None or left0 < max(min_left_s, route.kaggle_need_s(max_min)):
         return {'ok': False, 'why': 'quota', 'left_read': left0 is not None}, {'quota_before': q0}
+    mine = api.status(kaggle_job.SLUG)                   # 利用者のアプリが置いたまとめ訳が動いている間は始めない（GPU の仕事は 1 度に 1 つ）
+    if 'running' in mine[0] or 'queued' in mine[0]:
+        return {'ok': False, 'why': 'busy'}, {'status': mine[2]}
     job = 'x%d' % int(time.time())
     if kind == 'ab':                                     # 前後を比べる用件（指示に足す決まりと、前の文つき。作り物の文だけ）
         lines = kaggle_job.ab_lines(name)

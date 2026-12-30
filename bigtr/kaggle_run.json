@@ -1,1 +1,1 @@
-{"n": 9, "steps": ["model-plamo8", "cpubatch-plamo8"], "cpu_n": 24, "cpu_max_min": 40}
+{"n": 10, "steps": ["gpu-plamo8"], "gpu_ok": ["plamo8"], "gpu_max_min": 15, "gpu_again": false, "gpu_edges": true}

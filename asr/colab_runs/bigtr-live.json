@@ -1,11 +1,11 @@
 {
- "n": 1,
+ "n": 2,
  "branch": "claude/project-thread-uc34lk",
  "program": "colab_bigtr_live.py",
  "machines": [
   "--gpu L4"
  ],
- "wait_min": 10,
+ "wait_min": 15,
  "max_hours": 0.5,
  "env": {
   "BIGTR_MODEL": "qwen32"

@@ -68,4 +68,11 @@ if importlib.util.find_spec('vllm') is None:                    # 机上の機�
     e = mk(); e.download('m', lambda step, pct: None)
     assert pips and getattr(e, 'py', None) is None and e.path['m'] == '/m'
     ev.make_env, sp.run = real_env, real_run
+
+# 機械の種類ごとのノートブック（bigtr.ipynb = T4、bigtr_l4.ipynb = L4）は、頼む機械のほかは同じ中身
+sys.path.insert(0, TOP + '/bigtr')
+import sync_notebooks
+assert sync_notebooks.main(check=True) == 0, 'python3 bigtr/sync_notebooks.py で写し直す'
+kinds = {f: json.load(open(TOP + '/notebooks/' + f, encoding='utf-8'))['metadata']['colab']['gpuType'] for f in ('bigtr.ipynb', 'bigtr_l4.ipynb')}
+assert kinds == {'bigtr.ipynb': 'T4', 'bigtr_l4.ipynb': 'L4'}, kinds
 print('notebook: OK（▶ %.2f 秒）' % dt)

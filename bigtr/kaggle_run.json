@@ -1,1 +1,1 @@
-{"n": 8, "steps": ["gpu-qwen32"], "gpu_ok": ["qwen32"], "gpu_max_min": 15, "gpu_again": false, "gpu_edges": true, "refs": {"gpu-qwen32": "7f17cd37c2d3583f9250ab9e480725f9b64bf6cb"}}
+{"n": 9, "steps": ["model-plamo8", "cpubatch-plamo8"], "cpu_n": 24, "cpu_max_min": 40}

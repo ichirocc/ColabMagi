@@ -4,13 +4,13 @@
  "body": "本文と雛形は bigtr/kaggle_job.py の batch_body と bigtr/kaggle_scripts/batch.py.tmpl（見本は bigtr/kaggle_fixtures.json）。モデルで変わるのは ref、モデルの id、つなぐ保管物の名前だけ",
  "models": {
   "plamo8": {
-   "ref": "c5a4489f75719807546f57aef77304fed099d4f5",
+   "ref": "47234dfa856107e38a09ceb4dbf8ada7442e2fac",
    "stores": [
     "magi-bigtr-engine",
     "magi-bigtr-model-plamo8"
    ],
-   "checked": "2026-12-30 19:30 JST",
-   "note": "T4 2 枚。準備 約 23 秒（道具 1 秒、写し 10 秒、読み込み 13 秒）、作り物の 138 文で 50 秒。GPU の残りから引かれたのは 87 秒。言葉の手がかり（glossary）を受け取る。前の版 3b8d5071d4f684462fce2ac79306bbf9bf1a813b も、GPU で最後まで訳せている（手がかりは受け取らない。235 秒）"
+   "checked": "2026-12-31 02:24 JST",
+   "note": "T4 2 枚。準備 約 37 秒（道具 4 秒、写し 8 秒、読み込み 23 秒）、作り物の 55 文で 29 秒。GPU の残りから引かれたのは 76 秒。頼むたびに元の言語を書くので、短いネパール語をヒンディー語として読まない。前の版 c5a4489f75719807546f57aef77304fed099d4f5 と 3b8d5071d4f684462fce2ac79306bbf9bf1a813b も、GPU で最後まで訳せている（元の言語は書かない）"
   },
   "qwen32": {
    "ref": "7f17cd37c2d3583f9250ab9e480725f9b64bf6cb",

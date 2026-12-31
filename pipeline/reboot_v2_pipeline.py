@@ -6035,7 +6035,7 @@ def _ne_numbers_to_digits(text: str) -> str:
     except ImportError:  # パッケージとして読まれたとき（pipeline.reboot_v2_pipeline）
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         import ne_numbers
-    return ne_numbers.normalize(text)
+    return ne_numbers.for_ne_ja(text)
 
 
 def _app_preprocess_fn(gate: dict):

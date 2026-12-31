@@ -63,6 +63,7 @@ def work(tmp_path):
         (w / 'reboot_v2_rules.json').write_text(json.dumps(c, ensure_ascii=False), encoding='utf-8')
         P.prepare_reboot_v1_data(str(w), str(tmp_path / 'x'), str(out))
         return [json.loads(ln) for ln in open(out / c['pipeline']['train_phase1_jsonl'], encoding='utf-8')]
+    run.dir = w
     return run
 
 
@@ -75,6 +76,17 @@ def test_clean_prep_uses_human_rows_and_normal_writing(work):
     ne = [r for r in rows if (r['src_lang'], r['tgt_lang']) == ('ja', 'ne')]
     assert sum(r['domain'].startswith('human_') for r in ne) == 30 and all(' ।' not in r['target'] for r in ne)
     assert sum('बाडुली' in r['target'] for r in ne) == 10  # 材料に無い言葉を補う文は、枠があふれても全部入る
+
+
+def test_first_rows_are_all_used_when_care_rows_fill_the_direction(work, capsys):
+    care = [{'src_lang': 'ne', 'tgt_lang': 'ja', 'source': f'बिहान {i} जनाले खाना खानुभयो।', 'target': f'朝は{i}人が食事をしました。'} for i in range(100, 200)]
+    (work.dir / 'reboot_v2_care_core.jsonl').write_text(''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in care), encoding='utf-8')
+    own = [{'src_lang': 'ne', 'tgt_lang': 'ja', 'source': f'बाडुली लागेको {i} मिनेट भयो।', 'target': f'しゃっくりが{i}分続いています。'} for i in range(12, 52)]
+    with open(work.dir / 'human_phrases_care_words.jsonl', 'a', encoding='utf-8') as f:
+        f.writelines(json.dumps(r, ensure_ascii=False) + '\n' for r in own)
+    got = [r['target'] for r in work(True) if (r['src_lang'], r['tgt_lang']) == ('ne', 'ja')]
+    assert (sum('しゃっくり' in t for t in got), sum('食事' in t for t in got)) == (40, 60)
+    assert '読んだ 50 行のうち 50 行' in capsys.readouterr().out
 
 
 def test_switched_off_keeps_the_old_data(work):

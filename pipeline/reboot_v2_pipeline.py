@@ -1849,6 +1849,7 @@ def prepare_reboot_v1_data(
     # 3.8) [ColabMagi 2026-12-22] 一般文の枠を、まず人の訳で埋める（会話集・SMOL・ALT）。残りを OPUS で埋める
     human_by_dir = collections.defaultdict(list)
     HG = prep.get('human_general') or {}
+    _hg_read = 0
     for fn in (HG.get('files') or []) if HG.get('enabled') else []:
         p = os.path.join(work_dir, fn)
         if not os.path.isfile(p):
@@ -1860,9 +1861,12 @@ def prepare_reboot_v1_data(
                 if FAITH_ON:
                     s, t = _norm_digits(s), _norm_digits(t)
                 kf = (sl, tl, s)
+                is_first = fn in (HG.get('first') or [])  # first には 1 割の取り分け（holdout）を当てない。確認用の文と同じ行は、下の val の条件で外れる
+                _hg_read += is_first
                 if (not passes_quality_gate(sl, tl, s, t) or is_short_lexical(s, t) or _messy_target(tl, t) or kf in seen_train_keys
                         or (sl, tl, _norm_leak(s)) in leak_block_set or (tl, sl, _norm_leak(t)) in leak_block_set
-                        or kf in val_fwd or kf in val_rev or (tl, sl, t) in val_fwd or _is_holdout_key(sl, tl, s) or _is_holdout_key(tl, sl, t)):
+                        or kf in val_fwd or kf in val_rev or (tl, sl, t) in val_fwd
+                        or not is_first and (_is_holdout_key(sl, tl, s) or _is_holdout_key(tl, sl, t))):
                     continue
                 seen_train_keys.add(kf)
                 human_by_dir[f'{sl}->{tl}'].append(enrich_glossary({'src_lang': sl, 'tgt_lang': tl, 'source': s, 'target': t, 'glossary': [],
@@ -2020,10 +2024,13 @@ def prepare_reboot_v1_data(
         op_list = list(opus_by_dir[d])
         rng.shuffle(op_list)
         if len(dom_list) >= cap:
-            selected = dom_list[:cap]
+            first = [r for r in human_by_dir[d] if r['domain'] in _hg_first]
+            selected = dom_list[:cap] + first[max(0, cap - len(domain_by_dir[d])):]  # 介護の行だけで枠が埋まる方向（ne->ja）でも、first は枠の外に足して全部使う
         else:
             selected = dom_list + op_list[:(cap - len(dom_list))]
         phase1_rows.extend(selected)
+    if _hg_read:
+        print(f"🤝 必ず使う行（first）: 読んだ {_hg_read} 行のうち {sum(r['domain'] in _hg_first for r in phase1_rows)} 行を Phase 1 に使用")
     rng.shuffle(phase1_rows)
 
     p2_guar_by_dir = collections.defaultdict(list)

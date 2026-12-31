@@ -82,7 +82,15 @@ jobs:
           if [ "$(head -1 share/RUN | cut -d' ' -f1)" != read ] && [ -f out/share.json ]; then
             if [ "$MINE" = 1 ]; then
               U=$(python -c "import json;r=json.load(open('out/share.json'));print(round(max(v['start_h']+v['hours'] for v in r.values() if 'start_h' in v)+0.1,2))")
-              python runner/gpu_ledger.py release --owner asr --run "$GITHUB_RUN_ID" --used "$U" || true
+              # 打ち切りや異常終了では、止められた学習の時間が share.json に載らない。少なく数えないよう、上限まで使ったとみなす
+              S=$(kaggle kernels status "${KV:-$K}" 2>&1 || true); echo "$S"
+              if echo "$S" | grep -qiE 'has status .*complete'; then
+                python runner/gpu_ledger.py release --owner asr --run "$GITHUB_RUN_ID" --used "$U" || true
+              elif echo "$S" | grep -qiE 'has status .*(error|cancel)'; then
+                python runner/gpu_ledger.py release --owner asr --run "$GITHUB_RUN_ID" --used "$(python -c "print(round(max($U, $HOURS + 0.4), 2))")" || true
+              else
+                echo '終わりを確かめられないので、台帳は確定しません（予約の時間のまま数えます）'
+              fi
             else
               echo 'この出力は前の回の物です（印が合いません）。台帳は確定しません。予約は期限まで残ります。終わってから read で読み直してください'
             fi

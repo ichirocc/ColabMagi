@@ -94,6 +94,7 @@ def test_training_does_not_start_until_the_rows_are_back(made, tmp_path, monkeyp
     monkeypatch.setattr(T, 'read_plan', lambda root=None: plan)
     monkeypatch.setattr(T, 'download', lambda *a: None)
     cfg = {**CFG, 'pipeline': {**CFG['pipeline'], 'val_jsonl_name': 'val.jsonl'}}
+    cfg['data_prep'] = {**cfg['data_prep'], 'opus_sources': {}}   # 公開の対訳は受け取らない
     monkeypatch.setattr(T, 'write_rules', lambda big: cfg)
     _write(work / 'pivot_human_alt_ja_vi.jsonl', [])
     builds = []

@@ -2,10 +2,6 @@
  "ready": true,
  "name": "訳のモデルを、名前と会話の文を除いた材料で元のモデルから学習し直す",
  "branch": "claude/project-thread-mv7aen",
- "cmd": [
-  "python",
-  "-u",
-  "runner/tpu_train.py"
- ],
+ "cmd": ["bash", "-c", "export TPU_T0=$(date +%s); w=$((1798765200-TPU_T0)); echo \"wait $w s\"; if [ $w -gt 21600 ]; then echo \"too early, no training\"; exit 3; fi; if [ $w -gt 0 ]; then sleep $w; fi; exec python -u runner/tpu_train.py"],
  "note": "TPU の順番が来たときに動かす中身（持ち主の決定 2026-12-27 19:10・12-28 01:35）。ready を true にして push すると、そのとき動く。並び直しは要らない"
 }

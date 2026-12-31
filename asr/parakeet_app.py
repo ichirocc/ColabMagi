@@ -101,15 +101,15 @@ def unseal(src: str, dst: str):
         t.extractall(dst, filter='data')
 
 
-def pack(model: str, dst: str):
+def pack(model: str, dst: str, folder: str = 'Parakeet_ne', licence: str = 'LICENSE.txt'):
     """アプリが取りに行く 1 つの zip にまとめる。時刻を入れず圧縮もしないので、中身が同じなら、いつ作っても同じ SHA-256 になる
     （アプリには先に SHA-256 を書いておき、あとで公開するファイルと合うかを確かめられる）。"""
     import zipfile
     files = {f: os.path.join(model, f) for f in APP_FILES}
-    files['LICENSE.txt'] = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'app_parakeet', 'LICENSE.txt')
+    files['LICENSE.txt'] = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'app_parakeet', licence)
     with zipfile.ZipFile(dst, 'w', zipfile.ZIP_STORED) as z:
         for f, src in files.items():
-            i = zipfile.ZipInfo('Parakeet_ne/' + f, (1980, 1, 1, 0, 0, 0))
+            i = zipfile.ZipInfo(folder + '/' + f, (1980, 1, 1, 0, 0, 0))
             i.create_system, i.external_attr = 3, 0o644 << 16
             i.file_size = os.path.getsize(src)
             with open(src, 'rb') as r, z.open(i, 'w') as w:
@@ -198,7 +198,7 @@ def main():
     p = sub.add_parser('mix'); p.add_argument('a'); p.add_argument('b'); p.add_argument('x', type=float); p.add_argument('--out', required=True)
     for x in ('seal', 'open'):
         p = sub.add_parser(x); p.add_argument('src'); p.add_argument('dst')
-    p = sub.add_parser('zip'); p.add_argument('model'); p.add_argument('dst')
+    p = sub.add_parser('zip'); p.add_argument('model'); p.add_argument('dst'); p.add_argument('--folder', default='Parakeet_ne'); p.add_argument('--licence', default='LICENSE.txt')
     p = sub.add_parser('run')
     for x in ('--data', '--bin', '--model', '--out'):
         p.add_argument(x, required=True)
@@ -216,7 +216,7 @@ def main():
     elif a.cmd in ('seal', 'open'):
         (seal if a.cmd == 'seal' else unseal)(a.src, a.dst)
     elif a.cmd == 'zip':
-        pack(a.model, a.dst)
+        pack(a.model, a.dst, a.folder, a.licence)
     elif a.cmd == 'run':
         sys.exit(subprocess.run([a.bin, a.model, a.data + '/list.txt', a.out]).returncode)
     elif a.cmd == 'score':

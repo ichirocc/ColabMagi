@@ -2,7 +2,7 @@
 
   python -m asr.ne_context lm --text newiki.txt --out lm.pkl          文字 4-gram（公開のネパール語版ウィキペディアの文）
   python -m asr.ne_context run --ev ev --lm lm.pkl --out alt.json      v2 で聞き、迷った字の候補を控える（音も文も配らない）
-  python -m asr.ne_context score alt.json --lm lm.pkl                  境目ごとに、語の誤りと「正しい語を壊した数」を出す（偶数番 = 決める側、奇数番 = 確かめる側）
+  python -m asr.ne_context score alt.json --lm lm.pkl                  境目ごとに、語の誤りと「正しい語を壊した数」を出す（同じ文は同じ側に置いて半分に分ける）
 
 候補は認識そのものが 2 番目以下に挙げた字だけ（確からしさ 0.001 より上、5 つまで）。替えるのは、文の自然さの差 + 確からしさの差（自然対数）が境目を超えたときだけ。
 数の語と数字、否定の न の付け外し（गर्नुहोस् ↔ नगर्नुहोस्）は替えない。
@@ -66,8 +66,8 @@ def decode_alts(m, e):
     while t < e.shape[2]:
         y = m.joint.run(None, {'encoder_frame': e[:, :, t:t + 1].transpose(0, 2, 1), 'pred': g})[0].reshape(-1)
         z = y[:V + 1] - y[:V + 1].max()
-        lp = z - np.log(np.exp(z).sum())
-        y[blank] -= 1.0                                   # v2 の書き出しは less 1（アプリと同じ）
+        c0 = np.delete(z, blank)                          # 「何も書かない」は除いて割合にする（いつ書くかの迷いは、どの字かの迷いではない）
+        lp = z - (c0.max() + np.log(np.exp(c0 - c0.max()).sum()))
         k = int(np.argmax(y[:V + 1]))
         if k != blank:
             alts = [(int(j), float(lp[j])) for j in np.argsort(-lp)[:7] if j != k and j != blank and lp[j] > math.log(1e-3)][:5]
@@ -80,13 +80,14 @@ def decode_alts(m, e):
     return out
 
 
-def run(ev: str, out: str):
+def run(ev: str, out: str, shard: str = '0/1'):
     import os
     from asr.ja_compare import Parakeet
     from asr.ne_digits import V2
     m = Parakeet('v2_model', V2)
     rows = [r for r in json.load(open(ev + '/list.json', encoding='utf-8')) if r['kind'] in ('read', 'talk', 'phone')]
-    res = []
+    a, n = map(int, shard.split('/'))
+    rows, res = rows[a::n], []
     for i, r in enumerate(rows):
         x = np.fromfile(os.path.join(ev, r['file']), '<i2').astype(np.float32) / 32768
         x = np.concatenate([x, np.zeros(8000, np.float32)])
@@ -141,45 +142,79 @@ def choose(vocab, toks, lm, line, cache, guard=True):
     return text(vocab, ids)
 
 
-def score(path: str, lm_path: str):
-    import difflib
+def words(ref, hyp):
+    """(誤りの数, 正解の語ごとに合ったか)。並びを合わせて数える（普通の語の誤り率と同じ）。"""
+    n, m = len(ref), len(hyp)
+    d = np.zeros((n + 1, m + 1), int)
+    d[:, 0], d[0] = range(n + 1), range(m + 1)
+    for i in range(n):
+        for j in range(m):
+            d[i + 1, j + 1] = min(d[i, j] + (ref[i] != hyp[j]), d[i, j + 1] + 1, d[i + 1, j] + 1)
+    ok, i, j = [False] * n, n, m
+    while i and j:
+        if d[i, j] == d[i - 1, j - 1] + (ref[i - 1] != hyp[j - 1]):
+            i, j = i - 1, j - 1
+            ok[i] = ref[i] == hyp[j]
+        elif d[i, j] == d[i - 1, j] + 1:
+            i -= 1
+        else:
+            j -= 1
+    return int(d[n, m]), ok
+
+
+def score(paths, lm_path: str, lines=(3, 5, 8, 12)):
+    import zlib
     from asr.ne_real import form
-    d, lm = json.load(open(path, encoding='utf-8')), LM(lm_path)
-    vocab, cache = d['vocab'], {}
-    for line in (3, 5, 8):
-        for side in (0, 1):
-            tot = collections.Counter()
-            for i, r in enumerate(d['rows']):
-                if i % 2 != side:
-                    continue
-                ref = form(r['ref']).split()
-                h0 = form(text(vocab, [k for k, _, _ in r['toks']])).split()
-                h1 = form(choose(vocab, r['toks'], lm, line, cache)).split()
-                k = r['kind']
-                for name, h in (('before', h0), ('after', h1)):
-                    sm = difflib.SequenceMatcher(None, ref, h, autojunk=False)
-                    tot[k, name] += len(ref) - sum(b.size for b in sm.get_matching_blocks()) + max(0, len(h) - len(ref))
-                tot[k, 'words'] += len(ref)
-                ok0 = {(a, w) for a, w in enumerate(ref) if w in h0}
-                tot[k, 'broken'] += sum(1 for a, w in ok0 if w not in h1)
-                tot[k, 'fixed'] += sum(1 for a, w in enumerate(ref) if w not in h0 and w in h1)
-                tot[k, 'changed'] += h0 != h1
-            print(f'境目 {line} {"決める側" if side == 0 else "確かめる側"}: ' + ' / '.join(
-                f"{k} 誤り {tot[k, 'before'] / tot[k, 'words']:.2%} → {tot[k, 'after'] / tot[k, 'words']:.2%}（変えた文 {tot[k, 'changed']}・直った語 {tot[k, 'fixed']}・壊した語 {tot[k, 'broken']}）"
-                for k in ('read', 'talk', 'phone')), flush=True)
+    ds, lm, cache = [json.load(open(p, encoding='utf-8')) for p in paths], LM(lm_path), {}
+    vocab, rows = ds[0]['vocab'], [r for d in ds for r in d['rows']]
+    base, up = [], collections.Counter()
+    for r in rows:
+        ref = form(r['ref']).split()
+        ids = [k for k, _, _ in r['toks']]
+        e, ok = words(ref, form(text(vocab, ids)).split())
+        base.append((ref, e, ok))
+        up['誤り'] += e
+        up['字'] += len(ids)
+        have, best = set(ref), {}
+        for p, (k, lp, alts) in enumerate(r['toks']):
+            if lp >= math.log(0.95):
+                continue
+            up['迷った字'] += 1
+            up['迷った字のうち正しい語の中'] += form(word_of(vocab, ids, p)) in have
+            for j, _ in alts:
+                new = ids[:p] + [j] + ids[p + 1:]
+                w = word_of(vocab, new, p)
+                if form(w) in have:
+                    e2 = words(ref, form(text(vocab, new)).split())[0]
+                    best[p] = max(best.get(p, 0), e - e2)
+        up['1 字替えて減らせる誤りの上限'] += min(e, sum(best.values()))
+    print(dict(up), flush=True)
+    for line in lines:
+        tot = collections.Counter()
+        for r, (ref, e, ok) in zip(rows, base):
+            k = r['kind'], zlib.crc32(' '.join(ref).encode()) % 2      # 同じ文を別の人が読んだ声は、同じ側に置く
+            hyp = form(choose(vocab, r['toks'], lm, line, cache)).split()
+            same = hyp == form(text(vocab, [x for x, _, _ in r['toks']])).split()
+            e1, ok1 = (e, ok) if same else words(ref, hyp)
+            for name, v in (('n', len(ref)), ('a', e), ('b', e1), ('chg', not same),
+                            ('fix', sum(y and not x for x, y in zip(ok, ok1))), ('brk', sum(x and not y for x, y in zip(ok, ok1)))):
+                tot[k, name] += v
+        for k in sorted({x for x, _ in tot}):
+            t = lambda n: tot[k, n]
+            print(f"境目 {line} {k[0]} {'決める側' if k[1] == 0 else '確かめる側'}: {t('a') / t('n'):.2%} → {t('b') / t('n'):.2%}（変えた文 {t('chg')}・直った語 {t('fix')}・壊した語 {t('brk')}）", flush=True)
 
 
 def main():
     ap = argparse.ArgumentParser()
     sp = ap.add_subparsers(dest='cmd', required=True)
     a = sp.add_parser('lm'); a.add_argument('--text', required=True); a.add_argument('--out', required=True)
-    a = sp.add_parser('run'); a.add_argument('--ev', required=True); a.add_argument('--out', required=True)
-    a = sp.add_parser('score'); a.add_argument('path'); a.add_argument('--lm', required=True)
+    a = sp.add_parser('run'); a.add_argument('--ev', required=True); a.add_argument('--out', required=True); a.add_argument('--shard', default='0/1')
+    a = sp.add_parser('score'); a.add_argument('path', nargs='+'); a.add_argument('--lm', required=True)
     a = ap.parse_args()
     if a.cmd == 'lm':
         build_lm(a.text, a.out)
     elif a.cmd == 'run':
-        run(a.ev, a.out)
+        run(a.ev, a.out, a.shard)
     else:
         score(a.path, a.lm)
 

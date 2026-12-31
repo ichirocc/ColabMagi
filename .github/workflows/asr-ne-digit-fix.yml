@@ -1,5 +1,5 @@
 # 番号の数字が落ちる誤りを、部品の組みかえ・もう 1 つの出口・聞き直しで直せるかを測る（asr/ne_digit_fix.py）。学習はしない。
-# 起動: asr/NE_DIGIT_FIX を書き換えて push。1 行が 1 つのモデル（混ぜる 2 つの名前、割合、何も書かない点数から引く数。asr/MIX と同じ書き方）。
+# 起動: asr/NE_DIGIT_FIX を書き換えて push。1 回目（部品の組みかえ、会話への害）は cae1dc3 の形、いまは 2 回目（自作の番号の声、壊した数）。
 # 声は利用者が置いた IndicVoices（非公開）。音も文も記録に出さない。出すのは数だけ（summary.json）。
 name: ネパール語 数字の抜けを学習なしで直せるか測る
 on:
@@ -39,21 +39,7 @@ jobs:
           ls voices | grep -c parquet
           python3 asr/kaggle_asr.py base base.nemo > base.log 2>&1 || { tail -c 2000 base.log; exit 1; }
           python3 asr/export_onnx.py --base base.nemo --out base --train-layers 17 --less 0 --source x > export.log 2>&1 || { tail -c 3000 export.log; exit 1; }
-          python3 -m asr.ne_real prep --out ev > prep.log 2>&1 || { tail -c 1500 prep.log; exit 1; }
-          tail -n 4 prep.log
-      - name: 候補をアプリの形に書き出す（asr/app_parakeet/make.sh の mix と同じ）
-        run: |
-          ARGS=()
-          i=0
-          while read -r A B X L; do
-            [[ "$X" =~ ^[0-9.]+$ ]] || continue
-            i=$((i+1)); rm -rf w
-            python3 -m asr.parakeet_app mix "$A" "$B" "$X" --out w > mix.log 2>&1 || { tail -c 2000 mix.log; exit 1; }
-            python3 asr/export_onnx.py --base base.nemo --out "c$i" --ckpt w/best.ckpt --train-layers 17 --less "${L:-0}" --source x > export.log 2>&1 || { tail -c 3000 export.log; exit 1; }
-            echo "c$i = $A $B $X less ${L:-0}"
-            ARGS+=(--model "c$i=c$i")
-          done < asr/NE_DIGIT_FIX
-          echo "${ARGS[@]}" > args.txt
+          python3 -m asr.ne_digit_fix --fetch extra 2> fetch.log || { tail -c 1500 fetch.log; exit 1; }
       - name: 測る（数だけ出す）
         run: |
           python3 -c "
@@ -62,7 +48,7 @@ jobs:
           Parakeet('v2_model', V2)" > /dev/null
           P=()
           for k in 0 1 2 3; do
-            OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 python3 -m asr.ne_digit_fix --src 'voices/**/train-*.parquet' --ev ev --model base=base $(cat args.txt) --shard $k/4 --out p$k.json > run$k.log 2>&1 & P+=($!)
+            OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 python3 -m asr.ne_digit_fix --src 'voices/**/train-*.parquet' --count extra/count --model base=base --shard $k/4 --out p$k.json > run$k.log 2>&1 & P+=($!)
           done
           for p in "${P[@]}"; do wait "$p" || { cat run?.log | tail -c 2500 | tr -cd ' -~\n'; exit 1; }; done
-          python3 -m asr.ne_digit_fix --report p*.json
+          python3 -m asr.ne_digit_fix --report2 p*.json

@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import collections
 import json
+import os
 
 import numpy as np
 
@@ -49,7 +50,12 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--src'); ap.add_argument('--ev'); ap.add_argument('--model', action='append', default=[])
     ap.add_argument('--shard', default='0/1'); ap.add_argument('--out'); ap.add_argument('--report', nargs='+')
+    ap.add_argument('--count', help='2 回目。自作の数の声の置き場（--fetch で取ったもの）'); ap.add_argument('--fetch'); ap.add_argument('--report2', nargs='+')
     a = ap.parse_args()
+    if a.fetch:
+        return fetch(a.fetch)
+    if a.report2:
+        return report2(a.report2)
     if a.report:
         return report(a.report)
     import onnxruntime as ort
@@ -59,6 +65,8 @@ def main():
         so.intra_op_num_threads = 1
         return first(f, so, **k)
     ort.InferenceSession = one_thread
+    if a.count:
+        return again(a)
     from asr.ja_compare import Parakeet
     from asr.ne_context import words
     from asr.ne_digits import SR, LONGEST, V2, clips, decode, digit_runs, score
@@ -92,6 +100,74 @@ def main():
         if i % n == k and (r['kind'] in ('talk', 'phone') or r['kind'] in ('read', 'number') and i // n % 3 == 0):
             add(r['kind'], r['ref'], np.fromfile(f"{a.ev}/{r['file']}", '<i2').astype(np.float32) / 32768)
     json.dump(tot, open(a.out, 'w'))
+
+
+def again(a):
+    """2 回目: 元のモデルが聞いたことのない声（自作の番号の声）でも効くか、もとから正しい数を壊さないか。数字の並び全部が合ったときだけ正解。"""
+    import random
+    import re
+    from asr.ja_compare import Parakeet
+    from asr.ne_digits import LONGEST, SR, V2, clips, decode
+    from asr.ne_real import form
+    from asr import textnorm
+    k, n = map(int, a.shard.split('/'))
+    models = {'v2': Parakeet('v2_model', V2), 'base': Parakeet(dict(m.split('=', 1) for m in a.model)['base'])}
+    v, b, tail, tot = models['v2'], models['base'], np.zeros(SR // 2, np.float32), collections.Counter()
+    nums = lambda t: re.sub(r'\D', '', form(t))
+    run = lambda t, least: re.search(r'\d(?:\s?\d){%d,}' % (least - 1), form(t)) is not None
+
+    def add(kind, ref, x):
+        x = np.concatenate([x, tail])
+        e, e2 = v.encode(v.mel(x)), b.encode(b.mel(x))
+        say = lambda m, enc, less=0: m.text(i for i, _ in m.decode(enc, less=less))
+        first, free = say(v, e), [ctc_text(v, e), say(v, e, 1), say(v, e, 2)]
+        mix, base = say(v, e2), say(b, e2)
+        more = lambda least, *o: max([first, *o], key=lambda t: len(nums(t))) if run(first, least) else first
+        ways = {'v2': first, 'base': base, 'v2>ctc': more(3, free[0]), 'v2>ctc,less': more(3, *free), 'v2>ctc,less (2)': more(2, *free),
+                'v2>base': more(3, base), 'v2>base (2)': more(2, base), 'v2>base+v2': more(3, mix), 'v2>base+v2 (2)': more(2, mix)}
+        want = nums(ref)
+        for w, t in ways.items():
+            ok, was = nums(t) == want, nums(first) == want
+            for c, y in (('n', 1), ('ok', ok), ('fixed', ok and not was), ('broken', was and not ok), ('heard again', w != 'v2' and run(first, 2 if '(2)' in w else 3))):
+                tot[f'{w}\t{kind}\t{c}'] += int(y)
+    for i, (_, cell, ref, _) in enumerate(clips(a.src)):
+        if i % n == k:
+            x = decode(cell)
+            if x is not None and len(x) <= LONGEST * SR:
+                add('real', ref, x)
+    rows = [json.loads(x) for x in open(a.count + '/manifests/train_count.jsonl', encoding='utf-8')]
+    rows = [r for r in rows if os.path.exists(f"{a.count}/shards/{r['shard']}")]
+    pick = random.Random(4).sample
+    dig, rest = [r for r in rows if r['kind'] == '桁読み'], [r for r in rows if r['kind'] != '桁読み']
+    for kind, rs in (('made', pick(dig, min(400, len(dig)))), ('amounts', pick(rest, min(600, len(rest))))):
+        for r in rs[k::n]:
+            with open(f"{a.count}/shards/{r['shard']}", 'rb') as f:
+                f.seek(r['off'])
+                x = decode(f.read(r['len']))
+            add(kind, textnorm.repair(r['text']), x)
+    json.dump(tot, open(a.out, 'w'))
+
+
+def fetch(out: str):
+    """自作の数の声の、番号を多く含む塊を 2 つだけ。"""
+    import subprocess
+    get = lambda p: subprocess.run(['kaggle', 'kernels', 'output', f"{os.environ['KAGGLE_USERNAME']}/magi-asr-ne-extra", '-p', out, '--page-size', '200', '--file-pattern', p], check=True, capture_output=True)
+    os.makedirs(out + '/count/shards', exist_ok=True); os.makedirs(out + '/count/manifests', exist_ok=True)
+    get(r'count/manifests/train_count\.jsonl$')
+    rows = [json.loads(x) for x in open(out + '/count/manifests/train_count.jsonl', encoding='utf-8')]
+    many = [s for s, _ in collections.Counter(r['shard'] for r in rows if r['kind'] == '桁読み').most_common(1)]
+    many += [s for s, _ in collections.Counter(r['shard'] for r in rows if r['kind'] != '桁読み').most_common(3) if s not in many][:1]
+    for s in many:
+        get('count/shards/' + s.replace('.', r'\.') + '$')
+    print(len(many), 'shards')
+
+
+def report2(files):
+    t = collections.Counter()
+    for f in files:
+        t.update(json.load(open(f)))
+    for w in dict.fromkeys(x.split('\t')[0] for x in t):
+        print(f'{w:16s}', ' | '.join(f"{k}: {t[f'{w}{chr(9)}{k}{chr(9)}ok']}/{t[f'{w}{chr(9)}{k}{chr(9)}n']} fixed {t[f'{w}{chr(9)}{k}{chr(9)}fixed']} broken {t[f'{w}{chr(9)}{k}{chr(9)}broken']} again {t[f'{w}{chr(9)}{k}{chr(9)}heard again']}" for k in ('real', 'made', 'amounts')), flush=True)
 
 
 def report(files):

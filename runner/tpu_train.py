@@ -82,6 +82,8 @@ WEIGHT = {'general': 0.25, 'app': 0.25, 'field': 0.15, 'care': 0.1, 'care_new': 
 NEAR = 0.3
 # 数字落ち・禁止の反転（致命）が本番より 1 問多いごとに、総合点から引く点。判定は 1,841 問で本番と並ばないと通らないので、ほかが良くても候補にならない
 FATAL = 0.1
+# 日→ベの訳の、人のまちがい（own_subject.person）。日本語に無い人を足すのと、書いてある「私」を落とすのを、同じ重さ（FATAL）で引く。片方だけ引くと、もう片方に寄った候補が選ばれる
+WHO = {'me': '足した私', 'other': '足したほかの人', 'lost': '落とした私'}
 BASE = '元のモデル'  # 追加学習なし。本番とだけ比べると、一般文が元のモデルより悪くなっていくのに気づけないので、必ず測る
 BELOW = 0.5  # 一般文の点（文字と意味の平均）が元のモデルよりこれだけ低ければ、記録に印を付ける
 
@@ -336,13 +338,14 @@ DROP_FIELDS = ('source', 'target', 'chosen', 'rejected', 'src', 'tgt', 'prompt',
 
 def drop_rows(work: str, listing: str) -> None:
     """持ち主が学習から外すと決めた行を、材料のファイルから除く（2026-12-27）。listing = 外す文の SHA-256（norm した文）。
-    判定の問題（eval_benchmark_*）と訳の控え（*_cache.json）は変えない。"""
+    測るための問題（own_subject.MEASURE）と訳の控え（*_cache.json）は変えない。"""
     import gzip
+    import own_subject
     with open(listing, encoding='utf-8') as f:
         bad = {x.strip() for x in f if x.strip()}
     gone = 0
     for p in sorted(glob.glob(os.path.join(work, '**', '*.jsonl'), recursive=True) + glob.glob(os.path.join(work, '**', '*.jsonl.gz'), recursive=True)):
-        if os.path.basename(p).startswith('eval_benchmark'):
+        if os.path.basename(p).startswith(own_subject.MEASURE):
             continue
         op = gzip.open if p.endswith('.gz') else open
         with op(p, 'rt', encoding='utf-8') as f:
@@ -350,7 +353,7 @@ def drop_rows(work: str, listing: str) -> None:
         keep = []
         for x in lines:
             r = json.loads(x)
-            if isinstance(r, dict) and any(isinstance(r.get(k), str) and hashlib.sha256(norm(r[k]).encode('utf-8')).hexdigest() in bad for k in DROP_FIELDS):
+            if isinstance(r, dict) and any(isinstance(r.get(k), str) and sha(r[k]) in bad for k in DROP_FIELDS):
                 continue
             keep.append(x if x.endswith('\n') else x + '\n')
         if len(keep) != len(lines):
@@ -822,6 +825,8 @@ class Session:
         if run.get('dev_max'):  # 手元の試験では問題を減らす
             self.dev = self.dev[::max(1, len(self.dev) // run['dev_max'])]
         self.clean = unlike(self.dev, self.answers())
+        self.no_me = bool(read_plan().get('subject_fix'))  # 材料と同じく、モデル自身の訳で足された「私」も手本にしない（own_subject.py）
+        self.who = who_items(self.dev)
         self.max_new = int(run.get('max_new', 256))
         self.gen_bs = int(run.get('gen_bs', 64))  # 学習用の文を訳すとき 1 台で 1 度に訳す数。GPU 1 台で広げると速い（抽選の訳は束ごとの種で決まるので、64 のときと同じ訳にはならない）
         self.c = Chips()
@@ -833,7 +838,7 @@ class Session:
         if any(v['base'] == 'q4' for v in self.all) or any(b == 'q4' for _, b in VIEWS):
             self.host['q4'] = self.M.load_base_gguf(os.path.join(HF, 'q4km.gguf'), jnp.bfloat16)
         self.base = {k: self.c.put([b] * self.c.n) for k, b in self.host.items()}
-        log(f'{self.c.n} 台 | 開発用の問題', dict(collections.Counter(x['set'] for x in self.dev)), '| 採点に使う', dict(collections.Counter(self.dev[i]['set'] for i in self.clean)), '| 学習', {k: len(v) for k, v in self.rows.items()})
+        log(f'{self.c.n} 台 | 開発用の問題', dict(collections.Counter(x['set'] for x in self.dev)), '| 採点に使う', dict(collections.Counter(self.dev[i]['set'] for i in self.clean)), f'| 人のまちがいを数える {len(self.who)} |', '学習', {k: len(v) for k, v in self.rows.items()})
 
     def use(self, vs: list) -> None:
         """いま動かす条件。台が余るときは 1 つ目と同じものを計算させ、使わない。"""
@@ -864,7 +869,9 @@ class Session:
         return self.grade(preds)
 
     def grade(self, preds: dict) -> dict:
-        """{名前: {見方: 訳}} → 文字の近さ（chrF++、方向の平均）・意味の近さ・現場の型の正しい側に近い数（どれも clean の問題だけ）と、数字落ち・禁止の反転の数（全部の問題）。"""
+        """{名前: {見方: 訳}} → 文字の近さ（chrF++、方向の平均）・意味の近さ・現場の型の正しい側に近い数（どれも clean の問題だけ）と、
+        数字落ち・禁止の反転の数（全部の問題）、日→ベの訳の人のまちがいの数（WHO。who の問題）。"""
+        import own_subject
         sb, res, inv = self.P._import_sacrebleu(), {}, self.cfg.get('audit_inversion_rules', [])
         near = lambda y, z: sb.sentence_chrf(y, [z], word_order=2).score
         dev = [self.dev[i] for i in self.clean]
@@ -872,9 +879,11 @@ class Session:
             for form, pr in r.items():
                 ys = [pr[i] for i in self.clean]
                 row = self.LS.table_row(sb, dev, ys)
+                who = collections.Counter(own_subject.person(self.dev[i]['src'], self.dev[i]['ref'], pr[i]) for i in self.who)
                 res.setdefault(n, {})[form] = {
                     'table': row, 'mean': {s: round(sum(v.values()) / len(v), 3) for s, v in row.items()},
                     'fatal': sum(bool(self.P._faithfulness_issue(x['sl'], x['tl'], x['src'], y, inv)) for x, y in zip(self.dev, pr)),
+                    **({k: who[k] for k in WHO} if self.who else {}),
                     'right': sum(near(y, x['ref']) > near(y, x['bad']) for x, y in zip(dev, ys) if x.get('bad'))}  # 誤った訳より正しい訳に近い
         self.meaning(res, preds)
         return res
@@ -887,7 +896,7 @@ class Session:
             if x.get('graded') == len(self.clean):
                 old = [r for ph in x['result'].values() for r in ph.values() if 'plain' not in r]  # 問題は同じで、致命の数を引いていないころの点
                 for r in old:
-                    r.update(plain=r['score'], score=round(r['score'] - worse(r['fatal'], x['ref']['production']), 3))
+                    r.update(plain=r['score'], score=round(r['score'] - worse({f: {'fatal': n} for f, n in r['fatal'].items()}, x['ref']['production']), 3))
                 if old:
                     with open(path, 'w', encoding='utf-8') as f:
                         json.dump(x, f, ensure_ascii=False, indent=1)
@@ -927,7 +936,7 @@ class Session:
     def show(self, res: dict, ref: dict, base: dict | None = None) -> dict:
         """本番（ref）との差を 1 行ずつ。総合 = 文字の近さと意味の近さの平均。どちらもセットごとの点の重みつき平均（WEIGHT）を 2 つの見方で平均したもので、
         意味の近さは採点モデルの 1 点を 10 点とみる（良い方向をプラスにする）。型 = 現場の誤りの型の問題のうち、誤った訳より正しい訳に近い数。
-        順位に使う点（score）は、総合（plain）から、本番より多い致命の数の分（FATAL）を引いたもの。
+        順位に使う点（score）は、総合（plain）から、本番より多い致命の数と人のまちがいの数（WHO）の分（FATAL）を引いたもの。before = 致命だけを引いた前の式の点。
         base（元のモデル）があれば、それとの差も 1 行ずつ出す。順位には使わない。"""
         out, whole = {}, lambda d: sum(sum(WEIGHT[s] * x for s, x in v.items()) / sum(WEIGHT[s] for s in v) for v in d.values()) / len(d)
 
@@ -938,10 +947,11 @@ class Session:
             return d, m, a, b, a if b is None else (a + b) / 2
         for n, r in res.items():
             d, m, a, b, plain = gap(r, ref)
-            fatal = {f: r[f]['fatal'] for f in r}
-            out[n] = {'diff': d, 'mx': m, 'score': round(plain - worse(fatal, ref), 3), 'plain': round(plain, 3), 'chrf': round(a, 3), 'fatal': fatal}
+            out[n] = {'diff': d, 'mx': m, 'score': round(plain - worse(r, ref), 3), 'plain': round(plain, 3), 'chrf': round(a, 3), 'fatal': {f: r[f]['fatal'] for f in r}}
+            if all(k in x for x in r.values() for k in WHO):
+                out[n].update(before=round(plain - worse(r, ref, ('fatal',)), 3), who={f: {k: r[f][k] for k in WHO} for f in r})
             log(f"  {n:22} 総合 {plain:+.2f}（文字 {a:+.2f} 意味 {'なし' if b is None else f'{b:+.2f}'}）| " + ' | '.join(
-                f'{f} ' + ' '.join(f'{s} {x:+.2f}' + (f'/{m[f][s]:+.2f}' if f in m else '') for s, x in v.items()) + f" 致命 {r[f]['fatal']} 型 {r[f]['right']}" for f, v in d.items()))
+                f'{f} ' + ' '.join(f'{s} {x:+.2f}' + (f'/{m[f][s]:+.2f}' if f in m else '') for s, x in v.items()) + f" 致命 {r[f]['fatal']} 型 {r[f]['right']}" + ''.join(f' {t} {r[f][k]}' for k, t in WHO.items() if k in r[f]) for f, v in d.items()))
             if base and base is not r:
                 d, m, _, _, all_ = gap(r, base)
                 part = [sum(x[f]['general'] for f in x) / len(x) for x in (d, m) if x and all('general' in v for v in x.values())]
@@ -975,7 +985,8 @@ class Session:
                      for r in self.P._load_cpo_pairs(WORK, self.pipe)[0] if (r['src_lang'], r['tgt_lang'], r['source']) not in self.held}.values())
 
     def own_targets(self) -> dict:
-        """一般文を、追加学習なしの元のモデルに訳させる（8 台で手分け）。壊れた訳は使わない。"""
+        """一般文を、追加学習なしの元のモデルに訳させる（8 台で手分け）。壊れた訳と、日本語に無い「私」を足した訳は使わない。"""
+        import own_subject
         P, path = self.P, os.path.join(TMP, 'own.json')
         if os.path.exists(path):
             return {tuple(k): v for k, v in json.load(open(path, encoding='utf-8'))}
@@ -985,16 +996,20 @@ class Session:
         ids = [self.enc.ids(P._build_pfml3_prefix({'src_lang': a, 'tgt_lang': b, 'source': s}), True) for a, b, s in src]
         zero, t = self.M.lora_init(0), time.time()
         gen = self.c.translate(self.base['bf16'], self.c.put([zero] * self.c.n), self.c.put([self.np.float32(0)] * self.c.n), [ids[d::self.c.n] for d in range(self.c.n)], self.stops, self.max_new)
-        inv, own, bad = self.cfg.get('audit_inversion_rules', []), {}, 0
+        inv, own, bad, me = self.cfg.get('audit_inversion_rules', []), {}, 0, collections.Counter()
         for d in range(self.c.n):
             for k, g in zip(src[d::self.c.n], gen[d]):
                 y = text_of(self.tok, g)
                 if not y or len(g) >= self.max_new or P._has_repetition_loop(y) or P._messy_target(k[1], y) or P._faithfulness_issue(k[0], k[1], k[2], y, inv) or y == k[2]:
                     bad += 1
+                elif self.no_me and own_subject.adds(dict(zip(('src_lang', 'tgt_lang', 'source'), k)), y):
+                    me[k[:2]] += 1
                 else:
                     own[k] = y
         json.dump([[list(k), v] for k, v in own.items()], open(path, 'w', encoding='utf-8'), ensure_ascii=False)
-        log(f'元のモデル自身の訳 {len(own)} 文（使わない {bad}）{time.time() - t:.0f} 秒')
+        log(f'元のモデル自身の訳 {len(own)} 文（使わない {bad}、「私」を足したので使わない {sum(me.values())}）{time.time() - t:.0f} 秒')
+        asked, used = (collections.Counter(k[:2] for k in ks) for ks in (src, own))
+        log('   向きごとに、使う数 / 訳させた数:', ' '.join(f"{a}>{b} {used[a, b]}/{n}{f'（「私」で外した {me[a, b]}）' if me[a, b] else ''}" for (a, b), n in sorted(asked.items())))
         return own
 
     def run_steps(self, tag: str, kind: str, base, loras: list, batches: list, hs: list, off: int, every: int = 0, hook=None, ref: list | None = None):
@@ -1248,6 +1263,14 @@ class Session:
         log(f"[helped] {len(rows)} 文 → 対 {dict(collections.Counter(x['domain'] for x in out))} 方向 {dict(collections.Counter(x['src_lang'] + '>' + x['tgt_lang'] for x in out))} | {time.time() - t:.0f} 秒")
         return out
 
+    def allowed(self, rows: list) -> list:
+        """対のうち、正しい訳にだけ「私」が足されているもの（足すほうを教えてしまう）を外す。"""
+        import own_subject
+        out = [r for r in rows if not (self.no_me and own_subject.teaches(r))]
+        if len(out) < len(rows):
+            log(f'[cpo] 「私」を足すほうを教える対 {len(rows) - len(out)} 組を外しました')
+        return out
+
     def pair_ids(self, rows: list, form: str, ep: int) -> list:
         """[(組, (正しい訳の文, 誤った訳の文)), ...]。長すぎる組は外す。told の組は、いつもアプリの形で、ヒントを付けて見せる。turns = 前のやり取り（自作の会話）。"""
         out = []
@@ -1292,6 +1315,7 @@ class Session:
                 if h['helped'] is not None:
                     how = {**HELPED, **h['helped'], **({'src': self.run['rank_src']} if self.run.get('rank_src') else {}), **({'gap': -1} if self.run.get('rank_any') else {})}
                     rs = rs + once((me, v['form'], 'helped', *how.values()), lambda: self.helped(l, v['form'], how))
+            rs = self.allowed(rs)
             rows.append(rs[::max(1, len(rs) // self.run['pairs_max'])] if self.run.get('pairs_max') else rs)  # 手元の試験では対を減らす
         seed = int(cc['seed'])
         hold = []
@@ -1559,9 +1583,9 @@ def written(tl: str, source: str, y: str) -> tuple | None:
     return (good, y) if good != y else (y, bad) if bad != y else None
 
 
-def worse(fatal: dict, ref: dict) -> float:
-    """致命の数が本番（ref）より多い分だけ引く点（2 つの見方の平均）。"""
-    return FATAL * sum(max(0, n - ref[f]['fatal']) for f, n in fatal.items()) / len(fatal)
+def worse(r: dict, ref: dict, kinds=('fatal', *WHO)) -> float:
+    """致命の数と人のまちがいの数（WHO）が、それぞれ本番（ref）より多い分だけ引く点（2 つの見方の平均）。前のコードの点には WHO が無い。"""
+    return FATAL * sum(max(0, r[f][k] - ref[f][k]) for f in r for k in kinds if k in r[f] and k in ref[f]) / len(r)
 
 
 def unlearned(rows: list, gaps, h: dict, seed: int) -> list:
@@ -1588,6 +1612,21 @@ def adoption(P, h: dict, cc: dict, was: tuple, got: tuple, loss: float, held: in
 def norm(t: str) -> str:
     import unicodedata
     return re.sub(r'\s+', ' ', unicodedata.normalize('NFKC', t or '')).strip()
+
+
+def sha(t: str) -> str:
+    return hashlib.sha256(norm(t).encode('utf-8')).hexdigest()
+
+
+def who_items(dev: list) -> list:
+    """人のまちがい（WHO）を数える日→ベの問題の番号。計画の who_rows（原文の SHA-256）にある文だけ。
+    判定の試験の文と似ていないことを、試験の文を持つ担当が確かめた文なので、材料が変わって新しく入った問題は数えない。"""
+    fn = read_plan().get('who_rows')
+    if not fn:
+        return []
+    with open(os.path.join(ROOT, 'tools', fn), encoding='utf-8') as f:
+        ok = set(f.read().split())
+    return [i for i, x in enumerate(dev) if (x['sl'], x['tl']) == ('ja', 'vi') and sha(x['src']) in ok]
 
 
 def unlike(dev: list, rows: list, least: float = NEAR, few: int = 8) -> list:

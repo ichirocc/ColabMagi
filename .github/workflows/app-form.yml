@@ -59,7 +59,7 @@ jobs:
             '/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/voice/NanoViCheck.java' '/app/src/main/java/nie/translator/rtranslator/voice_translation/neural_networks/translation/Translator.java' '/app/src/main/resources/' '/app/src/main/assets/jane/'
           git fetch -q --depth 1 --filter=blob:none origin "$APP" && git checkout -q FETCH_HEAD
           J=app/src/main/java
-          python "$GITHUB_WORKSPACE/tools/appform/check_app.py" "$J/nie/translator/rtranslator/voice_translation/neural_networks/translation/Translator.java"
+          python "$GITHUB_WORKSPACE/tools/appform/check_app.py" "$J/nie/translator/rtranslator/voice_translation/neural_networks/translation/Translator.java" "$J/nie/translator/rtranslator/jane/JaViTranslator.java"
           cp -r app/src/main/resources/. /tmp/pg/appform/ && mkdir -p /tmp/pg/appform/jane && cp -r app/src/main/assets/jane/. /tmp/pg/appform/jane/
           javac -nowarn -encoding UTF-8 -d /tmp/pg/appform -sourcepath "$J" "$GITHUB_WORKSPACE/tools/appform/AppForm.java" $(find "$J/nie/translator/rtranslator/jane" -name '*.java') 2>&1 | grep -v '^Note' || true
           test -f /tmp/pg/appform/nie/translator/rtranslator/jane/AppForm.class

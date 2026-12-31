@@ -148,7 +148,7 @@ public final class AppForm {
                 out = hit;
             } else {   // translateJaViWithPlamo
                 label = "plamo_vi";
-                String read = "ja".equals(sl) ? closed(JaNumberPhrases.forVietnamese(text)) : ViNormalizer.forViJa(text);
+                String read = READ != null ? (String) READ.invoke(null, text, sl) : "ja".equals(sl) ? closed(JaNumberPhrases.forVietnamese(text)) : ViNormalizer.forViJa(text);
                 List<Glossary.Term> hints = FixedTerms.add(sl, tl, read, "ja".equals(sl) ? Glossary.longestHints(read, b.jaVi) : new ArrayList<>());
                 String prompt = PlamoPrompt.build(sl, tl, read, null, hints, "ja".equals(tl));
                 int maxTokens = 48 + 2 * read.getBytes(StandardCharsets.UTF_8).length;
@@ -163,17 +163,23 @@ public final class AppForm {
                 if (out.isEmpty()) flag = "hymt:empty";
                 else if (sentences(text) >= 2 && sentences(out) < sentences(text)) flag = "hymt:sentence";
                 else if ("ja".equals(sl) && !"ok".equals(NanoViCheck.numbers(read, out))) flag = "hymt:number";
+                else if ("ja".equals(sl) && LIST != null && (Boolean) LIST.invoke(null, text, out, "vi")) flag = "again:list";   // アプリは温度をつけて引き直す。ここでは引けないので数だけ
             }
         }
-        if (!out.isEmpty() && "ja".equals(sl) && "vi".equals(tl)) out = unsaid(text, out);
+        if (!out.isEmpty() && "ja".equals(sl) && "vi".equals(tl)) out = rule(UNSAID, text, out);
+        if (!out.isEmpty() && "ja".equals(tl)) out = rule("vi".equals(sl) ? PERSON : ABOUT, text, out);
         if (!out.isEmpty() && "ja".equals(tl)) out = JaTone.fit(text, sl, out);
         if (!out.isEmpty()) { String d = NeDigits.shown(tl, out); if (d != null) out = d; }
         return new String[]{label, flag, out};
     }
 
-    /** アプリの版によって在る・無いが分かれる規則（文字列を受け取って文字列を返すもの）。無い版では何もしない */
+    /** アプリの版によって在る・無いが分かれる規則。無い版では何もしない */
     private static final java.lang.reflect.Method UNSAID = since("ViUnsaidSubject", true, "drop", String.class, String.class);   // PR 518、magi.627 の後から
     private static final java.lang.reflect.Method CLOSED = since("JaNumberPhrases", false, "closed", String.class);              // 2d917efc から
+    private static final java.lang.reflect.Method READ = since("JaViTranslator", true, "read", String.class, String.class);      // 日本語とベトナム語の道が別のクラスに移った版から
+    private static final java.lang.reflect.Method PERSON = since("JaUnsaidPerson", true, "drop", String.class, String.class);    // ベトナム語 → 日本語
+    private static final java.lang.reflect.Method ABOUT = since("JaAboutPerson", true, "say", String.class, String.class);       // ネパール語 → 日本語
+    private static final java.lang.reflect.Method LIST = since("ListItems", false, "dropped", String.class, String.class, String.class);
 
     /** @param whole 規則がクラスごと増えたもの: クラスは在るのに名前が違うときは、黙って抜かさず止める */
     private static java.lang.reflect.Method since(String cls, boolean whole, String name, Class<?>... types) {
@@ -187,7 +193,7 @@ public final class AppForm {
         }
     }
 
-    static String unsaid(String ja, String vi) throws Exception { return UNSAID == null ? vi : (String) UNSAID.invoke(null, ja, vi); }
+    static String rule(java.lang.reflect.Method m, String source, String out) throws Exception { return m == null ? out : (String) m.invoke(null, source, out); }
 
     static String closed(String ja) throws Exception { return CLOSED == null ? ja : (String) CLOSED.invoke(null, ja); }
 

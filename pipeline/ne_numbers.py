@@ -1,8 +1,9 @@
 """ネパール語の数詞 -> アラビア数字（アプリと同じ前処理の写し）。
 
-正本は MagiTranslator app/src/main/java/nie/translator/rtranslator/jane/NeNumberNormalizer.java（main 8b5240d, PR 162, 2026-12-24）。
+正本は MagiTranslator app/src/main/java/nie/translator/rtranslator/jane/NeNumberNormalizer.java（main a300dbd2, 2026-12-31）。
 アプリは ne->ja 翻訳の入口（forNeJa）で原文に必ず通す。学習と判定でも同じものを通し、アプリでモデルが見る文にそろえる。
-Java の走査をそのまま写している（音声認識の評価用の asr/ne_numbers.py と同じ中身）。表や規則を変えたら写し直す
+forNeJa と同じものは for_ne_ja（英語の数の言葉・「2、3分」・単位を含む）、normalize は NeNumberNormalizer だけ。
+Java の走査をそのまま写している（音声認識の評価用の asr/ne_numbers.py は別の写しで、2026-12-24 の中身）。表や規則を変えたら写し直す
 （tests/test_app_preprocess_gate.py がアプリのテストと同じ例で確かめる）。
 """
 import re
@@ -240,13 +241,21 @@ HOURS, MEASURES, QUARTER = ('घण्टा', 'घन्टा', 'घंटा'
 PRESSURE, POINT = ('रक्तचाप', 'प्रेसर', 'बिपी', 'बीपी'), ('दशमलव', 'पोइन्ट', 'प्वाइन्ट', 'पोइण्ट')
 
 
+# साढे तीन चक्की を 35 錠と訳した -> 3.5 चक्की（डेढ चक्की は正しく訳せる）
+HALVES_OF = ('चक्की', 'ट्याब्लेट', 'ट्याबलेट', 'गोली', 'क्याप्सुल', 'पोका', 'प्याकेट', 'बोतल', 'गिलास', 'चम्चा', 'चम्मच', 'थोपा', 'टुक्रा', 'वटा', 'युनिट', 'एकाइ', 'मिलि', 'एमएल', 'सिसी', 'सीसी')
+
+
 def _quarter(n, q, unit):
-    """सवा दुई घण्टा -> 2 घण्टा 15 मिनेट、सवा दुई किलो -> 2.25 किलो、साढे सैंतीस डिग्री -> 37.5 डिग्री（半分は体温だけ）。"""
+    """सवा दुई घण्टा -> 2 घण्टा 15 मिनेट、सवा दुई किलो -> 2.25 किलो、साढे सैंतीस डिग्री -> 37.5 डिग्री（साढे तीन घण्टा は語のまま）。"""
     hs = _whole(n)
-    if unit is None or hs is None or len(hs) > 3 or n <= 0 or (q == 2 and not unit.startswith('डिग्री')):
+    if unit is None or hs is None or len(hs) > 3 or n <= 0:
         return None
+    if q == 2 and hs != '1' and unit.startswith(HALVES_OF):
+        return f'{hs}.5 {unit}'
     for h in HOURS:
         if unit.startswith(h):
+            if q == 2:
+                return None
             m = int(hs) * 60 + q * 15
             return (f'{m // 60} {h} ' if m >= 60 else '') + f'{m % 60} मिनेट' + unit[len(h):]
     if unit.startswith(MEASURES):
@@ -584,6 +593,21 @@ YOU_ENDING = {'को', 'का', 'की', 'लाई', 'ले', 'सँग', 
 ANSWER = {'ठिक', 'ठीक', 'बुझें', 'बुझेँ', 'हुन्छ', 'हो', 'अँ', 'हजुर', 'धन्यवाद', 'नमस्ते', 'नमस्कार'}   # हजुर ठिक छ（句読点の無い返事）: 「はい」で、「あなた」ではない
 FIRST_PERSON = {'म', 'हामी', 'मैले', 'हामीले', 'मलाई', 'हामीलाई', 'मेरो', 'हाम्रो'}   # हुन्छ हजुर म आउँछु: 呼びかけで、「あなた」ではない
 MEDICINE = {'औषधि', 'औषधी', 'दबाइ', 'दबाई', 'ओखती', 'गोली'}
+# 文頭の हजुर のあとに敬語の動詞も問いも無ければ、返事の「はい」（हजुर तातो कानै लाउँदैन）。アプリの NeNumberNormalizer.asksYou と同じ
+POLITE = re.compile('नु(?:हुन|हुँद|हुने|भय|भए|होस|होल|स्$)')
+POLITE_NEXT = re.compile('^(?:हुन|हुँद|हुने|भय|भए|होस|होल)')
+ASKING = {'के', 'कहाँ', 'कता', 'कति', 'कसरी', 'किन', 'कहिले', 'कुन', 'को', 'कसको', 'कसलाई', 'कस्तो'}
+
+
+def _asks_you(s, spans, tok, joined, k):
+    j = k
+    while j < len(tok) and joined[j]:
+        if POLITE.search(tok[j]) or tok[j] in ASKING:
+            return True
+        if tok[j].endswith('नु') and j + 1 < len(tok) and joined[j + 1] and POLITE_NEXT.search(tok[j + 1]):
+            return True
+        j += 1
+    return j > k and s[spans[j - 1][1]:].strip().startswith('?')
 
 
 def _usual(s, spans, tok, joined, repl, run_end):
@@ -628,7 +652,8 @@ def _usual(s, spans, tok, joined, repl, run_end):
         t, nxt = tok[k], tok[k + 1] if k + 1 < w and joined[k + 1] else None
         # 敬語の「あなた」（हजुर）は おととい・義理の母 などと読まれる。तपाईं は正しく読む。返事や呼びかけ（हुन्छ हजुर।）はそのまま
         if t.startswith('हजुर') and (t[4:] in YOU_ENDING or (len(t) == 4 and nxt is not None and nxt not in FIRST_PERSON and nxt not in ANSWER and not nxt.startswith(('आमा', 'बुबा')))):
-            put(k, 'तपाईं' + t[4:])
+            yes = len(t) == 4 and (k == 0 or not joined[k] or tok[k - 1] == 'हजुर') and not _asks_you(s, spans, tok, joined, k + 1)
+            put(k, 'हजुर,' if yes else 'तपाईं' + t[4:])
         # बिहान बेलुका（朝と晩）は晩が落ちる。र（と）があると両方読む
         elif nxt is not None and ((t == 'बिहान' and (nxt.startswith('बेलुका') or nxt == 'साँझ')) or (t == 'साँझ' and nxt == 'बिहान')):
             put(k, 'बिहान र बेलुका' + (nxt[len('बेलुका'):] if nxt.startswith('बेलुका') else ''), k + 1)
@@ -780,6 +805,8 @@ def _normalize(text):
             r = _big(tok, joined, num_at, first, last)
             if r is not None:
                 repl[k], run_end[k] = r, last[0]
+            elif not q and int(half) == 2 and _scale(after or '') == 0:
+                repl[k], run_end[k] = 'साढे दुई', k
             k = max(num_at, last[0]) + 1
             continue
         lone = max(_lone_hundred(tok, joined, k), _lone_thousand(tok, joined, k))
@@ -817,3 +844,547 @@ def _normalize(text):
     out.append(s[pos:])
     t = ''.join(out).replace(HAIR, '')
     return _reading(_degree(t if PRICE.search(t) else ROOM.sub(r'\1 नम्बर कोठामा ', t)))
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# アプリの NeEnglishNumbers・NeNumberPairs の写し（main a300dbd2, 2026-12-31）。理由と例は Java に書いてある。
+# 英語の数の言葉（फाइभ हन्ड्रेड -> 500、वान ट्वेन्टी बाइ एटी -> 120/80）、小数、डेढ एमजी -> 1.5、単位（300 सिसी -> 300 एमएल）、
+# 「2、3分」（दुई तीन मिनेट -> 2-3 मिनेट）。語の表と正規表現は magi-text/src/rules/tables.tsv から作った。
+_E_WORD = '[\u0900-\u0963\u0970-\u097f\u200c\u200d]+'
+_E_VALUE = {'इलेभन': 11, 'इलेभेन': 11, 'इलेवेन': 11, 'एइट': 8, 'एइटि': 80, 'एइटिन': 18, 'एइटी': 80, 'एइटीन': 18, 'एट': 8, 'एटिन': 18, 'एटी': 80, 'एटीन': 18, 'एट्टी': 80, 'एलेभेन': 11, 'जिरो': 0, 'जेरो': 0, 'टु': 2, 'टुवेन्टि': 20, 'टुवेन्टी': 20, 'टुवेल्भ': 12, 'टुवेल्व': 12, 'टू': 2, 'टेन': 10, 'ट्वान्टि': 20, 'ट्वान्टी': 20, 'ट्वेण्टी': 20, 'ट्वेन्टि': 20, 'ट्वेन्टी': 20, 'ट्वेल्भ': 12, 'ट्वेल्व': 12, 'थर्टि': 30, 'थर्टिन': 13, 'थर्टी': 30, 'थर्टीन': 13, 'थाउजन': 1000, 'थाउजन्ड': 1000, 'थाउजेन': 1000, 'थाउजेन्ट': 1000, 'थाउजेन्ड': 1000, 'थाउसेन्ड': 1000, 'थ्रि': 3, 'थ्री': 3, 'नाइन': 9, 'नाइनटि': 90, 'नाइनटिन': 19, 'नाइनटी': 90, 'नाइनटीन': 19, 'नाइन्टि': 90, 'नाइन्टिन': 19, 'नाइन्टी': 90, 'नाइन्टीन': 19, 'फर्टि': 40, 'फर्टी': 40, 'फाइब': 5, 'फाइभ': 5, 'फाइव': 5, 'फाईभ': 5, 'फिफ्टि': 50, 'फिफ्टिन': 15, 'फिफ्टी': 50, 'फिफ्टीन': 15, 'फोर': 4, 'फोर्टि': 40, 'फोर्टिन': 14, 'फोर्टी': 40, 'फोर्टीन': 14, 'वान': 1, 'सिक्स': 6, 'सिक्सटि': 60, 'सिक्सटिन': 16, 'सिक्सटी': 60, 'सिक्सटीन': 16, 'सिक्स्टि': 60, 'सिक्स्टिन': 16, 'सिक्स्टी': 60, 'सिक्स्टीन': 16, 'सेभन': 7, 'सेभन्टी': 70, 'सेभेन': 7, 'सेभेनटिन': 17, 'सेभेनटी': 70, 'सेभेनटीन': 17, 'सेभेन्टि': 70, 'सेभेन्टिन': 17, 'सेभेन्टी': 70, 'सेभेन्टीन': 17, 'सेवेन': 7, 'हण्ड्रेड': 100, 'हन्डरेड': 100, 'हन्डेड': 100, 'हन्ड्रेट': 100, 'हन्ड्रेड': 100}
+_E_TIMES = {'ट्रिपल': 3, 'डबल': 2}
+_E_NTH = {'एट्थ': 8, 'थर्ड': 3, 'नाइन्थ': 9, 'फर्स्ट': 1, 'फिफ्थ': 5, 'फोर्थ': 4, 'सिक्स्थ': 6, 'सेकेन्ड': 2, 'सेभेन्थ': 7}
+_E_PART = {'अढाइ': 10, 'अढाई': 10, 'आधा': 2, 'डेढ': 6, 'पौने': -1, 'सवा': 1, 'साडे': 2, 'साढ़े': 2, 'साढे': 2}
+_E_POINT = set('दशमलब दशमलव दसमलब दसमलव पोइण्ट पोइन्ट पोईन्ट प्वाइण्ट प्वाइन्ट प्वाईन्ट'.split())
+_E_BY = set('ओभर बाइ बाय'.split())
+_E_HALF = set('हाफ'.split())
+_E_AND = set('एंड एण्ड एन्ड'.split())
+_E_TO = set('टु टू'.split())
+_E_OH = set('ओ ओह'.split())
+_E_QUARTER = set('क्वाटर क्वार्टर'.split())
+_E_ZERO = set('शुन्ना शुन्य शून्य सुन्ना सुन्य सून्य'.split())
+_E_SCALE = set('लाख सय हजार'.split())
+_E_OR = set('अथवा कि देखि या र वा हैन होइन'.split())
+_E_LABEL = set('अक्सिजन उमेर एचबी एज एसपिओटु एसपीओटु ओटिपी कोठा कोड क्रिएटिनिन ग्रेड ग्लुकोज ज्वरो टेम्परेचर डोज तापक्रम तौल नंबर नम्बर नाडी पल्स पिनकोड पेज पोटासियम पौने प्रेसर फिभर फ्लोर बिपी बीपी बेड युनिट यूनिट रक्तचाप रुम रूम रेट लेभल लेभेल वार्ड वेट सवा साडे साढ़े साढे सुगर सोडियम स्केल स्कोर स्टेज स्याचुरेसन हार्टबिट हार्टरेट हिमोग्लोबिन'.split())
+_E_TAKEN = set('औषधि गोली चक्की ट्याबलेट ट्याब्लेट'.split())
+_E_CLOCK = set('अघि एएम तिर देखि पछि पिएम पीएम बजे बाट मा सम्म'.split())
+_E_ENDINGS = tuple('सम्ममा सम्मको देखिको भन्दा सम्म देखि वटा ओटा जना बाट पछि अघि तिर लाई को का की के मा ले नै'.split())
+_E_UNITS = tuple('मिनेट मिनट सेकेन्ड घण्टा घन्टा आवर दिन डेज हप्ता विक महिना मन्थ साल वर्ष बर्ष इयर बजे पटक टाइम्स चोटि जना वटा ओटा पिस कप गिलास ग्लास लिटर एमएल मिलि सीसी सिसी सिसि एमजी मिग्रा माइक्रो ग्राम किलो केजी पर्सेन्ट परसेन्ट प्रतिशत डिग्री डिग्रिज ट्याब्लेट ट्याबलेट चक्की गोली क्याप्सुल ड्रप थोपा युनिट यूनिट मिटर सेन्टिमिटर सेन्टी माइल एमएम सिएम सीएम रुपैयाँ रुपियाँ येन डलर सय हजार लाख करोड तला फ्लोर चम्चा स्पुन बोतल प्याकेट पोका पर्सन पेसेन्ट मान्छे मानिस स्टेप फिट इन्च एम्पुल भायल पफ एएम पीएम पिएम'.split())
+_E_COUNTED = tuple('मिनेट मिनट सेकेन्ड घण्टा घन्टा आवर दिन डेज हप्ता विक महिना मन्थ साल वर्ष बर्ष इयर बजे पटक टाइम्स चोटि जना वटा ओटा पिस कप गिलास ग्लास ट्याब्लेट ट्याबलेट चक्की गोली क्याप्सुल चम्चा स्पुन बोतल प्याकेट'.split())
+_E_AMOUNT = tuple('एमजी मिग्रा मिलिग्राम मिलि एमएल सीसी सिसी सिसि माइक्रो एमसिजी एमसीजी ग्राम किलो केजी लिटर युनिट यूनिट पर्सेन्ट परसेन्ट प्रतिशत डिग्री मिटर सेन्टि सेन्टी एमएम सिएम सीएम'.split())
+_E_TIME = tuple('अहिले बज्यो बज्छ टाइम समय आउनु आउँछ जानु जाने भेट सुरु शुरु मिटिङ'.split())
+_E_OWN = tuple('शून्य एक दुई तीन चार पाँच छ सात आठ नौ'.split())
+_E_CC = re.compile(r'''(?<![^\W\d_])(?<![\u0300-\u036f\u0900-\u0903\u093a-\u093c\u093e-\u094f\u0951-\u0957\u0962\u0963])(?<![0-9.,/])([0-9]+(?:\.[0-9]+)?|एक|दुई|तीन|चार|पाँच|छ|सात|आठ|नौ|दस) ?(?:सिसी|सीसी|सिसि|सि\.? ?सि\.?|सी\.? ?सी\.?)(?! ?(?:टिभी|टीभी|टिभि|क्याम))(?=(?![^\W\d_]|[\u0300-\u036f\u0900-\u0903\u093a-\u093c\u093e-\u094f\u0951-\u0957\u0962\u0963])[\s\S]|$|को|का|मा|ले|भन्दा|सम्म|देखि|बाट|जति|नै)''')
+_E_BOTTLES = re.compile(r'''(?<![^\W\d_])(?<![\u0300-\u036f\u0900-\u0903\u093a-\u093c\u093e-\u094f\u0951-\u0957\u0962\u0963])(?<![0-9.,/])([1-3]|एक|दुई|तीन) (?:सिसी|सीसी|सिसि|सि\.? ?सि\.?|सी\.? ?सी\.?)(?= (?:तेल|अचार|मह|सिरप|सिरफ))''')
+_E_MICRO = re.compile(r'''(?<![^\W\d_])(?<![\u0300-\u036f\u0900-\u0903\u093a-\u093c\u093e-\u094f\u0951-\u0957\u0962\u0963])(?<![0-9.,/])([0-9]+(?:\.[0-9]+)?|एक|दुई|तीन|चार|पाँच|छ|सात|आठ|नौ|दस) ?(?:एमसीजी|एमसिजी|एम ?सी ?जी|एम ?सि ?जी)(?=(?![^\W\d_]|[\u0300-\u036f\u0900-\u0903\u093a-\u093c\u093e-\u094f\u0951-\u0957\u0962\u0963])[\s\S]|$|को|का|मा|ले|भन्दा|सम्म|देखि|बाट|जति|नै)''')
+_E_IU = re.compile(r'''(?<![^\W\d_])(?<![\u0300-\u036f\u0900-\u0903\u093a-\u093c\u093e-\u094f\u0951-\u0957\u0962\u0963])(?<![0-9.,/])([0-9]+(?:\.[0-9]+)?|एक|दुई|तीन|चार|पाँच|छ|सात|आठ|नौ|दस) ?(?:आइ ?यु|आई ?यु|आइ ?यू|आई ?यू)(?=(?![^\W\d_]|[\u0300-\u036f\u0900-\u0903\u093a-\u093c\u093e-\u094f\u0951-\u0957\u0962\u0963])[\s\S]|$|को|का|मा|ले|भन्दा|सम्म|देखि|बाट|जति|नै)''')
+_E_POWDER = re.compile(r'''(?<![^\W\d_])(?<![\u0300-\u036f\u0900-\u0903\u093a-\u093c\u093e-\u094f\u0951-\u0957\u0962\u0963])(?<![0-9.,/])([0-9]+(?:\.[0-9]+)?|एक|दुई|तीन|चार|पाँच|छ|सात|आठ|नौ|दस) ?पुरिया(?=(?![^\W\d_]|[\u0300-\u036f\u0900-\u0903\u093a-\u093c\u093e-\u094f\u0951-\u0957\u0962\u0963])[\s\S]|$|को|का|मा|ले|भन्दा|सम्म|देखि|बाट|जति|नै)''')
+_E_DROP = re.compile(r'''(?<!एक )(?<!दुई )(?<!तीन )(?<!चार )(?<!पाँच )(?<![^\W\d_])(?<![\u0300-\u036f\u0900-\u0903\u093a-\u093c\u093e-\u094f\u0951-\u0957\u0962\u0963])(?<![0-9.,/])([0-9]+(?:\.[0-9]+)?|एक|दुई|तीन|चार|पाँच|छ|सात|आठ|नौ|दस) ?(?:ड्रप(?:्?स)?|थोपा)(?=(?![^\W\d_]|[\u0300-\u036f\u0900-\u0903\u093a-\u093c\u093e-\u094f\u0951-\u0957\u0962\u0963])[\s\S]|$|को|का|मा|ले|भन्दा|सम्म|देखि|बाट|जति|नै)''')
+_E_BODY = re.compile(r'''(?<![^\W\d_])(?<![\u0300-\u036f\u0900-\u0903\u093a-\u093c\u093e-\u094f\u0951-\u0957\u0962\u0963])(?:आँखा|आखाँ|आँखाँ|आखा|कान|नाक|आई ड्रप)''')
+_E_EACH = re.compile(r'''(?<![^\W\d_])(?<![\u0300-\u036f\u0900-\u0903\u093a-\u093c\u093e-\u094f\u0951-\u0957\u0962\u0963])(?<![0-9.,/])(?<!सय )(?<!हजार )(?<!लाख )(?<!दशमलव )(?<!नम्बर )(?<!रुम )(?<!कोठा )(?<!बेड )(दुई|तीन|चार|पाँच|छ) ([0-9]+(?:\.[0-9]+)?|दस) ?(एमजी|एम\.? ?जी\.?|मिलिग्राम|मिग्रा|माइक्रोग्राम)( ?(?:को|का))?( (?:ट्याब्लेट|ट्याबलेट|चक्की|गोली|क्याप्सुल))?(?=(?![^\W\d_]|[\u0300-\u036f\u0900-\u0903\u093a-\u093c\u093e-\u094f\u0951-\u0957\u0962\u0963])[\s\S]|$)''')
+_P_PAIR = re.compile(r'''(?<![\u0900-\u097F0-9.,:/-])([\u0900-\u0963\u0970-\u097F]+|[0-9]{1,2})[ \t\n\x0b\f\r]+([\u0900-\u0963\u0970-\u097F]+|[0-9]{1,2})(?=[ \t\n\x0b\f\r]+([\u0900-\u0963\u0970-\u097F]+))''')
+_P_NAMED = re.compile(r'''(?:कोठा|रुम|रूम|बेड|नम्बर|वार्ड|तला|चक्की|गोली|ट्याब्लेट|ट्याबलेट|दशमलव|पोइन्ट|सय|हजार|लाख|साढे|साडे|सवा|पौने)[ \t\n\x0b\f\r]+$''')
+_P_COUNTED = re.compile(r'''^(?:मिनेट|मिनट|सेकेन्ड|घण्टा|घन्टा|घंटा|दिन|हप्ता|महिना|वर्ष|बर्ष|साल|जना|वटा|ओटा|पटक|चोटि|चोटी|बजे|चक्की|ट्याब्लेट|ट्याबलेट|गोली|क्याप्सुल|चम्चा|गिलास|कप|थोपा|मिटर|किलो|केजी|लिटर|मिलि|एमएल|एमजी|ग्राम|सय|हजार|लाख|रुपैयाँ|पाइला|तला)''')
+_P_NUMBER_BEFORE = re.compile(r'''([\u0900-\u0963\u0970-\u097F]+|[0-9]+)[ \t\n\x0b\f\r]+$''')
+
+
+def for_ne_ja(text):
+    """アプリの NeNumberNormalizer.forNeJa: 訳す前の数の直しを全部、アプリと同じ順で。"""
+    if not text:
+        return text
+    return _units(normalize(_pairs(_english(text))))
+
+
+def _e_glued(s):
+    """ट्वेन्टीफाइभ: 十の位と一の位を 1 語で書いた形。"""
+    for k in range(5, len(s) - 2):
+        tens, one = _E_VALUE.get(s[:k]), _E_VALUE.get(s[k:])
+        if tens is not None and 20 <= tens <= 90 and one is not None and 1 <= one <= 9:
+            return tens + one
+    return None
+
+
+def _e_known(s):
+    return (s in _E_VALUE or _e_glued(s) is not None or s in _E_POINT or s in _E_BY or s in _E_HALF or s in _E_TIMES or s in _E_NTH)
+
+
+class _W:
+    """1 語: 位置、中の数の語、付いた語尾。"""
+
+    def __init__(self, a, b, s):
+        self.a, self.b = a, b
+        self.all = self.word = s.replace('\u200c', '').replace('\u200d', '')
+        self.ending = ''
+        if not _e_known(self.all):
+            for e in _E_ENDINGS:
+                if self.all.endswith(e) and len(self.all) > len(e) and _e_known(self.all[:-len(e)]):
+                    self.word, self.ending = self.all[:-len(e)], e
+                    break
+
+    @property
+    def value(self):
+        v = _E_VALUE.get(self.word)
+        v = _e_glued(self.word) if v is None else v
+        return -1 if v is None else v
+
+    @property
+    def digit(self):
+        return 0 <= self.value <= 9
+
+    @property
+    def tens(self):
+        return 20 <= self.value <= 90 and self.value % 10 == 0
+
+    @property
+    def nepali(self):
+        v = 0 if self.word in _E_ZERO else _word(self.word)
+        return -1 if v is None else v
+
+    def split(self):
+        if self.value < 0 and not self.ending and self.nepali < 0:
+            for e in _E_ENDINGS:
+                if self.all.endswith(e) and len(self.all) > len(e):
+                    self.word = self.all[:-len(e)]
+                    if self.nepali >= 0:
+                        self.ending = e
+                        return self
+                    self.word = self.all
+        return self
+
+
+def _e_tail(x):
+    return '' if x in ('', 'मा') else x if x in _E_ENDINGS else None
+
+
+def _blank(s):
+    return all(c <= ' ' for c in s)
+
+
+class _Said:
+    """read は (書き直し, 次の語の番号, 語尾を書かない, 前の数字につなぐ) か None。数は (値, 次の語の番号) か None。"""
+
+    def __init__(self, t):
+        self.t = t
+        self.w = [_W(m.start(), m.end(), m[0]) for m in re.finditer(_E_WORD, t)]
+
+    def between(self, i):
+        return self.t[self.w[i - 1].b:self.w[i].a]
+
+    def joined(self, i):
+        return 0 < i < len(self.w) and not self.w[i - 1].ending and self.between(i) in (' ', '-', '  ')
+
+    def unit(self, i):
+        if not 1 <= i < len(self.w) or not _blank(self.between(i)):
+            return False
+        x = self.w[i].all
+        return not x.startswith(('दिनु', 'दिन्')) and x.startswith(_E_UNITS)
+
+    def counted(self, i):
+        return self.unit(i) and self.w[i].all.startswith(_E_COUNTED)
+
+    def amount(self, i):
+        return self.unit(i) and not self.w[i].all.startswith('मिलिय') and self.w[i].all.startswith(_E_AMOUNT)
+
+    def point(self, i):
+        return self.joined(i) and self.w[i].word in _E_POINT and self.joined(i + 1)
+
+    def is_by(self, i):
+        return self.joined(i) and self.w[i].word in _E_BY
+
+    def is_to(self, i):
+        return self.w[i].word in _E_TO
+
+    def in_front(self, at):
+        m = re.search(r'([0-9०-९]+)( +)$', self.t[:at])
+        if not m or len(m[2]) > 2 or len(m[1]) > 3 or self.t[:m.start()].endswith(('.', ',', ':', '/', '-')):
+            return -1
+        return int(m[1])
+
+    def by_scale(self, i):
+        return self.joined(i + 1) and (self.w[i + 1].value in (100, 1000) or self.w[i + 1].all in _E_SCALE)
+
+    def scale(self, i):
+        return self.joined(i) and self.w[i].value in (100, 1000)
+
+    def read(self, i):
+        w, a = self.w, self.w[i]
+        before = w[i - 1] if i > 0 and _blank(self.between(i)) else None
+        label = before is not None and before.all in _E_LABEL
+        taken = before is not None and before.all in _E_TAKEN
+        if a.word in _E_HALF:
+            return ('आधा', i + 1, 0, 0) if not a.ending and (self.unit(i + 1) or taken) else None
+        if a.word in _E_QUARTER:
+            return ('1/4', i + 1, 0, 0) if not a.ending and (self.counted(i + 1) or taken) else None
+        if a.all in _E_PART:
+            return self.part(i)
+        own = self.nepali(i) if a.value < 0 else None
+        if own and not self.scale(i + 1):
+            v, at = own
+            f = self.fraction(at + 1, v) if self.point(at) else None
+            if f is None or (v > 0 and f[1] - at == 2 and w[at + 1].value < 0 and f[0][0] != '0' and f[0][-1] != ',' and not w[at].word.startswith('दस')):
+                return None
+            return f'{v}.{f[0]}', f[1], 0, 0
+        if not own and a.value < 0 and a.word not in _E_TIMES and a.word not in _E_POINT:
+            return None
+        s, k, count, twice = '', i, 0, False
+        while k < len(w) and (k == i or self.joined(k)):
+            x = w[k]
+            follows = self.joined(k + 1) and w[k + 1].digit
+            if x.word in _E_TIMES and not x.ending and follows:
+                n = _E_TIMES[x.word]
+                s, count, k, twice = s + str(w[k + 1].value) * n, count + n, k + 2, True
+                continue
+            oh = k > i and x.all in _E_OH and follows
+            if (not oh and not x.digit) or self.by_scale(k):
+                break
+            s, count, k = s + ('0' if oh else str(x.value)), count + 1, k + 1
+        run = int(s) if 2 <= count <= 3 and not twice else -1
+        middle_to = run >= 0 and count == 3 and self.is_to(i + 1)
+        rng = middle_to and a.value < w[i + 2].value
+        if run >= 0 and self.point(k):
+            f = self.fraction(k + 1, w[i + 2].value if rng else run)
+            if f and rng:
+                return f'{a.value}-{w[i + 2].value}.{f[0]}', f[1], 0, 0
+            if f and 30 <= run <= 250:
+                return f'{run}.{f[0]}', f[1], 0, 0
+            if count == 2:
+                return None
+        if run >= 50 and self.is_by(k):
+            m = self.lower(k + 1)
+            if m:
+                return f'{run}/{m[0]}', m[1], 0, 0
+        if count >= 3 or twice:
+            if rng and self.unit(i + 3):
+                return f'{a.value}-{w[i + 2].value}', i + 3, 0, 0
+            if middle_to and a.value == w[i + 2].value:
+                return f'{a.value}対{a.value}', i + 3, 0, 0
+            return s, k, 0, 0
+        if a.word in _E_TIMES:
+            return None
+        if a.word in _E_POINT:
+            if not self.joined(i + 1):
+                return None
+            digits = self.in_front(a.a)
+            f = self.fraction(i + 1, max(digits, 0))
+            if f is None:
+                return None
+            if digits >= 0:
+                return ('.' + f[0], f[1], 0, 1) if f[1] - i > 2 or w[i + 1].value >= 0 else None
+            alone = before is None or (before.value < 0 and before.nepali < 0 and before.all not in _E_SCALE)
+            return ('0.' + f[0], f[1], 0, 0) if self.unit(f[1]) and self.in_front((before or a).a) < 0 and alone else None
+        return self.counting(i, label)
+
+    def counting(self, i, label):
+        w, a = self.w, self.w[i]
+        n = self.number(i)
+        if n is None:
+            return None
+        v, e = n
+        sure = e - i >= 2 or (v >= 11 and v not in (80, 100, 1000))
+        if self.point(e):
+            f = self.fraction(e + 1, v)
+            if f:
+                return f'{v}.{f[0]}', f[1], 0, 0
+        if self.joined(e) and w[e].all in _E_AND:
+            q = e + 2 if self.joined(e + 1) and w[e + 1].all in ('अ', 'ए') else e + 1
+            if self.joined(q) and w[q].word in _E_HALF:
+                return f'{v}.5', q + 1, 0, 0
+        if e - i == 1 and self.joined(e):
+            nth = _E_NTH.get(w[e].word)
+            if (nth, v) in ((4, 1), (4, 3), (3, 1), (3, 2)):
+                return f'{v}/{nth}', e + 1, 0, 0
+            if 1 <= v <= 12:
+                r = self.o_clock(e, v) or self.half_day(e, v, '')
+                if r:
+                    return r
+        upper, by = v, e
+        if 1 <= v <= 2 and self.joined(e):
+            m = self.number(e)
+            if m and 10 <= m[0] <= 99:
+                upper, by = v * 100 + m[0], m[1]
+        if upper >= 50 and self.is_by(by):
+            m = self.lower(by + 1)
+            if m:
+                return f'{upper}/{m[0]}', m[1], 0, 0
+        if self.joined(e) and self.is_to(e) and not w[e].ending and self.joined(e + 1):
+            m = self.said(e + 1)
+            if m and m[0] > v and (v >= 10 or m[0] >= 10) and (self.unit(m[1]) or v >= 11):
+                return f'{v}-{m[0]}', m[1], 0, 0
+        if self.joined(e) and not self.by_scale(e):
+            m = self.number(e)
+            r = self.beside(i, label, v, *m) if m else None
+            if r:
+                return r
+        if e - i == 2 and w[e - 1].word in _E_NTH and w[e - 1].ending == 'मा':
+            return f'{v} तारिख', e, 0, 0
+        return (str(v), e, 0, 0) if sure or label or self.unit(e) or a.ending in ('वटा', 'जना', 'ओटा') or self.is_or(e) else None
+
+    def o_clock(self, e, v):
+        w = self.w
+        q = e + 1 if w[e].all in _E_OH and self.joined(e + 1) and w[e + 1].all.startswith('क्लक') else e
+        x = 'ओ' + w[q].all if q > e else w[e].all
+        rest = _e_tail(x[len('ओक्लक'):]) if x.startswith('ओक्लक') else None
+        if rest is None:
+            return None
+        return f'{v} बजे{rest}', q + 2 if not rest and self.joined(q + 1) and w[q + 1].all == 'मा' else q + 1, 1, 0
+
+    def beside(self, i, label, v, m, end):
+        w, ending = self.w, self.w[end - 1].ending
+        units = self.unit(end)
+        if 1 <= v <= 12 and m in (15, 30, 45) and not label:
+            r = self.half_day(end, v, f':{m}')
+            if r:
+                return r
+            nxt = w[end].all if end < len(w) else ''
+            if ending in _E_CLOCK or (nxt in _E_CLOCK and not ending):
+                said = not ending and nxt.startswith('बजे')
+                return f"{v}:{m}{'' if said else ' बजे'}{'' if ending == 'मा' else ending}", end, 1, 0
+            if not units and not any(x.all in _E_LABEL for x in w[max(0, i - 4):i]) and (v > 2 or any(x.all.startswith(_E_TIME) for x in w)):
+                return f'{v}:{m} बजे', end, 0, 0
+        if v <= 9 and m == v and self.counted(end):
+            return f'{_E_OWN[v]} {_E_OWN[v]}', end, 0, 0
+        if (v <= 9 and m <= 10 and m == v + 1) or (v, m) in ((5, 10), (10, 12), (10, 15), (10, 20)):
+            return f'{v}-{m}', end, 0, 0
+        if v in (19, 20) and 10 <= m <= 99:
+            return str(v * 100 + m), end, 0, 0
+        then = self.number(end) if self.joined(end) else None
+        year = m in (19, 20) and then is not None and then[0] >= 10
+        if 1 <= v <= 9 and 10 <= m <= 99 and not year:
+            if v >= 2 and not label and m in (10, 15, 20) and self.joined(end) and w[end].all.startswith(('एमजी', 'मिग्रा', 'मिलिग्राम')):
+                return f'{_E_OWN[v]} {m}', end, 0, 0
+            one = v * 100 + m
+            to = self.said(end + 1) if self.joined(end) and self.is_to(end) and self.joined(end + 1) else None
+            return (f'{one}-{to[0]}', to[1], 0, 0) if to and to[0] > one else (str(one), end, 0, 0)
+        if units and not label and v < m <= 9:
+            return f'{v}-{m}', end, 0, 0
+        return (f'{v}{m}', end, 0, 0) if v <= 9 and m <= 9 and v != m and (label or units) else None
+
+    def part(self, i):
+        w, more = self.w, _E_PART[self.w[i].all]   # 4 分の何
+        if more >= 5 or w[i].all == 'आधा':
+            if not self.amount(i + 1) or (more == 2 and w[i + 1].all.startswith(('लिटर', 'किलो', 'केजी', 'ग्राम', 'मिटर'))):
+                return None
+            return {2: '0.5', 6: '1.5'}.get(more, '2.5'), i + 1, 0, 0
+        n = self.number(i + 1) if self.joined(i + 1) else None
+        if n is None and self.joined(i + 1) and w[i + 1].nepali > 0:
+            n = w[i + 1].nepali, i + 2
+        if n is None:
+            return ('1.25' if more > 0 else '0.75', i + 1, 0, 0) if more != 2 and self.amount(i + 1) else None
+        if not 1 <= n[0] <= 99 or not self.amount(n[1]):
+            return None
+        return f'{n[0]}.5' if more == 2 else f'{n[0]}.25' if more > 0 else f'{n[0] - 1}.75', n[1], 0, 0
+
+    def is_or(self, e):
+        w = self.w
+        on = w[e - 1].ending == 'देखि' and e < len(w) and self.between(e) == ' '
+        q = e if on else e + 1
+        if not on and not (self.joined(e) and w[e].all in _E_OR and self.joined(q)):
+            return False
+        m = self.number(q)
+        return m is not None and (m[0] >= 11 or self.unit(m[1]))
+
+    def half_day(self, i, hour, minutes):
+        if not self.joined(i):
+            return None
+        x, e = self.w[i].all, i + 1
+        if x in ('ए', 'पी', 'पि') and self.joined(e):
+            x, e = x + self.w[e].all, e + 1
+        am = x.startswith('एएम')
+        rest = _e_tail(x[len('एएम') if am else len('पीएम'):]) if am or x.startswith(('पीएम', 'पिएम')) else None
+        if rest is None:
+            return None
+        if am:
+            part = 'राति' if hour == 12 or hour <= 3 else 'बिहान'
+        else:
+            part = 'दिउँसो' if hour == 12 or hour <= 4 else 'बेलुका' if hour <= 7 else 'राति'
+        if not rest and self.joined(e) and self.w[e].all == 'मा':
+            e += 1
+        return f'{part} {hour}{minutes} बजे{rest}', e, 1, 0
+
+    def lower(self, i):
+        if not self.joined(i):
+            return None
+        w, m = self.w, self.number(i)
+        if m and m[0] < 20 and w[i].digit and self.joined(i + 1) and w[i + 1].digit:
+            m = w[i].value * 10 + w[i + 1].value, i + 2
+            if m[0] < 20 and self.joined(i + 2) and w[i + 2].digit:
+                m = m[0] * 10 + w[i + 2].value, i + 3
+        return m if m and 20 <= m[0] <= 200 else None
+
+    def nepali(self, i):
+        w, v, e = self.w, self.w[i].nepali, i + 1
+        if w[i].all == 'सय':
+            v = 100
+        elif 1 <= v <= 9 and self.joined(e) and w[e].all == 'सय':
+            v, e = v * 100, e + 1
+        else:
+            return None if v < 0 else (v, e)
+        r = w[e].nepali if self.joined(e) else -1
+        return (v + r, e + 1) if r > 0 else (v, e)
+
+    def fraction(self, i, whole):
+        """「点」の後: 1 けたずつ、または 1 つの数。(数字, 次の語の番号) か None。"""
+        w, f, q = self.w, '', i
+        body = 34 <= whole <= 43 or 94 <= whole <= 108
+        while q < len(w) and (q == i or self.joined(q)) and len(f) < 4:
+            x = w[q].split()
+            d = x.value if x.digit else x.nepali
+            if (not 0 <= d <= 9 or self.by_scale(q)
+                    or (q > i and (x.word == 'छ' or (whole > 0 and (body or d in (1, 2)) and self.joined(q + 1) and self.two(q + 1) is not None)))):
+                break
+            f, q = f + str(d), q + 1
+        if len(f) > 1 and ((self.counted(q) and (body or f[-1] != '5')) or self.point(q)):
+            return f[:-1] + ',', q - 1
+        if len(f) == 1 and whole == 0 and self.joined(q):
+            m = self.two(q)
+            if m and self.unit(m[1]) and not self.counted(m[1]):
+                f, q = f + str(m[0]), m[1]
+        if f:
+            return f, q
+        if i >= len(w):
+            return None
+        m = self.two(i)
+        if m is None and whole == 0:
+            m = self.nepali(i)
+            m = m if m and m[0] >= 100 else None
+        return (str(m[0]), m[1]) if m else None
+
+    def two(self, i):
+        m = self.small(i)
+        if m is None and self.w[i].split().nepali >= 0:
+            m = self.w[i].nepali, i + 1
+        return m if m and 10 <= m[0] <= 99 else None
+
+    def number(self, i):
+        h = self.hundreds(i)
+        if h and h[0] < 1000 and self.joined(h[1]) and self.w[h[1]].value == 1000:
+            e = h[1] + 1
+            rest = self.hundreds(e) if self.joined(e) else None
+            return (h[0] * 1000 + rest[0], rest[1]) if rest and rest[0] < 1000 else (h[0] * 1000, e)
+        return h
+
+    def hundreds(self, i):
+        s = self.small(i)
+        if s is None:
+            v = self.w[i].value if i < len(self.w) else -1
+            return (v, i + 1) if v == 1000 else self.rest(v, i + 1) if v == 100 else None
+        return self.rest(s[0] * 100, s[1] + 1) if 0 < s[0] < 100 and self.joined(s[1]) and self.w[s[1]].value == 100 else s
+
+    def rest(self, v, e):
+        w = self.w
+        q = e + 1 if self.joined(e) and w[e].all in _E_AND else e
+        if not self.joined(q):
+            return v, e
+        to = self.number(q + 1) if self.is_to(q) and self.joined(q + 1) else None
+        r = None if (to and to[0] >= 10) or self.up_to(q) else self.small(q)
+        if r is None and to is None and w[q].all != 'छ' and w[q].nepali > 0:
+            r = w[q].nepali, q + 1
+        return (v, e) if r is None or (r[0] <= 9 and self.counted(r[1])) else (v + r[0], r[1])
+
+    def small(self, i):
+        if i >= len(self.w):
+            return None
+        x = self.w[i]
+        v = x.value
+        if 0 <= v <= 19 or (20 < v < 100 and not x.tens):
+            return v, i + 1
+        if v < 0 and 1 <= x.nepali <= 9 and x.all != 'छ' and self.scale(i + 1):
+            return x.nepali, i + 1
+        if not x.tens:
+            return None
+        if self.joined(i + 1):
+            y = self.w[i + 1]
+            if y.digit and y.value > 0 and not (self.joined(i + 2) and self.w[i + 2].value == 100) and not self.up_to(i + 1):
+                return v + y.value, i + 2
+            if y.word in _E_NTH:
+                return v + _E_NTH[y.word], i + 2
+            if 1 <= y.nepali <= 9 and y.all != 'छ' and (self.amount(i + 2) or self.point(i + 2)):
+                return v + y.nepali, i + 2
+        return v, i + 1
+
+    def said(self, i):
+        n = self.number(i)
+        m = self.number(i + 1) if n and 1 <= n[0] <= 9 and n[1] == i + 1 and self.joined(i + 1) else None
+        return (n[0] * 100 + m[0], m[1]) if m and 10 <= m[0] <= 99 else n
+
+    def up_to(self, i):
+        if not self.is_to(i) or not self.joined(i + 1):
+            return False
+        nxt = self.w[i + 1].value
+        if nxt >= 10:
+            return nxt != 1000
+        m = self.said(i + 1) if nxt == 1 else None
+        return m is not None and m[0] >= 100 and not self.is_by(m[1])
+
+
+def _english(t):
+    """NeEnglishNumbers.toDigits"""
+    s = _Said(t)
+    w = s.w
+    if not any(x.value >= 0 or x.word in _E_HALF or x.word in _E_POINT or x.word in _E_QUARTER or x.all in _E_PART for x in w):
+        return t
+    out, done, number, i = '', 0, '', 0
+    while i < len(w):
+        if w[i].all == 'एन' and s.joined(i + 1) and 1 <= w[i + 1].value <= 5 and not (s.joined(i + 2) and w[i + 2].value >= 0):
+            out += f'{t[done:w[i].a]}N{w[i + 1].value}{w[i + 1].ending}'   # 日本語の試験 N3
+            done, i = w[i + 1].b, i + 2
+            continue
+        r = s.read(i)
+        if r is None:
+            i += 1
+            continue
+        digits, end, whole, glued = r
+        a = done + len(t[done:w[i].a].rstrip(' ')) if glued else w[i].a
+        if (0 < done < a and _blank(t[done:a]) and digits[0].isdecimal() and out[-1:].isdecimal()
+                and ('.' in number or '/' in digits or s.unit(end))):
+            out += ','
+        out += t[done:a] + digits + ('' if whole else w[end - 1].ending)
+        number, done, i = digits, w[end - 1].b, end
+    return out + t[done:]
+
+
+def _units(t):
+    """NeEnglishNumbers.units: モデルが別の物と読む単位。"""
+    for p, unit in ((_E_BOTTLES, 'बोतल'), (_E_CC, 'एमएल'), (_E_MICRO, 'माइक्रोग्राम'), (_E_IU, 'युनिट'), (_E_POWDER, 'प्याकेट')):
+        t = p.sub(lambda m: f'{m[1]} {unit}', t)
+    if _E_BODY.search(t):
+        t = _E_DROP.sub(lambda m: f'{_E_OWN.index(m[1]) if m[1] in _E_OWN else m[1]} थोपा', t)
+    out, pos = '', 0
+    for m in _E_EACH.finditer(t):
+        amount, n = '10' if m[2] == 'दस' else m[2], _E_OWN.index(m[1])
+        v = float(amount)
+        rng = v == n + 1 or (n == 5 and v == 10)
+        if not rng and v <= n + 2:
+            continue
+        out += t[pos:m.start()] + (f'{n}-{amount}' if rng else f"{amount} {m[3]}{m[4] or ''}{m[5] or ''} {m[1]} वटा")
+        pos = m.end(2) if rng else m.end()
+    return out + t[pos:]
+
+
+def _p_value(s):
+    if 1 <= len(s) <= 3 and _all_digits(s):
+        return int(s)
+    v = 0 if s == 'शून्य' else _word(s)
+    return -1 if v is None else v
+
+
+def _pairs(t):
+    """NeNumberPairs: दुई तीन मिनेट -> 2-3 मिनेट、नब्बे दुई प्रतिशत -> 92 प्रतिशत。"""
+    out, done, at = '', 0, 0
+    while True:
+        m = _P_PAIR.search(t, at)
+        if m is None:
+            return out + t[done:]
+        x, y, unit, front, to = _p_value(m[1]), _p_value(m[2]), m[3], t[done:m.start()], None
+        b = _P_NUMBER_BEFORE.search(front)
+        if x > 0 and y > 0 and not _P_NAMED.search(front) and not (b and _p_value(b[1]) >= 0):
+            near = y == x + 1 or (x, y) in ((5, 7), (2, 4), (10, 12)) or (x >= 10 and x % 5 == 0 and (y == x + 5 or (y == x + 10 and x % 10 == 0)))
+            if near and _P_COUNTED.search(unit):
+                to = f'{x}-{y}'
+            elif x >= 20 and x % 10 == 0 and y <= 9 and unit.startswith('प्रतिशत'):
+                to = str(x + y)
+        if to is None:
+            at = m.end(1)
+            continue
+        out += front + to
+        done = at = m.end(2)

@@ -4,7 +4,7 @@
 
 計画は tools/colab_lab.json（書き方は tools/tpu_train.json と同じ。1 台なので、条件は 1 つずつ順に動く）。動いている間に足した計画も拾う。
 材料は保管場所から取り、本番には触れない。run が終わるたびに、次の 2 つを保管場所に足す（書く間だけ、取り込みと同じ短い札を立てる）:
-  lab_report.tar.gz                   点の表・開発用の問題の訳・実行の記録
+  lab_report.tar.gz                   点の表・開発用の問題の訳・実行の記録・自分で書いた行の残った数（own_rows.json）・終わっていない組（unfinished.json）
   adapter_try_lab_<順位>.safetensors   総合点が高い重み（計画の keep 個）。GitHub の CPU で判定にかけられる形。計画に tag があれば lab の代わりに使う（前の回の候補を上書きしない）
 """
 from __future__ import annotations
@@ -35,6 +35,7 @@ def gather(dst: str) -> list:
     import tpu_train as T
     runs = sorted(os.path.basename(os.path.dirname(p)) for p in glob.glob(f'{OUT}/*/result.json'))
     plan = T.read_plan()
+    T.note_unfinished()
     top = [(f"adapter_try_{plan.get('tag', 'lab')}_{i}.safetensors", score, rid, v['name']) for i, (score, rid, v) in enumerate(T.ranking(runs)[:plan.get('keep', 3)], 1)]
     for fn, _, rid, name in top:
         shutil.copy2(f'{OUT}/{rid}/{name}/adapter_model.safetensors', f'{dst}/{fn}')
@@ -62,6 +63,10 @@ def save() -> bool:
         finally:
             subprocess.run([*lock, 'drop', HOLDER])
         print('💾 成果を保管場所に置きました:', ' / '.join(f'{rid}/{name} {score:+.2f}' for _, score, rid, name in top), flush=True)
+        with open(f'{OUT}/unfinished.json', encoding='utf-8') as f:
+            lack = json.load(f)
+        if lack:
+            print(f'⚠️ まだ終わっていない組があります。この順位で候補を選ばないでください: {json.dumps(lack, ensure_ascii=False)}', flush=True)
         return True
     except Exception as e:  # noqa: BLE001
         print(f'⚠️ 成果を保管場所に置けませんでした: {type(e).__name__}: {str(e)[:300]}', flush=True)

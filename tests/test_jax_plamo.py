@@ -188,7 +188,10 @@ def test_plan_is_valid():
 def test_next_run_builds_on_the_best(tmp_path, monkeypatch):
     monkeypatch.setattr(T, 'OUT', str(tmp_path))
     run = {'id': 'b', 'from_best': ['a'], 'variants': [{'name': 'x', 'p1': {'lr': 9}}, {'name': 'y', 'init': '@best', 'p1': None}]}
-    assert T.resolve(run)['variants'][1]['init'] == 'adapter_production_current'  # 前の run が失敗していても動く
+    with pytest.raises(SystemExit, match='run b の始まりの重みを選びません: a: （点がありません）'):   # 前の run が失敗したら、黙って本番から始めない
+        T.resolve(run)
+    with pytest.raises(SystemExit, match='y が始める重みがありません'):
+        T.resolve({**run, 'partial_ok': True})
     os.makedirs(tmp_path / 'a')
     vs = [{'name': 'm', 'form': 'app'}, {'name': 'k', 'general': 'self', 'p1': {'epochs': 3}}]
     json.dump({'run': {'variants': vs}, 'result': {'p1': {'m': {'score': 9}, 'k': {'score': 0}}, 'p2': {'m': {'score': .1}, 'k': {'score': .4}}}}, open(tmp_path / 'a' / 'result.json', 'w'))
@@ -212,10 +215,54 @@ def test_one_run_can_grow_two_starting_points(tmp_path, monkeypatch):
     for rid, name, score in (('new', 'n', 2), ('old', 'o', 1)):
         os.makedirs(tmp_path / rid)
         json.dump({'run': {'variants': [{'name': name, 'form': 'app', 'seed': score}]}, 'result': {'p2': {name: {'score': score}}}}, open(tmp_path / rid / 'result.json', 'w'))
-    vs = [{'name': 'x', 'init': '@best'}, {'name': 'y', 'from': ['old'], 'init': '@best'}, {'name': 'z', 'from': ['none'], 'init': '@best'}]
+    vs = [{'name': 'x', 'init': '@best'}, {'name': 'y', 'from': ['old'], 'init': '@best'}]
     r = T.resolve({'id': 'b', 'from_best': ['new', 'old'], 'variants': vs})
-    assert [v['init'] for v in r['variants']] == ['new/n', 'old/o', 'adapter_production_current'] and r['best'] == ['new', 'n']
-    assert [v.get('seed') for v in r['variants']] == [2, 1, None]
+    assert [v['init'] for v in r['variants']] == ['new/n', 'old/o'] and r['best'] == ['new', 'n']
+    assert [v.get('seed') for v in r['variants']] == [2, 1]
+    with pytest.raises(SystemExit, match='none: （点がありません）'):
+        T.resolve({'id': 'b', 'from_best': ['new'], 'variants': [{'name': 'z', 'from': ['none'], 'init': '@best'}]})
+
+
+def test_a_run_cut_short_is_not_chosen_from(tmp_path, monkeypatch):
+    """[12-29] 時間切れで切れた run の、できかけの点の表から、次の回の始まりの重みを選んでいた。全部の組が最後の段まで終わるまで選ばない。"""
+    monkeypatch.setattr(T, 'OUT', str(tmp_path))
+    os.makedirs(tmp_path / 'a')
+    vs = [{'name': 'm'}, {'name': 'k'}, {'name': 'late', 'p2': None, 'cpo': {}}, {'name': 'mixed', 'mix': [['a/m', 1]]}]
+    full = {'p1': {'m': {'score': 1}, 'k': {'score': 9}}, 'p2': {'m': {'score': 2}, 'k': {'score': 1}}, 'cpo': {'late': {'score': 0}}, 'mix': {'mixed': {'score': 0}}}
+
+    def put(res):
+        json.dump({'run': {'variants': vs}, 'result': res}, open(tmp_path / 'a' / 'result.json', 'w'))
+    run = {'id': 'b', 'from_best': ['a'], 'variants': [{'name': 'x', 'init': '@best'}]}
+    put(full)
+    assert T.unfinished(['a']) == {} and T.resolve(run)['variants'][0]['init'] == 'a/m'
+    put({**full, 'p2': {'m': {'score': 2}}})   # k は 1 段目まで。途中の点 9 がいちばん高い
+    with pytest.raises(SystemExit, match='選びません: a: k'):
+        T.resolve(run)
+    assert T.resolve({**run, 'partial_ok': True})['variants'][0]['init'] == 'a/m'   # 進むと決めても、途中の重みは選ばない
+    put({'p1': full['p1']})
+    assert T.unfinished(['a', 'none']) == {'a': ['m', 'k', 'late', 'mixed'], 'none': ['（点がありません）']}
+
+
+def test_the_base_model_is_always_measured_beside_production(tmp_path, monkeypatch, capsys):
+    """[12-22] 本番とだけ比べていて、一般文が元のモデルより悪くなっていくのに気づかなかった。1 台でも、refs が 1 でも、元のモデルを測る。"""
+    for k in ('WORK', 'TMP'):
+        monkeypatch.setattr(T, k, str(tmp_path))
+    os.makedirs(tmp_path / 'adapter_production_current')
+    (tmp_path / 'adapter_production_current' / 'adapter_model.safetensors').write_text('')
+    row = lambda c: {f: {'mean': {'general': c, 'care': c}, 'mx': {'general': 3.0, 'care': 3.0}, 'fatal': 0, 'right': 0} for f in ('train', 'app')}
+    points, asked = {'production': 50.0, T.BASE: 52.0, '本番x0.8': 51.0}, []
+    s = T.Session.__new__(T.Session)
+    s.dev, s.clean, s.run, s.c, s.M = [0], [0], {'refs': 1}, types.SimpleNamespace(n=1), types.SimpleNamespace(lora_load=lambda p: p)
+    s.score = lambda names, loras, scales, tag: asked.extend(n for n in names if n) or {n: row(points[n]) for n in names if n}
+    ref = s.reference()
+    assert asked == ['production', T.BASE] and s.reference() == ref and len(asked) == 2   # 2 度目は測らない
+    json.dump({'production': row(50.0)}, open(tmp_path / 'ref_1_1.json', 'w'))            # 本番だけの古い物差しは、測り直す
+    assert set(s.reference()) == {'production', T.BASE} and len(asked) == 4
+    out = s.show({'a': row(51.0), 'b': row(53.0)}, ref['production'], ref[T.BASE])
+    assert out['a']['base'] == {'plain': -.5, 'general': -.5} and out['b']['base']['general'] == .5 and out['a']['score'] == .5   # 順位の点は、本番との差のまま
+    s.show({'c': row(49.0)}, ref['production'], ref[T.BASE])
+    said = capsys.readouterr().out.splitlines()
+    assert ['⚠️ 一般文が元のモデルより悪い' in x for x in said if '元のモデルとの差' in x] == [False, False, True]
 
 
 def test_mixes_name_the_best_adapters(tmp_path, monkeypatch):
@@ -231,7 +278,7 @@ def test_a_run_can_be_mixed_by_its_name(tmp_path, monkeypatch):
     monkeypatch.setattr(T, 'OUT', str(tmp_path))
     for rid, pts in (('k1', {'x': 1, 'y': 5}), ('n3', {'z': -3})):
         os.makedirs(tmp_path / rid)
-        json.dump({'run': {'variants': [{'name': n} for n in pts]}, 'result': {'p1': {n: {'score': p} for n, p in pts.items()}}}, open(tmp_path / rid / 'result.json', 'w'))
+        json.dump({'run': {'variants': [{'name': n} for n in pts]}, 'result': {'p2': {n: {'score': p} for n, p in pts.items()}}}, open(tmp_path / rid / 'result.json', 'w'))
     r = T.resolve({'id': 'm', 'from_best': ['k1', 'n3'], 'mixes': [{'k1': .6, 'n3': .4}, {'p': .5, 'n3': .5}]})
     assert [v['mix'] for v in r['variants']] == [[['k1/y', .6], ['n3/z', .4]], [['adapter_production_current', .5], ['n3/z', .5]]]
 
@@ -615,8 +662,37 @@ def test_sentences_with_numbers_can_be_drawn_first():
 def test_ranked_pairs_are_not_refused_for_being_hard():
     import reboot_v2_pipeline as P
     cc = {'max_val_loss_increase': 0.02, 'min_pref_acc': 0.7}
-    ask = lambda v, *a: P._cpo_adoption(*a, *T.limits(T.merged({'cpo': v})['cpo'], cc))[0]
+    ask = lambda v, a, b, h, i, x, y: T.adoption(P, T.merged({'cpo': v})['cpo'], cc, (a, h, x), (b, i, y), x, 137)[0]
     hard = (0.45, 0.60, None, None, 0.70, 0.73)   # 学習前 45% → 60%、検証損失 +0.03
     assert not ask({}, *hard) and ask({'rank': {}}, *hard)
     assert not ask({'rank': {}}, 0.45, 0.60, None, None, 0.70, 0.80) and not ask({'rank': {}}, 0.60, 0.45, None, None, 0.70, 0.73)
     assert not ask({'rank': {}}, 0.45, 0.60, 0.9, 0.8, 0.70, 0.71)   # 禁止・数字が下がったら、これまでどおり採らない
+    full = (0.978, 0.978, 0.490, 0.4965)   # 12-26 の run z2 の形: 取り置きは変わらず、検証損失が少し上がる
+    assert all(ask(v, 0.48, 0.56, *full) for v in ({'rank': {}}, {'helped': {}}, {'hold': 1.0}))
+    assert not ask({}, 0.75, 0.80, *full) and not ask({'rank': {}}, 0.56, 0.55, *full)
+
+
+def test_a_training_thrown_away_is_marked_and_not_ranked_twice(tmp_path, monkeypatch):
+    monkeypatch.setattr(T, 'OUT', str(tmp_path))
+    v = lambda n, **k: {'name': n, 'init': 'w1/a', 'p1': None, 'p2': None, 'cpo': {}, **k}
+    s = T.Session.__new__(T.Session)
+    s.c, s.run, s.clean, s.dir = types.SimpleNamespace(n=4), {'id': 'w2', 'variants': [v('same'), v('new'), v('weak', scale=0.9)]}, [], str(tmp_path / 'w2')
+    s.use([T.merged(x) for x in s.run['variants']])
+    s.start_lora = lambda v: {}
+    s.M = types.SimpleNamespace(lora_save=lambda *a: None)
+    s.score = lambda names, *a: {n: 1.0 for n in names if n}
+    s.show = lambda res, *a: {n: {'score': x} for n, x in res.items()}
+
+    def cpo(loras):
+        s.undone['cpo'] = {'same': '検証損失が上がりすぎ', 'weak': '学ばせる対が無い'}
+        return loras
+    s.cpo = cpo
+    for rid, res in (('w1', {'p2': {'a': {'score': 1.0}}}), ('w2', None)):
+        (tmp_path / rid).mkdir()
+        if res:
+            (tmp_path / rid / 'result.json').write_text(json.dumps({'run': {'variants': [{'name': 'a', 'p2': {}}]}, 'result': res}), encoding='utf-8')
+    s.part({'production': None, T.BASE: None}, {}, '')
+    x = json.loads((tmp_path / 'w2' / 'result.json').read_text(encoding='utf-8'))
+    assert [T.untrained(x, v) for v in x['run']['variants']] == ['検証損失が上がりすぎ', '', '学ばせる対が無い']
+    assert {n for _, _, v in T.ranking(['w1', 'w2']) for n in [v['name']]} == {'a', 'new', 'weak'}   # 「same」は w1/a と同じ重み
+    assert {v['name'] for _, _, v in T.ranking(['w2'])} == {'same', 'new', 'weak'}

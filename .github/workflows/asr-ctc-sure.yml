@@ -1,0 +1,32 @@
+# スマホのアプリで、ネパール語の CTC の確かさを足すと何 ms 増えるかを ARM で測る。声は使わない（作った音だけ）。
+# 起動: asr/CTC_SURE に、測るアプリの commit を書いて push
+name: CTC の確かさにかかる時間を測る
+on:
+  push:
+    branches: ['claude/project-thread-qxoyx9']
+    paths: ['asr/CTC_SURE']
+permissions:
+  contents: read
+jobs:
+  arm:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "sha=$(tr -d '[:space:]' < asr/CTC_SURE)" >> "$GITHUB_OUTPUT"
+        id: s
+      - uses: actions/checkout@v4
+        with:
+          repository: ichirocc/MagiTranslator
+          ref: ${{ steps.s.outputs.sha }}
+          path: app
+      - run: |
+          curl -sSfL -o /tmp/ne.zip https://github.com/ichirocc/ColabMagi/releases/download/parakeet-ne-v2/Parakeet_ne_v2.zip
+          mkdir /tmp/ne && unzip -q /tmp/ne.zip -d /tmp/ne
+          python3 -c "
+          import array, random
+          for s in (2, 5, 10):
+              array.array('f', (random.uniform(-.1, .1) for _ in range(16000 * s))).tofile(open(f'/tmp/n{s}.f32', 'wb'))"
+          cd app/rtranslator-native
+          cargo build --release --example ctc_sure_bench 2>&1 | tail -1
+          ./target/release/examples/ctc_sure_bench "$(dirname "$(find /tmp/ne -name encoder.int8.onnx)")" /tmp/n2.f32 /tmp/n5.f32 /tmp/n10.f32

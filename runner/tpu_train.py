@@ -277,14 +277,15 @@ def partial(rid: str) -> None:
 def download(url: str, dst: str) -> str:
     if not os.path.exists(dst):
         os.makedirs(os.path.dirname(dst), exist_ok=True)
-        for i in range(5):
+        for i in range(8):  # 配り元の「1 度に取りすぎ」（429）は数分で直る
             try:
                 urllib.request.urlretrieve(url, dst + '.part')
                 os.replace(dst + '.part', dst)
-                break
+                return dst
             except Exception as e:  # noqa: BLE001
-                log(f'ダウンロードをやり直します {os.path.basename(dst)}: {type(e).__name__}')
-                time.sleep(10 * (i + 1))
+                log(f'ダウンロードをやり直します {os.path.basename(dst)}: {type(e).__name__}: {str(e)[:100]}')
+                time.sleep(min(60, 10 * (i + 1)))
+        raise OSError(f'受け取れません: {url}')  # 用意が済んだことにしない（prepare の印）。次のやり直しで、残りだけを取りに行く
     return dst
 
 
@@ -798,6 +799,8 @@ def average(snaps: list, d: int, top: int = 3):
 
 
 class Session:
+    who, no_me = (), False  # 計画に無ければ、人のまちがいを数えず、「私」のある手本も外さない
+
     def __init__(self, run: dict):
         import numpy as np
         import reboot_v2_pipeline as P
@@ -963,16 +966,18 @@ class Session:
     # ---- 学習
     def general_rows(self, ph: str, mode: str, own: dict) -> list:
         """一般文の扱い。TED を human = 人の訳のまま / self = 元のモデル自身の訳に置き換え / none = 使わない / both = 両方。
-        more = 人の訳（会話集・ALT・SMOL）をほぼ全部足す / pure = more から TED を外す（どちらも Phase 1 の行を増やす）。"""
+        more = 人の訳（会話集・ALT・SMOL）をほぼ全部足す / pure = more から TED を外す（どちらも Phase 1 の行を増やす）。人の訳でも、日本語に無い「私」がある行は使わない。"""
+        import own_subject
         rows = self.rows['big' if ph == 'p1' and mode in ('more', 'pure') else ph]
+        good = lambda r: not (self.no_me and is_general(r) and own_subject.adds(r, r['target']))
         if mode in ('human', 'more'):
-            return rows
+            return [r for r in rows if good(r)]
         out = []
         for r in rows:
             if not is_general(r):
                 out.append(r)
                 continue
-            if mode == 'both':
+            if mode == 'both' and good(r):
                 out.append(r)
             y = own.get((r['src_lang'], r['tgt_lang'], r['source']))
             if mode in ('self', 'both') and y:
@@ -1264,7 +1269,7 @@ class Session:
         return out
 
     def allowed(self, rows: list) -> list:
-        """対のうち、正しい訳にだけ「私」が足されているもの（足すほうを教えてしまう）を外す。"""
+        """対のうち、正しい訳に、日本語に無い「私」があるもの（足すほうを教えてしまう）を外す。"""
         import own_subject
         out = [r for r in rows if not (self.no_me and own_subject.teaches(r))]
         if len(out) < len(rows):

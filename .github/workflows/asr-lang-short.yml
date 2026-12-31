@@ -1,0 +1,51 @@
+# 短い声の、日本語とネパール語の決め方を測る（asr/lang_short.py）。学習はしない。声は公開のものだけで、配らない。出すのは数だけ。
+# 起動: asr/LANG_SHORT を書き換えて push
+name: 短い声が日本語かネパール語かを測る
+on:
+  push:
+    branches: ['claude/project-thread-qxoyx9']
+    paths: ['asr/LANG_SHORT']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: asr-lang-short
+
+jobs:
+  short:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -q numpy scipy soundfile pyarrow onnxruntime==1.32.0
+      - id: c
+        uses: actions/cache@v4
+        with:
+          path: ev_ja
+          key: ja-ev-v1-q
+      - if: steps.c.outputs.cache-hit != 'true'
+        run: python3 -u -m asr.ja_compare prep --out ev_ja > ja.log 2>&1 || { tail -c 1500 ja.log; exit 1; }
+      - uses: ./.github/actions/ne-voices
+      - name: 測る
+        run: |
+          J=https://github.com/ichirocc/ColabMagi/releases/download/parakeet-ja-v5/Parakeet_ja_v5.zip
+          python3 -c "
+          import sys
+          from asr.ja_compare import Parakeet
+          from asr.ne_digits import V2
+          Parakeet('ja_v5', sys.argv[1]); Parakeet('v2_model', V2)" $J > /dev/null
+          P=()
+          for k in 0 1 2 3; do
+            OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 python3 -m asr.lang_short run --ja ev_ja --ne ev --ja-model $J --shard $k/4 --out p$k.json > run$k.log 2>&1 & P+=($!)
+          done
+          for p in "${P[@]}"; do wait "$p" || { cat run?.log | tail -c 2500; exit 1; }; done
+          python3 -m asr.lang_short report p*.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scores
+          path: p*.json
+          retention-days: 14

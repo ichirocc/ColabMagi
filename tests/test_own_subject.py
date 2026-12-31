@@ -171,6 +171,7 @@ def test_who_a_translation_adds_or_loses():
     assert S.person(ja, 'Đã thay bóng đèn hành lang.', 'Anh ấy đã thay bóng đèn hành lang.') == 'other'
     assert S.person(ja, 'Tôi đã thay bóng đèn hành lang.', 'Tôi đã thay bóng đèn.') == ''             # 手本にもある人は数えない
     assert S.person(ja, 'Đã thay bóng đèn hành lang.', 'Đã thay đèn hành lang.') == ''
+    assert S.person('英語の説明を紙に写しました。', 'Đã chép lời giải thích ra giấy.', 'Đã chép phần tiếng Anh ra giấy ghi chú.') == ''   # 英語・メモ。人の呼び方と同じ字
     me = ('私は' + ja, 'Tôi đã thay bóng đèn hành lang.')                                               # 日本語に書かれている
     assert [S.person(*me, y) for y in (me[1], 'Đã thay bóng đèn hành lang.', 'Em đã thay bóng đèn hành lang.')] == ['', 'lost', '']
     assert S.person('兄が' + ja, 'Anh tôi đã thay bóng đèn hành lang.', 'Anh trai đã thay bóng đèn hành lang.') == ''
@@ -222,11 +223,42 @@ def test_the_base_models_own_i_is_not_used_as_a_model_answer(session, tmp_path, 
     assert len(s.own_targets()) == 4
 
 
+def test_a_model_file_that_cannot_be_fetched_stops_the_preparation(tmp_path, monkeypatch):
+    """受け取れないまま「用意が済んだ」ことになると、やり直しても取りに行かず、順番待ちで得た TPU の時間がむだになる。"""
+    T = pytest.importorskip('tpu_train')
+    tries, naps = [], []
+
+    def refuse(url, dst):
+        tries.append(url)
+        raise OSError('429')
+    monkeypatch.setattr(T.urllib.request, 'urlretrieve', refuse)
+    monkeypatch.setattr(T.time, 'sleep', naps.append)
+    with pytest.raises(OSError, match='x/model'):
+        T.download('https://x/model', str(tmp_path / 'a' / 'model'))
+    assert len(tries) == 8 and sum(naps) >= 300
+    (tmp_path / 'a' / 'model').write_text('ok')
+    assert T.download('https://x/model', str(tmp_path / 'a' / 'model')) and len(tries) == 8
+
+
+def test_human_general_text_with_an_added_i_is_not_used_either(session):
+    """TED の人の訳は、話の流れから「私」を足していることがある。文だけを見せて教えると、足す癖になる。自分の訳のほうが良ければ、そちらは使う。"""
+    row = lambda ja, vi, domain='opus_x': {'src_lang': 'ja', 'tgt_lang': 'vi', 'source': ja, 'target': vi, 'domain': domain}
+    me, no, own = row('ゆうべ釘を踏みました。', 'Đêm qua tôi giẫm phải đinh.'), row('霧が出ています。', 'Trời có sương mù.'), row('ゆうべ釘を踏みました。', 'Đêm qua tôi giẫm phải đinh.', 'human_x')
+    s = session
+    s.rows = {'p1': [me, no, own]}
+    says = {('ja', 'vi', me['source']): 'Đêm qua giẫm phải đinh.'}
+    assert s.general_rows('p1', 'human', {}) == [no, own]
+    assert s.general_rows('p1', 'both', says) == [{**me, 'target': 'Đêm qua giẫm phải đinh.'}, no, own]
+    assert s.general_rows('p1', 'self', says) == [{**me, 'target': 'Đêm qua giẫm phải đinh.'}, own]
+    s.no_me = False
+    assert s.general_rows('p1', 'human', {}) == [me, no, own]
+
+
 def test_pairs_that_teach_adding_i_are_left_out(session, capsys):
     pair = lambda a, b, ja='ゆうべ釘を踏みました。', tl='vi': {'src_lang': 'ja', 'tgt_lang': tl, 'source': ja, 'chosen': a, 'rejected': b}
     me, no = 'Đêm qua tôi giẫm phải đinh.', 'Đêm qua giẫm phải đinh.'
-    rows = [pair(me, no), pair(no, me), pair(me, 'Đêm qua tôi giẫm đinh.'), pair(me, no, '私はゆうべ釘を踏みました。'), pair('म', 'क', tl='ne')]
-    assert session.allowed(rows) == rows[1:] and '1 組を外しました' in capsys.readouterr().out
+    rows = [pair(me, no), pair(me, 'Đêm qua tôi giẫm đinh.'), pair(no, me), pair(me, no, '私はゆうべ釘を踏みました。'), pair('म', 'क', tl='ne')]
+    assert session.allowed(rows) == rows[2:] and '2 組を外しました' in capsys.readouterr().out
     session.no_me = False
     assert session.allowed(rows) == rows
 

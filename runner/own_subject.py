@@ -24,6 +24,7 @@ PUBLIC = 'pivot_human_'  # 公開の人の訳（映画の会話・ニュース�
 ME = re.compile(r'(?<!\w)(?:chúng tôi|tôi)(?!\w)', re.I)
 OTHER = re.compile(r'(?<!\w)(?:bạn|anh|chị|ông|bà|(?<!sô )cô(?! la)|chú(?! ý)|bác(?! sĩ)|họ(?! hàng)|cụ(?! thể)|em|cháu|cậu|ngài|quý khách|chúng ta|mọi người|(?<!giật )(?<!một )mình|ta|người ta)(?!\w)', re.I)
 WRITTEN, MINE = re.compile(r'私|わたし|あたし|僕|ぼく|俺|おれ|我々|われわれ'), re.compile(r'(?<!\w)(?:mình|em|cháu|con|tớ|chúng (?:em|mình|ta|con|cháu))(?!\w)', re.I)  # 書いてある「私」と、tôi のほかの言い方
+THINGS = re.compile(r'(?<!\w)(?:ghi chú|(?:dụng|công|nhạc|khí|nông) cụ|(?:tiếng|nước) anh|cô (?:đơn|đặc|lập)|chú (?:thích|trọng|tâm)|họ (?:và )?tên)(?!\w)', re.I)  # 人の呼び方と同じ字が入る、物の名前（数えるときだけ除く）
 OFFER = re.compile(r'(?<!\w)(?:nhé|để tôi|để chúng tôi|xin|nhỉ|ạ)(?!\w)', re.I)
 # 日本語に人が出てくるか（出てくれば、この決まりでは触らない）。先に、人でない言葉を除く
 THING = re.compile(r'調子|様子|帽子|椅子|玉子|菓子|餃子|障子|冊子|扇子|梯子|獅子|親子丼|子宮|利子|電子|原子|種子|格子|硝子|拍子|夕方|明け方|方法|方向|方面|両方|片方|地方|処方|漢方|四方|仕方|味方|見方|やり方|使い方|食べ方|飲み方|作り方|書き方|読み方|歩き方|話し方|[のたい]方が|人工|人気|人参|人形|人数|一人|二人|大人|のうちに|ないうちに|君が代|大丈夫|丈夫|工夫|たくさん|はさん|親指|親知らず|親切|親し|人差し指|よだれ|ただれ|個人的|人恋し|人ごみ|人込み|人前|無人|満員|定員|人員|委員会|分子|団子|辛子|茄子|柚子|杓子|方針|水様|同様|模様|仕様|様式|多様|さまざま|疲れさま|苦労さま|さまで|おじや|おじぎ|[りちみきえべせてけしげめね]方(?!々)')
@@ -125,8 +126,8 @@ def adds(r: dict, y: str) -> bool:
 
 
 def teaches(pair: dict) -> bool:
-    """正しい訳にだけ「私」が足されていて、足すほうを教えてしまう対か。"""
-    return adds(pair, pair['chosen']) and not adds(pair, pair['rejected'])
+    """足すほうを教えてしまう対か。誤った訳にも「私」があっても、正しい訳はそのまま覚えさせるので（計画の nll）、手本にしない。"""
+    return adds(pair, pair['chosen'])
 
 
 def person(src: str, ref: str, y: str) -> str:
@@ -134,7 +135,10 @@ def person(src: str, ref: str, y: str) -> str:
     「私」と書いてあるのに、手本にある tôi が消えた = 'lost'。無ければ ''。"""
     if PERSON.search(THING.sub('', src)):
         return 'lost' if WRITTEN.search(src) and ME.search(ref) and not (ME.search(y) or MINE.search(y)) else ''
-    return 'me' if ME.search(y) and not ME.search(ref) else 'other' if OTHER.search(y) and not OTHER.search(ref) and not ASKS.search(src) else ''
+    if ME.search(y) and not ME.search(ref):
+        return 'me'
+    he = lambda t: OTHER.search(THINGS.sub('', t))
+    return 'other' if he(y) and not he(ref) and not ASKS.search(src) else ''
 
 
 def fix(rows: list, make: bool = True) -> tuple:

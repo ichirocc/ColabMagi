@@ -365,6 +365,17 @@ def drop_rows(work: str, listing: str) -> None:
     assert gone > 0, '外す行が見つかりません（一覧か材料の版がちがう）'
 
 
+def public_pairs(cfg: dict) -> None:
+    """一般文の公開の対訳（TED・ALT）を先に受け取る。受け取れなければ止める（材料作りの中では、受け取れない対訳は知らせるだけで飛ばすので、一般文の無いまま学習してしまう）。"""
+    import zipfile
+    for s in (s for v in cfg['data_prep']['opus_sources'].values() for s in v if 'ALT' in s['name'] or 'TED2020' in s['name']):  # 書き方の決まり clean_style が使う対訳
+        p = os.path.join(TMP, 'opus_cache', s['name'] + '.zip')
+        if os.path.exists(p) and not zipfile.is_zipfile(p):
+            os.remove(p)
+        if not zipfile.is_zipfile(download(s['url'], p)):
+            raise OSError(f"対訳のファイルが壊れています: {s['name']}")
+
+
 def prepare() -> None:
     """保管場所の材料とモデルをそろえ、学習データを作る（1 回だけ。2 つ目の run からは使い回す）。計画の pull の数を変えると、保管場所から取り直して作り直す。"""
     mark, turn = os.path.join(TMP, 'prepared'), str(read_plan().get('pull', 0))
@@ -407,7 +418,7 @@ def prepare() -> None:
         if all(os.path.exists(os.path.join(out, fn)) for fn in (cfg['pipeline']['val_jsonl_name'], own_rows.NAME)):
             own[name] = own_rows.check(out, read_plan(), f'（{name}）')  # 前に止まったあとの作り直しでも、必ず確かめる
             continue
-        os.makedirs(os.path.join(TMP, 'opus_cache'), exist_ok=True)
+        public_pairs(cfg)
         os.makedirs(out, exist_ok=True)
         if not os.path.exists(os.path.join(out, 'opus_cache')):
             os.symlink(os.path.join(TMP, 'opus_cache'), os.path.join(out, 'opus_cache'))

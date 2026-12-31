@@ -1,0 +1,22 @@
+# VietASR（v4）の語の間の長さで文の切れ目がどれだけ当たるかを数える（asr/vi_gap.py）。数字だけ
+name: ベトナム語の語の間の長さで文の切れ目を数える
+on:
+  push:
+    branches: ['claude/project-thread-1ko3rt']
+    paths: ['asr/vi_gap.py', '.github/workflows/asr-vi-nbest.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  gap:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          pip install -q numpy scipy soundfile sherpa-onnx onnxruntime pyarrow; pip install -q --index-url https://download.pytorch.org/whl/cpu torch torchaudio
+          curl -sSfL --retry 5 -o v4.zip https://github.com/ichirocc/ColabMagi/releases/download/vietasr-v4/VietASR_v4.zip && unzip -q v4.zip -d v4
+      - run: set -o pipefail; python -u -m asr.vi_gap --model v4/VietASR --work w

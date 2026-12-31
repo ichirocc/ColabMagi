@@ -1,0 +1,44 @@
+# ベトナム語 v3 の確かめ: 学習にも 2 組から選ぶのにも使っていない web の動画（YODAS2 vi000）で、v2 と新しいモデルを比べる（asr/web_vi.py の confirm）。文は出さない
+name: ベトナム語 v3 を別の動画で確かめる
+on:
+  push:
+    branches: ['claude/project-thread-1ko3rt']
+    paths: ['.github/workflows/asr-vi-confirm.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  part:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+      KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          pip install -q numpy scipy soundfile sherpa-onnx kaggle six
+          kaggle datasets download "$KAGGLE_USERNAME/magi-asr-vi-phone-v3" -p v3 --unzip -q && ls v3
+      - run: python -m asr.web_vi confirm --shard ${{ matrix.shard }}/4 --out z_${{ matrix.shard }}.json --new v3
+      - uses: ./.github/actions/keep
+        with:
+          name: z_${{ matrix.shard }}
+          path: z_*.json
+          days: '3'
+  report:
+    needs: part
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - run: pip install -q numpy; python -m asr.web_vi confirm_report z_*.json | tee -a "$GITHUB_STEP_SUMMARY"

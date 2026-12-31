@@ -1,6 +1,6 @@
 //! Everything the app can ask about one part of its two-language mode (Japanese + Vietnamese), in the app's own runtime: the Japanese
 //! Parakeet, VietASR (asr/app_patches/for_app_vi) and the built-in Whisper with its two rows, each as Recognizer.java runs it.
-//! Usage: lang_vi_clips <built-in Whisper dir> <Parakeet_ja dir> <VietASR dir> <list> <out.tsv>
+//! Usage: lang_vi_clips <built-in Whisper dir> <Parakeet_ja dir> <VietASR dir> <list> <out.tsv> [BLANK_LESS]   BLANK_LESS as in Zipformer::load (app: 1.5 for v2)
 //! list: one raw f32le 16 kHz mono file per line, 30 s at most.
 //! out: file, Japanese text, score, ms, Vietnamese text, score, ms, the lone word dropped as a sound, Whisper's ms, then for its rows ja
 //! and vi: tokens, log-probability sum, scored, no-speech, hit max; last how Vietnamese the part sounds to the Japanese model (sound_language.rs).
@@ -25,7 +25,7 @@ fn main() {
     let load = |f: &str| Session::load(&format!("{}/Whisper_{f}.onnx", a[1])).unwrap();
     let (mel_s, enc_s, init_s, dec) = (load("initializer"), load("encoder"), load("cache_initializer_batch"), load("decoder"));
     let (names, input) = (init_s.output_names().to_vec(), init_s.input_names()[0].clone());
-    let (ja, vi) = (Parakeet::load(&a[2]).unwrap(), Zipformer::load(&a[3], "").unwrap());
+    let (ja, vi) = (Parakeet::load(&a[2]).unwrap(), Zipformer::load(&a[3], "", a.get(6).map_or(0.0, |v| v.parse().unwrap())).unwrap());
     let one_line = |s: &str| s.replace(['\t', '\n', '\r'], " ");
     let mut out = std::io::BufWriter::new(std::fs::File::create(&a[5]).unwrap());
     for path in std::fs::read_to_string(&a[4]).unwrap().lines() {

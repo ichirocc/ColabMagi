@@ -32,11 +32,13 @@ WHOLE = r'''
                          for p in glob.glob(f'__KIN__/**/manifests/{x}.jsonl', recursive=True)]}:
         size = {os.path.basename(p): os.path.getsize(p) for p in glob.glob(f'{root}/shards/*')}
         for mf in sorted(glob.glob(f'{root}/manifests/*.jsonl')):
+            before = n
             for line in open(mf, encoding='utf-8'):
                 e = json.loads(line)
                 if 'shard' in e:
                     n += 1
                     short += e['off'] + e['len'] > size.get(e['shard'], 0)
+            print(f'🔎 {os.path.basename(mf)}: {n - before:,} 件')
         print(f'🔎 音声の塊 {len(size)} 個 {sum(size.values()) / 1e9:.1f}GB')
     print(f'🔎 学習データ: 目録の {n:,} 件のうち、塊に無いもの {short} 件')
     assert n and not short
@@ -71,6 +73,7 @@ def edit(src: str, train: bool) -> str:
     swap("'--out', f'{ADOPTED}/eval.json']", "'--out', f'{ADOPTED}/eval.json', '--limit', '6']")
     swap("start] + extra + count_args + talk_args + more\n", f"start] + extra + count_args + talk_args + more + {short}\n")
     swap("'--prev-out', prev3]", "'--prev-out', prev3, '--limit', '4']")
+    swap("if old3 and old3 != rl_id:", "if old3:")  # 保管場所で済んでいる段も、写しの上で最初から学ぶ（済んだ段は飛ばされ、何も確かめないまま不合格になる）
     swap("    if (status == 'trained' and os.path.exists(f'{STATE}/best.ckpt')", "    if (False and os.path.exists(f'{STATE}/best.ckpt')")
     return src
 

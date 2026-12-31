@@ -3,7 +3,7 @@
 name: ベトナム語なまりの日本語を測る（ARM の CPU）
 on:
   push:
-    branches: ['claude/project-thread-eqbu74']
+    branches: ['claude/project-thread-1ko3rt']
     paths: ['asr/vi_accent.py', '.github/workflows/asr-vi-accent.yml']
   workflow_dispatch:
 
@@ -30,12 +30,12 @@ jobs:
           python-version: '3.11'
       - name: 準備
         env:
-          VI: magi-asr-vi-phone      # 追加で学習したモデル（非公開。asr-vi-next.yml）。空なら公開のモデル
+          VI: magi-asr-vi-phone-v4    # 追加で学習したモデル（非公開。asr-vi-next.yml）。空なら公開のモデル
           KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
           KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
         run: |
           pip install -q numpy scipy soundfile pyarrow piper-tts kaggle six
-          git clone -q --depth 1 --branch claude/project-thread-eqbu74 https://github.com/ichirocc/MagiTranslator app && git -C app log --oneline -1      # PR 262
+          git clone -q --depth 1 https://github.com/ichirocc/MagiTranslator app && git -C app log --oneline -1      # PR 262 と、v2 の空のときの選び直し（magi.550）
           cp asr/app_vi/lang_vi_clips.rs app/rtranslator-native/examples/
           (cd app/rtranslator-native && cargo build -q --release --example lang_vi_clips 2>&1 | grep -E "^error" -A9 || true) &
           M=https://github.com/ichirocc/MagiTranslator/releases/download/models-v1
@@ -54,7 +54,7 @@ jobs:
       - name: 動かす
         run: |
           export RTRANSLATOR_THREADS=4
-          time timeout 45m app/rtranslator-native/target/release/examples/lang_vi_clips w "$(dirname "$(find ja -name config.json)")" vi d/list.txt d/raw.tsv || echo '時間切れ（測れた分だけで数える）'
+          time timeout 45m app/rtranslator-native/target/release/examples/lang_vi_clips w "$(dirname "$(find ja -name config.json)")" vi d/list.txt d/raw.tsv 1.5 || echo '時間切れ（測れた分だけで数える）'
           python3 -m asr.lang_vi score --data d --raw d/raw.tsv --tokenizer tokenizer.json --app app --out s${{ matrix.shard }}.json
       - uses: actions/upload-artifact@v4
         with:

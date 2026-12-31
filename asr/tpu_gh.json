@@ -1,0 +1,11 @@
+{
+ "n": 2,
+ "env": {
+  "TPU_SRC_SLUG": "",
+  "TPU_OUT_SLUG": "magi-tpu-compiled-nev2",
+  "TPU_URLS": "https://github.com/ichirocc/ColabMagi/releases/download/parakeet-ne-v2-tpu-enc10-1/encoder_ne_v2_enc10.tflite",
+  "TPU_FLAGS": "{}",
+  "TPU_MODELS": "url/encoder_ne_v2_enc10.tflite"
+ },
+ "note": "ネパール語の聞き取り encoder（公開の v2 の重み、10 秒）"
+}

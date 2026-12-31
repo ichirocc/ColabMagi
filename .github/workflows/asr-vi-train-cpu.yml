@@ -1,0 +1,59 @@
+# ベトナム語の学習（asr/vi_train.py）を、GPU を使わずに数歩だけ試す（--short）。YODAS の材料と v2 の重みをつないだ形で、プログラムが最後まで通るかを見る。
+# 学習ではない（6 歩、各組 24 本）。記録は数字だけ。
+name: ベトナム語の学習を CPU で試す
+on:
+  push:
+    branches: ['claude/project-thread-1ko3rt', 'claude/project-thread-gsdg8a']
+    paths: ['.github/workflows/asr-vi-train-cpu.yml', 'asr/vi_train.py']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: asr-vi-train-cpu
+  cancel-in-progress: true
+jobs:
+  try:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+      KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+      MAGI_INPUT: ${{ github.workspace }}/input
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          pip install -q torch==2.9.1 torchaudio==2.9.1 --index-url https://download.pytorch.org/whl/cpu
+          K2=$(curl -fsSL --retry 5 https://k2-fsa.github.io/k2/cpu.html | grep -oE 'https[^"<> ]+cpu\.torch2\.9\.1-cp311-cp311-[^"<> ]*x86_64[^"<> ]*\.whl' | sort | tail -1)
+          pip install -q "$K2" numpy scipy soundfile pyarrow lhotse kaldialign kaldifst sentencepiece tensorboard pypinyin kaggle six
+          for s in magi-asr-vi-v2 magi-asr-vi-yodas; do kaggle datasets download "$KAGGLE_USERNAME/$s" -p input/$s --unzip -q; done
+          ls -la input/*
+      - run: |
+          python -u asr/vi_train.py run --work w --out o --short 2>&1 | grep -E "^(学ぶ|epoch|元のモデル|割合|RESULT|\{)|Error|error|Traceback|File " | cut -c1-600
+      - run: |
+          test -s o/result.json && python -c "import json; r = json.load(open('o/result.json')); print({k: v for k, v in r.items()})"
+      # 速さの直し（裏で次の束を作る・2 台目で測る）の前と後で、合否に使う数が同じか（2 台目は CPU で代わりに試す）
+      - if: github.ref_name == 'claude/project-thread-gsdg8a'
+        run: |
+          git fetch -q origin claude/project-thread-1ko3rt
+          git show FETCH_HEAD:asr/vi_train.py > asr/vi_train_before.py
+          python -u asr/vi_train_before.py run --work w --out o_before --short > /dev/null 2>&1
+          VI_DEV2=cpu python -u asr/vi_train.py run --work w --out o_two --short > /dev/null 2>&1
+          python - <<'PY'
+          import json
+          r = {n: {k: v for k, v in json.load(open(f'{n}/result.json')).items() if k != 'elapsed_h'} for n in ('o_before', 'o', 'o_two')}
+          print('前と同じ（1 台）:', r['o'] == r['o_before'], ' 前と同じ（2 台）:', r['o_two'] == r['o_before'])
+          assert r['o'] == r['o_before'] and r['o_two'] == r['o_before'], {n: (x.get('pick'), x.get('share')) for n, x in r.items()}
+          PY
+      # 先に作った材料（material）を読んだ回が、その場で作った回と同じ数になるか。読んだ回は、材料を取りに行かない
+      - run: |
+          python -u asr/vi_train.py material --work w --out input/magi-asr-vi-material --short | tail -1
+          python -u asr/vi_train.py run --work w_kept --out o_kept --short 2>&1 | grep -E "^先に作った材料|Error|error|Traceback|File " | cut -c1-300
+          python - <<'PY'
+          import json, os
+          r = {n: {k: v for k, v in json.load(open(f'{n}/result.json')).items() if k != 'elapsed_h'} for n in ('o', 'o_kept')}
+          print('その場で作った回と同じ:', r['o'] == r['o_kept'], ' 材料を取りに行かない:', not os.path.exists('w_kept/med_train.parquet'))
+          assert r['o'] == r['o_kept'] and not os.path.exists('w_kept/med_train.parquet'), {n: (x.get('pick'), x.get('share')) for n, x in r.items()}
+          PY

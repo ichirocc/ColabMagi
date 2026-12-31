@@ -20,7 +20,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from asr import colab_asr as ca, ja_train as jt, kaggle_asr as ka  # noqa: E402
 
-SLUG = 'magi-asr-ja-trained'
+SLUG = 'magi-asr-ja-trained' + (f'-{ca.SLOT}' if ca.SLOT else '')     # 並べて動かすときは、1 本ごとに分ける
 ROOT = '/content/ja_io'
 DATA, OUT = f'{ROOT}/input/{jt.DATA_SLUG}', f'{ROOT}/working'
 SAVE_H = .2          # 重みを保管場所へ送るために残す時間

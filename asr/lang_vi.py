@@ -39,6 +39,7 @@ MACHINES = 6
 SURE = -0.3                                                             # アプリの決まり（ParakeetJa.FIRST_DUAL_MIN_SCORE）
 APP = (SURE, -0.3, 3)                                                   # いまのアプリの線（VietAsr.TAKE_FROM・TAKE_WORDS）
 OVER_SURE = -.2                                                          # VietAsr.TAKE_OVER_SURE
+ROW_FROM = -1.0                                                          # VietAsr.ROW_FROM（12-29）: Whisper がベトナム語とした声でも、VietASR がこれより低い点数なら何も使わない
 WRONG = ('wrong', 'marks', 'tone', 'missing', 'extra')
 
 
@@ -152,7 +153,7 @@ def decide(r: dict, ask: float | None = None, take: float = 0.0, words: int = 1)
     if r['whisper'] != 'vi':
         return r['whisper'], 'ja' if r['whisper'] else '', ms
     ms += 0 if heard else vi
-    return ('vi', 'vi', ms) if r['vi_words'] else ('', '', ms)
+    return ('vi', 'vi', ms) if r['vi_words'] and r['vi_score'] >= ROW_FROM else ('', '', ms)
 
 
 def by_sound(r: dict) -> tuple[str, str, int]:

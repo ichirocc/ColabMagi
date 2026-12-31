@@ -28,6 +28,7 @@ def go(tmp_path, monkeypatch):
     monkeypatch.setattr(ca, 'lock_exists', lambda slug: False)
     monkeypatch.setattr(ca, 'write_lock', lambda held, note='', log_path='', slug=ca.LOCK_SLUG: locks.append((slug, held)) or True)
     monkeypatch.setattr(cv.ka, '_user', lambda: 'u')
+    monkeypatch.setattr(cv, 'inputs', lambda: dict(os.environ))      # YODAS と v2 を Kaggle から取る所は、ここでは動かさない
 
     def kaggle(*a, **k):
         sent.append((a[1], sorted(os.listdir(a[a.index('-p') + 1])), '--public' in a))

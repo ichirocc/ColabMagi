@@ -1,0 +1,61 @@
+# 追加学習なしの PLaMo を G5 の TPU 向けにコンパイルしたもの（非公開 Kaggle の magi-tpu-compiled-base と magi-tpu-src-base）を、
+# アプリの「TPU で翻訳を測る」が取る公開の Release（plamo-tpu-g5-base-N）に置く。利用者の選択（12-28 18:02 JST「元の PLaMo（追加学習なし）で作る」）。
+# PLaMo Community License 第4条: 使用許諾の写し、"Built with PLaMo"、名前に PLaMo。起動: tools/tpu_base_release.json の n を上げて push
+name: TPU 版の元の PLaMo を公開する
+on:
+  push:
+    branches: ['claude/project-thread-8bpmxw']
+    paths: ['tools/tpu_base_release.json']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+      KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: 取り出す
+        run: |
+          pip install -q kaggle
+          mkdir -p /tmp/c /tmp/s /tmp/r
+          # a new dataset version is downloadable only some minutes after it was saved (403/404 before)
+          kaggle datasets status "$KAGGLE_USERNAME/magi-tpu-compiled-base" || true
+          kaggle datasets files "$KAGGLE_USERNAME/magi-tpu-compiled-base" --page-size 50 || true
+          # a whole-dataset download of a large new version can stay 404: take the files one by one
+          kaggle datasets files "$KAGGLE_USERNAME/magi-tpu-compiled-base" --page-size 200 --csv | tail -n +2 | cut -d, -f1 | grep -v apply_plugin > /tmp/clist || true
+          [ -s /tmp/clist ] || kaggle datasets download "$KAGGLE_USERNAME/magi-tpu-compiled-base" -p /tmp/c --unzip -o -q
+          while read -r f; do kaggle datasets download "$KAGGLE_USERNAME/magi-tpu-compiled-base" -f "$f" -p /tmp/c -o -q; done < /tmp/clist
+          ls -laR /tmp/c | head -30
+          kaggle datasets download "$KAGGLE_USERNAME/magi-tpu-src-base" -p /tmp/s --unzip -o -q
+          for z in $(find /tmp/c /tmp/s -name '*.zip'); do unzip -qo "$z" -d "${z%.zip}" && rm "$z"; done
+          M=$(find /tmp/c -path '*w8*' -name 'model_quantized_Google_Tensor_G5.tflite' | head -1)
+          E=$(find /tmp/s -path '*w8*' -name 'embedder_quantized.tflite' | head -1)
+          A=$(find /tmp/s -path '*w8*' -name 'auxiliary.tflite' | head -1)
+          [ -n "$M" ] && [ -n "$E" ] && [ -n "$A" ] || { find /tmp/c /tmp/s -maxdepth 4 | head -40; exit 1; }
+          cp "$M" "$E" "$A" /tmp/r/
+          curl -fsSL -o /tmp/r/LICENSE_PLaMo.txt https://huggingface.co/pfnet/plamo-3-translate-0.8b/raw/main/LICENSE/en
+          python - <<'PY'
+          import hashlib, json, os
+          d = '/tmp/r'
+          files = [{'name': f, 'size': os.path.getsize(f'{d}/{f}'), 'sha256': hashlib.sha256(open(f'{d}/{f}', 'rb').read()).hexdigest()}
+                   for f in ('model_quantized_Google_Tensor_G5.tflite', 'embedder_quantized.tflite', 'auxiliary.tflite')]
+          json.dump({'files': files, 'model': 'PLaMo 3 Translate 0.8B (pfnet/plamo-3-translate-0.8b 81cf269e), no adapter, Gemma 3 form, int8 weights, Tensor G5'}, open(f'{d}/manifest.json', 'w'), indent=1)
+          for f in files: print(f['name'], f['size'], f['sha256'][:12])
+          PY
+      - name: 公開する
+        run: |
+          N=$(python -c "import json;r=json.load(open('tools/tpu_base_release.json'));print(r.get('tag', r['n']))")
+          T="plamo-tpu-g5-base-$N"
+          cat > /tmp/notes.md <<'MD'
+          Built with PLaMo.
+
+          PLaMo 3 Translate 0.8B (Preferred Networks, Inc., pfnet/plamo-3-translate-0.8b), without any additional training,
+          rewritten in the Gemma 3 layout (same arithmetic), exported with litert-torch (int8 weights) and compiled for the
+          Google Tensor G5 TPU. Used only by MagiTranslator's trial screen "TPU で翻訳を測る" (speed and agreement check).
+          Licence: PLaMo Community License, copy in LICENSE_PLaMo.txt.
+          MD
+          gh release create "$T" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" -t "PLaMo 3 Translate 0.8B for the Tensor G5 TPU (base, $N)" -F /tmp/notes.md /tmp/r/*

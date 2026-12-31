@@ -1,0 +1,79 @@
+# グループ会話の重なり検出器（asr/overlap）を Kaggle で作る。公開の音声だけ。利用者の録音は使わない。
+# 起動: asr/overlap/RUN の 1 行目を書き換えて push。data = データ作り（CPU）／ gpu 時間 [学習の引数] = 学習（T4×2、台帳で予約）／ read = 前の回の記録を読む
+name: 重なり検出器を Kaggle で作る
+on:
+  push:
+    branches: ['claude/project-thread-hsho9c']
+    paths: ['asr/overlap/RUN']
+  workflow_dispatch:
+
+permissions:
+  contents: write  # GPU 枠の共有台帳（ブランチ kaggle-ledger）を書くため
+
+concurrency: asr-overlap
+
+env:
+  KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+  KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -q -U kaggle six
+      - name: 動かす
+        run: |
+          read -r WHAT HOURS ARGS < asr/overlap/RUN
+          echo "WHAT=$WHAT" >> "$GITHUB_ENV"
+          if [ "$WHAT" = data ]; then
+            K="$KAGGLE_USERNAME/magi-asr-overlap-data"
+            python -m asr.overlap.kernels data /tmp/k --sha "$GITHUB_SHA"
+            kaggle kernels push -p /tmp/k
+          elif [ "$WHAT" = gpu ]; then
+            K="$KAGGLE_USERNAME/magi-asr-overlap-gpu"
+            python runner/gpu_ledger.py reserve --owner asr --hours "$(python -c "print($HOURS + 0.4)")" --run "$GITHUB_RUN_ID" --kernel "$K"
+            python -m asr.overlap.kernels gpu /tmp/k --sha "$GITHUB_SHA" --hours "$HOURS" --args "$ARGS"
+            kaggle kernels push -p /tmp/k || { python runner/gpu_ledger.py release --owner asr --run "$GITHUB_RUN_ID" --used 0; exit 1; }
+          else
+            exit 0
+          fi
+          echo "K=$K" >> "$GITHUB_ENV"
+      - name: 終わるのを待つ
+        if: env.WHAT == 'data' || env.WHAT == 'gpu'
+        run: |
+          sleep 30
+          for i in $(seq 340); do
+            S=$(kaggle kernels status "$K" 2>&1 || true)
+            if echo "$S" | grep -qiE 'complete|error|cancel'; then echo "$S"; exit 0; fi
+            sleep 60
+          done
+          echo "まだ動いています: $S"
+      - name: 記録を読む
+        if: always()
+        run: |
+          read -r WHAT HOURS ARGS < asr/overlap/RUN
+          [ "$WHAT" = read ] && WHAT=$(sed -n 2p asr/overlap/RUN)
+          K="$KAGGLE_USERNAME/magi-asr-overlap-${WHAT:-gpu}"
+          mkdir -p out && kaggle kernels output "$K" -p out -o -q --file-pattern '(\.log|\.json|\.txt|\.onnx)$' > /dev/null 2>&1 || true
+          ls -la out out/out 2>/dev/null || true
+          for f in out/*.log; do [ -f "$f" ] && python -c "import json,sys;[print(x.get('data','')[-400:],end='') for x in json.load(open(sys.argv[1]))]" "$f" 2>/dev/null | tail -40; done
+          cat out/run.json out/out/result.json out/speakers_*.txt 2>/dev/null | head -80
+          if [ "$WHAT" = gpu ] && [ -f out/run.json ]; then
+            U=$(python -c "import json;print(round(json.load(open('out/run.json'))['elapsed_h'] + 0.05, 2))")
+            python runner/gpu_ledger.py release --owner asr --run "$GITHUB_RUN_ID" --used "$U" || true
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: overlap-out
+          path: |
+            out/out/overlap_detector.onnx
+            out/out/result.json
+            out/run.json
+          if-no-files-found: ignore

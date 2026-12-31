@@ -5,9 +5,14 @@ name: 日本語とベトナム語の聞き分けを測る（ARM の CPU）
 # 2 回目（12-26 夜）の問い: 日本語のモデルが確かな日本語と書いても、声の響きがベトナム語なら聞き直すと、短い返事の取り違えが減るか（判定は asr/lang_probe.py）
 on:
   push:
-    branches: ['claude/project-thread-eqbu74']
+    branches: ['claude/project-thread-1ko3rt']
     paths: ['asr/lang_vi.py', 'asr/app_vi/**']
   workflow_dispatch:
+    inputs:
+      vi_model:
+        description: ベトナム語のモデルを置いた非公開のデータセットの名前。空なら公開のモデル
+        type: string
+        default: ''
   workflow_call:      # 追加で学習したベトナム語のモデルを同じ音で測る（asr-vi-next.yml）
     inputs:
       vi_model:
@@ -83,7 +88,7 @@ jobs:
       - name: 動かす
         run: |
           export RTRANSLATOR_THREADS=4
-          time timeout 60m app/rtranslator-native/target/release/examples/lang_vi_clips w "$(dirname "$(find ja -name config.json)")" vi d/list.txt d/raw.tsv || echo '時間切れ（測れた分だけで数える）'
+          time timeout 60m app/rtranslator-native/target/release/examples/lang_vi_clips w "$(dirname "$(find ja -name config.json)")" vi d/list.txt d/raw.tsv ${{ inputs.vi_model && '1.5' || '0' }} || echo '時間切れ（測れた分だけで数える）'
           python3 -m asr.lang_vi score --data d --raw d/raw.tsv --tokenizer tokenizer.json --app app --out s${{ matrix.shard }}.json
       - uses: actions/upload-artifact@v4
         with:

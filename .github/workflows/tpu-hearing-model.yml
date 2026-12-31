@@ -1,0 +1,23 @@
+# 出してある測定の一覧（tpu-g5-hearing-N）の 1 つの言語を、本物の重みのモデルに入れ替える（ほかの言語のファイルは触らない）。
+# コンパイル済みは非公開 Kaggle の <slug> から、照合用の声と許諾の文は元の公開 Release <source> から取る（check.tar.gz、LICENSE.txt）。
+# 起動: tools/tpu_hearing_model.json の n を上げて push
+name: TPU 版の聞き取りの一覧のモデルを入れ替える
+on:
+  push:
+    branches: ['claude/project-thread-8bpmxw']
+    paths: ['tools/tpu_hearing_model.json']
+permissions:
+  contents: write
+jobs:
+  replace:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+      KAGGLE_USERNAME: ${{ vars.KAGGLE_USERNAME }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install -q kaggle ai-edge-litert numpy
+      - name: 作って入れ替える
+        run: python asr/tpu_hearing_model.py

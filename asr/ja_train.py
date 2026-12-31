@@ -13,12 +13,18 @@
   2. 声の無い音のうち、何か書くのは 120 本に 1 本の割合まで（いまのモデルと同じ）
   3. 介護の用語（asr/ja_terms.py の組）が、用語の直しを通したあとで、静かな所では減らず、雑音の中では GAIN ポイント以上増える
 12-26 に、数え方だけを直した（asr/ja_more.py）: 読み上げと声の無い音を 4 倍に増やし、アルファベットのある文は読みの誤りに数えない。
+小さな声と離れた声の学習（12-28、学ぶ前に決めた）: 候補は、いまのモデル（v5）+ s ×（学んだ重み − 学ぶ前の重み）、s = 0.25 と 0.5、3 本で 6 つ。
+  選ぶ: 小さな声（部屋の音との差 18・12・6 dB）と離れた声（2・4 m）の、「選ぶ側」の読みの誤りの平均がいちばん小さいもの 1 つ。
+  使う: その 1 つが「確かめる側」（選ぶのに使っていない声）で、小さな声と離れた声を合わせて GAIN_HARD ポイント以上、確かに（差の 95% の幅の全部が）良くなり、
+        静かな会話と読み上げは +0.15、0 dB の雑音の中のほかの人の声は +0.3 ポイントまで、声の無い 480 本に書くのは 4 本まで、介護の用語（静か）は 1 語、
+        打ち消しと数の文は 2 文までしか減らないとき。割れた声は、直してから聞かせる形（公開の声で 18 dB の割れが 3.1%）で足りているので、学習では扱わない
 どれか 1 つでも欠ければ、入れ替えない。満たしたときも、最後に利用者の録音をこの作業場所だけで測り、数字を利用者に見せてから決める。
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 
 from asr.kaggle_asr import BASES, COMMON, NEMO_ON_GPU, NEMO_VERSION, REPO_URL, _user, _write
@@ -28,11 +34,17 @@ SHARES = (.3, .5, .7, 1.0)
 QUIET, LOUD = ('conv', 'short', 'read'), ('cafe10', 'cafe0', 'home10', 'home0')
 WORSE = {**{k: .15 for k in QUIET}, **{k: .5 for k in LOUD}}   # ポイント
 WROTE, GAIN = 1 / 120, 2.0
+GAIN_HARD = 0.5
 LAYERS = 24
 # 12-27: 雑音（5 dB）の中で、用語の 4 割が文ごと聞き取れなかった。材料に重ねてある雑音のほかに、学習のたびに、ほかの人の声を強く重ねる（--p-behind）
 # 学習率は、このモデルを作った DeNA の追加学習（5e-5）より小さくする。材料が少なく、覚えたことを忘れさせないため
 TRAIN_ARGS = ['--keep-vocab', '--epochs', '3', '--train-layers', str(LAYERS), '--lr-enc', '2e-5', '--lr-head', '2e-5', '--llrd', '0.9', '--warmup', '200',
               '--silence-frac', '0.10', '--tts-frac', '0.70', '--fleurs-rep', '2', '--max-batch-sec', '240', '--p-behind', '0.4', '--behind-db', '3,18', '--val-every', '150', '--save-every', '300']
+# 12-28: その学習は、本人の声の用語は増えたが、ほかの人の声が強い雑音の中で悪くなり、入れ替えなかった。次は、小さな声（soft）と離れた声（far）に強くする。
+# Colab で並べて動かす 1 本ごとに、asr/colab_runs/*.json の env の JA_HARD で選ぶ。うしろの声は、弱めに戻す
+if os.environ.get('JA_HARD'):
+    TRAIN_ARGS[TRAIN_ARGS.index('--p-behind') + 1], TRAIN_ARGS[TRAIN_ARGS.index('--behind-db') + 1] = '0.25', '5,20'
+    TRAIN_ARGS += ['--hard', os.environ['JA_HARD']]
 
 END = r'''
     res['ok'] = True

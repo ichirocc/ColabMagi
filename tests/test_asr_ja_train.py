@@ -2,7 +2,10 @@
 import ast
 import copy
 import json
+import os
+import sys
 
+import numpy as np
 import pytest
 
 pytest.importorskip('scipy')
@@ -126,3 +129,23 @@ def test_the_judge_counts_terms_and_silence():
     rows = [{'wav': 'a', 'set': 'terms_noise', 'text': '褥瘡の処置をします。'}, {'wav': 'b', 'set': 'noise', 'text': ''}, {'wav': 'c', 'set': 'short', 'text': 'はい。'}]
     c = count(rows, {'a': '褥瘡の処置をします', 'b': 'あ', 'c': ''})
     assert c['terms_noise'][2:] == [0, 1, 1, 1] and c['noise'] == [0, 0, 0, 1, 0, 0] and c['short'][2:4] == [1, 0] and c['short'][0] > 0
+
+
+def test_hard_voices_for_one_of_the_parallel_runs():
+    """JA_HARD を付けた 1 本だけが、小さな声・離れた声を学ぶ。"""
+    import subprocess
+    code = 'from asr import ja_train as t; a = t.TRAIN_ARGS; print("--hard" in a and a[a.index("--hard") + 1], a[a.index("--p-behind") + 1])'
+    root = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
+    said = [subprocess.run([sys.executable, '-c', code], cwd=root, env={**os.environ, **e}, capture_output=True, text=True, check=True).stdout.split() for e in ({}, {'JA_HARD': 'soft,far'})]
+    assert said == [['False', '0.4'], ['soft,far', '0.25']]
+
+
+@pytest.mark.parametrize('kind', ['soft', 'far'])
+def test_hard_voice_keeps_length_and_is_harder(kind):
+    from asr import augment
+    rng = np.random.default_rng(0)
+    x = np.zeros(32000, np.float32)
+    x[8000:20000] = 0.3 * np.sin(np.arange(12000) * .2) * np.hanning(12000)
+    y = augment.HARD[kind](x, rng)
+    quiet = lambda v: float(np.sqrt(np.mean(v[24000:] ** 2)))  # noqa: E731
+    assert len(y) == len(x) and y.dtype == np.float32 and np.isfinite(y).all() and quiet(y) > quiet(x) + 1e-3

@@ -4,7 +4,8 @@
   - run が終わるたびに、その run の点（result.json を result_part_<k>.json の名前で）と重みを、台 k だけが書く非公開の
     データセット <KAGGLE_USERNAME>/magi-lab-<札>-<k> に置く（publish）。保管場所（magi-store）と札は使わない＝本番に触れず、台どうしで待ち合わない。
   - from_best・from・mixes で前の run を読む run は、ほかの台の点と重みがそろうまで取り直して待つ（wait_for）。
-    そろってから選ぶので、選ばれる条件は 1 台で回したときと同じ。待ちの上限を過ぎたら、届いた分だけで選んで進む（記録に残す）。
+    そろってから選ぶので、選ばれる条件は 1 台で回したときと同じ。待ちの上限を過ぎたら、その run は選ばずに止まる
+    （計画の run に "partial_ok": true があれば、届いた分だけで選んで進む。tpu_train.ready）。
 """
 from __future__ import annotations
 

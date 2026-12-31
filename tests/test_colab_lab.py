@@ -31,13 +31,13 @@ def test_keeps_the_best_weights_by_the_last_stage_of_each_condition(tmp_path, mo
     (out / 'log_r1.txt').write_text('記録')
     for m, k in ((L, 'OUT'), (T, 'OUT')):
         monkeypatch.setattr(m, k, str(out))
-    monkeypatch.setattr(T, 'read_plan', lambda: {'keep': 2})
+    monkeypatch.setattr(T, 'read_plan', lambda root=None: {'keep': 2})
     assert [(rid, name, score) for _, score, rid, name in L.gather(str(dst))] == [('r1', 'a', 1.0), ('r2', 'c', 0.8)]
     assert (dst / 'adapter_try_lab_1.safetensors').read_text() == 'r1/a' and (dst / 'adapter_try_lab_2.safetensors').read_text() == 'r2/c'
     with tarfile.open(dst / L.REPORT) as t:
-        assert {'log_r1.txt', 'rank.json', 'r1/result.json', 'r2/result.json'} <= set(t.getnames())
+        assert {'log_r1.txt', 'rank.json', 'unfinished.json', 'r1/result.json', 'r2/result.json'} <= set(t.getnames())
     assert all(store._match(f, store.KEEP_PATTERNS) for f in os.listdir(dst))   # 保管場所に入る名前だけ
-    monkeypatch.setattr(T, 'read_plan', lambda: {'keep': 1, 'tag': 'hint'})
+    monkeypatch.setattr(T, 'read_plan', lambda root=None: {'keep': 1, 'tag': 'hint'})
     assert [f for f, *_ in L.gather(str(dst))] == ['adapter_try_hint_1.safetensors'] and (dst / 'adapter_try_lab_1.safetensors').exists()   # 前の回の候補は残る
 
 
@@ -112,8 +112,11 @@ def test_a_run_cut_short_still_hands_over_its_finished_conditions(tmp_path, monk
     x['run']['variants'].append({'name': 'later'})   # まだ動かしていない条件（点も重みも無い）
     (out / 'r1' / 'result.json').write_text(json.dumps(x))
     (out / 'state.json').write_text(json.dumps({'done': ['r0'], 'failed': {}}))
+    (out / 'own_rows.json').write_text('{}')
     monkeypatch.setattr(T, 'OUT', str(out))
+    monkeypatch.setattr(T, 'read_plan', lambda root=None: {'runs': [{'id': 'r0'}, {'id': 'r1'}, {'id': 'r2'}]})
     T.partial('r1')
     with tarfile.open(out / 'top.tar') as t:
+        assert json.load(t.extractfile('unfinished.json')) == {'r1': ['later'], 'r2': ['（点がありません）']} and 'own_rows.json' in t.getnames()   # 途中の順位だと分かる
         assert {'r0/result.json', 'r1/result.json', 'r1/a/adapter_model.safetensors', 'r0/n/adapter_model.safetensors'} <= set(t.getnames())
         assert not any(n.startswith('r1/later') for n in t.getnames())

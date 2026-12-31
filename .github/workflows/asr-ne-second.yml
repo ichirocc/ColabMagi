@@ -1,0 +1,54 @@
+# v2 が何も書かない声だけを元のモデルにも聞かせると、当たりと余計な文がどう変わるかを測る（asr/ne_second.py）。学習はしない。声は公開のものだけで、配らない。出すのは数だけ。
+# 起動: asr/NE_SECOND を書き換えて push
+name: ネパール語の空の声を元のモデルで聞き直して測る
+on:
+  push:
+    branches: ['claude/project-thread-qxoyx9']
+    paths: ['asr/NE_SECOND']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: asr-ne-second
+
+jobs:
+  second:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -q numpy scipy soundfile pyarrow onnxruntime==1.32.0
+      - id: c
+        uses: actions/cache@v4
+        with:
+          path: ev_ja
+          key: ja-ev-v1-q
+      - if: steps.c.outputs.cache-hit != 'true'
+        run: python3 -u -m asr.ja_compare prep --out ev_ja > ja.log 2>&1 || { tail -c 1500 ja.log; exit 1; }
+      - uses: ./.github/actions/ne-voices
+      - name: 測る
+        run: |
+          J=https://github.com/ichirocc/ColabMagi/releases/download/parakeet-ja-v5/Parakeet_ja_v5.zip
+          python3 -c "
+          import sys
+          from asr.ja_compare import Parakeet
+          from asr.ne_second import models
+          models(); Parakeet('ja_v5', sys.argv[1])" $J > /dev/null
+          export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+          for d in run other; do
+            P=()
+            for k in 0 1 2 3; do
+              python3 -m asr.ne_second $d --ev ev --ja ev_ja --ja-model $J --shard $k/4 --out $d$k.json > $d$k.log 2>&1 & P+=($!)
+            done
+            for p in "${P[@]}"; do wait "$p" || { cat $d?.log | tail -c 2500; exit 1; }; done
+          done
+          python3 -m asr.ne_second report run?.json other?.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scores
+          path: other*.json
+          retention-days: 14

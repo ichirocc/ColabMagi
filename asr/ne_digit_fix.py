@@ -107,28 +107,29 @@ def again(a):
     import random
     import re
     from asr.ja_compare import Parakeet
-    from asr.ne_digits import LONGEST, SR, V2, clips, decode
+    from asr.ne_digits import LONGEST, SR, V2, all_digits, clips, decode, digit_runs
     from asr.ne_real import form
     from asr import textnorm
     k, n = map(int, a.shard.split('/'))
     models = {'v2': Parakeet('v2_model', V2), 'base': Parakeet(dict(m.split('=', 1) for m in a.model)['base'])}
     v, b, tail, tot = models['v2'], models['base'], np.zeros(SR // 2, np.float32), collections.Counter()
     nums = lambda t: re.sub(r'\D', '', form(t))
-    run = lambda t, least: re.search(r'\d(?:\s?\d){%d,}' % (least - 1), form(t)) is not None
+    run = lambda t, least: bool(digit_runs(t, least))   # 1 回目と同じ。数の語も数字に数える（form だけだと、語で書かれた番号を見落とす）
 
     def add(kind, ref, x):
         x = np.concatenate([x, tail])
         e, e2 = v.encode(v.mel(x)), b.encode(b.mel(x))
         say = lambda m, enc, less=0: m.text(i for i, _ in m.decode(enc, less=less))
-        first, free = say(v, e), [ctc_text(v, e), say(v, e, 1), say(v, e, 2)]
+        first, free = say(v, e), [ctc_text(v, e)]
         mix, base = say(v, e2), say(b, e2)
-        more = lambda least, *o: max([first, *o], key=lambda t: len(nums(t))) if run(first, least) else first
-        ways = {'v2': first, 'base': base, 'v2>ctc': more(3, free[0]), 'v2>ctc,less': more(3, *free), 'v2>ctc,less (2)': more(2, *free),
-                'v2>base': more(3, base), 'v2>base (2)': more(2, base), 'v2>base+v2': more(3, mix), 'v2>base+v2 (2)': more(2, mix)}
-        want = nums(ref)
+        more = lambda least, *o: max([first, *o], key=lambda t: len(all_digits(t))) if run(first, least) else first
+        ways = {'v2': first, 'base': base}
+        for least in (2, 3, 4):
+            ways |= {f'v2>ctc ({least})': more(least, free[0]), f'v2>base ({least})': more(least, base), f'v2>base+v2 ({least})': more(least, mix)}
+        right = lambda t: nums(t) == nums(ref) or all_digits(t) == all_digits(ref) != ''
         for w, t in ways.items():
-            ok, was = nums(t) == want, nums(first) == want
-            for c, y in (('n', 1), ('ok', ok), ('fixed', ok and not was), ('broken', was and not ok), ('heard again', w != 'v2' and run(first, 2 if '(2)' in w else 3))):
+            ok, was = right(t), right(first)
+            for c, y in (('n', 1), ('ok', ok), ('fixed', ok and not was), ('broken', was and not ok), ('heard again', '(' in w and run(first, int(w[-2])))):
                 tot[f'{w}\t{kind}\t{c}'] += int(y)
     for i, (_, cell, ref, _) in enumerate(clips(a.src)):
         if i % n == k:

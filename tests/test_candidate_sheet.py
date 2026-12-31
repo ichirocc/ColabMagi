@@ -31,6 +31,18 @@ def test_sheet_shows_the_base_and_where_the_weights_come_from(tmp_path):
     assert 'who.jsonl: 25 行のうち 22 行を学習に使用。型: neg 19、self 5' in got
 
 
+def test_sheet_shows_the_person_mistakes_beside_production(tmp_path):
+    _put(tmp_path, 'w1', [{'name': 'a'}, {'name': 'b'}], {'a': 1.0, 'b': 0.5})
+    p = tmp_path / 'w1' / 'result.json'
+    x = json.loads(p.read_text())
+    x['ref']['production'] = {f: {**d, 'me': 7, 'other': 0, 'lost': 1} for f, d in x['ref']['production'].items()}
+    x['result']['mix']['a'] |= {'before': 1.4, 'who': {'train': {'me': 10, 'other': 1, 'lost': 1}, 'app': {'me': 11, 'other': 0, 'lost': 1}}}
+    p.write_text(json.dumps(x))
+    got = '\n'.join(C.sheet(str(tmp_path)))
+    assert '   前の式の点 +1.40 | 足した私 10.5（7）、足したほかの人 0.5（0）、落とした私 1（1）\n   重みの元: w1/a' in got
+    assert got.count('前の式の点') == 1   # 数えていない回（前のコードの結果）には出さない
+
+
 def test_a_training_thrown_away_is_not_in_the_order(tmp_path):
     _put(tmp_path, 'w1', [{'name': 'a'}], {'a': 1.0})
     _put(tmp_path, 'w2', [{'name': 'same', 'init': 'w1/a'}, {'name': 'weak', 'init': 'w1/a', 'scale': 0.9}, {'name': 'new', 'init': 'w1/a'}], {'same': 1.0, 'weak': 1.0, 'new': 1.5})

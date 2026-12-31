@@ -77,6 +77,15 @@ def against_base(x: dict, row: dict) -> dict | None:
     return {'plain': round(row['plain'] - b['plain'], 3), 'general': None if None in g else round(g[0] - g[1], 3)}
 
 
+def people(x: dict, row: dict) -> str:
+    """人のまちがい（日→ベ）の数と、それを引く前の式の点。2 つの見方（学習の形・アプリの形）の平均で、かっこは本番。数えていない回は空。"""
+    if 'before' not in row or not row.get('who'):
+        return ''
+    n = lambda views, k: sum(d.get(k, 0) for d in views.values()) / len(views)
+    prod = x['ref']['production']
+    return f"   前の式の点 {row['before']:+.2f} | " + '、'.join(f'{jp} {n(row["who"], k):g}（{n(prod, k):g}）' for k, jp in (('me', '足した私'), ('other', '足したほかの人'), ('lost', '落とした私')))
+
+
 def sheet(out: str, top: int = 5, partial: bool = False) -> list:
     T.OUT = out
     files = {os.path.basename(os.path.dirname(p)): load(p) for p in sorted(glob.glob(os.path.join(out, '*', 'result.json')))}
@@ -101,6 +110,7 @@ def sheet(out: str, top: int = 5, partial: bool = False) -> list:
         path, ends = roots(rid, v['name'], runs)
         say.append(f'{rid}/{v["name"]}: 本番との差 {score:+.2f} | 元のモデルとの差 ' + ('測っていない ⚠️ この点だけで選ばない' if b is None else f"総合 {b['plain']:+.2f}" + (
             '' if b['general'] is None else f" 一般文 {b['general']:+.2f}" + (' ⚠️ 元のモデルより悪い' if b['general'] < -T.BELOW else ''))))
+        say += [ln for ln in (people(x, row),) if ln]
         say.append(f'   重みの元: {path}')
         if ends - {'new'}:
             say.append(f"   ⚠️ 元のモデル以外から始まっています: {', '.join(sorted(ends - {'new'}))}（名前の入った材料を学んだ重みなら、候補にできない）")

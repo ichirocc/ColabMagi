@@ -1,4 +1,5 @@
-"""Run the exported split-cache .tflite set on CPU (LiteRT) and translate the comparison sentences greedily."""
+"""Run the exported split-cache .tflite set on CPU (LiteRT) and translate the comparison sentences greedily.
+LRT_SENTENCES = path of the tab-separated sentence list (direction, sentence)."""
 import sys, time, numpy as np
 sys.path.insert(0, '/tmp/cm/pipeline'); sys.path.insert(0, '/tmp/cm/tools')
 from ai_edge_litert import interpreter as I
@@ -47,7 +48,7 @@ if __name__ == '__main__':
     import reboot_v2_pipeline as P
     from phone_gap_cpu import Llama
     tk = Llama('/tmp/plamo/q4km.gguf', None, seqs=1, ctx_per_seq=256)
-    rows = [l.rstrip('\n').split('\t') for l in open('/mnt/project-files/translation-ja/nano_compare.tsv', encoding='utf-8') if l.strip()][:lim]
+    rows = [l.rstrip('\n').split('\t') for l in open(os.environ['LRT_SENTENCES'], encoding='utf-8') if l.strip()][:lim]
     f = open(out, 'w', encoding='utf-8'); t0 = time.time(); ntok = 0
     for dd, s in rows:
         ids = tk.tokenize(P._app_prompt(dd.split('-')[0], dd.split('-')[1], s, None, ()))

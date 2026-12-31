@@ -381,6 +381,9 @@ def prepare() -> None:
         expect_store(WORK + '.new')
         if read_plan().get('drop_rows'):
             drop_rows(WORK + '.new', os.path.join(ROOT, 'tools', read_plan()['drop_rows']))
+        if read_plan().get('subject_fix'):  # 外す行を除いたあとに。先に直すと、外すと決めた文が「私は」付きの別の文になって残る
+            import own_subject
+            own_subject.apply(WORK + '.new', read_plan()['subject_fix'])
         os.replace(WORK + '.new', WORK)
     base = f'https://huggingface.co/{MODEL}/resolve/{REV}/'
     for fn in ('config.json', 'generation_config.json', 'modeling_plamo.py', 'special_tokens_map.json', 'tokenization_plamo.py', 'tokenizer.jsonl',

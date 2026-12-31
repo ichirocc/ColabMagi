@@ -1,6 +1,6 @@
 """ネパール語の数詞 -> アラビア数字（アプリと同じ前処理の写し）。
 
-正本は MagiTranslator app/src/main/java/nie/translator/rtranslator/jane/NeNumberNormalizer.java（main a300dbd2, 2026-12-31）。
+正本は MagiTranslator app/src/main/java/nie/translator/rtranslator/jane/NeNumberNormalizer.java（main fa55422c, 2027-01-01）。
 アプリは ne->ja 翻訳の入口（forNeJa）で原文に必ず通す。学習と判定でも同じものを通し、アプリでモデルが見る文にそろえる。
 forNeJa と同じものは for_ne_ja（英語の数の言葉・「2、3分」・単位を含む）、normalize は NeNumberNormalizer だけ。
 Java の走査をそのまま写している（音声認識の評価用の asr/ne_numbers.py は別の写しで、2026-12-24 の中身）。表や規則を変えたら写し直す
@@ -233,6 +233,11 @@ def _half(t):
     return Decimal('1.5') if t == 'डेढ' else Decimal('2.5') if t in ('अढाई', 'अढाइ', 'ढाई', 'ढाइ') else None
 
 
+def _after_point(t):
+    """दशमलव のあとに言う数（शून्य も）。無ければ None。"""
+    return 0 if t in ('शून्य', 'जिरो') else int(t) if len(t) <= 2 and _all_digits(t) else _word(t)
+
+
 def _unit_or_scale(t):
     return t is not None and (_scale(t) > 0 or any(t.startswith(u) for u in UNITS))
 
@@ -322,12 +327,23 @@ def _small(tok, joined, k):
     return (-1, -1) if r is None or len(r) > 3 else (int(r), end[0])
 
 
+def _quarter_hundred(tok, joined, k):
+    """डेढ सय 150、सवा सय 125、पौने दुई सय 175（血圧で言う）。(値, 最後の語の番号)、ちがうものは (-1, -1)。"""
+    v, n, q = _half(tok[k]), _number(_at(tok, joined, k + 1)), _quarters(tok[k])
+    hundreds = k + 1 if v is not None or n is None else k + 2
+    if v is None and q != 0 and (n is not None or q == 1):
+        v = (Decimal(1) if n is None else n) + QUARTER * q
+    return (-1, -1) if v is None or _at(tok, joined, hundreds) != 'सय' else (int(v * HUNDRED), hundreds)
+
+
 def _phrase(tok, joined, k, pressure):
     """モデルが読みちがえる数の言い方（語 k から）。(書き直し, 最後の語の番号)、無ければ None。"""
     n1 = _at(tok, joined, k + 1)
     if tok[k] == 'आधा' and n1.startswith('लिटर'):
         return '500 मिलिलिटर' + n1[len('लिटर'):], k + 1
     a, e = _small(tok, joined, k)
+    if a < 0 and pressure:
+        a, e = _quarter_hundred(tok, joined, k)
     if a < 0:
         return None
     u, u2 = _at(tok, joined, e + 1), _at(tok, joined, e + 2)
@@ -337,16 +353,18 @@ def _phrase(tok, joined, k, pressure):
         of = 4 if u.startswith('चौ') else 3
         return None if a >= of else (f'{a}/{of}' + u[len('चौथाइ' if of == 4 else 'तिहाइ'):], e + 1)
     if u in POINT:  # अठतीस दशमलव दुई -> 38.2
-        f = _number(u2) if u2 else None
-        fs = None if f is None else _whole(f)
-        return None if fs is None or len(fs) > 2 else (f'{a}.{fs}', e + 2)
+        f = _after_point(u2)
+        return None if f is None else (f'{a}.{f}', e + 2)
     if u == 'बज्न' and 1 <= a <= 24:  # आठ बज्न दस मिनेट बाँकी -> 7:50 बजे
         m, z = _small(tok, joined, e + 2)
         if not 1 <= m <= 59 or not _at(tok, joined, z + 1).startswith('मिनेट') or _at(tok, joined, z + 2) != 'बाँकी':
             return None
         return f'{12 if a == 1 else a - 1}:{60 - m:02d} बजे', z + 2
     if pressure and 60 <= a <= 260:  # 血圧の話のとき: एक सय चालीस नब्बे -> 140/90
-        low, z = _small(tok, joined, e + 2 if u in ('बाइ', 'बाई', 'बाय') else e + 1)
+        by = u in ('बाइ', 'बाई', 'बाय')
+        low, z = _small(tok, joined, e + 2 if by else e + 1)
+        if low < 0 and by and u2 == 'सय':
+            low, z = 100, e + 2
         if low < 30 or low >= a or low > 160 or _unit_or_scale(_at(tok, joined, z + 1)):
             return None
         return f'{a}/{low}', z
@@ -357,6 +375,8 @@ def _phrase(tok, joined, k, pressure):
 ENDINGS = ('को', 'का', 'की', 'ले', 'लाई', 'मा', 'बाट', 'देखि', 'सम्म', 'भन्दा', 'भित्र', 'पछि', 'अघि', 'मध्ये', 'तिर', 'जति', 'मै')
 AFTER_ENDING = {'', 'को', 'का', 'की', 'मा', 'बाट', 'नै', 'पनि'}
 ORDINAL = {'ौँ', 'ौं', 'औँ', 'औं'}
+# छ は「です」でもある: छ किलोमिटर を 1 km と訳した -> 6。日（औषधि छ दिनमा）と温度（ज्वरो छ डिग्री कति）は変えない
+SIX_OF = ('किलो', 'केजी', 'ग्राम', 'मिलि', 'सेन्टि', 'मिटर', 'लिटर', 'एमएल', 'एमजी', 'प्रतिशत', 'युनिट', 'तला', 'फिट', 'इन्च')
 NOW = {'अहिले', 'अब', 'ल', 'लौ', 'ए'}
 BEFORE = {'अगाडि', 'अगाडी', 'अघि', 'पहिले', 'पहिला', 'पछि', 'ढिलो', 'ढिला'}
 MORE = {'बढी', 'बढि', 'कम', 'माथि', 'तल', 'धेरै', 'ज्यादा', 'घटी'}
@@ -523,9 +543,10 @@ def _apart_word(t, before, first, after):
     decade = after.startswith(' दशक')
     fraction = _quarters(before) != 0 or _half(before) is not None
     scaled = (_scale(before) > 0 and (_number(first) is not None or _half(first) is not None)) or _attached_number(before) is not None
+    point = before in POINT
     for h in range(len(t) - 2, 0, -1):
         head, rest = t[:h], t[h:]
-        unit, ending, v = (_unit_or_scale(rest) and _scale(rest) == 0) or rest.startswith('चोटि'), _ending(rest), _word(head)
+        unit, ending, v = (_unit_or_scale(rest) and _scale(rest) == 0) or rest.startswith('चोटि'), _ending(rest), _after_point(head) if point else _word(head)
         # 前に半端があるとき（अढाई सयभन्दा を 2500 と訳した）と、25 सयको だけ。दुई सयमा、45 हजारको は正しく訳せる
         if _scale(head) > 0 and (unit or ending) and (fraction or (_quarters(first) != 0 and _number(before) is not None)
                                                      or (head == 'सय' and _number(before) is not None and (_word(before) is None or _word(before) > 10))):
@@ -538,7 +559,7 @@ def _apart_word(t, before, first, after):
             return f'{v}{HAIR}औँ' if not fraction and (scaled or (v > 10 and v not in (20, 50))) else t
         if not unit and not ending:
             continue
-        if fraction:
+        if fraction or point:  # सैँतीस दशमलव पाँचभन्दा を「37 度 500」と訳した
             return head + (' ' if unit else HAIR) + rest
         # पाँचजना、दुईलाई は正しく訳せる。सत्रमा は会期に、असीमा は名前、सत्तरीको दशक は 70 年代
         if not scaled and (v < 11 or (not unit and (head == 'सत्र' or (decade and rest == 'को') or (head.startswith('अस') and not head.startswith('अस्') and rest in ('मा', 'ले'))))):
@@ -673,14 +694,24 @@ def _big(tok, joined, at, first, last):
     hundred = units = last_num = False
     scales, end = 0, at
     last[0] = -1
-    for k in range(at, len(tok)):
+    k = at - 1
+    while k + 1 < len(tok):
+        k += 1
         if k > at and not joined[k]:
             break
         t = tok[k]
         sc = _scale(t)
         if sc == 0:
             v = first if (k == at and first is not None) else _number(t)
-            attached = 0
+            attached, q = 0, _quarters(t)
+            if k > at and cur == 0 and not last_num and (q != 0 or _half(t) is not None):  # एक हजार डेढ सय = 1150、दुई हजार सवा तीन सय = 2325
+                alone = q == 0 or _scale(_at(tok, joined, k + 1)) > 0
+                v = _half(t) if q == 0 else (Decimal(1) if q == 1 else None) if alone else _number(_at(tok, joined, k + 1))
+                if v is None or _scale(_at(tok, joined, k + 1 if alone else k + 2)) == 0:
+                    break
+                v += QUARTER * q
+                if not alone:
+                    k += 1
             if v is None:
                 v = _attached_number(t)
                 if v is None:
@@ -688,7 +719,7 @@ def _big(tok, joined, at, first, last):
                 attached = _attached_scale(t)
             if last_num:
                 break
-            if k > at and t == 'छ' and not _unit_or_scale(tok[k + 1] if k + 1 < len(tok) and joined[k + 1] else None):
+            if k > at and t == 'छ' and not _unit_or_scale(_at(tok, joined, k + 1)) and not _at(tok, joined, k + 1).startswith(SIX_OF):
                 break  # सुगर दुई सय छ = 200 です（206 ではない）
             if cur != 0:
                 if not hundred or units or v >= HUNDRED:
@@ -726,6 +757,48 @@ def _big(tok, joined, at, first, last):
     s = total + cur
     last[0] = end
     return _whole(s) if 0 < s < LIMIT else None
+
+
+# 円: अठार मान -> 180000 येन（18万）、पाँच सेन -> 5000 येन。測った値（सुगर 120 मान）は、お金の言葉がそばに無ければ変えない
+TEN_THOUSANDS = re.compile(r'(?<![\u0900-\u097F0-9.,:/-])(?:((?:एक|दुई|तीन|चार|पाँच|छ|सात|आठ|नौ|दस|दश|[0-9]{1,4}(?:\.[0-9]{1,2})?))([ \t\n\x0b\f\r]*[-–][ \t\n\x0b\f\r]*|[ \t\n\x0b\f\r]+देखि[ \t\n\x0b\f\r]+|[ \t\n\x0b\f\r]+))?(?:(?:(सवा|साढे|साडे|पौने)[ \t\n\x0b\f\r]+(?=[\u0900-\u0963\u0970-\u097F0-9.]))?((?:एक|दुई|तीन|चार|पाँच|छ|सात|आठ|नौ|दस|दश|[0-9]{1,4}(?:\.[0-9]{1,2})?)|(?:(?<=सवा[ \t\n\x0b\f\r])|(?<=साढे[ \t\n\x0b\f\r])|(?<=साडे[ \t\n\x0b\f\r])|(?<=पौने[ \t\n\x0b\f\r]))[\u0900-\u0963\u0970-\u097F]{2,12})|(डेढ))[ \t\n\x0b\f\r]*मान(?:[ \t\n\x0b\f\r]+(?:([1-9]000)|((?:एक|दुई|तीन|चार|पाँच|छ|सात|आठ|नौ|दस|दश|[0-9]{1,4}(?:\.[0-9]{1,2})?))[ \t\n\x0b\f\r]+सेन)(?![\u0900-\u0963\u0970-\u097F]))?(?:[ \t\n\x0b\f\r]+येन)?(?=(?:को|का|की|ले|लाई|मा|भन्दा|सम्म|देखि|जति|पनि|नै|बाट|चाहिँ)?(?![\u0900-\u0963\u0970-\u097F]))(?![ \t\n\x0b\f\r]+(?:बहादुर|सिंह|कुमार|प्रसाद|माया|सम्मान|राख))')
+THOUSANDS = re.compile(r'(?<![\u0900-\u097F0-9.,:/-])((?:एक|दुई|तीन|चार|पाँच|छ|सात|आठ|नौ|दस|दश|[0-9]{1,4}(?:\.[0-9]{1,2})?))[ \t\n\x0b\f\r]*सेन(?:[ \t\n\x0b\f\r]+येन)?(?=(?:को|का|की|ले|लाई|मा|भन्दा|सम्म|देखि|जति|पनि|नै|बाट|चाहिँ)?(?![\u0900-\u0963\u0970-\u097F]))')
+MEASURED_VALUE = re.compile(r'सुगर|चिनी|ग्लुकोज|रक्तचाप|प्रेसर|बिपी|बीपी|अक्सिजन|स्याचुरेसन|हिमोग्लोबिन|युरिक|क्यालोरी|सोडियम|पोटासियम|क्याल्सियम|भिटामिन|पल्स|नाडी|ज्वरो|तापक्रम|तापमान|कोलेस्ट्रोल|क्रिएटिनिन|जाँच|परीक्षण|रिपोर्ट')
+PRICE_BEFORE = re.compile(r'(?:मेसिन|खर्च|शुल्क|भाडा|तलब|दाम|मूल्य|पैसा)[^।.!?,]*$')
+PRICE_AFTER = re.compile(r'^(?:को|का|की|ले|मा|भन्दा|सम्म|देखि|जति|पनि|नै|बाट|चाहिँ)?[ \t\n\x0b\f\r]*(?:(?:बढी|कम|जति|मात्र|मात्रै)[ \t\n\x0b\f\r]+)?(?:येन|पर्छ|पर्यो|पर्ने|लाग्|तिर्|तिरे|तिरिन|खर्च|शुल्क|भाडा|पैसा|किन्|किने)')
+
+
+def _ten_thousands(t):
+    if 'मान' in t:
+        measured = MEASURED_VALUE.search(t) is not None
+        out, pos = '', 0
+        for m in TEN_THOUSANDS.finditer(t):
+            if (measured and not m[0].endswith('येन') and 'सेन' not in m[0]
+                    and not PRICE_BEFORE.search(t[:m.start()]) and not PRICE_AFTER.search(t[m.end():])):
+                continue
+            if m[5] is None and _number(m[4]) is None:
+                continue
+            more = Decimal(m[6]) if m[6] else _number(m[7]) * 1000 if m[7] else Decimal(0)
+            much = Decimal('1.5') if m[5] else _number(m[4]) + QUARTER * (_quarters(m[3]) if m[3] else 0)
+            yen = _whole(much * 10000 + more)
+            if yen is None or much <= 0:
+                continue
+            out += t[pos:m.start()]
+            if m[1] is not None:  # बीस पच्चीस मान、20-25 मान: 20万から25万。ほかの数はそのまま前に残す
+                least = _number(m[1])
+                rng = 0 < least < much and (m[2].strip() != '' or much <= least * 2)
+                out += f'{_whole(least * 10000)} देखि ' if rng else m[1] + m[2]
+            out += yen + ' येन'
+            pos = m.end()
+        t = out + t[pos:]
+    if 'सेन' not in t:
+        return t
+    out, pos = '', 0
+    for m in THOUSANDS.finditer(t):
+        yen = _whole(_number(m[1]) * 1000)
+        if yen is not None:
+            out += t[pos:m.start()] + yen + ' येन'
+            pos = m.end()
+    return out + t[pos:]
 
 
 def _normalize(text):
@@ -827,6 +900,8 @@ def _normalize(text):
             k = last[0] + 1
             continue
         v = _word(tok[k])
+        if tok[k] == 'छ' and nxt is not None and nxt.startswith(SIX_OF):
+            repl[k], run_end[k] = '6', k
         if v is None or v < 11 or (tok[k] == 'सत्र' and not _unit_or_scale(nxt)):
             k += 1
             continue
@@ -842,12 +917,12 @@ def _normalize(text):
         pos = spans[run_end[k]][1]
         k = run_end[k] + 1
     out.append(s[pos:])
-    t = ''.join(out).replace(HAIR, '')
+    t = _ten_thousands(''.join(out).replace(HAIR, ''))
     return _reading(_degree(t if PRICE.search(t) else ROOM.sub(r'\1 नम्बर कोठामा ', t)))
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# アプリの NeEnglishNumbers・NeNumberPairs の写し（main a300dbd2, 2026-12-31）。理由と例は Java に書いてある。
+# アプリの NeEnglishNumbers・NeNumberPairs の写し（main fa55422c, 2027-01-01）。理由と例は Java に書いてある。
 # 英語の数の言葉（फाइभ हन्ड्रेड -> 500、वान ट्वेन्टी बाइ एटी -> 120/80）、小数、डेढ एमजी -> 1.5、単位（300 सिसी -> 300 एमएल）、
 # 「2、3分」（दुई तीन मिनेट -> 2-3 मिनेट）。語の表と正規表現は magi-text/src/rules/tables.tsv から作った。
 _E_WORD = '[\u0900-\u0963\u0970-\u097f\u200c\u200d]+'

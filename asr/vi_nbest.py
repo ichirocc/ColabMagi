@@ -21,7 +21,7 @@ from asr import vi_train as vt
 from asr.vi_quiet import App
 
 TOP = 5
-SURES = (0.5, 0.8, 0.95)
+SURES = (0.5, 0.8, 0.95, 1.01)                                             # 1.01 = 迷いを問わず全部
 
 
 class Nbest(App):
@@ -41,7 +41,8 @@ class Nbest(App):
             total += lp[k]
             n += 1
             alt = [int(i) for i in np.argsort(-lp) if i not in (0, 2, k)][:TOP]
-            toks.append((self.vocab[k], float(np.exp(lp[k])), [(self.vocab[i], float(lp[i] - lp[k])) for i in alt]))
+            said = np.delete(y, [0, 2])                                   # 確率は「何も書かない」を除いて数える（書く枠のずれを迷いと数えないため。12-31 の机上検証で直した）
+            toks.append((self.vocab[k], float(1 / np.exp(said - y[k]).sum()), [(self.vocab[i], float(lp[i] - lp[k])) for i in alt]))
             last = [last[1], k]
             p = pred(*last)
         return toks, (total / n if n else 0.0)
@@ -100,6 +101,7 @@ def count(clips, hear) -> dict:
         k = 0
         for a, b in vi_text.align(refw, flat):
             r['n'] += a is not None
+            r['right'] += a is not None and a == b
             if a is None:
                 r['extra'] += 1
             elif b is None:

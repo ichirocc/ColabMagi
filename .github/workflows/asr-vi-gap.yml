@@ -3,7 +3,7 @@ name: ベトナム語の語の間の長さで文の切れ目を数える
 on:
   push:
     branches: ['claude/project-thread-1ko3rt']
-    paths: ['asr/vi_gap.py', '.github/workflows/asr-vi-nbest.yml']
+    paths: ['asr/vi_gap.py', '.github/workflows/asr-vi-gap.yml']
   workflow_dispatch:
 permissions:
   contents: read

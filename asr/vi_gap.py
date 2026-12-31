@@ -4,7 +4,7 @@
 
 間 = 次の語の最初の音節を書いた時刻 − 前の語の最後の音節を書いた時刻（encoder の 40 ms 枠の番号から。無音の長さそのものではなく、音節 1 つぶんほどの長さを含む）。
 声:
-  cut0   FLEURS vi dev（CC BY 4.0）を 3 本ずつ、前後の静かな所を切ってすき間なしでつないだもの（切れ目の無音がいちばん短い、厳しい側）
+  cut0   FLEURS vi dev（CC BY 4.0）を 2 本ずつ、前後の静かな所を切ってすき間なしでつないだもの（切れ目の無音がいちばん短い、厳しい側）
   cut2   同じものを 0.2 秒のすき間でつないだもの（asr/vi_mid.py と同じ）
   raw    録音のまま（前後の無音を残して）つないだもの（実際より切れ目が長く出る、甘い側）
   care   VietMed test（医療の話し言葉、CC BY-NC-ND 4.0、測るだけ）の 1 発話ずつ。本当の切れ目は分からないので、文の途中の間がどれだけ長く出るかだけを見る
@@ -62,8 +62,8 @@ def joined(work: str, how: str):
     for x, t in vt.fleurs('dev', work, 10_000):
         if not rows or rows[-1][1] != t:
             rows.append((x, t))
-    for i in range(0, len(rows) - 2, 3):
-        parts = [trim(x) if how != 'raw' else (x * (.05 / float(np.sqrt(np.mean(x ** 2) + 1e-12)))).astype(np.float32) for x, _ in rows[i:i + 3]]
+    for i in range(0, len(rows) - 1, 2):
+        parts = [trim(x) if how != 'raw' else (x * (.05 / float(np.sqrt(np.mean(x ** 2) + 1e-12)))).astype(np.float32) for x, _ in rows[i:i + 2]]
         gap = np.zeros(int((.2 if how == 'cut2' else 0) * SR), np.float32)
         x, joins = [], []
         for k, p in enumerate(parts):

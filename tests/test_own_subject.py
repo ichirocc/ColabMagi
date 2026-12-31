@@ -240,6 +240,35 @@ def test_a_model_file_that_cannot_be_fetched_stops_the_preparation(tmp_path, mon
     assert T.download('https://x/model', str(tmp_path / 'a' / 'model')) and len(tries) == 8
 
 
+def test_public_pairs_must_arrive_before_the_data_is_made(tmp_path, monkeypatch):
+    """材料作りの中では、受け取れない対訳は飛ばされる。先に受け取り、だめなら止める。"""
+    import tpu_train as T
+    import zipfile
+    got, good = [], [True]
+
+    def fetch(url, dst):
+        if not os.path.exists(dst):
+            got.append(os.path.basename(dst))
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            with (zipfile.ZipFile(dst, 'w') if good[0] else open(dst, 'w')):
+                pass
+        return dst
+    monkeypatch.setattr(T, 'TMP', str(tmp_path))
+    monkeypatch.setattr(T, 'download', fetch)
+    src = lambda *names: [{'name': n, 'url': f'https://x/{n}.zip'} for n in names]
+    cfg = {'data_prep': {'opus_sources': {'ja-ne': src('TED2020_ja_ne', 'OpenSubtitles_ja_ne'), 'ja-vi': src('ALT_ja_vi')}}}
+    (tmp_path / 'opus_cache').mkdir()
+    (tmp_path / 'opus_cache' / 'ALT_ja_vi.zip').write_text('<html>busy</html>')   # 前の回に受け取った、壊れたファイル
+    T.public_pairs(cfg)
+    assert got == ['TED2020_ja_ne.zip', 'ALT_ja_vi.zip']
+    T.public_pairs(cfg)
+    assert len(got) == 2
+    (tmp_path / 'opus_cache' / 'ALT_ja_vi.zip').unlink()
+    good[0] = False
+    with pytest.raises(OSError, match='ALT_ja_vi'):
+        T.public_pairs(cfg)
+
+
 def test_human_general_text_with_an_added_i_is_not_used_either(session):
     """TED の人の訳は、話の流れから「私」を足していることがある。文だけを見せて教えると、足す癖になる。自分の訳のほうが良ければ、そちらは使う。"""
     row = lambda ja, vi, domain='opus_x': {'src_lang': 'ja', 'tgt_lang': 'vi', 'source': ja, 'target': vi, 'domain': domain}
